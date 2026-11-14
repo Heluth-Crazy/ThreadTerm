@@ -80,13 +80,11 @@ impl LibraryGrants {
             roots.extend(venv_site_packages(&venv));
         }
         roots.extend(super::python_env::site_package_roots(root));
-        if let Some(tools) = env::var_os("THREADTERM_LANGUAGE_TOOLS_ROOT") {
-            roots.push(
-                PathBuf::from(tools)
-                    .join("pyright")
-                    .join("dist")
-                    .join("typeshed-fallback"),
-            );
+        if let Some(tools) = env::var_os("THREADTERM_LANGUAGE_TOOLS_ROOT")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            roots.extend(application_library_roots(&tools));
         }
         let cargo_home = env::var_os("CARGO_HOME")
             .map(PathBuf::from)
@@ -336,6 +334,13 @@ impl LibraryGrants {
     }
 }
 
+fn application_library_roots(tools: &Path) -> [PathBuf; 2] {
+    [
+        tools.join("typescript").join("lib"),
+        tools.join("pyright").join("dist").join("typeshed-fallback"),
+    ]
+}
+
 #[cfg(windows)]
 fn file_identity(file: &fs::File) -> Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
@@ -407,6 +412,26 @@ fn valid_jdt_uri(uri: &str) -> bool {
 mod tests {
     use super::*;
     use crate::editor_navigation::lsp::external_file_location;
+
+    #[test]
+    fn bundled_standard_library_inside_an_application_project_is_readonly() {
+        let temp = tempfile::tempdir().unwrap();
+        let tools = temp.path().join("resources/language-tools/node_modules");
+        let declaration = tools.join("typescript/lib/lib.es5.d.ts");
+        fs::create_dir_all(declaration.parent().unwrap()).unwrap();
+        fs::write(&declaration, "interface Array<T> {}").unwrap();
+        let mut grants = LibraryGrants::with_roots(application_library_roots(&tools));
+        let response = json!({"uri":lsp::file_uri(&declaration),"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":9}}});
+        let result = grants.normalize_result(temp.path(), &response).unwrap();
+        let target = &result["targets"][0];
+        assert_eq!(target["readOnly"], true);
+        assert_eq!(
+            grants
+                .read_file(target["targetId"].as_str().unwrap())
+                .unwrap(),
+            "interface Array<T> {}"
+        );
+    }
     use serde_json::json;
 
     fn location(path: &Path) -> ExternalLocation {

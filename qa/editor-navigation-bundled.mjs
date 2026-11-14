@@ -12,8 +12,10 @@ const root = resolve(import.meta.dirname, '..');
 const runtime = resolve(process.env.THREADTERM_V3_RUNTIME_BIN ?? join(root, 'runtime/target-qa/debug/threadterm-v3-runtime.exe'));
 const electronSource = resolve(process.env.THREADTERM_QA_ELECTRON ?? join(root, 'node_modules/electron/dist/electron.exe'));
 const resourceLayout = process.env.THREADTERM_QA_BUNDLED_RESOURCE_LAYOUT === '1';
+const selfProject = process.env.THREADTERM_QA_BUNDLED_SELF_PROJECT === '1';
 const scratch = await mkdtemp(join(tmpdir(), 'tt-nav-bundled-'));
-const data = join(scratch, 'data'), project = join(scratch, 'project'), home = join(scratch, 'home');
+const data = join(scratch, 'data'), home = join(scratch, 'home');
+let project = join(scratch, 'project');
 let electron = electronSource, languageToolsRoot = join(root, 'node_modules');
 const pipe = `\\\\.\\pipe\\tt-nav-bundled-${randomUUID()}`;
 const resultPath = join(root, 'qa/results/editor-navigation-bundled.json');
@@ -23,7 +25,7 @@ const pause = ms => new Promise(done => setTimeout(done, ms));
 const answer = reply => reply?.result ?? reply;
 async function until(fn, label, timeout = 45_000) {
   const deadline = Date.now() + timeout; let last;
-  while (Date.now() < deadline) { try { const value = await fn(); if (value) return value; last = value; } catch (error) { last = error; } await pause(100); }
+  while (Date.now() < deadline) { const value = await fn(); if (value) return value; last = value; await pause(100); }
   throw Error(`${label} timed out${last ? `: ${last}` : ''}`);
 }
 function children() {
@@ -36,7 +38,7 @@ function children() {
 async function start() {
   const systemRoot = process.env.SystemRoot ?? 'C:\\Windows';
   daemon = spawn(runtime, [], { windowsHide: true, stdio: 'ignore', env: {
-    ...process.env, THREADTERM_QA_INHERITED_ENVIRONMENT: '1', PATH: [dirname(electron), join(systemRoot, 'System32')].join(';'), HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, 'AppData', 'Local'),
+    ...process.env, THREADTERM_QA_INHERITED_ENVIRONMENT: '1', JAVA_HOME: undefined, CARGO_HOME: undefined, RUSTUP_HOME: undefined, VIRTUAL_ENV: undefined, PYTHONPATH: undefined, PATH: [dirname(electron), join(systemRoot, 'System32')].join(';'), HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, 'AppData', 'Local'),
     THREADTERM_V3_DATA: data, THREADTERM_V3_USER_DATA: join(scratch, 'profile'), THREADTERM_V3_PIPE: pipe,
     THREADTERM_DESKTOP_EXECUTABLE: electron, THREADTERM_LANGUAGE_TOOLS_ROOT: languageToolsRoot,
   }});
@@ -53,6 +55,7 @@ async function navigate(language, source, target, line, column) {
 try {
   if (!existsSync(runtime)) throw Error(`Missing runtime binary: ${runtime}`);
   if (!existsSync(electronSource)) throw Error(`Missing Electron executable: ${electronSource}`);
+  assert.ok(!selfProject || resourceLayout, 'self-project mode requires the isolated resource layout');
   if (resourceLayout) {
     const appRoot = join(scratch, 'ThreadTerm');
     // Mirror electron-builder's `extraResources` destination without invoking
@@ -61,12 +64,13 @@ try {
     await rename(join(appRoot, 'electron.exe'), join(appRoot, 'ThreadTerm.exe'));
     languageToolsRoot = join(appRoot, 'resources', 'language-tools', 'node_modules');
     for (const name of ['typescript-language-server', 'typescript', 'pyright']) await cp(join(root, 'node_modules', name), join(languageToolsRoot, name), { recursive: true });
+    if (selfProject) { project = appRoot; report.selfProject = true; report.projectRoot = project; }
     electron = join(appRoot, 'ThreadTerm.exe'); report.electron = electron; report.languageToolsRoot = languageToolsRoot;
   }
   await mkdir(join(project, 'src'), { recursive: true });
-  await writeFile(join(project, 'tsconfig.json'), '{"compilerOptions":{"module":"ESNext","target":"ES2022"}}');
+  await writeFile(join(project, 'tsconfig.json'), '{"compilerOptions":{"module":"ESNext","target":"ES2022"},"include":["src/**/*.ts"]}');
   await writeFile(join(project, 'src/target.ts'), 'export const target = 7;\n');
-  await writeFile(join(project, 'src/source.ts'), "import { target } from './target';\nexport const source = target;\n");
+  await writeFile(join(project, 'src/source.ts'), "import { target } from './target';\nexport const source = target;\nexport const items: Array<number> = [];\n");
   await writeFile(join(project, 'target.py'), 'value = 7\n'); await writeFile(join(project, 'source.py'), 'from target import value\nanswer = value\n');
   await start();
   const added = answer(await peer.request('project.add', { path: project, name: 'Bundled navigation QA', operationId: randomUUID() })); report.projectId = added.id;
@@ -77,6 +81,12 @@ try {
   assert.ok(tsChildren.length > 0, 'TypeScript navigation service is the Electron/ThreadTerm executable');
   if (resourceLayout) assert.ok(tsChildren.every(child => child.Name?.toLowerCase() === 'threadterm.exe'), 'resource-layout TypeScript children use the exact ThreadTerm.exe identity');
   report.typescriptChildren = tsChildren.map(({ ProcessId, Name, ExecutablePath, CommandLine }) => ({ ProcessId, Name, ExecutablePath, CommandLine }));
+  const standardLibrary = answer(await peer.request('editorNavigation.definition', { contextId: typescriptContext, path: 'src/source.ts', version: 0, line: 3, column: 21, requestId: `ts-library-${randomUUID()}` }));
+  const libraryTarget = standardLibrary.targets.find(target => target.targetId && target.readOnly);
+  assert.ok(libraryTarget, `bundled TypeScript library has a read-only grant: ${JSON.stringify(standardLibrary)}`);
+  const libraryContent = answer(await peer.request('editorNavigation.readTarget', { contextId: typescriptContext, targetId: libraryTarget.targetId }));
+  assert.match(libraryContent.content, /interface Array/);
+  report.checks.push('bundled TypeScript standard library opens through a read-only result grant');
   const pythonContext = await navigate('python', 'source.py', 'target.py', 1, 6);
   const pyChildren = children().filter(child => resolve(child.ExecutablePath ?? '') === electron);
   assert.ok(pyChildren.length > 0, 'Python navigation service is the Electron/ThreadTerm executable');

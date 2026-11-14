@@ -37,3 +37,9 @@
 
 ## S5 exact snapshot
 - Navigation74/peer25/transport37; fast13/13. Full semantic + native readability matrix passed with zero skips on the rebuilt/copied binary. Native checks compare unopened files before sync; altered supplied text triggers the exact executable warning for Rust and Java. This is a controlled mismatch fixture, not a protected endpoint certification.
+
+## Final integration source
+- Reproduced bundled tools rejected when application files sit inside the project, then reproduced bundled TS Array declarations classified as editable source. Exact trusted-file exceptions and exact application library roots fix those causes; arbitrary project-launcher rejection stays tested.
+- Navigation76/76, fresh runtime build/copy and fast13/13 passed. Real bundled resource probes passed self-project and external-project modes, ThreadTerm.exe wrapper/tsserver/Pyright identity, and read-only standard-library content.
+- Legacy full-five-language matrix has no skips/failures; integrated Electron passed dirty-buffer navigation/undo, symbols and setup UI. Logs: bundled-final-*.log, bundled-self-final.log, bundled-outside-final.log, final-editor-navigation-runtime.log, final-editor-navigation-integrated.log.
+- Final affected list includes150 tests from main-index broad overloads/maintenance copies. Present JS suites passed fast; changed Rust navigation passed76. Full-product checks remain the explicit pre-merge gate. Earlier pending entries above are historical, superseded by progress.md and this section.

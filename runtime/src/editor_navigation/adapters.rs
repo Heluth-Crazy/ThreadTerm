@@ -132,11 +132,40 @@ pub(super) fn resolve(
 }
 
 fn validate_server_origin(program: &str, root: &Path) -> Result<()> {
+    let mut trusted = Vec::new();
+    if let Some(desktop) = std::env::var_os("THREADTERM_DESKTOP_EXECUTABLE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_file())
+    {
+        trusted.push(desktop);
+    }
+    if let Some(bundle) = bundle_root() {
+        for command in ["typescript-language-server", "pyright-langserver"] {
+            if let Some(entry) = bundled_entry(&bundle, command) {
+                trusted.push(entry);
+            }
+        }
+    }
+    validate_server_origin_with_trusted(program, root, &trusted)
+}
+
+fn validate_server_origin_with_trusted(
+    program: &str,
+    root: &Path,
+    trusted: &[PathBuf],
+) -> Result<()> {
     let program = Path::new(program)
         .canonicalize()
         .context("validating language tool")?;
     let root = root.canonicalize().context("validating navigation root")?;
-    if program.starts_with(root) {
+    // A development checkout may itself be the project. Only these exact
+    // desktop-supplied application files retain their trusted origin; the
+    // containing node_modules/resource directory is never an exception.
+    let application_owned = trusted
+        .iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .any(|path| path == program);
+    if program.starts_with(root) && !application_owned {
         return Err(anyhow!("navigation_invalid_configuration: language tools must be installed outside the project"));
     }
     Ok(())
@@ -1541,4 +1570,42 @@ fn bundled_entries_are_fixed_and_never_project_launchers() {
     let project = temp.path().join("project");
     fs::create_dir(&project).unwrap();
     validate_server_origin(&launcher.to_string_lossy(), &project).unwrap();
+}
+
+#[test]
+fn application_projects_allow_only_exact_trusted_bundled_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let bundle = temp.path().join("node_modules");
+    let desktop = temp.path().join("ThreadTerm.exe");
+    fs::write(&desktop, "fixed desktop fixture").unwrap();
+    for path in [
+        bundle.join("typescript-language-server/lib/cli.mjs"),
+        bundle.join("pyright/langserver.index.js"),
+        bundle.join("other/cli.mjs"),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "fixed fixture").unwrap();
+    }
+    let trusted = vec![
+        desktop,
+        bundled_entry(&bundle, "typescript-language-server").unwrap(),
+        bundled_entry(&bundle, "pyright-langserver").unwrap(),
+    ];
+    for path in &trusted {
+        validate_server_origin_with_trusted(&path.to_string_lossy(), temp.path(), &trusted)
+            .unwrap();
+    }
+    let other = bundle.join("other/cli.mjs");
+    assert!(
+        validate_server_origin_with_trusted(&other.to_string_lossy(), temp.path(), &trusted)
+            .is_err()
+    );
+    let launcher = temp.path().join("project-launcher.exe");
+    fs::write(&launcher, "untrusted fixture").unwrap();
+    assert!(validate_server_origin_with_trusted(
+        &launcher.to_string_lossy(),
+        temp.path(),
+        &trusted
+    )
+    .is_err());
 }

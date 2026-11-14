@@ -46,3 +46,13 @@ New symbols had no indexed callers. Scoped text searches confirmed their integra
 - Impact ManagedTool/installer component/payload validation retained in impact-private-java-compiler.txt. New store ID temurin-java prevents reusing an insufficient old JRE-only payload. Archive validation and activation require both java.exe and javac.exe in one payload.
 
 - Final profile review against JDT Preferences confirmed Gradle JVM arguments are a list, not a single command string. Corrected the wire shape to two arguments and capped Gradle workers at1. Regression assertions require both arrays. This preserves the promised heap/worker limits rather than relying on Gradle defaults. No lookup timeout was widened.
+
+## Bundled tools inside application projects
+- Final audit pinpointed validate_server_origin rejecting trusted desktop/bundled files when the opened project is the app checkout (including worktree node_modules junctions into it). Main-index impact before edit retained in impact-self-bundled.txt; actual callers are resolve(program) and absolute JS/JAR arguments.
+- New resource-layout self-project mode puts the executable and bundled entries below the registered root, reproducing the exact rejection. Fixed exceptions will compare only the exact canonical desktop-supplied executable and two fixed bundle entries, never the bundle directory. Arbitrary project launchers remain rejected. No global environment mutation is needed in the helper regression test.
+
+- The expanded real self-project probe then exposed bundled TypeScript standard-library targets returning editable relative paths: the library root list included bundled typeshed but omitted bundled TypeScript/lib. Added that exact application library root (not all resources), so both external and nested app-library targets receive read-only grants. Helper regression covers classification without mutating process environment; native probe requires Array declaration content through readTarget.
+
+## Final evidence-only documentation update
+- Before editing progress.md, validation.md and pins.md, main-index impact returned no relevant documentation symbols (progress.md matched unrelated splash PROGRESS_MS); impact-runtime-integration.md and pins.md had no matching symbols. These are task prose only, with no runtime callers. Risk: stale or overstated acceptance claims; replace pending claims with the actual final evidence and retain explicit external gaps.
+- Final affected-bundled-final.txt lists 150 tests because the main index includes generic overloads and .maintenance duplicates. Present JS test suites pass via check:fast; changed navigation modules pass 76/76. Full Rust/product gate remains the explicit pre-merge requirement.

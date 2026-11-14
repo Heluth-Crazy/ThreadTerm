@@ -19,7 +19,7 @@ multi-directory root (`bin`, `config_win`, other platform configs, `features`,
 and `plugins`). The installer therefore recognizes `plugins` plus `config_win`
 at the extracted root rather than incorrectly requiring one top-level folder.
 
-Java installation downloads JRE, JDT LS, and Lombok as one verified bundle.
+Java installation downloads private Java runtime/compiler, JDT LS, and Lombok as one verified bundle.
 Offline Java installation requires the Java runtime/compiler ZIP, JDT LS TAR.GZ, and Lombok JAR; files are matched by their
 pinned SHA-256 rather than picker order, and duplicate or unrelated files are
 rejected before activation.
