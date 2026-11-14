@@ -61,7 +61,21 @@ impl Transport {
         root_uri: &str,
         client_settings: Option<Value>,
     ) -> Result<Arc<Self>> {
-        let (mut child, job) = spawn_managed_service(spec, Some(root), &[])
+        Self::spawn_with_environment(spec, root, root_uri, client_settings, &[])
+    }
+
+    pub(super) fn spawn_with_environment(
+        spec: &CommandSpec,
+        root: &str,
+        root_uri: &str,
+        client_settings: Option<Value>,
+        environment: &[(String, String)],
+    ) -> Result<Arc<Self>> {
+        let environment = environment
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect::<Vec<_>>();
+        let (mut child, job) = spawn_managed_service(spec, Some(root), &environment)
             .map_err(|error| anyhow!("navigation_server_unavailable: {}", error.message))?;
         let stdin = child.stdin.take().ok_or_else(|| {
             anyhow!("navigation_server_failed: language server stdin is unavailable")

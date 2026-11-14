@@ -1156,11 +1156,12 @@ fn initialize_context(manager: &Arc<Manager>, context: &Arc<NavigationContext>) 
     let root_uri = lsp::file_uri(&context.root);
     let generation = context.generation.load(Ordering::SeqCst);
     let initialize_deadline = Instant::now() + launch.initialization_timeout;
-    let transport = Transport::spawn(
+    let transport = Transport::spawn_with_environment(
         &launch.spec,
         &context.root.to_string_lossy(),
         &root_uri,
         launch.settings.clone(),
+        &launch.environment,
     )?;
     if !context.attach_starting(Arc::clone(&transport), generation)
         || manager.shutting_down.load(Ordering::SeqCst)

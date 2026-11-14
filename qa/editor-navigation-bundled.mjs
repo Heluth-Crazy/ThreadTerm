@@ -1,0 +1,79 @@
+// Isolated real-service proof for bundled TS/Python. Run after the runtime build.
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { connectPeer } from './pipe-client.mjs';
+
+const root = resolve(import.meta.dirname, '..');
+const runtime = resolve(process.env.THREADTERM_V3_RUNTIME_BIN ?? join(root, 'runtime/target-qa/debug/threadterm-v3-runtime.exe'));
+const electron = resolve(process.env.THREADTERM_QA_ELECTRON ?? join(root, 'node_modules/electron/dist/electron.exe'));
+const scratch = await mkdtemp(join(tmpdir(), 'tt-nav-bundled-'));
+const data = join(scratch, 'data'), project = join(scratch, 'project'), home = join(scratch, 'home');
+const pipe = `\\\\.\\pipe\\tt-nav-bundled-${randomUUID()}`;
+const resultPath = join(root, 'qa/results/editor-navigation-bundled.json');
+const report = { passed: false, runtime, electron, checks: [], errors: [] };
+let daemon, peer;
+const pause = ms => new Promise(done => setTimeout(done, ms));
+const answer = reply => reply?.result ?? reply;
+async function until(fn, label, timeout = 45_000) {
+  const deadline = Date.now() + timeout; let last;
+  while (Date.now() < deadline) { try { const value = await fn(); if (value) return value; last = value; } catch (error) { last = error; } await pause(100); }
+  throw Error(`${label} timed out${last ? `: ${last}` : ''}`);
+}
+function children() {
+  if (!daemon?.pid || process.platform !== 'win32') return [];
+  const rows = JSON.parse(execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress'], { encoding: 'utf8', windowsHide: true }));
+  const all = Array.isArray(rows) ? rows : [rows], ids = new Set([daemon.pid]), result = [];
+  for (let changed = true; changed;) { changed = false; for (const row of all) if (ids.has(row.ParentProcessId) && !ids.has(row.ProcessId)) { ids.add(row.ProcessId); result.push(row); changed = true; } }
+  return result;
+}
+async function start() {
+  const systemRoot = process.env.SystemRoot ?? 'C:\\Windows';
+  daemon = spawn(runtime, [], { windowsHide: true, stdio: 'ignore', env: {
+    ...process.env, PATH: [dirname(electron), join(systemRoot, 'System32')].join(';'), HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, 'AppData', 'Local'),
+    THREADTERM_V3_DATA: data, THREADTERM_V3_USER_DATA: join(scratch, 'profile'), THREADTERM_V3_PIPE: pipe,
+    THREADTERM_DESKTOP_EXECUTABLE: electron, THREADTERM_LANGUAGE_TOOLS_ROOT: join(root, 'node_modules'),
+  }});
+  peer = await until(async () => { try { const value = await connectPeer(`${pipe}-control`); await value.auth((await readFile(join(data, 'runtime.credential'), 'utf8')).trim()); return value; } catch { return undefined; } }, 'isolated runtime pipe');
+}
+async function navigate(language, source, target, line, column) {
+  const prepared = answer(await peer.request('editorNavigation.prepare', { projectId: report.projectId, bufferGroup: `bundled-${language}`, language }));
+  await until(async () => { const status = answer(await peer.request('editorNavigation.status', { contextId: prepared.contextId })); if (status.state === 'failed') throw Error(status.message ?? `${language} preparation failed`); return status.state === 'ready'; }, `${language} preparation`);
+  await peer.request('editorNavigation.sync', { contextId: prepared.contextId, documents: [{ path: source, content: await readFile(join(project, source), 'utf8'), version: 0 }] });
+  const found = answer(await peer.request('editorNavigation.definition', { contextId: prepared.contextId, path: source, version: 0, line, column, requestId: `${language}-${randomUUID()}` }));
+  assert.ok(found.targets.some(item => item.path.endsWith(target)), `${language} resolves a cross-file target`);
+  return prepared.contextId;
+}
+try {
+  if (!existsSync(runtime)) throw Error(`Missing runtime binary: ${runtime}`);
+  if (!existsSync(electron)) throw Error(`Missing Electron executable: ${electron}`);
+  await mkdir(join(project, 'src'), { recursive: true });
+  await writeFile(join(project, 'tsconfig.json'), '{"compilerOptions":{"module":"ESNext","target":"ES2022"}}');
+  await writeFile(join(project, 'src/target.ts'), 'export const target = 7;\n');
+  await writeFile(join(project, 'src/source.ts'), "import { target } from './target';\nexport const source = target;\n");
+  await writeFile(join(project, 'target.py'), 'value = 7\n'); await writeFile(join(project, 'source.py'), 'from target import value\nanswer = value\n');
+  await start();
+  const added = answer(await peer.request('project.add', { path: project, name: 'Bundled navigation QA', operationId: randomUUID() })); report.projectId = added.id;
+  assert.equal(children().filter(child => resolve(child.ExecutablePath ?? '') === electron).length, 0, 'no bundled server before semantic action');
+  report.checks.push('zero bundled language-server processes before semantic action');
+  const typescriptContext = await navigate('typescript', 'src/source.ts', 'target.ts', 1, 10);
+  const tsChildren = children().filter(child => resolve(child.ExecutablePath ?? '') === electron);
+  assert.ok(tsChildren.length > 0, 'TypeScript navigation service is the Electron/ThreadTerm executable');
+  report.typescriptChildren = tsChildren.map(({ ProcessId, Name, ExecutablePath, CommandLine }) => ({ ProcessId, Name, ExecutablePath, CommandLine }));
+  const pythonContext = await navigate('python', 'source.py', 'target.py', 1, 6);
+  const pyChildren = children().filter(child => resolve(child.ExecutablePath ?? '') === electron);
+  assert.ok(pyChildren.length > 0, 'Python navigation service is the Electron/ThreadTerm executable');
+  report.pythonChildren = pyChildren.map(({ ProcessId, Name, ExecutablePath, CommandLine }) => ({ ProcessId, Name, ExecutablePath, CommandLine }));
+  await peer.request('editorNavigation.release', { contextId: typescriptContext });
+  await peer.request('editorNavigation.release', { contextId: pythonContext });
+  await until(() => children().filter(child => resolve(child.ExecutablePath ?? '') === electron).length === 0, 'released bundled server cleanup', 15_000);
+  report.checks.push('isolated-path TS and Python cross-file definitions pass'); report.checks.push('successful LSP responses prove Electron child operates in Node mode'); report.checks.push('release cleans the Electron language-server child process'); report.passed = true;
+} catch (error) { report.errors.push(error instanceof Error ? error.stack ?? error.message : String(error)); throw error; }
+finally {
+  if (peer) { await peer.request('runtime.shutdown', { operationId: randomUUID() }).catch(() => {}); peer.close(); }
+  if (daemon?.exitCode === null) daemon.kill(); await mkdir(dirname(resultPath), { recursive: true }); await writeFile(resultPath, JSON.stringify(report, null, 2)); await rm(scratch, { recursive: true, force: true }).catch(() => {}); console.log(JSON.stringify(report, null, 2));
+}

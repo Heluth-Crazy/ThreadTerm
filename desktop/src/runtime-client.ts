@@ -1153,6 +1153,15 @@ async function launchRuntimeIfNeeded(controlPipe: string, assertOpen: () => void
   assertOpen();
   const executable = resolveRuntimeExecutable();
   const runtimeEnv: NodeJS.ProcessEnv = { ...env, THREADTERM_V3_DATA: v3DataDirectory() };
+  // Only Electron main supplies these paths. The runtime uses them exclusively
+  // for bundled language-server entry points; they are never renderer settings
+  // or project-derived launch configuration.
+  if (app) {
+    runtimeEnv.THREADTERM_DESKTOP_EXECUTABLE = process.execPath;
+    runtimeEnv.THREADTERM_LANGUAGE_TOOLS_ROOT = app.isPackaged
+      ? join(process.resourcesPath, 'language-tools', 'node_modules')
+      : join(app.getAppPath(), 'node_modules');
+  }
   if (env.THREADTERM_CLAUDE_NODE) {
     delete runtimeEnv.THREADTERM_CLAUDE_ELECTRON_NODE;
   } else {

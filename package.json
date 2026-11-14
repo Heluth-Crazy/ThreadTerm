@@ -91,6 +91,18 @@
           "OpenConsole.exe",
           "VERSION.txt"
         ]
+      },
+      {
+        "from": "node_modules/typescript-language-server",
+        "to": "language-tools/node_modules/typescript-language-server"
+      },
+      {
+        "from": "node_modules/typescript",
+        "to": "language-tools/node_modules/typescript"
+      },
+      {
+        "from": "node_modules/pyright",
+        "to": "language-tools/node_modules/pyright"
       }
     ],
     "win": {
@@ -117,8 +129,10 @@
     "electron": "44.3.0",
     "electron-builder": "26.15.3",
     "esbuild": "0.28.2",
+    "pyright": "1.1.414",
     "ts-json-schema-generator": "2.9.0",
     "typescript": "5.9.3",
+    "typescript-language-server": "6.0.3",
     "vite": "8.2.2",
     "wait-on": "8.0.3"
   }

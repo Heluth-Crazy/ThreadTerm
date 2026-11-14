@@ -82,6 +82,7 @@ pub(super) fn language_id(path: &Path) -> Option<&'static str> {
 
 pub(super) struct Launch {
     pub(super) spec: CommandSpec,
+    pub(super) environment: Vec<(String, String)>,
     pub(super) initialize_options: Value,
     pub(super) settings: Option<Value>,
     pub(super) initialization_timeout: Duration,
@@ -101,12 +102,35 @@ pub(super) fn resolve(
     root: &Path,
     context_data: &Path,
 ) -> Result<Launch> {
-    match family {
+    let launch = match family {
         Family::TypeScript => typescript(tools, root),
         Family::Rust => rust(tools),
         Family::Python => python(tools),
         Family::Java => java(tools, context_data),
+    }?;
+    validate_server_origin(&launch.spec.program, root)?;
+    // Java jars and Node entry points execute under a trusted runtime; checking
+    // only that runtime would still permit a workspace-provided launcher.
+    for argument in &launch.spec.args {
+        let path = Path::new(argument);
+        if path.is_absolute()
+            && matches!(path.extension().and_then(|value| value.to_str()), Some("js" | "mjs" | "cjs" | "jar"))
+        {
+            validate_server_origin(argument, root)?;
+        }
     }
+    Ok(launch)
+}
+
+fn validate_server_origin(program: &str, root: &Path) -> Result<()> {
+    let program = Path::new(program)
+        .canonicalize()
+        .context("validating language tool")?;
+    let root = root.canonicalize().context("validating navigation root")?;
+    if program.starts_with(root) {
+        return Err(anyhow!("navigation_invalid_configuration: language tools must be installed outside the project"));
+    }
+    Ok(())
 }
 
 pub(super) fn detect(tools: &ToolConfiguration) -> Vec<Detection> {
@@ -146,9 +170,12 @@ pub(super) fn detect_quick(tools: &ToolConfiguration) -> Vec<Detection> {
     let jdtls = jdtls_root(&tools.jdtls);
     // No version query here: the first existing candidate stands in until `detect` finishes.
     let java = if tools.java.is_empty() {
-        java_candidates(&JavaSearch::current(), jdtls.as_deref().ok())
-            .into_iter()
-            .next()
+        managed_tool_path("java")
+            .or_else(|| {
+                java_candidates(&JavaSearch::current(), jdtls.as_deref().ok())
+                    .into_iter()
+                    .next()
+            })
             .ok_or_else(|| anyhow!("navigation_server_unavailable: java executable was not found"))
     } else {
         executable(&tools.java, "java")
@@ -188,7 +215,11 @@ fn detection(id: &'static str, value: Result<PathBuf>, missing: &str) -> Detecti
             id,
             available: true,
             // The JDT LS directory stays canonical for launching; show the ordinary spelling.
-            path: Some(crate::git_read::plain_path(&path).to_string_lossy().into_owned()),
+            path: Some(
+                crate::git_read::plain_path(&path)
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             message: None,
         },
         Err(error) => Detection {
@@ -211,7 +242,9 @@ fn java_detection(value: Result<(PathBuf, u32)>) -> Detection {
             available: major >= MIN_JDTLS_JAVA,
             path: Some(path.to_string_lossy().into_owned()),
             message: (major < MIN_JDTLS_JAVA).then(|| {
-                format!("Java {MIN_JDTLS_JAVA} or newer is required by JDT LS; detected Java {major}")
+                format!(
+                    "Java {MIN_JDTLS_JAVA} or newer is required by JDT LS; detected Java {major}"
+                )
             }),
         },
         Err(error) => Detection {
@@ -265,21 +298,29 @@ fn rust_detection(value: Result<PathBuf>) -> Detection {
 
 fn typescript(tools: &ToolConfiguration, root: &Path) -> Result<Launch> {
     let path = executable(&tools.typescript, "typescript-language-server")?;
-    let tsserver = root.join("node_modules").join("typescript").join("lib");
+    let project_typescript = root.join("node_modules/typescript/lib");
+    let tsserver = if project_typescript.is_dir() {
+        Some(project_typescript)
+    } else {
+        bundle_root()
+            .map(|root| root.join("typescript/lib"))
+            .filter(|path| path.is_dir())
+    };
     let mut options = json!({
         "disableAutomaticTypingAcquisition": true,
         "maxTsServerMemory": 512,
         "preferences": {"includePackageJsonAutoImports":"off"},
         "tsserver": {"useSyntaxServer":"never"}
     });
-    if tsserver.is_dir() {
+    if let Some(tsserver) = tsserver {
         options["tsserver"]["path"] = json!(crate::git_read::plain_path(&tsserver)
             .to_string_lossy()
             .into_owned());
     }
+    let (spec, environment) = server_command(path)?;
     Ok(Launch {
-        spec: CommandSpec::from_path(path, vec!["--stdio".into()])
-            .map_err(|error| anyhow!("navigation_server_unavailable: {}", error.message))?,
+        spec,
+        environment,
         initialize_options: options,
         settings: Some(json!({
             "typescript": {"disableAutomaticTypeAcquisition":true},
@@ -292,6 +333,7 @@ fn typescript(tools: &ToolConfiguration, root: &Path) -> Result<Launch> {
 fn rust(tools: &ToolConfiguration) -> Result<Launch> {
     let path = executable(&tools.rust, "rust-analyzer")?;
     Ok(Launch {
+        environment: Vec::new(),
         spec: CommandSpec::from_path(path, Vec::new())
             .map_err(|error| anyhow!("navigation_server_unavailable: {}", error.message))?,
         initialize_options: json!({
@@ -316,9 +358,10 @@ fn rust(tools: &ToolConfiguration) -> Result<Launch> {
 
 fn python(tools: &ToolConfiguration) -> Result<Launch> {
     let path = executable(&tools.python, "pyright-langserver")?;
+    let (spec, environment) = server_command(path)?;
     Ok(Launch {
-        spec: CommandSpec::from_path(path, vec!["--stdio".into()])
-            .map_err(|error| anyhow!("navigation_server_unavailable: {}", error.message))?,
+        spec,
+        environment,
         initialize_options: Value::Null,
         settings: Some(json!({"python":{"analysis":{"diagnosticMode":"openFilesOnly"}}})),
         initialization_timeout: Duration::from_secs(30),
@@ -357,7 +400,17 @@ impl JavaSearch {
             .filter_map(var)
             .chain(var("LOCALAPPDATA").map(|local| local.join("Programs")))
         {
-            for vendor in ["Java", "Eclipse Adoptium", "AdoptOpenJDK", "Microsoft", "Zulu", "Amazon Corretto", "BellSoft", "Semeru", "OpenJDK"] {
+            for vendor in [
+                "Java",
+                "Eclipse Adoptium",
+                "AdoptOpenJDK",
+                "Microsoft",
+                "Zulu",
+                "Amazon Corretto",
+                "BellSoft",
+                "Semeru",
+                "OpenJDK",
+            ] {
                 roots.push(base.join(vendor));
             }
         }
@@ -387,6 +440,10 @@ fn find_java(configured: &str, jdtls: Option<&Path>) -> Result<(PathBuf, u32)> {
         let major = java_major(&path)?;
         return Ok((path, major));
     }
+    if let Some(path) = managed_tool_path("java") {
+        let major = java_major(&path)?;
+        return Ok((path, major));
+    }
     pick_java(java_candidates(&JavaSearch::current(), jdtls), java_major)
 }
 
@@ -410,7 +467,9 @@ fn pick_java(
         }
     }
     newest_old.ok_or_else(|| {
-        failure.unwrap_or_else(|| anyhow!("navigation_server_unavailable: java executable was not found"))
+        failure.unwrap_or_else(|| {
+            anyhow!("navigation_server_unavailable: java executable was not found")
+        })
     })
 }
 
@@ -421,21 +480,44 @@ fn java_candidates(search: &JavaSearch, jdtls: Option<&Path>) -> Vec<PathBuf> {
     let homes = |root: &Path| {
         let mut homes = child_dirs(root);
         homes.sort_by_key(|home| {
-            std::cmp::Reverse(home.file_name().and_then(|name| name.to_str()).and_then(parse_java_major))
+            std::cmp::Reverse(
+                home.file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(parse_java_major),
+            )
         });
         homes
     };
     let mut files = Vec::new();
     if let Some(extension) = jdtls.and_then(Path::parent) {
-        files.extend(homes(&extension.join("jre")).into_iter().map(|home| home.join("bin").join(JAVA_FILE)));
+        files.extend(
+            homes(&extension.join("jre"))
+                .into_iter()
+                .map(|home| home.join("bin").join(JAVA_FILE)),
+        );
     }
-    files.extend(search.java_home.iter().map(|home| home.join("bin").join(JAVA_FILE)));
-    files.extend(search.path.iter().map(|directory| directory.join(JAVA_FILE)));
+    files.extend(
+        search
+            .java_home
+            .iter()
+            .map(|home| home.join("bin").join(JAVA_FILE)),
+    );
+    files.extend(
+        search
+            .path
+            .iter()
+            .map(|directory| directory.join(JAVA_FILE)),
+    );
     for root in &search.roots {
         for home in homes(root) {
             files.push(home.join("bin").join(JAVA_FILE));
             // macOS bundles keep the JDK one level down.
-            files.push(home.join("Contents").join("Home").join("bin").join(JAVA_FILE));
+            files.push(
+                home.join("Contents")
+                    .join("Home")
+                    .join("bin")
+                    .join(JAVA_FILE),
+            );
         }
     }
     let mut unique = Vec::new();
@@ -475,7 +557,13 @@ fn user_home(vars: &crate::environment::Vars) -> Option<PathBuf> {
 /// in `<extension>/server`; the newest complete one wins.
 fn editor_jdtls(home: &Path) -> Option<PathBuf> {
     let mut newest: Option<(Vec<u32>, PathBuf)> = None;
-    for editor in [".vscode", ".vscode-insiders", ".vscode-oss", ".cursor", ".windsurf"] {
+    for editor in [
+        ".vscode",
+        ".vscode-insiders",
+        ".vscode-oss",
+        ".cursor",
+        ".windsurf",
+    ] {
         for extension in child_dirs(&home.join(editor).join("extensions")) {
             let Some(version) = extension
                 .file_name()
@@ -556,6 +644,7 @@ fn java_launch(java: PathBuf, root: PathBuf, context_data: &Path) -> Result<Laun
         child_workspace.to_string_lossy().into_owned(),
     ];
     Ok(Launch {
+        environment: Vec::new(),
         spec: CommandSpec::from_path(crate::git_read::plain_path(&java), args)
             .map_err(|error| anyhow!("navigation_server_unavailable: {}", error.message))?,
         // JDT can begin import work during initialize, so the same fail-closed
@@ -690,6 +779,73 @@ fn equinox_required_java_major(log: &str) -> Option<u32> {
         .max()
 }
 
+fn bundle_root() -> Option<PathBuf> {
+    std::env::var_os("THREADTERM_LANGUAGE_TOOLS_ROOT")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir())
+}
+
+fn managed_tool_path(command: &str) -> Option<PathBuf> {
+    let relative = match command {
+        "rust-analyzer" => "rust-analyzer/2026-11-02/rust-analyzer.exe",
+        "java" => "temurin-jre/21.0.13+9/bin/java.exe",
+        "jdtls" => "jdtls/1.58.0",
+        _ => return None,
+    };
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    if !base.is_absolute() {
+        return None;
+    }
+    let path = base.join("ThreadTermV3/language-tools").join(relative);
+    (if command == "jdtls" {
+        path.is_dir()
+    } else {
+        path.is_file()
+    })
+    .then_some(path)
+}
+
+fn bundled_entry(root: &Path, command: &str) -> Option<PathBuf> {
+    let relative = match command {
+        "typescript-language-server" => "typescript-language-server/lib/cli.mjs",
+        "pyright-langserver" => "pyright/langserver.index.js",
+        _ => return None,
+    };
+    let path = root.join(relative);
+    path.is_file().then_some(path)
+}
+
+fn server_command(path: PathBuf) -> Result<(CommandSpec, Vec<(String, String)>)> {
+    let javascript = matches!(
+        path.extension().and_then(|value| value.to_str()),
+        Some("js" | "mjs" | "cjs")
+    );
+    let (program, args, environment) = if javascript {
+        let desktop = std::env::var_os("THREADTERM_DESKTOP_EXECUTABLE")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && path.is_file())
+            .ok_or_else(|| anyhow!("navigation_server_unavailable: restart ThreadTerm to enable built-in code navigation"))?;
+        (
+            desktop,
+            vec![
+                crate::git_read::plain_path(&path)
+                    .to_string_lossy()
+                    .into_owned(),
+                "--stdio".into(),
+            ],
+            vec![
+                ("ELECTRON_RUN_AS_NODE".into(), "1".into()),
+                ("NODE_OPTIONS".into(), "--max-old-space-size=512".into()),
+            ],
+        )
+    } else {
+        (path, vec!["--stdio".into()], Vec::new())
+    };
+    let spec = CommandSpec::from_path(crate::git_read::plain_path(&program), args)
+        .map_err(|error| anyhow!("navigation_server_unavailable: {}", error.message))?;
+    Ok((spec, environment))
+}
+
 fn executable(configured: &str, command: &str) -> Result<PathBuf> {
     if !configured.is_empty() {
         let path = PathBuf::from(configured);
@@ -709,6 +865,11 @@ fn executable(configured: &str, command: &str) -> Result<PathBuf> {
             .canonicalize()
             .map(|path| crate::git_read::plain_path(&path))
             .context("canonicalizing configured executable");
+    }
+    if let Some(path) = managed_tool_path(command)
+        .or_else(|| bundle_root().and_then(|root| bundled_entry(&root, command)))
+    {
+        return Ok(path);
     }
     find_executable(command)
         .ok_or_else(|| anyhow!("navigation_server_unavailable: {command} executable was not found"))
@@ -730,6 +891,9 @@ fn jdtls_root(configured: &str) -> Result<PathBuf> {
         return path
             .canonicalize()
             .context("canonicalizing configured JDT LS directory");
+    }
+    if let Some(path) = managed_tool_path("jdtls") {
+        return Ok(path);
     }
     if let Some(wrapper) = find_executable("jdtls") {
         for ancestor in wrapper.ancestors().skip(1).take(3) {
@@ -865,30 +1029,79 @@ mod tests {
         let search = JavaSearch {
             java_home: Some(root.join("java-home")),
             // A missing entry, a duplicate of JAVA_HOME and a repeated root are skipped.
-            path: vec![root.join("missing"), root.join("javapath/bin"), root.join("java-home/bin")],
+            path: vec![
+                root.join("missing"),
+                root.join("javapath/bin"),
+                root.join("java-home/bin"),
+            ],
             roots: vec![root.join("vendor"), root.join("vendor")],
         };
         assert_eq!(
             java_candidates(&search, Some(&extension.join("server"))),
-            [bundled.clone(), java_home.clone(), javapath.clone(), new.clone(), old.clone()]
+            [
+                bundled.clone(),
+                java_home.clone(),
+                javapath.clone(),
+                new.clone(),
+                old.clone()
+            ]
         );
         assert_eq!(
             java_candidates(&search, None),
-            [java_home.clone(), javapath.clone(), new.clone(), old.clone()]
+            [
+                java_home.clone(),
+                javapath.clone(),
+                new.clone(),
+                old.clone()
+            ]
         );
 
-        let versions = HashMap::from([(bundled.clone(), 25), (java_home.clone(), 8), (javapath.clone(), 17), (new.clone(), 21), (old, 8)]);
-        let major = |path: &Path| versions.get(path).copied().ok_or_else(|| anyhow!("unknown Java"));
-        assert_eq!(pick_java(java_candidates(&search, Some(&extension.join("server"))), major).unwrap(), (bundled, 25));
-        assert_eq!(pick_java(java_candidates(&search, None), major).unwrap(), (new, 21));
+        let versions = HashMap::from([
+            (bundled.clone(), 25),
+            (java_home.clone(), 8),
+            (javapath.clone(), 17),
+            (new.clone(), 21),
+            (old, 8),
+        ]);
+        let major = |path: &Path| {
+            versions
+                .get(path)
+                .copied()
+                .ok_or_else(|| anyhow!("unknown Java"))
+        };
+        assert_eq!(
+            pick_java(
+                java_candidates(&search, Some(&extension.join("server"))),
+                major
+            )
+            .unwrap(),
+            (bundled, 25)
+        );
+        assert_eq!(
+            pick_java(java_candidates(&search, None), major).unwrap(),
+            (new, 21)
+        );
         // With only old ones, the newest is named, not the first on PATH.
-        let old_only = JavaSearch { java_home: Some(root.join("java-home")), path: vec![root.join("javapath/bin")], roots: Vec::new() };
-        assert_eq!(pick_java(java_candidates(&old_only, None), major).unwrap(), (javapath, 17));
-        assert!(pick_java(Vec::new(), major).unwrap_err().to_string().contains("not found"));
+        let old_only = JavaSearch {
+            java_home: Some(root.join("java-home")),
+            path: vec![root.join("javapath/bin")],
+            roots: Vec::new(),
+        };
+        assert_eq!(
+            pick_java(java_candidates(&old_only, None), major).unwrap(),
+            (javapath, 17)
+        );
+        assert!(pick_java(Vec::new(), major)
+            .unwrap_err()
+            .to_string()
+            .contains("not found"));
 
         let detection = java_detection(Ok((java_home, 8)));
         assert!(!detection.available);
-        assert_eq!(detection.message.as_deref(), Some("Java 21 or newer is required by JDT LS; detected Java 8"));
+        assert_eq!(
+            detection.message.as_deref(),
+            Some("Java 21 or newer is required by JDT LS; detected Java 8")
+        );
     }
 
     #[test]
@@ -896,7 +1109,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let server = |editor: &str, extension: &str, complete: bool| {
-            let server = home.join(editor).join("extensions").join(extension).join("server");
+            let server = home
+                .join(editor)
+                .join("extensions")
+                .join(extension)
+                .join("server");
             fs::create_dir_all(server.join("plugins")).unwrap();
             if complete {
                 fs::create_dir_all(server.join(platform_configuration())).unwrap();
@@ -1221,4 +1438,28 @@ mod tests {
 
         assert_eq!(java_startup_failure(&context), None);
     }
+}
+#[test]
+fn bundled_entries_are_fixed_and_never_project_launchers() {
+    let temp = tempfile::tempdir().unwrap();
+    let entry = temp.path().join("typescript-language-server/lib/cli.mjs");
+    fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    fs::write(&entry, "").unwrap();
+    assert_eq!(
+        bundled_entry(temp.path(), "typescript-language-server"),
+        Some(entry)
+    );
+    assert!(bundled_entry(temp.path(), "../../project/tool").is_none());
+    assert!(bundled_entry(temp.path(), "pyright-langserver").is_none());
+    let launcher = temp.path().join("project-launcher.exe");
+    fs::write(&launcher, "fixture").unwrap();
+    assert!(
+        validate_server_origin(&launcher.to_string_lossy(), temp.path())
+            .unwrap_err()
+            .to_string()
+            .contains("outside the project")
+    );
+    let project = temp.path().join("project");
+    fs::create_dir(&project).unwrap();
+    validate_server_origin(&launcher.to_string_lossy(), &project).unwrap();
 }

@@ -1,0 +1,16 @@
+# Validation ledger
+
+## S1
+- Desktop typecheck and desktop build passed (worker).
+- Bundled tarballs were downloaded to tt-nav/qa/results and verified against package-lock SHA-512 integrity; SHA-256 recorded in pins-bundled.md.
+- Rust round 1 compile failure was pinpointed: a new adapter test referenced a private helper outside its test module. Fixed the test to create its own launcher fixture.
+- An accidentally declared S3 module exposed two `Option::or_else` closure errors during S1 testing. The worker fixed both; the module is deferred to S3 so S1 stays independently reviewable.
+- Navigation Rust round 4 passed 43/43. The final run includes the additional Java/JS entry-point origin validation and the finalized dependency feature graph.
+- Final S1 Rust run passed 43/43. Fast gate initially pinpointed plain-Node startup tests lacking Electron's app object; the Electron-only metadata guard fixed both, and the focused replay suite passed 32/32. Full fast gate rerun is pending below.
+- Full S1 fast gate rerun passed 13/13; renderer unit tests 1,259 passed. S1 real bundled probe awaits the fresh runtime build.
+- CodeGraph affected output includes 355 files, including unrelated overloads and `.maintenance/reconcile-*` duplicates from the main index. Those copies are not part of this worktree. The fast gate covers the present JS suites; focused navigation Rust tests cover the changed module. Full Rust/product gate remains required before merge.
+
+## Environment
+- Rust: one build at a time, CARGO_BUILD_JOBS=1, CARGO_PROFILE_DEV_DEBUG=line-tables-only, shared explicitly authorized CARGO_TARGET_DIR; tests single-threaded.
+- Electron probes use dedicated tt-qa-temp TEMP/TMP. No image-name process kills.
+- Actual protected-endpoint DSE behavior cannot be established by local fixtures.
