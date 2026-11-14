@@ -30,6 +30,12 @@ static START: OnceLock<Option<Vars>> = OnceLock::new();
 /// Records what Windows defined when the runtime started; call once, before the first terminal.
 pub fn initialize() {
     START.get_or_init(|| {
+        // Opt-in fixture isolation must survive Windows' registry refresh.
+        // Release binaries always use the normal live user environment.
+        #[cfg(debug_assertions)]
+        if std::env::var("THREADTERM_QA_INHERITED_ENVIRONMENT").as_deref() == Ok("1") {
+            return None;
+        }
         block()
             .map_err(|error| eprintln!("child environment: keeping the inherited one: {error:#}"))
             .ok()

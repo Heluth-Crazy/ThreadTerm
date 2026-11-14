@@ -277,6 +277,7 @@ export function CodeEditor({
   onChange,
   onSave,
   reveal,
+  focusKey,
   resetKey,
   preserveHistory = false,
   gitBaseText,
@@ -295,6 +296,8 @@ export function CodeEditor({
   onChange: (value: string) => void;
   onSave: () => void;
   reveal?: { path: string; line: number; column?: number; key: string };
+  /** Focus an activated retained editor without changing selection or history. */
+  focusKey?: string;
   resetKey?: number;
   /** Bounded, instance-local undo/selection retention while a standalone file view changes paths. */
   preserveHistory?: boolean;
@@ -561,6 +564,14 @@ export function CodeEditor({
     });
     current.focus();
   }, [reveal?.key, reveal?.path, path]);
+  useEffect(() => {
+    if (!focusKey) return;
+    const frame = requestAnimationFrame(() => {
+      const current = view.current;
+      if (current && !current.dom.closest('[hidden],[inert]')) current.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focusKey, path]);
   useEffect(()=>{const element=host.current;if(!element)return;const clear=()=>setSelectionAction(undefined),blur=(event:FocusEvent)=>{if(event.relatedTarget instanceof Node&&element.contains(event.relatedTarget))return;clear();};element.addEventListener('scroll',clear,true);element.addEventListener('focusout',blur);return()=>{element.removeEventListener('scroll',clear,true);element.removeEventListener('focusout',blur);};},[]);
   return <div className="cm-host tt-editor-host" ref={host}>{selectionAction&&selectionActions&&<EditorSelectionActions selection={selectionAction.selection} position={selectionAction.position} actions={selectionActions}/>}</div>;
 }

@@ -127,3 +127,56 @@ runtime/src/editor_navigation/transport.rs
   function    drain_stderr:812
   method      spawn:58
   function    eof_and_stderr_are_bounded:1213
+
+Impact of changing "EditorNavigationSettings" — 10 affected symbols:
+
+renderer/src/components/EditorNavigationPanel.tsx
+  function    EditorNavigationSettings:30
+
+renderer/src/components/useEditorNavigation.tsx
+  function    useEditorNavigation:19
+  file        useEditorNavigation.tsx:1
+
+renderer/src/components/FileWorkspace.tsx
+  function    FileWorkspaceInstance:135
+  file        FileWorkspace.tsx:1
+
+.maintenance/reconcile-4c72938/renderer/src/components/EditorNavigationPanel.tsx
+  function    EditorNavigationSettings:30
+
+.maintenance/reconcile-4c72938/renderer/src/components/useEditorNavigation.tsx
+  function    useEditorNavigation:19
+  file        useEditorNavigation.tsx:1
+
+.maintenance/reconcile-4c72938/renderer/src/components/FileWorkspace.tsx
+  function    FileWorkspaceInstance:127
+  file        FileWorkspace.tsx:1
+
+
+Impact of changing "EditorNavigationSettings" — 10 affected symbols:
+
+renderer/src/components/EditorNavigationPanel.tsx
+  function    EditorNavigationSettings:30
+
+renderer/src/components/useEditorNavigation.tsx
+  function    useEditorNavigation:19
+  file        useEditorNavigation.tsx:1
+
+renderer/src/components/FileWorkspace.tsx
+  function    FileWorkspaceInstance:135
+  file        FileWorkspace.tsx:1
+
+.maintenance/reconcile-4c72938/renderer/src/components/EditorNavigationPanel.tsx
+  function    EditorNavigationSettings:30
+
+.maintenance/reconcile-4c72938/renderer/src/components/useEditorNavigation.tsx
+  function    useEditorNavigation:19
+  file        useEditorNavigation.tsx:1
+
+.maintenance/reconcile-4c72938/renderer/src/components/FileWorkspace.tsx
+  function    FileWorkspaceInstance:127
+  file        FileWorkspace.tsx:1
+
+## Legacy host probe follow-up
+- Level 3 graph/host trace retained in hosts-level3.txt. The parent probe expected Ctrl+B outside the editor to toggle the side bar, but the unchanged feat/mac-style WorkbenchSideBar uses Ctrl+Alt+B (also visible in the failing capture’s button title). Updated QA to retain the no-semantic Ctrl+B assertion and toggle the side bar with its current shortcut. No production shortcut change.
+- Async Remove probe initially used a nested-scoped Playwright `has` locator; capture proved Install was visible. Corrected that selector; final zero-config UI passed all five scenarios.

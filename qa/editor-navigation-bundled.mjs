@@ -3,19 +3,21 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { connectPeer } from './pipe-client.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const runtime = resolve(process.env.THREADTERM_V3_RUNTIME_BIN ?? join(root, 'runtime/target-qa/debug/threadterm-v3-runtime.exe'));
-const electron = resolve(process.env.THREADTERM_QA_ELECTRON ?? join(root, 'node_modules/electron/dist/electron.exe'));
+const electronSource = resolve(process.env.THREADTERM_QA_ELECTRON ?? join(root, 'node_modules/electron/dist/electron.exe'));
+const resourceLayout = process.env.THREADTERM_QA_BUNDLED_RESOURCE_LAYOUT === '1';
 const scratch = await mkdtemp(join(tmpdir(), 'tt-nav-bundled-'));
 const data = join(scratch, 'data'), project = join(scratch, 'project'), home = join(scratch, 'home');
+let electron = electronSource, languageToolsRoot = join(root, 'node_modules');
 const pipe = `\\\\.\\pipe\\tt-nav-bundled-${randomUUID()}`;
 const resultPath = join(root, 'qa/results/editor-navigation-bundled.json');
-const report = { passed: false, runtime, electron, checks: [], errors: [] };
+const report = { passed: false, runtime, electron: electronSource, resourceLayout: resourceLayout ? 'simulated-resources' : 'development-node_modules', languageToolsRoot, checks: [], errors: [] };
 let daemon, peer;
 const pause = ms => new Promise(done => setTimeout(done, ms));
 const answer = reply => reply?.result ?? reply;
@@ -34,9 +36,9 @@ function children() {
 async function start() {
   const systemRoot = process.env.SystemRoot ?? 'C:\\Windows';
   daemon = spawn(runtime, [], { windowsHide: true, stdio: 'ignore', env: {
-    ...process.env, PATH: [dirname(electron), join(systemRoot, 'System32')].join(';'), HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, 'AppData', 'Local'),
+    ...process.env, THREADTERM_QA_INHERITED_ENVIRONMENT: '1', PATH: [dirname(electron), join(systemRoot, 'System32')].join(';'), HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, 'AppData', 'Local'),
     THREADTERM_V3_DATA: data, THREADTERM_V3_USER_DATA: join(scratch, 'profile'), THREADTERM_V3_PIPE: pipe,
-    THREADTERM_DESKTOP_EXECUTABLE: electron, THREADTERM_LANGUAGE_TOOLS_ROOT: join(root, 'node_modules'),
+    THREADTERM_DESKTOP_EXECUTABLE: electron, THREADTERM_LANGUAGE_TOOLS_ROOT: languageToolsRoot,
   }});
   peer = await until(async () => { try { const value = await connectPeer(`${pipe}-control`); await value.auth((await readFile(join(data, 'runtime.credential'), 'utf8')).trim()); return value; } catch { return undefined; } }, 'isolated runtime pipe');
 }
@@ -50,7 +52,17 @@ async function navigate(language, source, target, line, column) {
 }
 try {
   if (!existsSync(runtime)) throw Error(`Missing runtime binary: ${runtime}`);
-  if (!existsSync(electron)) throw Error(`Missing Electron executable: ${electron}`);
+  if (!existsSync(electronSource)) throw Error(`Missing Electron executable: ${electronSource}`);
+  if (resourceLayout) {
+    const appRoot = join(scratch, 'ThreadTerm');
+    // Mirror electron-builder's `extraResources` destination without invoking
+    // packaging: the copied executable is deliberately renamed to its product name.
+    await cp(dirname(electronSource), appRoot, { recursive: true });
+    await rename(join(appRoot, 'electron.exe'), join(appRoot, 'ThreadTerm.exe'));
+    languageToolsRoot = join(appRoot, 'resources', 'language-tools', 'node_modules');
+    for (const name of ['typescript-language-server', 'typescript', 'pyright']) await cp(join(root, 'node_modules', name), join(languageToolsRoot, name), { recursive: true });
+    electron = join(appRoot, 'ThreadTerm.exe'); report.electron = electron; report.languageToolsRoot = languageToolsRoot;
+  }
   await mkdir(join(project, 'src'), { recursive: true });
   await writeFile(join(project, 'tsconfig.json'), '{"compilerOptions":{"module":"ESNext","target":"ES2022"}}');
   await writeFile(join(project, 'src/target.ts'), 'export const target = 7;\n');
@@ -63,15 +75,17 @@ try {
   const typescriptContext = await navigate('typescript', 'src/source.ts', 'target.ts', 1, 10);
   const tsChildren = children().filter(child => resolve(child.ExecutablePath ?? '') === electron);
   assert.ok(tsChildren.length > 0, 'TypeScript navigation service is the Electron/ThreadTerm executable');
+  if (resourceLayout) assert.ok(tsChildren.every(child => child.Name?.toLowerCase() === 'threadterm.exe'), 'resource-layout TypeScript children use the exact ThreadTerm.exe identity');
   report.typescriptChildren = tsChildren.map(({ ProcessId, Name, ExecutablePath, CommandLine }) => ({ ProcessId, Name, ExecutablePath, CommandLine }));
   const pythonContext = await navigate('python', 'source.py', 'target.py', 1, 6);
   const pyChildren = children().filter(child => resolve(child.ExecutablePath ?? '') === electron);
   assert.ok(pyChildren.length > 0, 'Python navigation service is the Electron/ThreadTerm executable');
+  if (resourceLayout) assert.ok(pyChildren.every(child => child.Name?.toLowerCase() === 'threadterm.exe'), 'resource-layout Python children use the exact ThreadTerm.exe identity');
   report.pythonChildren = pyChildren.map(({ ProcessId, Name, ExecutablePath, CommandLine }) => ({ ProcessId, Name, ExecutablePath, CommandLine }));
   await peer.request('editorNavigation.release', { contextId: typescriptContext });
   await peer.request('editorNavigation.release', { contextId: pythonContext });
   await until(() => children().filter(child => resolve(child.ExecutablePath ?? '') === electron).length === 0, 'released bundled server cleanup', 15_000);
-  report.checks.push('isolated-path TS and Python cross-file definitions pass'); report.checks.push('successful LSP responses prove Electron child operates in Node mode'); report.checks.push('release cleans the Electron language-server child process'); report.passed = true;
+  report.checks.push('isolated-path TS and Python cross-file definitions pass'); report.checks.push('successful LSP responses prove Electron child operates in Node mode'); if (resourceLayout) report.checks.push('simulated resources/language-tools launches exact ThreadTerm.exe children'); report.checks.push('release cleans the Electron language-server child process'); report.passed = true;
 } catch (error) { report.errors.push(error instanceof Error ? error.stack ?? error.message : String(error)); throw error; }
 finally {
   if (peer) { await peer.request('runtime.shutdown', { operationId: randomUUID() }).catch(() => {}); peer.close(); }

@@ -182,6 +182,38 @@ pub(super) fn definition_result(root: &Path, response: &Value) -> Result<Value> 
     Ok(json!({"targets":targets,"truncated":truncated}))
 }
 
+/// A checked LSP location that is deliberately not yet authorized for editor
+/// access.  Workspace locations continue through `normalize_locations`; this
+/// type is for a navigation result that a context may turn into a scoped,
+/// read-only library grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExternalLocation {
+    pub(super) canonical: PathBuf,
+    pub(super) line: u64,
+    pub(super) column: u64,
+    pub(super) end_line: u64,
+    pub(super) end_column: u64,
+}
+
+/// Decode one `file:` LSP result without granting it access.  The caller must
+/// still check a context-owned allowlist before returning or reading the file.
+pub(super) fn external_file_location(uri: &str, range: &Value) -> Result<ExternalLocation> {
+    let canonical = path_from_file_uri(uri)?
+        .canonicalize()
+        .context("canonicalizing language server library target")?;
+    if !fs::metadata(&canonical)?.is_file() || language_id(&canonical).is_none() {
+        return Err(anyhow!("navigation_unsupported_target"));
+    }
+    let (line, column, end_line, end_column) = wire_range(range)?;
+    Ok(ExternalLocation {
+        canonical,
+        line,
+        column,
+        end_line,
+        end_column,
+    })
+}
+
 pub(super) fn normalize_locations(root: &Path, response: &Value) -> (Vec<Value>, bool) {
     let values = if response.is_null() {
         Vec::new()
@@ -194,15 +226,7 @@ pub(super) fn normalize_locations(root: &Path, response: &Value) -> (Vec<Value>,
     let mut seen = HashSet::new();
     let mut truncated = false;
     for value in values {
-        let uri = value
-            .get("targetUri")
-            .or_else(|| value.get("uri"))
-            .and_then(Value::as_str);
-        let range = value
-            .get("targetSelectionRange")
-            .or_else(|| value.get("targetRange"))
-            .or_else(|| value.get("range"));
-        let Some((uri, range)) = uri.zip(range) else {
+        let Some((uri, range)) = location_parts(value) else {
             continue;
         };
         let Ok(path) = authorized_uri(root, uri) else {
@@ -231,6 +255,23 @@ pub(super) fn normalize_locations(root: &Path, response: &Value) -> (Vec<Value>,
         }));
     }
     (targets, truncated)
+}
+
+/// Extract the only location fields accepted from a language-server response.
+/// A caller still has to validate the URI and range before treating it as a
+/// target.  Keeping the extraction here prevents different target paths from
+/// accepting subtly different Location/LocationLink shapes.
+pub(super) fn location_parts(value: &Value) -> Option<(&str, &Value)> {
+    value
+        .get("targetUri")
+        .or_else(|| value.get("uri"))
+        .and_then(Value::as_str)
+        .zip(
+            value
+                .get("targetSelectionRange")
+                .or_else(|| value.get("targetRange"))
+                .or_else(|| value.get("range")),
+        )
 }
 
 pub(super) fn normalize_symbols(
@@ -338,7 +379,7 @@ fn symbol(
     }
 }
 
-fn wire_range(range: &Value) -> Result<(u64, u64, u64, u64)> {
+pub(super) fn wire_range(range: &Value) -> Result<(u64, u64, u64, u64)> {
     let start = range
         .get("start")
         .ok_or_else(|| anyhow!("missing range start"))?;

@@ -36,6 +36,13 @@ const TEST_BOOTSTRAP_STDOUT_PREAMBLE: &[u8] = b"\nrunning 1 test\n";
 type PendingResult = Arc<(Mutex<Option<Result<Value, String>>>, Condvar)>;
 type WriteResult = mpsc::Sender<Result<(), String>>;
 type RustQuiescence = Arc<(Mutex<bool>, Condvar)>;
+type JavaStartup = Arc<(Mutex<JavaStartupState>, Condvar)>;
+
+#[derive(Clone, Default)]
+struct JavaStartupState {
+    ready: bool,
+    message: Option<String>,
+}
 
 struct WriteCommand {
     bytes: Vec<u8>,
@@ -52,6 +59,7 @@ pub(super) struct Transport {
     job: Mutex<Option<SessionJob>>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     rust_quiescence: RustQuiescence,
+    java_startup: JavaStartup,
 }
 
 impl Transport {
@@ -89,6 +97,7 @@ impl Transport {
         let alive = Arc::new(AtomicBool::new(true));
         let stderr_tail = Arc::new(Mutex::new(Vec::new()));
         let rust_quiescence = Arc::new((Mutex::new(false), Condvar::new()));
+        let java_startup = Arc::new((Mutex::new(JavaStartupState::default()), Condvar::new()));
         let transport = Arc::new(Self {
             writer: Mutex::new(Some(writer.clone())),
             pending: Arc::clone(&pending),
@@ -99,6 +108,7 @@ impl Transport {
             job: Mutex::new(Some(job)),
             stderr_tail: Arc::clone(&stderr_tail),
             rust_quiescence: Arc::clone(&rust_quiescence),
+            java_startup: Arc::clone(&java_startup),
         });
 
         let writer_alive = Arc::clone(&alive);
@@ -133,6 +143,7 @@ impl Transport {
                             &owned_root_uri,
                             client_settings.as_ref(),
                             &rust_quiescence,
+                            Some(&java_startup),
                         )
                     })
                 };
@@ -144,6 +155,7 @@ impl Transport {
                     &owned_root_uri,
                     client_settings.as_ref(),
                     &rust_quiescence,
+                    Some(&java_startup),
                 );
                 let failure = match protocol_result {
                     Ok(()) => "language server closed stdout".to_owned(),
@@ -152,6 +164,7 @@ impl Transport {
                 alive.store(false, Ordering::SeqCst);
                 fail_all(&pending, failure);
                 rust_quiescence.1.notify_all();
+                java_startup.1.notify_all();
                 if let Some(transport) = reader_transport.upgrade() {
                     transport.stop();
                 }
@@ -373,11 +386,55 @@ impl Transport {
         }
     }
 
+    /// JDT LS reports startup through its `language/status` extension. The
+    /// server itself emits `Starting` during initialize and `ServiceReady`
+    /// after it has synchronized its bundles, so an initialize reply alone is
+    /// not enough to publish a usable Java context.
+    pub(super) fn wait_for_java_ready(&self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        let (lock, ready) = &*self.java_startup;
+        let mut state = lock
+            .lock()
+            .map_err(|_| anyhow!("navigation_internal: Java readiness is poisoned"))?;
+        loop {
+            if !self.is_alive() {
+                return Err(anyhow!(
+                    "navigation_server_failed: JDT LS stopped before becoming ready"
+                ));
+            }
+            if state.ready {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(anyhow!("navigation_timeout: JDT LS did not become ready"));
+            }
+            let (next, _) = ready
+                .wait_timeout(
+                    state,
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(25)),
+                )
+                .map_err(|_| anyhow!("navigation_internal: Java readiness wait is poisoned"))?;
+            state = next;
+        }
+    }
+
+    pub(super) fn startup_message(&self) -> Option<String> {
+        self.java_startup
+            .0
+            .lock()
+            .ok()
+            .and_then(|state| state.message.clone())
+    }
+
     pub(super) fn stop(&self) {
         if self.stopping.swap(true, Ordering::SeqCst) {
             return;
         }
         self.rust_quiescence.1.notify_all();
+        self.java_startup.1.notify_all();
         if self.alive.load(Ordering::SeqCst) {
             let _ = self.request_inner(
                 "shutdown",
@@ -639,12 +696,16 @@ fn read_loop(
     root_uri: &str,
     client_settings: Option<&Value>,
     rust_quiescence: &RustQuiescence,
+    java_startup: Option<&JavaStartup>,
 ) -> Result<()> {
     let mut reader = BufReader::new(stdout);
     while let Some(message) = read_frame(&mut reader)? {
         if message.get("method").is_some() {
             let Some(id) = message.get("id") else {
                 observe_rust_quiescence(&message, rust_quiescence);
+                if let Some(java_startup) = java_startup {
+                    observe_java_startup(&message, java_startup);
+                }
                 continue;
             };
             if !valid_server_request_id(id) {
@@ -676,6 +737,32 @@ fn read_loop(
         };
     }
     Ok(())
+}
+
+fn observe_java_startup(message: &Value, java_startup: &JavaStartup) {
+    if message.get("method").and_then(Value::as_str) != Some("language/status") {
+        return;
+    }
+    let Some(kind) = message.pointer("/params/type").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(message) = message.pointer("/params/message").and_then(Value::as_str) else {
+        return;
+    };
+    if message.len() > 1_024 || !matches!(kind, "Starting" | "ServiceReady") {
+        return;
+    }
+    if kind == "ServiceReady" && message != "ServiceReady" { return; }
+    let (lock, changed) = &**java_startup;
+    if let Ok(mut state) = lock.lock() {
+        let ready = kind == "ServiceReady" && message == "ServiceReady";
+        let next_message = Some(message.to_owned());
+        if state.ready != ready || state.message != next_message {
+            state.ready = ready;
+            state.message = next_message;
+            changed.notify_all();
+        }
+    }
 }
 
 fn observe_rust_quiescence(message: &Value, rust_quiescence: &RustQuiescence) {
@@ -1022,6 +1109,7 @@ mod tests {
             "file:///repo",
             Some(&settings),
             &rust_quiescence,
+            None,
         )
         .unwrap();
         drop(writer);
@@ -1050,10 +1138,70 @@ mod tests {
             "file:///repo",
             None,
             &rust_quiescence,
+            None,
         )
         .unwrap();
         let observed = *rust_quiescence.0.lock().unwrap();
         observed
+    }
+
+    fn observed_java_startup(message: Value) -> JavaStartupState {
+        let mut input = Vec::new();
+        write_frame(&mut input, &serde_json::to_vec(&message).unwrap()).unwrap();
+        let (writer, _commands) = mpsc::sync_channel(1);
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let rust_quiescence = Arc::new((Mutex::new(false), Condvar::new()));
+        let java_startup = Arc::new((Mutex::new(JavaStartupState::default()), Condvar::new()));
+        read_loop(
+            Cursor::new(input),
+            &writer,
+            &pending,
+            "file:///repo",
+            None,
+            &rust_quiescence,
+            Some(&java_startup),
+        )
+        .unwrap();
+        let observed = java_startup.0.lock().unwrap().clone();
+        observed
+    }
+
+    #[test]
+    fn java_startup_tracks_only_exact_jdt_language_status_notifications() {
+        for message in [
+            json!({"jsonrpc":"2.0","method":"language/status/other","params":{"type":"ServiceReady","message":"ServiceReady"}}),
+            json!({"jsonrpc":"2.0","method":"language/status","params":{"type":"ServiceReady","message":"not ready"}}),
+            json!({"jsonrpc":"2.0","method":"language/status","params":{"type":"ProjectStatus","message":"Building"}}),
+            json!({"jsonrpc":"2.0","method":"language/status","params":{"type":"Starting","message":"x".repeat(1025)}}),
+        ] {
+            let state = observed_java_startup(message);
+            assert!(!state.ready);
+            assert!(state.message.is_none());
+        }
+        let starting = observed_java_startup(
+            json!({"jsonrpc":"2.0","method":"language/status","params":{"type":"Starting","message":"Starting Java language server"}}),
+        );
+        assert!(!starting.ready);
+        assert_eq!(
+            starting.message.as_deref(),
+            Some("Starting Java language server")
+        );
+        let ready = observed_java_startup(
+            json!({"jsonrpc":"2.0","method":"language/status","params":{"type":"ServiceReady","message":"ServiceReady"}}),
+        );
+        assert!(ready.ready);
+        assert_eq!(ready.message.as_deref(), Some("ServiceReady"));
+    }
+
+    #[test]
+    fn java_ready_wait_is_interrupted_by_stop_without_writer_locking() {
+        let transport = memory_transport(std::io::sink());
+        let waiting = Arc::clone(&transport);
+        let waiter = thread::spawn(move || waiting.wait_for_java_ready(Duration::from_secs(5)));
+        thread::sleep(Duration::from_millis(10));
+        transport.stop();
+        let error = waiter.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("stopped"));
     }
 
     #[test]
@@ -1098,6 +1246,7 @@ mod tests {
             "file:///repo",
             None,
             &transport.rust_quiescence,
+            Some(&transport.java_startup),
         )
         .unwrap();
         drop(writer);
@@ -1236,6 +1385,7 @@ mod tests {
             "file:///repo",
             None,
             &rust_quiescence,
+            None,
         )
         .is_ok());
 
@@ -1295,6 +1445,7 @@ mod tests {
             job: Mutex::new(None),
             stderr_tail: Arc::new(Mutex::new(Vec::new())),
             rust_quiescence: Arc::new((Mutex::new(false), Condvar::new())),
+            java_startup: Arc::new((Mutex::new(JavaStartupState::default()), Condvar::new())),
         });
         let weak = Arc::downgrade(&transport);
         let _ = thread::spawn(move || writer_loop(writer, commands, alive, pending, weak));

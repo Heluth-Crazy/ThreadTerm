@@ -342,7 +342,7 @@ fn rust(tools: &ToolConfiguration) -> Result<Launch> {
         initialize_options: json!({
             "cargo": {
                 "buildScripts":{"enable":false},
-                "noDeps":true,
+                "noDeps":false,
                 "autoreload":true,
                 "extraArgs":["--offline"]
             },
@@ -1021,8 +1021,21 @@ fn java_major(path: &Path) -> Result<u32> {
 }
 
 fn parse_java_major(output: &str) -> Option<u32> {
-    let start = output.find(|character: char| character.is_ascii_digit())?;
-    let token = output[start..]
+    // Java prints inherited JVM options before its banner. Digits in an option
+    // path (or a warning) are not the VM version.
+    let version = output.lines().find_map(|line| {
+        let line = line.trim();
+        ["openjdk version ", "java version ", "openjdk ", "java "]
+            .into_iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+            .or_else(|| {
+                line.starts_with(|character: char| character.is_ascii_digit())
+                    .then_some(line)
+            })
+            .map(|value| value.trim_start_matches('"'))
+            .filter(|value| value.starts_with(|character: char| character.is_ascii_digit()))
+    })?;
+    let token = version
         .split(|character: char| !(character.is_ascii_digit() || character == '.'))
         .next()?;
     let first = token.split('.').next()?.parse::<u32>().ok()?;
@@ -1059,6 +1072,7 @@ mod tests {
 
     #[test]
     fn java_versions_cover_legacy_and_modern_formats() {
+        assert_eq!(parse_java_major("Picked up JAVA_TOOL_OPTIONS: -Duser.home=D:/fixture8/home\nopenjdk version \"21.0.13\" 2026-10-20 LTS"), Some(21));
         assert_eq!(parse_java_major("java version \"1.8.0_212\""), Some(8));
         assert_eq!(
             parse_java_major("openjdk version \"17.0.4\" 2022-07-19"),
@@ -1257,7 +1271,7 @@ mod tests {
             json!({
                 "cargo": {
                     "buildScripts":{"enable":false},
-                    "noDeps":true,
+                    "noDeps":false,
                     "autoreload":true,
                     "extraArgs":["--offline"]
                 },

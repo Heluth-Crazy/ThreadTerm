@@ -76,6 +76,7 @@ type Props = {
   editorId?: string;
   ownerSessionId?: string;
   reveal?: { line: number; column?: number; key: string };
+  focusKey?: string;
   embedded?: boolean;
   onOpenPath?: (path: string, view: View, position?: { line: number; column: number; navigation?: boolean }) => void | Promise<void>;
   assetKind?: "image" | "text";
@@ -143,6 +144,7 @@ function FileWorkspaceInstance({
   editorId,
   ownerSessionId,
   reveal,
+  focusKey,
   embedded = false,
   onOpenPath,
   assetKind,
@@ -1381,6 +1383,7 @@ function FileWorkspaceInstance({
                     onSave={() => void saveFile()}
                     readOnly={external || document.readonly || fileNavigation || Boolean(navigationDisabled)}
                     reveal={editorReveal}
+                    focusKey={focusKey}
                     resetKey={editorResetKey}
                     preserveHistory
                     gitBaseText={external?null:gitBaseText}

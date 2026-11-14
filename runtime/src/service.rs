@@ -1561,7 +1561,7 @@ impl RuntimeService {
             // admit a new server while relocation is pending.
             let relocation_checked = matches!(
                 request.method.as_str(),
-                "editorNavigation.configure" | "editorNavigation.prepare"
+                "editorNavigation.configure" | "editorNavigation.prepare" | "editorNavigation.setProjectPolicy"
             );
             let _navigation_gate = if relocation_checked {
                 Some(self.relocation_gate.read().map_err(|_| error("runtime_error", "relocation lock poisoned"))?)

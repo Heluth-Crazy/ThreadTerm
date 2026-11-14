@@ -1,0 +1,50 @@
+[
+  {
+    "name": "OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.msi",
+    "browser_download_url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.msi",
+    "size": 179666944,
+    "digest": "sha256:9dcbb8ebe24aa9ee5a47a7fab2106a7c8988d7acee461260fef107411df91dc5"
+  },
+  {
+    "name": "OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.msi.json",
+    "browser_download_url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.msi.json",
+    "size": 31175,
+    "digest": "sha256:f3e01eb55f06847e46e826a86d00f97c6aceedb19452979f93f58f658f646306"
+  },
+  {
+    "name": "OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.msi.sha256.txt",
+    "browser_download_url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.msi.sha256.txt",
+    "size": 115,
+    "digest": "sha256:0b59f023755616bb399aa1a3df0a7855d96a25261bc6e8ab31b83bf58d45060c"
+  },
+  {
+    "name": "OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.msi.sig",
+    "browser_download_url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.msi.sig",
+    "size": 310,
+    "digest": "sha256:6b8ae671b5eb42f277446313a3757ca9d58bdb600f7753e5f66be8f5b30577e6"
+  },
+  {
+    "name": "OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.zip",
+    "browser_download_url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.zip",
+    "size": 205421281,
+    "digest": "sha256:a4dbaa05fca4bd89d84584e58c459bd732efebb1722af80ab13c6516832004f9"
+  },
+  {
+    "name": "OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.zip.json",
+    "browser_download_url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.zip.json",
+    "size": 31175,
+    "digest": "sha256:a7f64d6e7a6ffd90838f4fcdc7b52b8f46cf04225f660fffa83377bd820d874f"
+  },
+  {
+    "name": "OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.zip.sha256.txt",
+    "browser_download_url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.zip.sha256.txt",
+    "size": 115,
+    "digest": "sha256:22b8dcc4df12f258d5dc35fff9e0362c26ef4d361de8165ff4b2a91087ffc545"
+  },
+  {
+    "name": "OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.zip.sig",
+    "browser_download_url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.zip.sig",
+    "size": 310,
+    "digest": "sha256:431b4308d4a73f9ff8de701bc049d12a87ff6a8836cd6110001169fad090661b"
+  }
+]

@@ -18,7 +18,7 @@ import {FileWorkspace}from'./renderer/src/components/FileWorkspace';
 import {EditorNavigationSettings}from'./renderer/src/components/EditorNavigationPanel';
 import {I18nProvider}from'./renderer/src/i18n'; import './renderer/src/styles.css';
 const files={'source.rs':'fn main(){ let value: Thing = Thing; }\\n','unopened.rs':'struct Unopened;\\n','impl.rs':'impl Thing {}\\n'};
-const calls=[],copies=[]; let mode='normal',installed=false,gradleAsked=false;
+const calls=[],copies=[]; let mode='normal',installed=false,gradleAsked=false,removing=false;
 const detected=()=>installed?[{id:'rust',available:true,path:'ThreadTerm',source:'ThreadTerm',version:'1.82.0'}]:[];
 window.qa={calls,copies,setMode:value=>{mode=value;gradleAsked=false;window.qa.remount?.()},reset:()=>calls.splice(0),showSettings:undefined};
 Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async value=>copies.push(value)}});
@@ -30,7 +30,7 @@ window.threadterm={platform:'win32',windowsPty:{backend:'conpty',buildNumber:226
  if(method==='draft.list')return[]; if(method==='draft.put')return{...params,id:'draft-'+params.path,revision:1}; if(['draft.delete','filesystem.write'].includes(method))return{};
  if(method==='editorNavigation.configuration')return{enabled:true,tools:{},detected:detected()}; if(method==='editorNavigation.configure')return{enabled:params.enabled,tools:params.tools,detected:detected()};
  if(method==='editorNavigation.install'){installed=true;if(mode==='inline'){mode='inline-installing';return{tool:params.tool,state:'downloading',received:1,total:3,message:'Downloading'}}return{tool:params.tool,state:'ready',message:params.archivePaths?'Installed from selected file.':'Installed by ThreadTerm.'}};
- if(method==='editorNavigation.installStatus'){if(mode==='inline-installing'){mode='normal';return{tool:params.tool,state:'ready'}}return{tool:params.tool,state:installed?'ready':'idle'}}; if(method==='editorNavigation.cancelInstall')return{tool:params.tool,state:'cancelled'}; if(method==='editorNavigation.removeTool'){installed=false;return{tool:params.tool,state:'idle'}};
+ if(method==='editorNavigation.installStatus'){if(removing){removing=false;return{tool:params.tool,state:'idle'}}if(mode==='inline-installing'){mode='normal';return{tool:params.tool,state:'ready'}}return{tool:params.tool,state:installed?'ready':'idle'}}; if(method==='editorNavigation.cancelInstall')return{tool:params.tool,state:'cancelled'}; if(method==='editorNavigation.removeTool'){installed=false;removing=true;return{tool:params.tool,state:'installing'}};
  if(method==='editorNavigation.projectPolicy')return{gradle:'ask',mavenOnline:false,hasGradle:true,hasMaven:true}; if(method==='editorNavigation.setProjectPolicy'){if(params.gradle==='allow')mode='normal';return{gradle:params.gradle??'ask',mavenOnline:params.mavenOnline??false,hasGradle:true,hasMaven:true}};
  if(method==='editorNavigation.prepare'){if(mode==='inline')throw Error('navigation_server_unavailable: rust-analyzer executable was not found');if(mode==='gradle')throw Error('navigation_gradle_permission_required');return{contextId:'ctx',state:'ready'}}; if(method==='editorNavigation.status')return mode==='gradle'?{contextId:'ctx',state:'failed',message:'navigation_server_failed'}:{contextId:'ctx',state:'ready'};
  if(method==='editorNavigation.sync')return{accepted:true}; if(method==='editorNavigation.checkReadability')return mode==='blocked'?{state:'blocked',executable:'D:/Tools/rust-analyzer.exe',message:'fixture'}:{state:'inconclusive'};
@@ -64,6 +64,7 @@ try {
   await settings.getByRole('button', { name: 'Install from file…' }).nth(1).click(); await page.waitForFunction(() => window.qa.calls.some(call => call.method==='editorNavigation.install' && call.params.archivePaths?.[2]==='D:/fixture/lombok.jar'));
   for (const [theme, width] of [['light',1280], ['light',1440], ['light',1920], ['dark',1280], ['dark',1440], ['dark',1920]]) await shotSettings(theme, width);
   await settings.getByRole('button', { name: 'Remove' }).click(); await page.waitForFunction(() => window.qa.calls.some(call => call.method==='editorNavigation.removeTool'));
+  await settings.locator('.editor-navigation-tool-row').filter({has:page.getByText('Rust',{exact:true})}).getByRole('button',{name:'Install',exact:true}).waitFor();
   report.checks.push('Mac-style grouped language Settings include selected-archive install, Remove, and focusable controls');
   await page.keyboard.press('Escape'); await settings.waitFor({ state: 'detached' });
 

@@ -1283,6 +1283,11 @@ test('editor navigation wire contracts bound scoped snapshots and semantic resul
  validateResult('editorNavigation.implementation',{targets:[{path:'src/index.ts',line:1,column:1,name:'x'}],truncated:false});
  validateResult('editorNavigation.definition',{targets:[{path:'jdt://contents/java.lang/String.class',line:1,column:1,name:'String',targetId:'library-1',readOnly:true,uri:'jdt://contents/java.lang/String.class'}],truncated:false});
  validateResult('editorNavigation.readTarget',{path:'jdt://contents/java.lang/String.class',content:'public final class String {}',readOnly:true});
+ for(const path of ['D:\\libraries\\types.d.ts','/home/user/site-packages/module.py','\\\\server\\share\\library.rs']) {
+  validateResult('editorNavigation.definition',{targets:[{path,line:1,column:1,targetId:'library-1',readOnly:true}],truncated:false});
+  assert.throws(()=>validateResult('editorNavigation.definition',{targets:[{path,line:1,column:1}],truncated:false}));
+  assert.throws(()=>validateResult('editorNavigation.definition',{targets:[{path,line:1,column:1,readOnly:true}],truncated:false}));
+ }
  validateResult('editorNavigation.projectPolicy',{gradle:'ask',mavenOnline:false,hasGradle:true,hasMaven:true});
  validateResult('editorNavigation.checkReadability',{state:'blocked',executable:'C:/Tools/rust-analyzer.exe'});
  validateResult('editorNavigation.install',{tool:'rust',state:'downloading',received:5,total:10});

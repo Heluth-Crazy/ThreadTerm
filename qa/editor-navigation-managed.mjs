@@ -17,7 +17,7 @@ const runtime = resolve(process.env.THREADTERM_QA_RUNTIME_EXE ?? 'runtime/target
 const archiveDir = resolve(process.env.THREADTERM_MANAGED_ARCHIVES_DIR ?? 'qa/results/language-tools');
 const names = {
   rust: 'rust-analyzer-x86_64-pc-windows-msvc.zip',
-  jre: 'OpenJDK21U-jre_x64_windows_hotspot_21.0.13_9.zip',
+  jre: 'OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.zip',
   jdtls: 'jdt-language-server-1.58.0-202604151538.tar.gz',
   lombok: 'lombok-1.18.48.jar',
 };
@@ -80,7 +80,7 @@ async function startRuntime() {
     windowsHide: true,
     stdio: ['ignore', 'ignore', 'pipe'],
     env: {
-      ...process.env,
+      ...process.env, THREADTERM_QA_INHERITED_ENVIRONMENT: '1',
       THREADTERM_V3_DATA: data,
       THREADTERM_V3_USER_DATA: userData,
       THREADTERM_V3_PIPE: pipe,
@@ -96,7 +96,7 @@ async function startRuntime() {
     },
   });
   let stderr = '';
-  daemon.stderr.on('data', chunk => { stderr = `${stderr}${chunk}`.slice(-16_384); });
+  daemon.stderr.on('data', chunk => { stderr = `${stderr}${chunk}`.slice(-16_384); report.runtimeStderr=stderr; });
   peer = await until(async () => {
     try {
       const candidate = await connectPeer(`${pipe}-control`);
@@ -108,9 +108,16 @@ async function startRuntime() {
     }
   }, 'managed runtime');
 }
-async function status(tool) { return value(await peer.request('editorNavigation.installStatus', { tool })); }
+async function status(tool) { const current=value(await peer.request('editorNavigation.installStatus', { tool })); report.lastStatuses??={};report.lastStatuses[tool]=current;return current; }
 async function waitStatus(tool, states) {
-  return until(async () => { const current = await status(tool); return states.includes(current.state) ? current : undefined; }, `${tool} status ${states.join('/')}`);
+  const deadline = Date.now() + Number(process.env.THREADTERM_MANAGED_STATUS_TIMEOUT ?? 90_000);
+  while (Date.now() < deadline) {
+    const current = await status(tool);
+    if (states.includes(current.state)) return current;
+    if (current.state === 'failed' || current.error) throw Error(`${tool} installation failed: ${JSON.stringify(current)}`);
+    await delay(100);
+  }
+  throw Error(`${tool} status ${states.join('/')} timed out: ${JSON.stringify(report.lastStatuses?.[tool])}`);
 }
 async function storeStaging() {
   const root = join(localAppData, 'ThreadTermV3', 'language-tools');
@@ -124,7 +131,7 @@ async function retainVerifiedTools() {
   const tools = {
     rust: { server: { path: join(retainedTools, 'rust-analyzer', '2026-11-02', 'rust-analyzer.exe') } },
     java: {
-      javaExecutable: { path: join(retainedTools, 'temurin-jre', '21.0.13+9', 'bin', 'java.exe') },
+      javaExecutable: { path: join(retainedTools, 'temurin-java', '21.0.13+9', 'bin', 'java.exe') },
       jdtlsDirectory: { path: join(retainedTools, 'jdtls', '1.58.0') },
     },
   };
@@ -194,10 +201,11 @@ try {
 
   await install('java');
   const javaReady = await waitStatus('java', ['ready']);
-  const javaExecutable = join(localAppData, 'ThreadTermV3', 'language-tools', 'temurin-jre', '21.0.13+9', 'bin', 'java.exe');
+  const javaExecutable = join(localAppData, 'ThreadTermV3', 'language-tools', 'temurin-java', '21.0.13+9', 'bin', 'java.exe');
   const jdtlsRoot = join(localAppData, 'ThreadTermV3', 'language-tools', 'jdtls', '1.58.0');
   const lombok = join(localAppData, 'ThreadTermV3', 'language-tools', 'lombok', '1.18.48', 'lombok.jar');
-  assert.ok(existsSync(javaExecutable), 'private JRE installed');
+  assert.ok(existsSync(javaExecutable), 'private Java runtime installed');
+  assert.ok(existsSync(join(javaExecutable, '..', 'javac.exe')), 'private compiler available for Gradle import');
   assert.ok(existsSync(jdtlsRoot), 'private JDT LS installed');
   assert.ok(existsSync(lombok), 'private Lombok installed');
   assert.deepEqual(
@@ -231,8 +239,11 @@ try {
   report.passed = true;
 } catch (error) {
   report.failures.push({ error: error.stack ?? String(error) });
+  console.error(error);
   process.exitCode = 1;
 } finally {
+  report.servedArchives=[...servedArchives];
+  report.stagingLeft=await storeStaging().catch(error=>[String(error)]);
   if (peer && !peer.closed) {
     try { await peer.request('runtime.shutdown', { operationId: randomUUID() }, 10_000); report.cleanup.push('runtime shutdown acknowledged'); }
     catch (error) { report.cleanup.push(`runtime shutdown failed: ${String(error)}`); }
@@ -240,6 +251,7 @@ try {
   for (let i = 0; daemon?.exitCode === null && i < 100; i += 1) await delay(100);
   if (daemon?.exitCode === null) { daemon.kill(); report.cleanup.push(`runtime PID ${daemon.pid} terminated after shutdown deadline`); }
   peer?.close();
+  server?.closeAllConnections();
   await new Promise(resolve => server?.close(resolve));
   report.finishedAt = new Date().toISOString();
   await mkdir(dirname(reportPath), { recursive: true });

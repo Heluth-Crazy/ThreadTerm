@@ -1,4 +1,6 @@
 use super::{
+    java_projects::{ProjectPolicy, GradleConsent},
+    libraries::{LibraryGrants, LibraryTarget, MAX_LIBRARY_BYTES},
     adapters::{self, Family, ToolConfiguration},
     lsp::{self, Document},
     provisioning::Provisioning,
@@ -70,6 +72,7 @@ struct DetectionState {
 }
 
 struct NavigationContext {
+    libraries: Mutex<LibraryGrants>,
     id: String,
     principal: String,
     root: PathBuf,
@@ -159,6 +162,9 @@ impl Manager {
             return Err(anyhow!("runtime_stopping"));
         }
         validate_id("principal", principal)?;
+        if self.provisioning.take_changed() {
+            self.invalidate_detection()?;
+        }
         if matches!(
             method,
             "editorNavigation.install" | "editorNavigation.removeTool"
@@ -176,6 +182,9 @@ impl Manager {
         }
         let result = match method {
             "editorNavigation.configuration" => self.configuration(params),
+            "editorNavigation.projectPolicy" => self.project_policy(db, params, false),
+            "editorNavigation.setProjectPolicy" => self.project_policy(db, params, true),
+            "editorNavigation.readTarget" => self.read_target(principal, params),
             "editorNavigation.configure" => self.configure(params),
             "editorNavigation.prepare" => self.prepare(db, principal, params),
             "editorNavigation.status" => self.status(principal, params),
@@ -389,6 +398,11 @@ impl Manager {
         let root = root
             .canonicalize()
             .map_err(|_| anyhow!("navigation_invalid_root"))?;
+        if family == Family::Java && super::java_projects::has_gradle(&root)
+            && ProjectPolicy::load(&self.data_dir, &root)?.gradle == GradleConsent::Ask
+        {
+            return Err(anyhow!("navigation_gradle_permission_required: Import Gradle project? This runs the project's Gradle build."));
+        }
         let mut evicted = None;
         let context = {
             let mut contexts = self
@@ -440,6 +454,53 @@ impl Manager {
         }
         self.start(Arc::clone(&context));
         Ok(context.status())
+    }
+
+    fn project_policy(&self, db: &crate::db::Database, params: &Value, update: bool) -> Result<Value> {
+        let allowed: &[&str] = if update { &["projectId", "worktreePath", "gradle", "mavenOnline"] } else { &["projectId", "worktreePath"] };
+        let object = exact_object(params, allowed, &["projectId"])?;
+        let project = bounded_string(object, "projectId", MAX_ID_BYTES)?;
+        let worktree = optional_bounded_string(object, "worktreePath", 4096)?;
+        let root = db.transaction(|tx| crate::workspace_services::root_for(tx, project, worktree))?.canonicalize()?;
+        let _guard = if update { Some(self.configure_lock.try_lock().map_err(|_| anyhow!("navigation_busy"))?) } else { None };
+        let mut policy = ProjectPolicy::load(&self.data_dir, &root)?;
+        if update {
+            if let Some(value) = object.get("gradle") {
+                policy.gradle = match value.as_str() { Some("allow") => GradleConsent::Allow, Some("deny") => GradleConsent::Deny, _ => return Err(anyhow!("navigation_invalid_params: invalid Gradle choice")) };
+            }
+            if let Some(value) = object.get("mavenOnline") {
+                policy.maven_online = value.as_bool().ok_or_else(|| anyhow!("navigation_invalid_params: mavenOnline must be boolean"))?;
+            }
+            policy.save(&self.data_dir, &root)?;
+            for context in self.remove_where(|context| context.root == root && context.family == Family::Java) { self.retire(context); }
+        }
+        Ok(policy.value(&root))
+    }
+
+    fn read_target(&self, principal: &str, params: &Value) -> Result<Value> {
+        let object = exact_object(params, &["contextId", "targetId"], &["contextId", "targetId"])?;
+        let context = self.context(principal, bounded_string(object, "contextId", MAX_ID_BYTES)?)?;
+        let id = bounded_string(object, "targetId", MAX_ID_BYTES)?;
+        let _operation = context.admit_operation()?;
+        let epoch = context.generation.load(Ordering::SeqCst);
+        let target = context.libraries.lock().map_err(|_| anyhow!("navigation_internal"))?.target(id)?.clone();
+        let (path, content) = match target.target {
+            LibraryTarget::File(path) => {
+                let text = context.libraries.lock().map_err(|_| anyhow!("navigation_internal"))?.read_file(id)?;
+                (crate::git_read::plain_path(&path).to_string_lossy().into_owned(), text)
+            }
+            LibraryTarget::Jdt(uri) => {
+                if context.family != Family::Java { return Err(anyhow!("navigation_unsupported_target")); }
+                let transport = context.state.lock().map_err(|_| anyhow!("navigation_internal"))?.transport.clone().ok_or_else(|| anyhow!("navigation_not_ready"))?;
+                let result = transport.request("java/classFileContents", json!({"uri":uri}), LOOKUP_TIMEOUT, None, |_| {})?;
+                let text = result.as_str().ok_or_else(|| anyhow!("navigation_unsupported_target: no source is available for this class"))?.to_owned();
+                (uri, text)
+            }
+        };
+        if content.len() as u64 > MAX_LIBRARY_BYTES || content.contains('\0') { return Err(anyhow!("navigation_document_too_large")); }
+        if context.generation.load(Ordering::SeqCst) != epoch { return Err(anyhow!("navigation_stale_context")); }
+        *context.last_semantic.lock().map_err(|_| anyhow!("navigation_internal"))? = Instant::now();
+        Ok(json!({"path":path,"content":content,"readOnly":true}))
     }
 
     fn status(&self, principal: &str, params: &Value) -> Result<Value> {
@@ -754,6 +815,7 @@ fn startup_worker(manager: Weak<Manager>) {
 impl NavigationContext {
     fn new(principal: &str, root: PathBuf, family: Family, buffer_group: &str) -> Self {
         Self {
+            libraries: Mutex::new(LibraryGrants::for_project(&root)),
             id: uuid::Uuid::new_v4().to_string(),
             principal: principal.to_owned(),
             root,
@@ -785,7 +847,7 @@ impl NavigationContext {
                     Phase::Ready => "ready",
                     Phase::Failed => "failed",
                 },
-                state.message.clone(),
+                state.message.clone().or_else(|| if state.phase == Phase::Preparing { state.transport.as_ref().and_then(|transport| transport.startup_message()) } else { None }),
             ),
             Err(_) => (
                 "failed",
@@ -950,7 +1012,7 @@ impl NavigationContext {
             return Err(anyhow!("navigation_stale_request"));
         }
         let response = self.server_result(&transport, result)?;
-        lsp::definition_result(&self.root, &response)
+        self.libraries.lock().map_err(|_| anyhow!("navigation_internal"))?.normalize_result(&self.root, &response)
     }
 
     fn document_symbols(&self, path: &str, version: i64, request_id: &str) -> Result<Value> {
@@ -1187,12 +1249,21 @@ fn initialize_context(manager: &Arc<Manager>, context: &Arc<NavigationContext>) 
         return Err(anyhow!("navigation_disabled"));
     }
     let context_data = manager.data_dir.join("editor-navigation").join(&context.id);
-    let launch = adapters::resolve(
+    let mut launch = adapters::resolve(
         context.family,
         &configuration.tools,
         &context.root,
         &context_data,
     )?;
+    if context.family == Family::Java {
+        ProjectPolicy::load(&manager.data_dir, &context.root)?.apply(&mut launch);
+        let bundle = super::java_projects::local_content_bundle(&context_data)?;
+        launch.initialize_options["bundles"] = json!([bundle.to_string_lossy()]);
+        if let Some(lombok) = super::managed::managed_lombok_path(&manager.data_dir) {
+            launch.spec.args.insert(0, format!("-javaagent:{}", crate::git_read::plain_path(&lombok).display()));
+        }
+        launch.initialize_options["extendedClientCapabilities"] = json!({"classFileContentsSupport":true});
+    }
     let root_uri = lsp::file_uri(&context.root);
     let generation = context.generation.load(Ordering::SeqCst);
     let initialize_deadline = Instant::now() + launch.initialization_timeout;
@@ -1292,6 +1363,26 @@ fn initialize_context(manager: &Arc<Manager>, context: &Arc<NavigationContext>) 
         transport.wait_for_rust_quiescence(
             initialize_deadline.saturating_duration_since(Instant::now()),
         )?;
+    }
+    if context.family == Family::Java {
+        transport
+            .wait_for_java_ready(initialize_deadline.saturating_duration_since(Instant::now()))?;
+        let health = transport
+            .request(
+                "workspace/executeCommand",
+                json!({"command":"threadterm.navigation.localContentReady","arguments":[]}),
+                LOOKUP_TIMEOUT,
+                None,
+                |_| {},
+            )
+            .context(
+                "navigation_server_failed: local Java library support could not start; try Repair",
+            )?;
+        if health != json!("local-content-v1") {
+            return Err(anyhow!(
+                "navigation_server_failed: local Java library support could not start; try Repair"
+            ));
+        }
     }
     context.install(
         transport,

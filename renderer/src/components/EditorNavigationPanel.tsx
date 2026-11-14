@@ -40,14 +40,20 @@ const sourceLabel = (source: string | undefined, zh: boolean) => source === 'Bui
 export function EditorNavigationSettings({ zh, onClose, onChanged, projectId, worktreePath }: { zh: boolean; onClose: () => void; onChanged: () => void; projectId?: string; worktreePath?: string }) {
   const [value, setValue] = useState<Configuration>(), [error, setError] = useState<string>(), [saving, setSaving] = useState(false), [advanced, setAdvanced] = useState(false);
   const [installs, setInstalls] = useState<Partial<Record<ManagedTool, InstallerStatus>>>({});
+  const [removing, setRemoving] = useState<ManagedTool>();
   const [projectPolicy, setProjectPolicy] = useState<RequestResult<'editorNavigation.projectPolicy'>>();
   const mounted = useRef(true);
-  const load = async () => {
+  const load = async (preserveEdits = false) => {
     setError(undefined);
-    try { const next = await request('editorNavigation.configuration', {}); if (mounted.current) setValue(next); }
+    try { const next = await request('editorNavigation.configuration', {}); if (mounted.current) setValue(current => preserveEdits && current ? { ...next, enabled: current.enabled, tools: current.tools } : next); }
     catch (failure) { if (mounted.current) setError(navigationError(failure, zh)); }
   };
   useEffect(() => { mounted.current = true; void load(); return () => { mounted.current = false; }; }, []);
+  useEffect(() => {
+    if (saving || !value?.detected.some(tool => tool.message === 'Compatibility check is running')) return;
+    const timer = setTimeout(() => void load(true), 300);
+    return () => clearTimeout(timer);
+  }, [value, saving]);
   useEffect(() => { if (!projectId) return; void request('editorNavigation.projectPolicy', { projectId, worktreePath }).then(policy => { if (mounted.current) setProjectPolicy(policy); }).catch(() => {}); }, [projectId, worktreePath]);
   const save = async () => {
     if (!value) return;
@@ -85,8 +91,20 @@ export function EditorNavigationSettings({ zh, onClose, onChanged, projectId, wo
     catch (failure) { if (mounted.current) setError(navigationError(failure, zh)); }
   };
   const remove = async (tool: ManagedTool) => {
-    try { const status = await request('editorNavigation.removeTool', { tool }); if (mounted.current) { setInstalls(current => ({ ...current, [tool]: status })); await load(); onChanged(); } }
+    setRemoving(tool); setError(undefined);
+    try {
+      let status = await request('editorNavigation.removeTool', { tool });
+      if (mounted.current) setInstalls(current => ({ ...current, [tool]: status }));
+      while (mounted.current && (status.state === 'installing' || status.state === 'downloading')) {
+        await new Promise(resolve => setTimeout(resolve, 300)); status = await refreshInstall(tool);
+      }
+      if (mounted.current) {
+        if (status.state === 'failed') { setError(status.message ?? (zh ? '移除没有完成。' : 'Removal did not finish.')); return; }
+        await load(true); onChanged();
+      }
+    }
     catch (failure) { if (mounted.current) setError(navigationError(failure, zh)); }
+    finally { if (mounted.current) setRemoving(undefined); }
   };
   const updateProjectPolicy = async (patch: { gradle?: 'allow' | 'deny'; mavenOnline?: boolean }) => {
     if (!projectId) return;
@@ -105,7 +123,7 @@ export function EditorNavigationSettings({ zh, onClose, onChanged, projectId, wo
         const status = managed ? installs[managed] : undefined;
         const busy = status?.state === 'downloading' || status?.state === 'installing';
         const details = tools.map(tool => [sourceLabel(tool.source, zh), tool.version, tool.message ?? tool.path].filter(Boolean).join(' · ')).filter(Boolean).join(' / ');
-        return <div className="editor-navigation-tool-row" key={language.id}><div><strong>{language.label}</strong><small>{status?.message ?? (busy ? (zh ? '正在准备…' : 'Preparing…') : details || (ready ? (zh ? '可用' : 'Ready') : (zh ? '尚未准备好' : 'Not ready')))}</small>{status?.total !== undefined && <small>{status.received ?? 0} / {status.total}</small>}</div><div className="editor-navigation-tool-actions">{managed && busy && <button className="btn btn-sm" onClick={() => void cancelInstall(managed)}>{zh ? '取消' : 'Cancel'}</button>}{managed && !busy && !ready && <button className="btn btn-sm btn-primary" onClick={() => void install(managed)}>{zh ? '安装' : 'Install'}</button>}{managed && !busy && ready && <button className="btn btn-sm" onClick={() => void install(managed)}>{zh ? '修复' : 'Repair'}</button>}{managed && !busy && <button className="btn btn-sm" onClick={() => void installFromFile(managed)}>{zh ? '从文件安装…' : 'Install from file…'}</button>}{managed && !busy && tools.some(tool => tool.source === 'ThreadTerm') && <button className="btn btn-sm" onClick={() => void remove(managed)}>{zh ? '移除' : 'Remove'}</button>}</div></div>;
+        return <div className="editor-navigation-tool-row" key={language.id}><div><strong>{language.label}</strong><small>{(managed && removing === managed) ? (zh ? '正在移除…' : 'Removing…') : status?.message ?? (busy ? (zh ? '正在准备…' : 'Preparing…') : details || (ready ? (zh ? '可用' : 'Ready') : (zh ? '尚未准备好' : 'Not ready')))}</small>{status?.total !== undefined && <small>{status.received ?? 0} / {status.total}</small>}</div><div className="editor-navigation-tool-actions">{managed && busy && removing !== managed && <button className="btn btn-sm" onClick={() => void cancelInstall(managed)}>{zh ? '取消' : 'Cancel'}</button>}{managed && !busy && !ready && <button className="btn btn-sm btn-primary" onClick={() => void install(managed)}>{zh ? '安装' : 'Install'}</button>}{managed && !busy && ready && <button className="btn btn-sm" onClick={() => void install(managed)}>{zh ? '修复' : 'Repair'}</button>}{managed && !busy && <button className="btn btn-sm" onClick={() => void installFromFile(managed)}>{zh ? '从文件安装…' : 'Install from file…'}</button>}{managed && !busy && tools.some(tool => tool.source === 'ThreadTerm') && <button className="btn btn-sm" onClick={() => void remove(managed)}>{zh ? '移除' : 'Remove'}</button>}</div></div>;
       })}</div>
       <button className="editor-navigation-advanced" type="button" aria-expanded={advanced} onClick={() => setAdvanced(value => !value)}>{advanced ? (zh ? '隐藏高级选项' : 'Hide advanced options') : (zh ? '高级选项' : 'Advanced options')}</button>
       {advanced && <div className="editor-navigation-group editor-navigation-advanced-fields">{(Object.keys(advancedTools) as Array<keyof typeof advancedTools>).map(id => <label key={id}><span>{advancedTools[id]}</span><input type="text" value={value.tools[id] ?? ''} placeholder={id === 'jdtls' ? (zh ? '服务文件夹' : 'Service folder') : (zh ? '选择已有程序的位置' : 'Choose an existing program location')} onChange={event => setValue({ ...value, tools: { ...value.tools, [id]: event.target.value } })} /><small>{zh ? '留空会按顺序使用 ThreadTerm、应用自带和系统中的工具。' : 'Leave empty to use ThreadTerm, built-in, then system tools in order.'}</small></label>)}</div>}

@@ -1,0 +1,9 @@
+Manifest-Version: 1.0
+Bundle-ManifestVersion: 2
+Bundle-Name: ThreadTerm Local Content Provider
+Bundle-SymbolicName: threadterm.localcontentprovider;singleton:=true
+Bundle-Version: 1.0.0
+Bundle-Activator: threadterm.Activator
+Require-Bundle: org.eclipse.jdt.ls.core,org.eclipse.jdt.core,org.eclipse.core.runtime
+Bundle-RequiredExecutionEnvironment: JavaSE-21
+Import-Package: org.osgi.framework

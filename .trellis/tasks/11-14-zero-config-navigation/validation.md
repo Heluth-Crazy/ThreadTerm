@@ -24,3 +24,10 @@
 - Full fast gate passed **13/13** after updating one setup-guidance assertion (Install replaces the old requirement to install a VS Code extension).
 - Actual Electron zero-config UI probe passed all five scenarios and captured both themes at 1280/1440/1920. Root inspected the 1440 light/dark screenshots. Actual pane-host library probe passed read-only active tabs, dirty source/undo, no writes, scope cleanup, and no persisted layout changes.
 - UI investigation reached level 2: FileWorkspace temporarily disables navigation while switching files. Resetting DSE feedback on that transient flag hid confirmed warnings; feedback now follows the native context. The pane visited-editor cleanup also needed to retain ephemeral library IDs. Focus and fixture prerequisites were corrected without weakening the UI assertions.
+
+## S3 exact snapshot
+- Navigation69, environment29, transport37, peer25, service337 tests passed single-threaded; final bounded Gradle profile retested navigation69 and runtime rebuilt.
+- Fast gate13/13. Actual Project Files/Pane readonly-tab probes passed, including source focus/caret/undo; six Settings screenshots and source-library UI inspected.
+- Official Java archive205421281 bytes hash verified, real managed install/corruption/cancel/repair passed. Offline Maven decompiled + attached source and Gradle class targets passed with no host JAVA_HOME/Java PATH.
+- Simulated installed-resource layout ran TS/Python/tsserver as ThreadTerm.exe under resources/language-tools; zero pre-action processes and release cleanup passed.
+- Investigations followed pinpoints and widened traces: missing TokioIO driver, malformed JDT hash, extra library wire field, multiline readability validation, JVM banner parsing, Maven cache prerequisite, lazy source HTTP via JVM thread dump, Gradle compiler requirement, JVM-argument list type, and Project Files focus. No timeout increase or unexplained retry was used as a fix.

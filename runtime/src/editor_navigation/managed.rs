@@ -20,14 +20,23 @@ const MAX_ARCHIVE_BYTES: u64 = 750 * 1024 * 1024;
 const MAX_FILES: usize = 20_000;
 const MAX_EXPANDED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+struct InstallStaging(PathBuf);
+impl Drop for InstallStaging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 const RUST_VERSION: &str = "2026-11-02";
 const RUST_SHA256: &str = "5450a3735c601f047dc9ca46a01add55c4ac7ef450ae5e710d249a26d65f5632";
 const RUST_URL: &str = "https://github.com/rust-lang/rust-analyzer/releases/download/2026-11-02/rust-analyzer-x86_64-pc-windows-msvc.zip";
 const JRE_VERSION: &str = "21.0.13+9";
-const JRE_SHA256: &str = "2332c0b4cff6bed722da3567c91d5e47568bcba863fa4945d0a8d6fc76158628";
-const JRE_URL: &str = "https://api.adoptium.net/v3/binary/version/jdk-21.0.13%2B9/windows/x64/jre/hotspot/normal/eclipse";
+// Gradle's import model requires compiler modules even without compiling a project.
+// The JDK archive supplies a private runtime and compiler; no system JDK is needed.
+const JRE_SHA256: &str = "a4dbaa05fca4bd89d84584e58c459bd732efebb1722af80ab13c6516832004f9";
+const JRE_URL: &str = "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.zip";
 const JDTLS_VERSION: &str = "1.58.0";
-const JDTLS_SHA256: &str = "2abbe55ec91b4325392050dc422cead3220a2459b3766be35e1fff45b4a50d9";
+const JDTLS_SHA256: &str = "2a5bbe55ec91b4325392050dc422cead3220a2459b3766be35e1fff45b4a50d9";
 const JDTLS_URL: &str = "https://download.eclipse.org/jdtls/milestones/1.58.0/jdt-language-server-1.58.0-202604151538.tar.gz";
 const LOMBOK_VERSION: &str = "1.18.48";
 const LOMBOK_SHA256: &str = "85477a4655ebb2c074a9099cfb749be454449fee564d4282610df1b85f7c508b";
@@ -54,7 +63,7 @@ impl ManagedTool {
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::Rust => "rust-analyzer",
-            Self::Java => "temurin-jre",
+            Self::Java => "temurin-java",
             Self::Jdtls => "jdtls",
             Self::Lombok => "lombok",
         }
@@ -121,7 +130,7 @@ pub(super) fn remove(data_dir: &Path, tool: ManagedTool) -> Result<()> {
 }
 
 /// Install one pinned tool. `archives` is empty for HTTPS downloads; Java requires
-/// two entries in the order JRE, JDT LS. Offline files undergo exactly the same
+/// three entries (JRE, JDT LS, Lombok), in any order. Offline files undergo the same
 /// size and SHA-256 checks as downloads.
 pub(super) fn install(
     data_dir: &Path,
@@ -185,7 +194,7 @@ fn component(tool: ManagedTool) -> ComponentSpec {
         ManagedTool::Java => ComponentSpec {
             tool,
             url: JRE_URL,
-            file_name: "OpenJDK21U-jre_x64_windows_hotspot_21.0.13_9.zip",
+            file_name: "OpenJDK21U-jdk_x64_windows_hotspot_21.0.13_9.zip",
             sha256: JRE_SHA256,
             format: ArchiveFormat::Zip,
         },
@@ -226,6 +235,7 @@ fn install_components(
     fs::create_dir_all(&store).context("creating language-tool store")?;
     let temporary = store.join(format!(".install-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&temporary).context("creating private language-tool staging directory")?;
+    let _staging = InstallStaging(temporary.clone());
     let result = (|| {
         let mut prepared = Vec::with_capacity(components.len());
         // Verify and unpack every component before changing a live version. This keeps a
@@ -408,7 +418,7 @@ fn download_checked(
     progress: &impl Fn(InstallProgress),
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
+        .enable_all()
         .build()?;
     runtime.block_on(download_checked_async(
         url, output, expected, cancelled, progress,
@@ -687,7 +697,7 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
 fn validate_contents(tool: ManagedTool, extracted: &Path) -> Result<()> {
     let found = match tool {
         ManagedTool::Rust => extracted.join("rust-analyzer.exe").is_file(),
-        ManagedTool::Java => find_named(extracted, "java.exe").is_some(),
+        ManagedTool::Java => payload_root(tool, extracted).is_ok(),
         ManagedTool::Jdtls => {
             find_named(extracted, "plugins").is_some()
                 && find_named(extracted, "config_win").is_some()
@@ -737,9 +747,10 @@ fn activate(tool: ManagedTool, staged: &Path, target: &Path) -> Result<()> {
 fn payload_root(tool: ManagedTool, staged: &Path) -> Result<PathBuf> {
     match tool {
         ManagedTool::Rust => find_payload(staged, |path| path.join("rust-analyzer.exe").is_file()),
-        ManagedTool::Java => {
-            find_payload(staged, |path| path.join("bin").join("java.exe").is_file())
-        }
+        ManagedTool::Java => find_payload(staged, |path| {
+            path.join("bin").join("java.exe").is_file()
+                && path.join("bin").join("javac.exe").is_file()
+        }),
         // The official Eclipse archive deliberately has plugins and config_* beside
         // each other at its root, so it is not a one-directory archive.
         ManagedTool::Jdtls
@@ -807,6 +818,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_pinned_sha256_is_a_complete_lowercase_digest() {
+        for hash in [RUST_SHA256, JRE_SHA256, JDTLS_SHA256, LOMBOK_SHA256] {
+            assert_eq!(hash.len(), 64, "invalid pinned SHA-256: {hash}");
+            assert!(hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+        }
+    }
+
+    #[test]
+    fn http_download_has_an_io_driver_and_verifies_streamed_bytes() {
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/tool", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntool")
+                .unwrap();
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("archive");
+        let expected = hex::encode(Sha256::digest(b"tool"));
+        download_checked(&url, &output, &expected, &AtomicBool::new(false), &|_| {}).unwrap();
+        worker.join().unwrap();
+        assert_eq!(fs::read(output).unwrap(), b"tool");
+    }
+
+    #[test]
+    fn staging_is_removed_even_when_a_worker_unwinds() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join(".install-fixture");
+        fs::create_dir(&directory).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let _staging = InstallStaging(directory.clone());
+            panic!("fixture");
+        });
+        assert!(result.is_err());
+        assert!(!directory.exists());
+    }
+
+    #[test]
     fn rejects_absolute_and_parent_archive_names() {
         for path in [
             Path::new("../outside"),
@@ -845,6 +903,22 @@ mod tests {
         fs::create_dir(temp.path().join("two")).unwrap();
         fs::write(temp.path().join("two/rust-analyzer.exe"), "").unwrap();
         assert!(payload_root(ManagedTool::Rust, temp.path()).is_err());
+    }
+
+    #[test]
+    fn java_payload_requires_a_private_compiler_for_gradle_import() {
+        let temp = tempfile::tempdir().unwrap();
+        let payload = temp.path().join("jdk");
+        fs::create_dir_all(payload.join("bin")).unwrap();
+        fs::write(payload.join("bin/java.exe"), "fixture").unwrap();
+        assert!(payload_root(ManagedTool::Java, temp.path()).is_err());
+        assert!(validate_contents(ManagedTool::Java, temp.path()).is_err());
+        fs::write(payload.join("bin/javac.exe"), "fixture").unwrap();
+        assert_eq!(
+            payload_root(ManagedTool::Java, temp.path()).unwrap(),
+            payload
+        );
+        validate_contents(ManagedTool::Java, temp.path()).unwrap();
     }
 
     #[test]

@@ -269,15 +269,22 @@ impl Provisioning {
             None => return,
         };
         let controller = Arc::clone(&self);
-        let result = managed::install(
-            &self.data_dir,
-            tool,
-            &archives,
-            &cancelled,
-            move |progress| {
-                controller.progress(generation, progress);
-            },
-        );
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            managed::install(
+                &self.data_dir,
+                tool,
+                &archives,
+                &cancelled,
+                move |progress| {
+                    controller.progress(generation, progress);
+                },
+            )
+        }))
+        .unwrap_or_else(|_| {
+            Err(anyhow!(
+                "navigation_install_failed: installation stopped unexpectedly; try Repair"
+            ))
+        });
         self.complete(generation, tool, result.map(|_| ()), true, "ready");
     }
 
@@ -568,6 +575,29 @@ fn drain_stream(mut reader: impl Read, capture: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_releases_admission_and_keeps_an_actionable_terminal_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let controller = Provisioning::new(temp.path());
+        let generation = controller
+            .begin("owner", ManagedTool::Rust, true, "downloading")
+            .unwrap();
+        controller.complete(
+            generation,
+            ManagedTool::Rust,
+            Err(anyhow!("download failed")),
+            true,
+            "ready",
+        );
+        assert_eq!(
+            controller.current_status("rust").unwrap()["state"],
+            "failed"
+        );
+        assert!(controller
+            .begin("owner", ManagedTool::Rust, true, "downloading")
+            .is_ok());
+    }
 
     #[test]
     fn offline_archives_are_exact_count_absolute_and_tool_scoped() {

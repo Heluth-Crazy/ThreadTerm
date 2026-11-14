@@ -2,6 +2,8 @@
 
 mod adapters;
 mod lsp;
+mod libraries;
+mod java_projects;
 mod manager;
 mod managed;
 mod provisioning;
