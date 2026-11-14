@@ -1,6 +1,7 @@
 use super::{
     adapters::{self, Family, ToolConfiguration},
     lsp::{self, Document},
+    provisioning::Provisioning,
     transport::Transport,
 };
 use anyhow::{anyhow, Context as _, Result};
@@ -44,6 +45,7 @@ impl Default for Configuration {
 }
 
 pub(super) struct Manager {
+    provisioning: Arc<Provisioning>,
     data_dir: PathBuf,
     config_path: PathBuf,
     configuration: RwLock<Configuration>,
@@ -120,6 +122,7 @@ impl Manager {
         let initial_detection = adapters::detect_quick(&configuration.tools);
         let detection_tools = configuration.tools.clone();
         let manager = Arc::new(Self {
+            provisioning: Provisioning::new(data_dir),
             data_dir: data_dir.to_path_buf(),
             config_path,
             configuration: RwLock::new(configuration),
@@ -156,6 +159,21 @@ impl Manager {
             return Err(anyhow!("runtime_stopping"));
         }
         validate_id("principal", principal)?;
+        if matches!(
+            method,
+            "editorNavigation.install" | "editorNavigation.removeTool"
+        ) {
+            let family = params.get("tool").and_then(Value::as_str);
+            for context in self.remove_where(|context| Some(context.family.key()) == family) {
+                self.retire(context);
+            }
+        }
+        if let Some(result) = self.provisioning.dispatch(principal, method, params)? {
+            if self.provisioning.take_changed() {
+                self.invalidate_detection()?;
+            }
+            return Ok(Some(result));
+        }
         let result = match method {
             "editorNavigation.configuration" => self.configuration(params),
             "editorNavigation.configure" => self.configure(params),
@@ -174,11 +192,13 @@ impl Manager {
     }
 
     pub(super) fn disconnect(&self, principal: &str) {
+        self.provisioning.disconnect(principal);
         for context in self.remove_where(|context| context.principal == principal) {
             self.retire(context);
         }
     }
     pub(super) fn shutdown(&self) {
+        self.provisioning.shutdown();
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -208,6 +228,12 @@ impl Manager {
             .into_iter()
             .map(|entry| {
                 let mut value = json!({"id":entry.id,"available":entry.available});
+                let (source, version) =
+                    adapters::tool_metadata(&configuration.tools, entry.id, entry.path.as_deref());
+                value["source"] = json!(source);
+                if let Some(version) = version {
+                    value["version"] = json!(version);
+                }
                 if let Some(path) = entry.path {
                     value["path"] = json!(path);
                 }
@@ -316,6 +342,20 @@ impl Manager {
                 }
             }
         }
+    }
+
+    fn invalidate_detection(self: &Arc<Self>) -> Result<()> {
+        {
+            let mut detection = self
+                .detection
+                .lock()
+                .map_err(|_| anyhow!("navigation_internal"))?;
+            detection.generation = detection.generation.wrapping_add(1).max(1);
+            detection.completed_generation = None;
+            detection.values = adapters::detect_quick(&detection.tools);
+        }
+        self.refresh_detection();
+        Ok(())
     }
 
     fn prepare(

@@ -62,6 +62,12 @@
         },
         "message": {
           "type": "string"
+        },
+        "source": {
+          "$ref": "#/definitions/EditorNavigationToolSource"
+        },
+        "version": {
+          "type": "string"
         }
       },
       "required": [
@@ -78,6 +84,16 @@
         "python",
         "java",
         "jdtls"
+      ]
+    },
+    "EditorNavigationToolSource": {
+      "type": "string",
+      "enum": [
+        "Built-in",
+        "ThreadTerm",
+        "VS Code",
+        "System",
+        "Custom"
       ]
     },
     "RequestResult<\"editorNavigation.configure\">": {
@@ -165,12 +181,143 @@
         },
         "name": {
           "type": "string"
+        },
+        "targetId": {
+          "type": "string"
+        },
+        "readOnly": {
+          "type": "boolean",
+          "const": true
+        },
+        "uri": {
+          "type": "string"
         }
       },
       "required": [
         "path",
         "line",
         "column"
+      ],
+      "additionalProperties": false,
+      "description": "`targetId` grants one navigation result's read-only library content; it never names a filesystem path."
+    },
+    "RequestResult<\"editorNavigation.typeDefinition\">": {
+      "type": "object",
+      "properties": {
+        "targets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/EditorNavigationTarget"
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "targets",
+        "truncated"
+      ],
+      "additionalProperties": false
+    },
+    "RequestResult<\"editorNavigation.implementation\">": {
+      "type": "object",
+      "properties": {
+        "targets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/EditorNavigationTarget"
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "targets",
+        "truncated"
+      ],
+      "additionalProperties": false
+    },
+    "RequestResult<\"editorNavigation.readTarget\">": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        },
+        "readOnly": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "path",
+        "content",
+        "readOnly"
+      ],
+      "additionalProperties": false
+    },
+    "RequestResult<\"editorNavigation.projectPolicy\">": {
+      "$ref": "#/definitions/EditorNavigationProjectPolicy"
+    },
+    "EditorNavigationProjectPolicy": {
+      "type": "object",
+      "properties": {
+        "gradle": {
+          "type": "string",
+          "enum": [
+            "ask",
+            "allow",
+            "deny"
+          ]
+        },
+        "mavenOnline": {
+          "type": "boolean"
+        },
+        "hasGradle": {
+          "type": "boolean"
+        },
+        "hasMaven": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "gradle",
+        "mavenOnline",
+        "hasGradle",
+        "hasMaven"
+      ],
+      "additionalProperties": false
+    },
+    "RequestResult<\"editorNavigation.setProjectPolicy\">": {
+      "$ref": "#/definitions/EditorNavigationProjectPolicy"
+    },
+    "RequestResult<\"editorNavigation.checkReadability\">": {
+      "$ref": "#/definitions/EditorNavigationReadability"
+    },
+    "EditorNavigationReadability": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": [
+            "readable",
+            "blocked",
+            "inconclusive"
+          ]
+        },
+        "executable": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "state"
       ],
       "additionalProperties": false
     },
@@ -223,6 +370,58 @@
         "column"
       ],
       "additionalProperties": false
+    },
+    "RequestResult<\"editorNavigation.install\">": {
+      "$ref": "#/definitions/EditorNavigationInstallStatus"
+    },
+    "EditorNavigationInstallStatus": {
+      "type": "object",
+      "properties": {
+        "tool": {
+          "$ref": "#/definitions/EditorNavigationManagedToolId"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "idle",
+            "downloading",
+            "installing",
+            "ready",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "received": {
+          "type": "number"
+        },
+        "total": {
+          "type": "number"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "EditorNavigationManagedToolId": {
+      "type": "string",
+      "enum": [
+        "rust",
+        "java"
+      ]
+    },
+    "RequestResult<\"editorNavigation.installStatus\">": {
+      "$ref": "#/definitions/EditorNavigationInstallStatus"
+    },
+    "RequestResult<\"editorNavigation.cancelInstall\">": {
+      "$ref": "#/definitions/EditorNavigationInstallStatus"
+    },
+    "RequestResult<\"editorNavigation.removeTool\">": {
+      "$ref": "#/definitions/EditorNavigationInstallStatus"
     },
     "RequestResult<\"editorNavigation.cancel\">": {
       "type": "object",
@@ -11634,10 +11833,270 @@
         },
         "method": {
           "type": "string",
+          "const": "editorNavigation.typeDefinition"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22editorNavigation.typeDefinition%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "editorNavigation.implementation"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22editorNavigation.implementation%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "editorNavigation.readTarget"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22editorNavigation.readTarget%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "editorNavigation.projectPolicy"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22editorNavigation.projectPolicy%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "editorNavigation.setProjectPolicy"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22editorNavigation.setProjectPolicy%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "editorNavigation.checkReadability"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22editorNavigation.checkReadability%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
           "const": "editorNavigation.documentSymbols"
         },
         "result": {
           "$ref": "#/definitions/RequestResult%3C%22editorNavigation.documentSymbols%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "editorNavigation.install"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22editorNavigation.install%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "editorNavigation.installStatus"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22editorNavigation.installStatus%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "editorNavigation.cancelInstall"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22editorNavigation.cancelInstall%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "editorNavigation.removeTool"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22editorNavigation.removeTool%22%3E"
         }
       },
       "required": [

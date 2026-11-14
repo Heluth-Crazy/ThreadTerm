@@ -1262,18 +1262,39 @@ test('editor navigation wire contracts bound scoped snapshots and semantic resul
  validateRequest('editorNavigation.prepare',{projectId:'project',bufferGroup:'editor-1',language:'typescript'});
  validateRequest('editorNavigation.sync',{contextId:'context',documents:[{path:'src/index.ts',content:'export const x = 1;',version:0}]});
  validateRequest('editorNavigation.definition',{contextId:'context',path:'src/index.ts',version:0,line:1,column:1,requestId:'definition-1'});
+ validateRequest('editorNavigation.typeDefinition',{contextId:'context',path:'src/index.ts',version:0,line:1,column:1,requestId:'type-definition-1'});
+ validateRequest('editorNavigation.implementation',{contextId:'context',path:'src/index.ts',version:0,line:1,column:1,requestId:'implementation-1'});
+ validateRequest('editorNavigation.readTarget',{contextId:'context',targetId:'library-1'});
+ validateRequest('editorNavigation.projectPolicy',{projectId:'project',worktreePath:'C:/repo'});
+ validateRequest('editorNavigation.setProjectPolicy',{projectId:'project',gradle:'allow',mavenOnline:true});
+ validateRequest('editorNavigation.checkReadability',{contextId:'context',path:'src/other.rs',content:'pub fn unopened() {}'});
  validateRequest('editorNavigation.documentSymbols',{contextId:'context',path:'src/index.ts',version:0,requestId:'symbols-1'});
+ validateRequest('editorNavigation.install',{tool:'rust',archivePaths:['C:/Downloads/rust-analyzer.zip']});
+ validateRequest('editorNavigation.install',{tool:'java',archivePaths:['C:/Downloads/jdtls.tar.gz','C:/Downloads/jre.zip','C:/Downloads/lombok.jar']});
+ validateRequest('editorNavigation.installStatus',{tool:'rust'});
+ validateRequest('editorNavigation.cancelInstall',{tool:'java'});
+ validateRequest('editorNavigation.removeTool',{tool:'rust'});
  validateRequest('editorNavigation.cancel',{contextId:'context',requestId:'definition-1'});
  validateRequest('editorNavigation.release',{contextId:'context'});
- validateResult('editorNavigation.configuration',{enabled:true,tools,detected:[{id:'typescript',available:true,path:'C:/tools/tsserver.exe'}]});
+ validateResult('editorNavigation.configuration',{enabled:true,tools,detected:[{id:'typescript',available:true,path:'C:/tools/tsserver.exe',source:'Built-in',version:'6.0.3'}]});
  validateResult('editorNavigation.status',{contextId:'context',state:'ready'});
  validateResult('editorNavigation.definition',{targets:[{path:'src/index.ts',line:1,column:1,name:'x'}],truncated:false});
+ validateResult('editorNavigation.typeDefinition',{targets:[{path:'src/index.ts',line:1,column:1,name:'x'}],truncated:false});
+ validateResult('editorNavigation.implementation',{targets:[{path:'src/index.ts',line:1,column:1,name:'x'}],truncated:false});
+ validateResult('editorNavigation.definition',{targets:[{path:'jdt://contents/java.lang/String.class',line:1,column:1,name:'String',targetId:'library-1',readOnly:true,uri:'jdt://contents/java.lang/String.class'}],truncated:false});
+ validateResult('editorNavigation.readTarget',{path:'jdt://contents/java.lang/String.class',content:'public final class String {}',readOnly:true});
+ validateResult('editorNavigation.projectPolicy',{gradle:'ask',mavenOnline:false,hasGradle:true,hasMaven:true});
+ validateResult('editorNavigation.checkReadability',{state:'blocked',executable:'C:/Tools/rust-analyzer.exe'});
+ validateResult('editorNavigation.install',{tool:'rust',state:'downloading',received:5,total:10});
  validateResult('editorNavigation.documentSymbols',{symbols:[{name:'x',kind:13,path:'src/index.ts',line:1,column:14}],truncated:false});
  for(const request of [
   ['editorNavigation.prepare',{projectId:'project',bufferGroup:'editor',language:'go'}],
   ['editorNavigation.sync',{contextId:'context',documents:[{path:'../escape.ts',content:'x',version:0}]}],
   ['editorNavigation.definition',{contextId:'context',path:'src/index.ts',version:-1,line:1,column:1,requestId:'r'}],
   ['editorNavigation.configure',{enabled:true,tools:{typescript:'x',extra:'y'}}],
+  ['editorNavigation.install',{tool:'rust',archivePaths:['C:/Downloads/rust.zip','C:/Downloads/extra.zip']}],
+  ['editorNavigation.install',{tool:'java',archivePaths:['C:/Downloads/jre.zip','C:/Downloads/jdtls.tar.gz']}],
+  ['editorNavigation.install',{tool:'java',archivePaths:['C:/Downloads/jre.zip','C:/Downloads/jdtls.tar.gz','C:/Downloads/lombok.jar','C:/Downloads/extra.zip']}],
  ]) assert.throws(()=>validateRequest(...request));
  assert.throws(()=>validateResult('editorNavigation.definition',{targets:[{path:'../escape.ts',line:1,column:1}],truncated:false}));
  assert.throws(()=>validateResult('editorNavigation.documentSymbols',{symbols:Array.from({length:2001},()=>({name:'x',kind:1,path:'src/index.ts',line:1,column:1})),truncated:false}));

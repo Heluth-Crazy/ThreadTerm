@@ -3,6 +3,8 @@
 mod adapters;
 mod lsp;
 mod manager;
+mod managed;
+mod provisioning;
 mod transport;
 
 use anyhow::Result;

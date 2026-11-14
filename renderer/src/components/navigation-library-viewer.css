@@ -1,0 +1,2 @@
+.navigation-library-viewer .dlg-body { min-height:min(68vh,720px); padding:0; overflow:hidden; }
+.navigation-library-code { height:min(68vh,720px); min-height:360px; border-top:1px solid var(--border); border-bottom:1px solid var(--border); }

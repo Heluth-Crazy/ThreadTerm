@@ -3,9 +3,11 @@ import { EditorSelection } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { request } from '../bridge';
 import { useMachines } from '../machines';
-import { NavigationDocuments, navigationError, navigationKey, navigationLanguage, notifyNavigationGroup, releaseNavigationGroup, retainNavigationGroup, type NavigationBuffer, type NavigationGroup, type NavigationLocation } from '../editorNavigation';
+import { NavigationDocuments, navigationError, navigationKey, navigationLanguage, notifyNavigationGroup, releaseNavigationGroup, retainNavigationGroup, type NavigationBuffer, type NavigationGroup, type NavigationLanguage, type NavigationLocation } from '../editorNavigation';
 import type { ContextMenuItem } from './ContextMenu';
 import { EditorNavigationChooser, EditorNavigationSettings } from './EditorNavigationPanel';
+import { NavigationLibraryViewer } from './NavigationLibraryViewer';
+import { SurfaceDialog } from './SurfaceDialog';
 
 type Options = {
   projectId: string; worktreePath?: string; ownerSessionId?: string; editorId?: string;
@@ -13,6 +15,13 @@ type Options = {
   host: RefObject<HTMLElement | null>;
   persisted: () => NavigationBuffer[];
   open: (target: NavigationLocation, current: () => boolean) => Promise<boolean>;
+  openLibrary?: (document: { path: string; content: string; readOnly: true }, target: NavigationLocation) => void;
+};
+type InlineInstall = {
+  tool: 'rust' | 'java';
+  current: () => boolean;
+  retry: () => void;
+  status?: { state: 'idle' | 'downloading' | 'installing' | 'ready' | 'failed' | 'cancelled'; received?: number; total?: number; message?: string };
 };
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
@@ -24,11 +33,16 @@ export function useEditorNavigation(options: Options) {
   const group = useRef<NavigationGroup | undefined>(undefined);
   const versions = useRef(new NavigationDocuments());
   const token = useRef<{ id: string; language: string } | undefined>(undefined);
+  const checkedReadability = useRef(new Set<string>());
   const sequence = useRef(0), mounted = useRef(true), pending = useRef<{ contextId: string; requestId: string } | undefined>(undefined);
   const syncTail = useRef<Promise<unknown>>(Promise.resolve());
-  const lastAction = useRef<{ kind: 'definition' | 'symbols'; position?: number } | undefined>(undefined);
+  const lastAction = useRef<{ kind: 'definition' | 'typeDefinition' | 'implementation' | 'symbols'; position?: number } | undefined>(undefined);
   const [busy, setBusy] = useState(false), [notice, setNotice] = useState<string>();
-  const [chooser, setChooser] = useState<{ title: string; targets: NavigationLocation[]; origin: NavigationLocation; current: () => boolean; truncated: boolean }>();
+  const [chooser, setChooser] = useState<{ title: string; targets: NavigationLocation[]; origin: NavigationLocation; current: () => boolean; contextId: string; truncated: boolean }>();
+  const [library, setLibrary] = useState<{ document: { path: string; content: string; readOnly: true }; target: NavigationLocation }>();
+  const [gradlePrompt, setGradlePrompt] = useState<{ retry: () => void }>();
+  const [readability, setReadability] = useState<{ executable: string; message?: string }>();
+  const [inlineInstall, setInlineInstall] = useState<InlineInstall>();
   const [settings, setSettings] = useState(false);
   const [, refresh] = useState(0);
   const editor = () => {
@@ -65,7 +79,7 @@ export function useEditorNavigation(options: Options) {
     invalidate();
     if (group.current) group.current.epoch++;
     const previous = token.current; token.current = undefined;
-    if (mounted.current) { setBusy(false); setChooser(undefined); }
+    if (mounted.current) { setBusy(false); setChooser(undefined); setLibrary(undefined); setGradlePrompt(undefined); setReadability(undefined); setInlineInstall(undefined); }
     if (previous) await request('editorNavigation.release', { contextId: previous.id }).catch(() => {});
   };
   useEffect(() => {
@@ -83,16 +97,17 @@ export function useEditorNavigation(options: Options) {
     };
   }, [groupKey]);
   useEffect(() => {
-    invalidate(); setBusy(false); setChooser(undefined);
+    invalidate(); setBusy(false); setChooser(undefined); setLibrary(undefined); setGradlePrompt(undefined); setInlineInstall(undefined);
     lastAction.current = undefined;
   }, [options.path, options.active, options.enabled, groupKey]);
+  useEffect(() => { setReadability(undefined); }, [groupKey]);
   useEffect(() => {
     const focus = (event: FocusEvent) => {
       const target = event.target;
-      if (!(target instanceof Element) || target.closest('.editor-navigation-dialog')) return;
+      if (!(target instanceof Element) || target.closest('.editor-navigation-dialog,.dialog,[role="dialog"]')) return;
       const workspace = latest.current.host.current?.closest('.file-workspace');
       if (workspace?.contains(target)) return;
-      invalidate(); setBusy(false); setChooser(undefined);
+      invalidate(); setBusy(false); setChooser(undefined); setLibrary(undefined); setGradlePrompt(undefined); setInlineInstall(undefined);
     };
     globalThis.document.addEventListener('focusin', focus);
     return () => globalThis.document.removeEventListener('focusin', focus);
@@ -170,6 +185,32 @@ export function useEditorNavigation(options: Options) {
     } catch (error) { if (mounted.current) setNotice(navigationError(error, latest.current.zh)); }
     finally { settle(); }
   };
+  const openLibrary = async (target: NavigationLocation, contextId: string, current: () => boolean) => {
+    if (!target.readOnly || !target.targetId || !current()) return;
+    try {
+      const document = await request('editorNavigation.readTarget', { contextId, targetId: target.targetId });
+      if (current()) { if (latest.current.openLibrary) latest.current.openLibrary(document, target); else setLibrary({ document, target }); }
+    } catch (error) { if (current()) setNotice(navigationError(error, latest.current.zh)); }
+  };
+  const checkReadability = async (contextId: string, language: NavigationLanguage, current: () => boolean) => {
+    if (!['rust', 'java'].includes(language) || checkedReadability.current.has(contextId)) return;
+    checkedReadability.current.add(contextId);
+    const source = latest.current;
+    // `persisted` and live group buffers are the same dirty-overlay sources later
+    // sent by `sync`; a candidate must stay unopened for the native-server probe.
+    const open = new Set<string>([...(source.path ? [source.path] : []), ...source.persisted().map(document => document.path), ...(group.current ? [...group.current.buffers.values()].flatMap(read => read()?.path ?? []) : [])]);
+    try {
+      const files = await request('filesystem.files', { projectId: source.projectId, worktreePath: source.worktreePath });
+      const path = files.paths.find(candidate => !open.has(candidate) && navigationLanguage(candidate) === language);
+      if (!path || !current()) return;
+      const document = await request('filesystem.read', { projectId: source.projectId, worktreePath: source.worktreePath, path });
+      if (!current()) return;
+      const outcome = await request('editorNavigation.checkReadability', { contextId, path, content: document.content });
+      if (current() && outcome.state === 'blocked') setReadability({ executable: outcome.executable!, message: outcome.message });
+    } catch {
+      // The runtime reserves `blocked` for a confirmed read mismatch. Listing or probe failures are inconclusive.
+    }
+  };
   const begin = () => {
     invalidate();
     const ticket = sequence.current, retained = group.current;
@@ -190,16 +231,16 @@ export function useEditorNavigation(options: Options) {
     if (!origin || !target) return;
     await openLocation(target, origin, begin(), delta);
   };
-  const run = async (kind: 'definition' | 'symbols', position?: number) => {
+  const run = async (kind: 'definition' | 'typeDefinition' | 'implementation' | 'symbols', position?: number) => {
     const origin = location(position), source = latest.current;
     const language = source.path && navigationLanguage(source.path);
     if (!origin || !language || !source.enabled) return;
     const family = language === 'javascript' ? 'typescript' : language;
     lastAction.current = { kind, position };
-    const current = begin(); setNotice(undefined); setChooser(undefined); setBusy(true);
+    const current = begin(); setNotice(undefined); setChooser(undefined); setInlineInstall(undefined); setBusy(true);
     try {
       let context = token.current;
-      if (context && context.language !== family) { await request('editorNavigation.release', { contextId: context.id }).catch(() => {}); context = undefined; token.current = undefined; }
+      if (context && context.language !== family) { await request('editorNavigation.release', { contextId: context.id }).catch(() => {}); context = undefined; token.current = undefined; setReadability(undefined); }
       if (context) {
         try { const status = await request('editorNavigation.status', { contextId: context.id }); if (status.state === 'failed') throw new Error(status.message); }
         catch { await request('editorNavigation.release', { contextId: context.id }).catch(() => {}); context = undefined; token.current = undefined; }
@@ -220,14 +261,17 @@ export function useEditorNavigation(options: Options) {
         await pause(250);
       }
       if (!current()) return;
+      await checkReadability(context.id, language, current);
+      if (!current()) return;
       const documents = await sync(context.id);
       if (!current()) return;
       const version = documents.find(doc => doc.path === origin.path)!.version;
       const requestId = crypto.randomUUID(); pending.current = { contextId: context.id, requestId };
       const common = { contextId: context.id, path: origin.path, version, requestId };
       let targets: NavigationLocation[], truncated: boolean;
-      if (kind === 'definition') {
-        const result = await request('editorNavigation.definition', { ...common, line: origin.line, column: origin.column });
+      if (kind !== 'symbols') {
+        const method = kind === 'definition' ? 'editorNavigation.definition' : kind === 'typeDefinition' ? 'editorNavigation.typeDefinition' : 'editorNavigation.implementation';
+        const result = await request(method, { ...common, line: origin.line, column: origin.column });
         targets = result.targets; truncated = result.truncated;
       } else {
         const result = await request('editorNavigation.documentSymbols', common);
@@ -235,12 +279,22 @@ export function useEditorNavigation(options: Options) {
       }
       if (!current()) return;
       pending.current = undefined; setNotice(undefined);
-      if (!targets.length) setNotice(source.zh ? (kind === 'symbols' ? '当前文件没有可显示的符号。' : '没有找到定义。') : (kind === 'symbols' ? 'No symbols in this file.' : 'No definition found.'));
-      else if (kind === 'definition' && targets.length === 1) await openLocation(targets[0], origin, current);
-      else setChooser({ title: source.zh ? (kind === 'symbols' ? '当前文件符号' : '选择定义') : (kind === 'symbols' ? 'Symbols in this file' : 'Choose definition'), targets, origin, current, truncated });
+      if (!targets.length) setNotice(source.zh ? (kind === 'symbols' ? '当前文件没有可显示的符号。' : kind === 'typeDefinition' ? '没有找到类型定义。' : kind === 'implementation' ? '没有找到实现。' : '没有找到定义。') : (kind === 'symbols' ? 'No symbols in this file.' : kind === 'typeDefinition' ? 'No type definition found.' : kind === 'implementation' ? 'No implementation found.' : 'No definition found.'));
+      else if (kind !== 'symbols' && targets.length === 1) { if (targets[0].readOnly) await openLibrary(targets[0], context.id, current); else await openLocation(targets[0], origin, current); }
+      else setChooser({ title: source.zh ? (kind === 'symbols' ? '当前文件符号' : kind === 'typeDefinition' ? '选择类型定义' : kind === 'implementation' ? '选择实现' : '选择定义') : (kind === 'symbols' ? 'Symbols in this file' : kind === 'typeDefinition' ? 'Choose type definition' : kind === 'implementation' ? 'Choose implementation' : 'Choose definition'), targets, origin, current, contextId: context.id, truncated });
     } catch (error) {
       if (current()) {
         const failure = error instanceof Error ? error.message : String(error);
+        if (failure.includes('navigation_gradle_permission_required')) {
+          setGradlePrompt({ retry: () => void run(kind, position) });
+          return;
+        }
+        if (failure.includes('navigation_server_unavailable') && (family === 'rust' || family === 'java')) {
+          const unavailable = token.current; token.current = undefined;
+          if (unavailable) await request('editorNavigation.release', { contextId: unavailable.id }).catch(() => {});
+          if (current()) setInlineInstall({ tool: family, current, retry: () => void run(kind, position) });
+          return;
+        }
         if (/navigation_(server_failed|stale_context|foreign_context)/.test(failure)) {
           const failed = token.current; token.current = undefined;
           if (failed) await request('editorNavigation.release', { contextId: failed.id }).catch(() => {});
@@ -250,8 +304,36 @@ export function useEditorNavigation(options: Options) {
     }
     finally { if (current()) setBusy(false); }
   };
+  const installInline = async () => {
+    const prompt = inlineInstall;
+    if (!prompt || !prompt.current()) return;
+    try {
+      let status = await request('editorNavigation.install', { tool: prompt.tool });
+      if (!prompt.current()) return;
+      setInlineInstall({ ...prompt, status });
+      while (prompt.current() && (status.state === 'downloading' || status.state === 'installing')) {
+        await pause(300);
+        status = await request('editorNavigation.installStatus', { tool: prompt.tool });
+        if (prompt.current()) setInlineInstall({ ...prompt, status });
+      }
+      if (!prompt.current()) return;
+      if (status.state === 'ready') {
+        const failed = token.current; token.current = undefined;
+        if (failed) await request('editorNavigation.release', { contextId: failed.id }).catch(() => {});
+        if (prompt.current()) { setInlineInstall(undefined); prompt.retry(); }
+      }
+    } catch (error) { if (prompt.current()) setInlineInstall({ ...prompt, status: { state: 'failed', message: navigationError(error, latest.current.zh) } }); }
+  };
+  const cancelInlineInstall = async () => {
+    const prompt = inlineInstall;
+    if (!prompt) return;
+    try { const status = await request('editorNavigation.cancelInstall', { tool: prompt.tool }); if (prompt.current()) setInlineInstall({ ...prompt, status }); }
+    catch (error) { if (prompt.current()) setInlineInstall({ ...prompt, status: { state: 'failed', message: navigationError(error, latest.current.zh) } }); }
+  };
   const menuItems: ContextMenuItem[] = options.enabled ? [
     { id: 'navigation-definition', label: options.zh ? '跳转到定义' : 'Go to definition', shortcut: 'F12 / Ctrl+B', onSelect: () => run('definition') },
+    { id: 'navigation-type-definition', label: options.zh ? '跳转到类型定义' : 'Go to type definition', shortcut: 'Ctrl+Shift+F12', onSelect: () => run('typeDefinition') },
+    { id: 'navigation-implementation', label: options.zh ? '跳转到实现' : 'Go to implementation', onSelect: () => run('implementation') },
     { id: 'navigation-symbols', label: options.zh ? '当前文件符号' : 'File symbols', shortcut: 'Ctrl+F12', onSelect: () => run('symbols') },
     { id: 'navigation-back', label: options.zh ? '返回上一个位置' : 'Navigate back', shortcut: 'Ctrl+Alt+←', disabled: !group.current?.history.canBack, onSelect: () => history(-1) },
     { id: 'navigation-forward', label: options.zh ? '前进到下一个位置' : 'Navigate forward', shortcut: 'Ctrl+Alt+→', disabled: !group.current?.history.canForward, onSelect: () => history(1) },
@@ -271,9 +353,11 @@ export function useEditorNavigation(options: Options) {
     event.preventDefault(); event.stopPropagation(); void run('definition', at);
   };
   const panel = <>
-    {(busy || notice) && <div className="editor-navigation-status" role="status"><span>{notice ?? (options.zh ? '正在查找…' : 'Looking up…')}</span>{busy && <button className="btn btn-sm" onClick={() => { invalidate(); if (group.current) group.current.epoch++; setBusy(false); setNotice(undefined); }}>{options.zh ? '取消' : 'Cancel'}</button>}{!busy && lastAction.current && <button className="btn btn-sm" onClick={() => { const action = lastAction.current; if (action) void run(action.kind, action.position); }}>{options.zh ? '重试' : 'Retry'}</button>}<button className="btn btn-sm" onClick={() => setSettings(true)}>{options.zh ? '语言服务' : 'Language services'}</button><button className="btn btn-sm" onClick={() => void stop()}>{options.zh ? '停止服务' : 'Stop service'}</button>{!busy && <button className="btn btn-sm" onClick={() => setNotice(undefined)}>{options.zh ? '关闭' : 'Dismiss'}</button>}</div>}
-    {chooser && <EditorNavigationChooser title={chooser.title} targets={chooser.targets} truncated={chooser.truncated} zh={options.zh} onClose={() => { setChooser(undefined); editor()?.focus(); }} onSelect={target => { const selected = chooser; setChooser(undefined); void openLocation(target, selected.origin, selected.current); }} />}
-    {settings && <EditorNavigationSettings zh={options.zh} onClose={() => setSettings(false)} onChanged={() => void stop()} />}
+    {(busy || notice || readability || inlineInstall) && <div className="editor-navigation-status" role="status"><span>{inlineInstall ? (inlineInstall.status?.message ?? (inlineInstall.status?.state === 'downloading' || inlineInstall.status?.state === 'installing' ? (options.zh ? '正在安装代码工具…' : 'Installing code tools…') : (options.zh ? `需要安装 ${inlineInstall.tool === 'rust' ? 'Rust' : 'Java'} 工具后才能继续。` : `Install ${inlineInstall.tool === 'rust' ? 'Rust' : 'Java'} tools to continue.`))) : readability ? (options.zh ? `文件保护软件可能需要允许 ${readability.executable}` : `Your file-protection software may need to allow ${readability.executable}`) : notice ?? (options.zh ? '正在查找…' : 'Looking up…')}</span>{inlineInstall?.status?.total !== undefined && <small>{inlineInstall.status.received ?? 0} / {inlineInstall.status.total}</small>}{inlineInstall && (inlineInstall.status?.state === 'downloading' || inlineInstall.status?.state === 'installing') && <button className="btn btn-sm" onClick={() => void cancelInlineInstall()}>{options.zh ? '取消' : 'Cancel'}</button>}{inlineInstall && !['downloading','installing'].includes(inlineInstall.status?.state ?? 'idle') && <button className="btn btn-sm btn-primary" onClick={() => void installInline()}>{options.zh ? '安装' : 'Install'}</button>}{readability && <button className="btn btn-sm" onClick={() => void navigator.clipboard?.writeText(readability.executable)}>{options.zh ? '复制路径' : 'Copy path'}</button>}{busy && <button className="btn btn-sm" onClick={() => { invalidate(); if (group.current) group.current.epoch++; setBusy(false); setNotice(undefined); setInlineInstall(undefined); }}>{options.zh ? '取消' : 'Cancel'}</button>}{!busy && !inlineInstall && lastAction.current && <button className="btn btn-sm" onClick={() => { const action = lastAction.current; if (action) void run(action.kind, action.position); }}>{options.zh ? '重试' : 'Retry'}</button>}<button className="btn btn-sm" onClick={() => setSettings(true)}>{options.zh ? '语言服务' : 'Language services'}</button><button className="btn btn-sm" onClick={() => void stop()}>{options.zh ? '停止服务' : 'Stop service'}</button>{!busy && !inlineInstall && <button className="btn btn-sm" onClick={() => { setNotice(undefined); setReadability(undefined); }}>{options.zh ? '关闭' : 'Dismiss'}</button>}</div>}
+    {chooser && <EditorNavigationChooser title={chooser.title} targets={chooser.targets} truncated={chooser.truncated} zh={options.zh} onClose={() => { setChooser(undefined); editor()?.focus(); }} onSelect={target => { const selected = chooser; setChooser(undefined); if (target.readOnly) void openLibrary(target, selected.contextId, selected.current); else void openLocation(target, selected.origin, selected.current); }} />}
+    {library && <NavigationLibraryViewer document={library.document} target={library.target} zh={options.zh} onClose={() => { setLibrary(undefined); editor()?.focus(); }} />}
+    {gradlePrompt && <SurfaceDialog title={options.zh ? '导入 Gradle 项目？' : 'Import Gradle project?'} subtitle={options.zh ? '这会运行项目的 Gradle 构建。' : 'This runs the project’s Gradle build.'} onClose={() => { setGradlePrompt(undefined); editor()?.focus(); }} footer={<><button className="btn" onClick={() => { void request('editorNavigation.setProjectPolicy', { projectId: latest.current.projectId, worktreePath: latest.current.worktreePath, gradle: 'deny' }).finally(() => { setGradlePrompt(undefined); editor()?.focus(); }); }}>{options.zh ? '拒绝' : 'Decline'}</button><button className="btn btn-primary" onClick={() => { const prompt = gradlePrompt; void request('editorNavigation.setProjectPolicy', { projectId: latest.current.projectId, worktreePath: latest.current.worktreePath, gradle: 'allow' }).then(() => { setGradlePrompt(undefined); prompt.retry(); }).catch(error => setNotice(navigationError(error, options.zh))); }}>{options.zh ? '允许并导入' : 'Allow and import'}</button></>}><p>{options.zh ? '此选择会记住到当前项目。' : 'This choice is remembered for this project.'}</p></SurfaceDialog>}
+    {settings && <EditorNavigationSettings zh={options.zh} projectId={options.projectId} worktreePath={options.worktreePath} onClose={() => setSettings(false)} onChanged={() => void stop()} />}
   </>;
   return { menuItems, onKeyDownCapture, onClickCapture, panel, invalidate: () => { invalidate(); if (group.current) group.current.epoch++; } };
 }

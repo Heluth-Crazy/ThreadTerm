@@ -1,6 +1,6 @@
 /** Navigation state is transient and scoped to one machine/root/owner. */
 export type NavigationLanguage = 'typescript' | 'javascript' | 'rust' | 'python' | 'java';
-export type NavigationLocation = { path: string; line: number; column: number; endLine?: number; endColumn?: number; name?: string; anchor?: number; head?: number; scrollTop?: number };
+export type NavigationLocation = { path: string; line: number; column: number; endLine?: number; endColumn?: number; name?: string; targetId?: string; readOnly?: true; uri?: string; anchor?: number; head?: number; scrollTop?: number };
 export type NavigationDocument = { path: string; content: string; version: number };
 export type NavigationBuffer = { path: string; content: string; dirty: boolean; ready?: boolean; reveal?: (location: NavigationLocation) => boolean };
 
@@ -11,10 +11,11 @@ export function navigationLanguage(path: string): NavigationLanguage | undefined
   return ({ rs: 'rust', py: 'python', pyi: 'python', java: 'java' } as Record<string, NavigationLanguage>)[extension ?? ''];
 }
 
-export function navigationKey(event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>): 'definition' | 'symbols' | 'back' | 'forward' | undefined {
+export function navigationKey(event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>): 'definition' | 'typeDefinition' | 'symbols' | 'back' | 'forward' | undefined {
   const mod = event.ctrlKey || event.metaKey;
   if (mod && event.altKey && !event.shiftKey && event.key === 'ArrowLeft') return 'back';
   if (mod && event.altKey && !event.shiftKey && event.key === 'ArrowRight') return 'forward';
+  if (mod && event.shiftKey && !event.altKey && event.key === 'F12') return 'typeDefinition';
   if (event.altKey || event.shiftKey) return;
   if (mod && event.key === 'F12') return 'symbols';
   if ((!mod && event.key === 'F12') || (mod && event.key.toLowerCase() === 'b')) return 'definition';
@@ -105,7 +106,7 @@ export function navigationError(error: unknown, zh: boolean): string {
   }
   if (message.includes('navigation_server_unavailable')) {
     if (message.includes('java executable')) return zh ? '没有找到 Java 21 或更高版本。请安装后重试，或在“语言服务”中选择它。' : 'Java 21 or newer was not found. Install it and retry, or choose it in Language services.';
-    if (message.includes('JDT LS')) return zh ? '没有找到 Java 语言服务（JDT LS）。在 VS Code 中安装 Red Hat 的 Java 扩展后会自动使用，也可以在“语言服务”中填写它的目录。' : 'The Java language server (JDT LS) was not found. Install Red Hat’s Java extension in VS Code and it is used automatically, or set its folder in Language services.';
+    if (message.includes('JDT LS')) return zh ? 'Java 代码工具尚未准备好。请选择“安装”，或在高级选项中选择已有工具。' : 'Java code tools are not ready. Choose Install, or select existing tools in Advanced options.';
     return zh ? '没有找到这种文件的语言服务。请安装后重试，或在“语言服务”中填写它的位置。' : 'No language service was found for this file. Install it and retry, or set its location in Language services.';
   }
   const known: Array<[string, string, string]> = [
@@ -115,7 +116,8 @@ export function navigationError(error: unknown, zh: boolean): string {
     ['timeout', '语言服务未及时响应，可以重试或停止服务。', 'The language service did not respond in time. Retry or stop it.'],
     ['busy', '语言服务正忙，请稍后重试。', 'Language services are busy. Try again shortly.'],
     ['cancel', '已取消。', 'Cancelled.'],
-    ['unsupported_target', '定义位于当前项目可访问的源码之外，暂不支持打开库、归档或生成目标。', 'The definition is outside this project’s accessible source files. Library, archive and generated targets are unavailable.'],
+    ['unsupported_capability', '当前代码工具不支持这项操作。', 'This code tool does not support that action.'],
+    ['unsupported_target', '无法显示此目标的源码。生成代码或宏生成的目标可能不受支持。', 'Source is unavailable for this target. Generated or macro-only code may not be supported.'],
     ['unsupported', '此语言或文件暂不支持代码跳转。', 'Navigation is unavailable for this language or file.'],
   ];
   const match = known.find(([code]) => message.includes(code));

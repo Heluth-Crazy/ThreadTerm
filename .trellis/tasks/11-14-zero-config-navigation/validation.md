@@ -14,3 +14,13 @@
 - Rust: one build at a time, CARGO_BUILD_JOBS=1, CARGO_PROFILE_DEV_DEBUG=line-tables-only, shared explicitly authorized CARGO_TARGET_DIR; tests single-threaded.
 - Electron probes use dedicated tt-qa-temp TEMP/TMP. No image-name process kills.
 - Actual protected-endpoint DSE behavior cannot be established by local fixtures.
+
+## S2–S5 shared Rust batch
+- All runtime changes were written before the shared test batch. Initial compiler errors were pinpointed to API ownership/lifetime/type mismatches and fixed; no unexplained or intermittent failure was retried at the same scope.
+- Two focused new tests exposed missing library file identity and malformed JDT progress acceptance. Both causes are recorded in impact-runtime-integration.md and fixed.
+- `cargo test --lib editor_navigation -- --test-threads=1`: **67 passed**.
+- Cross-layer `transport`, `peer`, and `service` filters: **37, 25, and 337 passed**, respectively, run sequentially with the same single-job environment.
+- Real managed provisioning/semantic/import and final UI probes remain pending the one fresh top-of-stack runtime build.
+- Full fast gate passed **13/13** after updating one setup-guidance assertion (Install replaces the old requirement to install a VS Code extension).
+- Actual Electron zero-config UI probe passed all five scenarios and captured both themes at 1280/1440/1920. Root inspected the 1440 light/dark screenshots. Actual pane-host library probe passed read-only active tabs, dirty source/undo, no writes, scope cleanup, and no persisted layout changes.
+- UI investigation reached level 2: FileWorkspace temporarily disables navigation while switching files. Resetting DSE feedback on that transient flag hid confirmed warnings; feedback now follows the native context. The pane visited-editor cleanup also needed to retain ephemeral library IDs. Focus and fixture prerequisites were corrected without weakening the UI assertions.

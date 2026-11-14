@@ -5,7 +5,19 @@
 .editor-navigation-targets > button { display:flex; flex-direction:column; align-items:flex-start; text-align:left; gap:3px; padding:9px 10px; border:1px solid transparent; border-radius:6px; background:transparent; color:var(--text); cursor:pointer; }
 .editor-navigation-targets > button[aria-selected="true"] { background:var(--primary-tint); border-color:var(--primary); }
 .editor-navigation-targets small { color:var(--muted); overflow-wrap:anywhere; }
-.editor-navigation-settings { display:flex; flex-direction:column; gap:14px; }
-.editor-navigation-settings > label:not(:first-child) { display:flex; flex-direction:column; gap:5px; }
+.editor-navigation-settings { display:flex; flex-direction:column; gap:12px; }
+.editor-navigation-group { overflow:hidden; border:1px solid var(--border); border-radius:10px; background:var(--group); }
+.editor-navigation-toggle, .editor-navigation-tool-row { display:flex; align-items:center; gap:8px; min-height:42px; padding:9px 11px; }
+.editor-navigation-toggle { font-weight:600; }
+.editor-navigation-tool-row + .editor-navigation-tool-row { border-top:1px solid var(--border); }
+.editor-navigation-tool-row > div:first-child { display:flex; flex:1; min-width:0; flex-direction:column; gap:2px; }
+.editor-navigation-tool-row strong { font-size:13px; }
+.editor-navigation-tool-actions { display:flex; align-items:center; flex-wrap:wrap; justify-content:flex-end; gap:5px; }
+.editor-navigation-advanced { align-self:flex-start; padding:2px 0; border:0; color:var(--primary); background:transparent; font:inherit; font-size:12px; cursor:pointer; }
+.editor-navigation-advanced:focus-visible, .editor-navigation-tool-actions .btn:focus-visible { outline:2px solid var(--primary); outline-offset:2px; }
+.editor-navigation-advanced-fields { display:flex; flex-direction:column; }
+.editor-navigation-advanced-fields label { display:flex; flex-direction:column; gap:5px; padding:10px 11px; }
+.editor-navigation-advanced-fields label + label { border-top:1px solid var(--border); }
 .editor-navigation-settings input[type="text"] { width:100%; }
 .editor-navigation-settings small { color:var(--muted); overflow-wrap:anywhere; }
+@media (max-width:560px) { .editor-navigation-tool-row { align-items:flex-start; flex-direction:column; } .editor-navigation-tool-actions { justify-content:flex-start; } }

@@ -106,6 +106,7 @@ type Props = {
   /** Present only for file tabs in the active session's worktree. */
   sessionDocuments?: WorkbenchActions["sessionDocuments"];
   comments?: FileCommentsHost;
+  onOpenLibrary?: (document:{path:string;content:string;readOnly:true}, target:NavigationLocation) => void;
 };
 const message = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
@@ -158,6 +159,7 @@ function FileWorkspaceInstance({
   navigationDisabled,
   sessionDocuments,
   comments: commentsHost,
+  onOpenLibrary,
 }: Props) {
   const external = externalId !== undefined;
   const scope = { projectId, worktreePath };
@@ -276,6 +278,7 @@ function FileWorkspaceInstance({
       }
       setView('file'); setNavigationReveal({ ...target, key: crypto.randomUUID() }); return true;
     },
+    openLibrary: onOpenLibrary,
   });
   const pinnedDocument = !external && document && sessionDocuments && isDocumentPinned(sessionDocuments.documents, document.path);
   const sessionDocumentIssue = sessionDocuments?.error;

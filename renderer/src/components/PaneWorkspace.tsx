@@ -17,6 +17,7 @@ import { browserCommand, openExternal, openWindow, operationId, request } from "
 import { TerminalSurface } from "./TerminalSurface";
 import { ChatView } from "./ChatView";
 import { FileWorkspace } from "./FileWorkspace";
+import { CodeEditor } from './CodeEditor';
 import { GitHistoryView } from "./GitHistoryView";
 import { ReviewDiffView } from "./ReviewDiffView";
 import { WebPreview } from "./WebPreview";
@@ -26,7 +27,7 @@ import type { BrowserShareWorkspace } from '../browserTypes';
 import { Icon } from "./PrototypeIcon";
 import { ImportedHistoryView } from "./ImportedHistoryView";
 import { CatalogPopover } from './CatalogActions';
-import { WorkspaceTabBar, type WorkspaceTabPresentation } from './WorkspaceTabBar';
+import { WorkspaceTabBar, type EphemeralLibraryTab, type WorkspaceTabPresentation } from './WorkspaceTabBar';
 import { SessionSurfaceContext, SurfaceActions } from './SessionSurfaceContext';
 import { focusedWorkspaceTab, isFileTab, isWebTabUrl, tabCloseTargets, workspaceTabs, type FileTab, type WorkspaceTabTarget } from '../workspaceTabs';
 import { paneGeometry, paneRectStyle, PANE_GAP, PANE_DIVIDER_SIZE } from '../paneGeometry';
@@ -46,6 +47,7 @@ import { isDocumentPinned, sessionDocumentError } from '../sessionDocuments';
 import { fileTabMenuItems } from '../contextMenuSurfaceItems';
 import type { ContextMenuItem } from './ContextMenu';
 import { backgroundLayoutEvent } from '../appearance/backgroundState';
+import { useMachines } from '../machines';
 
 const TaskMapView = lazy(() => import('./TaskMapView'));
 const GroupChatView = lazy(async () => ({ default: (await import('./GroupChatView')).GroupChatView }));
@@ -112,9 +114,17 @@ export type PaneWorkbench = {
 };
 export function PaneWorkspace({ layout, sessions, data, onChange, theme, terminalCompatibility, providers = [], onSessionChanged, onOpenSession, ownerSessionId, onPickSession,onEmpty,onActiveSession,onInteraction,onFileReference,focusTarget,fileReveal,onOpenPath,projectPath,onWebClosed,onWebNavigation,prepareBrowserShare,previewProvenance,previewLabels,delegationEnabled,sessionInfoEnabled,workbench }: Props) {
   const zh=useTranslation().locale==='zh-CN';
+  const machine=useMachines().currentId;
   const [selectedPaneId, setSelectedPaneId] = useState<string|undefined>(focusTarget?.paneId);
   const [paneHost,setPaneHost]=useState<HTMLDivElement|null>(null),[stackHorizontal,setStackHorizontal]=useState(false);
   const [fullscreenPaneId, setFullscreenPaneId] = useState<string>();
+  const [libraryTabs,setLibraryTabs]=useState<Map<string,EphemeralLibraryTab[]>>(()=>new Map());
+  const [activeLibraryTabs,setActiveLibraryTabs]=useState<Map<string,string>>(()=>new Map());
+  const libraryTabsRef=useRef(libraryTabs),activeLibraryTabsRef=useRef(activeLibraryTabs);
+  const publishLibraries=(tabs:Map<string,EphemeralLibraryTab[]>,active:Map<string,string>)=>{libraryTabsRef.current=tabs;activeLibraryTabsRef.current=active;setLibraryTabs(tabs);setActiveLibraryTabs(active);};
+  useEffect(()=>{publishLibraries(new Map(),new Map());},[machine,projectPath,ownerSessionId]);
+  useEffect(()=>{const panes=new Set(paneIdsIn(layout));publishLibraries(new Map([...libraryTabsRef.current].filter(([paneId])=>panes.has(paneId))),new Map([...activeLibraryTabsRef.current].filter(([paneId])=>panes.has(paneId))));},[layout]);
+  const openLibrary=(paneId:string,document:{path:string;content:string;readOnly:true},target:{line:number;column:number})=>{let tabs=new Map(libraryTabsRef.current),active=new Map(activeLibraryTabsRef.current),selected=tabs.get(paneId)?.find(tab=>tab.path===document.path&&tab.content===document.content)?.id;if(!selected){const candidate:EphemeralLibraryTab={id:crypto.randomUUID(),kind:'library',...document,line:target.line,column:target.column};let all=[...tabs.values()].flat();while(all.reduce((size,tab)=>size+new TextEncoder().encode(tab.content).byteLength,0)+new TextEncoder().encode(candidate.content).byteLength>8*1024*1024||all.length>=20){const evicted=all.shift();if(!evicted)break;tabs=new Map([...tabs].map(([key,items])=>[key,items.filter(tab=>tab.id!==evicted.id)]));}tabs.set(paneId,[...(tabs.get(paneId)??[]),candidate]);selected=candidate.id;}active.set(paneId,selected);publishLibraries(tabs,active);setSelectedPaneId(paneId);};
   const knownWebTabs=useRef<Set<string>|undefined>(undefined);
   const [resumedSessions, setResumedSessions] = useState<Map<string,Session>>(() => new Map());
   const viewSessions = resumedSessions.size ? [...sessions.map(session => presentedSession(session, resumedSessions.get(session.id))), ...Array.from(resumedSessions.values()).filter(session => session.forkedFrom && !sessions.some(current => current.id === session.id))] : sessions;
@@ -164,6 +174,7 @@ export function PaneWorkspace({ layout, sessions, data, onChange, theme, termina
    try{
     if(!mounted.current||generation!==activation.current||!workspaceTabs(latest.current).some(item=>item.paneId===target.paneId&&item.tab.id===target.tabId))return;
     setSelectedPaneId(target.paneId);setFullscreenPaneId(current=>current&&current!==target.paneId?undefined:current);
+    if(before.some(item=>item.paneId===target.paneId&&item.tab.id===target.tabId&&item.active))return;
     commit(activate(latest.current,target.paneId,target.tabId));
    }catch(error){if(mounted.current)setCloseIssue(error instanceof Error?error.message:String(error));}
   };
@@ -263,15 +274,15 @@ export function PaneWorkspace({ layout, sessions, data, onChange, theme, termina
         onFork={child=>openFork(node.id,child)}
         providers={providers}
         closing={closing}
-        onActivateTab={target=>void activateTab(target)}
+        onActivateTab={target=>{const active=new Map(activeLibraryTabsRef.current);active.delete(target.paneId);publishLibraries(libraryTabsRef.current,active);void activateTab(target)}}
         onCloseTab={target=>void closeTabs(target,'current')}
-        onCloseTabs={(target,mode)=>void closeTabs(target,mode)}
+        onCloseTabs={(target,mode)=>{if((libraryTabs.get(target.paneId)??[]).some(tab=>tab.id===target.tabId)){const tabs=new Map(libraryTabsRef.current);tabs.set(target.paneId,(tabs.get(target.paneId)??[]).filter(tab=>tab.id!==target.tabId));const active=new Map(activeLibraryTabsRef.current);active.delete(target.paneId);publishLibraries(tabs,active);return;}void closeTabs(target,mode);}}
         onReorder={(paneId,from,to)=>{const visible=workspaceTabs(latestVisible.current).filter(item=>item.paneId===paneId);const all=workspaceTabs(latest.current).filter(item=>item.paneId===paneId);const source=all.findIndex(item=>item.tab.id===visible[from]?.tab.id),destination=all.findIndex(item=>item.tab.id===visible[to]?.tab.id);if(source>=0&&destination>=0)commit(reorderTab(latest.current,paneId,source,destination));}}
         paneLabel={zh?`窗格 ${geometry.panes.findIndex(pane=>pane.node.id===node.id)+1} 标签`:`Pane ${geometry.panes.findIndex(pane=>pane.node.id===node.id)+1} tabs`}
         fileMenuItems={fileMenuItems}
         onOpenSessionFiles={owner=>{const files=workspaceTabs(latest.current).filter(item=>item.tab.kind!=='session'&&item.tab.ownerSessionId===owner);const target=files.find(item=>item.tab.id===fileSelections.current.get(fileSelectionKey(owner,item.paneId)))??files[0];if(target){activeCallback.current?.(owner);void activateTab({paneId:target.paneId,tabId:target.tab.id});}}}
         onResumed={(session) => { setResumedSessions(current => new Map(current).set(session.id,session)); onSessionChanged?.(); }}
-        onFileReference={onFileReference} fileReveal={fileReveal} onOpenPath={onOpenPath} projectPath={projectPath} onWebNavigation={onWebNavigation} prepareBrowserShare={prepareBrowserShare} previewProvenance={previewProvenance} previewLabels={previewLabels} delegationEnabled={delegationEnabled} sessionInfoEnabled={sessionInfoEnabled} workbench={workbench}
+        onFileReference={onFileReference} fileReveal={fileReveal} onOpenPath={onOpenPath} onOpenLibrary={(document,target)=>openLibrary(node.id,document,target)} libraryTabs={libraryTabs.get(node.id)??[]} activeLibraryId={activeLibraryTabs.get(node.id)} onActivateLibrary={id=>{const active=new Map(activeLibraryTabsRef.current).set(node.id,id);publishLibraries(libraryTabsRef.current,active);}} projectPath={projectPath} onWebNavigation={onWebNavigation} prepareBrowserShare={prepareBrowserShare} previewProvenance={previewProvenance} previewLabels={previewLabels} delegationEnabled={delegationEnabled} sessionInfoEnabled={sessionInfoEnabled} workbench={workbench}
       />
     );});
   return (
@@ -371,7 +382,7 @@ function Pane({
   providers,
   onResumed,
   closing,onActivateTab,onCloseTab,onCloseTabs,onReorder,paneLabel,fileMenuItems,onOpenSessionFiles,onNavigateDiff,
-  onFileReference,fileReveal,onOpenPath,projectPath,onWebNavigation,browserSessionId,prepareBrowserShare,previewProvenance,previewLabels,delegationEnabled,sessionInfoEnabled,workbench,
+  onFileReference,fileReveal,onOpenPath,onOpenLibrary,libraryTabs,activeLibraryId,onActivateLibrary,projectPath,onWebNavigation,browserSessionId,prepareBrowserShare,previewProvenance,previewLabels,delegationEnabled,sessionInfoEnabled,workbench,
 }: {
   node: Extract<PaneLayout, { kind: "pane" }>;
   visibleNode?: Extract<PaneLayout, { kind: "pane" }>;
@@ -408,6 +419,8 @@ function Pane({
   onFileReference?:(sessionId:string,reference:FileReference)=>void;
   fileReveal?:{tabId:string;line:number;column?:number;key:string};
   onOpenPath?:(file:{projectId:string;worktreePath?:string;path:string;kind:'file'|'diff'|'preview';assetKind?:'text'|'image';ownerSessionId?:string;line?:number;column?:number;navigation?:boolean})=>void|Promise<void>;
+  onOpenLibrary?:(document:{path:string;content:string;readOnly:true},target:{line:number;column:number})=>void;
+  libraryTabs:readonly EphemeralLibraryTab[];activeLibraryId?:string;onActivateLibrary:(id:string)=>void;
   projectPath?:string;
   prepareBrowserShare?:(tabId:string)=>Promise<BrowserShareWorkspace>;
   onWebNavigation?:(tabId:string,observation:{navigation:'pending'|'load_observed'|'failed';url?:string;title?:string;documentGeneration?:number})=>void;
@@ -420,8 +433,8 @@ function Pane({
   const {locale}=useTranslation();const zh=locale==="zh-CN";
   const browserLayout=useRef(layout);browserLayout.current=layout;
   const changeBrowserLayout=(update:(current:PaneLayout)=>PaneLayout)=>{const before=browserLayout.current,next=update(before);if(next!==before){browserLayout.current=next;onChange(next);}};
-  const tab =
-    visibleNode?.tabs.find((item) => item.id === visibleNode.activeTabId) ?? visibleNode?.tabs[0];
+  const persistentTab=visibleNode?.tabs.find((item) => item.id === visibleNode.activeTabId) ?? visibleNode?.tabs[0];
+  const tab=libraryTabs.find(item=>item.id===activeLibraryId)??persistentTab;
   const [primaryHost,setPrimaryHost]=useState<HTMLDivElement|null>(null),[menuHost,setMenuHost]=useState<HTMLDivElement|null>(null);
   const [menuAnchor,setMenuAnchor]=useState<HTMLElement>();
   const actionsVisible=Boolean(visibleNode)&&browserVisible;
@@ -433,7 +446,7 @@ function Pane({
   },[menuHost]);
   const visited=useRef(new Set<string>());
   if(tab)visited.current.add(tab.id);
-  for(const id of visited.current)if(!node.tabs.some(item=>item.id===id))visited.current.delete(id);
+  for(const id of visited.current)if(!node.tabs.some(item=>item.id===id)&&!libraryTabs.some(item=>item.id===id))visited.current.delete(id);
   const [issue, setIssue] = useState<string>();
   const [browserTitles,setBrowserTitles]=useState<Map<string,string>>(()=>new Map());
   const [browserIcons,setBrowserIcons]=useState<Map<string,{favicon?:string;loading:boolean}>>(()=>new Map());
@@ -476,7 +489,7 @@ function Pane({
     onChange(splitPane(layout, node.id, direction, paneId));
     onSplit(paneId);
   };
-  const empty = node.tabs.length === 0 ? (
+  const empty = node.tabs.length === 0 && !libraryTabs.length ? (
     <div className="pane-empty">
       <Icon name="plus" />
       <strong>{zh?"空窗格":"Empty pane"}</strong>
@@ -484,7 +497,7 @@ function Pane({
       <button className="btn btn-primary" onClick={() => onPickSession?.(node.id)}>{zh?"选择会话":"Choose session"}</button>
     </div>
   ) : null;
-  const content = node.tabs.map(item=>{
+  const content = [...node.tabs,...libraryTabs].map(item=>{
     const active=Boolean(visibleNode)&&item.id===tab?.id;
     const itemSession=item.kind==='session'?sessions.find(candidate=>candidate.id===item.sessionId):undefined;
     return <SessionSurfaceContext.Provider key={item.id} value={{primaryHost,menuHost,focused:selected&&active&&actionsVisible,actionsVisible:active&&actionsVisible,openFile:itemSession&&onFileReference?reference=>onFileReference(itemSession.id,reference):undefined,...sessionDiffActions(itemSession,projectPath,onOpenPath),openWeb:workbench?.openWeb?openWeb:undefined,openFork:onFork,openTaskMap:itemSession?.mode==='chat'?workbench?.openTaskMap:undefined}}>
@@ -503,7 +516,7 @@ function Pane({
     ) : (
       <ChatView session={itemSession} sessions={sessions} delegates={sessions.filter(candidate => candidate.delegation?.parentSessionId === itemSession.id)} delegatedBy={itemSession.delegation ? sessions.find(candidate => candidate.id === itemSession.delegation?.parentSessionId) : undefined} onOpenSession={onOpenSession} delegationEnabled={delegationEnabled} sessionInfoEnabled={sessionInfoEnabled} />
     )
-  ) : item.kind === "map" ? (
+  ) : item.kind === 'library' ? <CodeEditor path={item.path} value={item.content} readOnly onChange={()=>{}} onSave={()=>{}} reveal={{path:item.path,line:item.line,column:item.column,key:item.id}}/> : item.kind === "map" ? (
     <Suspense fallback={<p className="note" role="status">{zh?'正在加载任务图…':'Loading task map…'}</p>}><TaskMapView sessionId={item.sessionId} sessions={sessions} visible={active&&browserVisible} zh={zh}
       focus={workbench?.taskMapFocus?.tabId===item.id?workbench.taskMapFocus:undefined} onOpenSession={onOpenSession}
       onOpenReview={workbench?.openSessionReview} onOpenFile={workbench?.openSessionFile} onClose={()=>onCloseTab({paneId:node.id,tabId:item.id})}/></Suspense>
@@ -548,6 +561,7 @@ function Pane({
       reveal={fileReveal?.tabId===item.id?fileReveal:undefined}
       embedded
       onOpenPath={item.externalId?undefined:onOpenPath?(path,kind,position)=>onOpenPath({projectId:item.projectId,worktreePath:item.worktreePath,path,kind,assetKind:path===item.path?item.assetKind:undefined,ownerSessionId:item.ownerSessionId,...position}):undefined}
+      onOpenLibrary={onOpenLibrary}
     />
   ) : null}
     </div></SessionSurfaceContext.Provider>;
@@ -566,7 +580,7 @@ function Pane({
   };
   const presentation=new Map<string,WorkspaceTabPresentation>(browserTabs.map(item=>[item.id,{label:browserLabel(item),title:browserTitle(item),...browserIcons.get(item.id),provider:previewLabels?.get(item.id)?.sessionId?sessions.find(candidate=>candidate.id===previewLabels.get(item.id)?.sessionId)?.provider:undefined,onFaviconError:()=>{const failed=browserIcons.get(item.id)?.favicon;setBrowserIcons(current=>{const icon=current.get(item.id);return icon?.favicon===failed?new Map(current).set(item.id,{loading:icon?.loading??false}):current;});}}]));
   for(const item of node.tabs)if(isFileTab(item)&&item.externalId){const path=displayPath(item.path),description=`${zh?'工作区外 · 只读':'Outside workspace · Read-only'} · ${path}`;presentation.set(item.id,{label:path.split(/[\\/]/).at(-1),title:path,marker:{icon:<Icon name="popout"/>,tooltip:description,description}});}
-  const companionOwner=session?.id??(tab&&tab.kind!=='session'?tab.ownerSessionId:undefined);
+  const companionOwner=session?.id??(tab&&tab.kind!=='session'&&tab.kind!=='library'?tab.ownerSessionId:undefined);
   const hasCompanions=Boolean(companionOwner&&workspaceTabs(layout).some(item=>item.tab.kind!=='session'&&item.tab.ownerSessionId===companionOwner));
   const browserMode=tab?.kind==='web';
   const appearanceRegion=tab?.kind==='web'?'browser':session?(session.mode==='terminal'?'terminal':'chat'):tab&&['file','diff','preview','review'].includes(tab.kind)?'editor':undefined;
@@ -576,10 +590,10 @@ function Pane({
     <section data-pane-id={node.id} data-appearance-region={appearanceRegion} hidden={!visibleNode} inert={!visibleNode} style={style} className={`workspace-pane ws-pane ${fullscreen ? "fullscreen" : ""}${selected ? " selected" : ""}`} onPointerDown={event=>{if(event.currentTarget.contains(event.target as Node))onFocus();}} onKeyDown={event=>{if(!event.defaultPrevented&&browserMode&&(event.ctrlKey||event.metaKey)&&!event.shiftKey&&!event.altKey&&event.key.toLowerCase()==='t'){event.preventDefault();event.stopPropagation();addBrowserTab();}}}
       onDragOver={event=>{if(!workbench?.openExternalFiles||workbench.externalDisabledReason||!acceptsExternalFileDrop(event.dataTransfer.types,Boolean((event.target as Element).closest('.chat-compose, .gc-composer'))))return;event.preventDefault();event.dataTransfer.dropEffect='copy';setNativeFileDrop(true);setFileDropTarget(tab?.id);}}
       onDragLeave={event=>{if(!event.currentTarget.contains(event.relatedTarget as Node|null))setFileDropTarget(undefined);}}
-      onDrop={event=>{if(!workbench?.openExternalFiles||workbench.externalDisabledReason)return;const native=window.threadterm as typeof window.threadterm&{getPathForFile?:(file:File)=>string};const handled=externalFileDrop(event.dataTransfer,Boolean((event.target as Element).closest('.chat-compose, .gc-composer')),native.getPathForFile,(paths,source)=>workbench.openExternalFiles?.(paths,source,session?.mode==='chat'?session.id:tab&&tab.kind!=='session'?tab.ownerSessionId:undefined));if(handled){event.preventDefault();event.stopPropagation();setFileDropTarget(undefined);}}}>
-      {actionsVisible&&visibleNode&&<WorkspaceTabBar layout={visibleNode} sessions={sessions} active={tab?{paneId:node.id,tabId:tab.id}:undefined} paneLabel={paneLabel} busy={closing} onActivate={onActivateTab} onClose={onCloseTabs} onReorder={onReorder} fileMenuItems={fileMenuItems} presentation={presentation} onAdd={browserMode?addBrowserTab:()=>onPickSession?.(node.id)} addLabel={browserMode?(zh?'新标签页':'New tab'):(zh?'打开会话':'Open session')}>
+      onDrop={event=>{if(!workbench?.openExternalFiles||workbench.externalDisabledReason)return;const native=window.threadterm as typeof window.threadterm&{getPathForFile?:(file:File)=>string};const handled=externalFileDrop(event.dataTransfer,Boolean((event.target as Element).closest('.chat-compose, .gc-composer')),native.getPathForFile,(paths,source)=>workbench.openExternalFiles?.(paths,source,session?.mode==='chat'?session.id:tab&&tab.kind!=='session'&&tab.kind!=='library'?tab.ownerSessionId:undefined));if(handled){event.preventDefault();event.stopPropagation();setFileDropTarget(undefined);}}}>
+      {actionsVisible&&visibleNode&&<WorkspaceTabBar layout={visibleNode} sessions={sessions} ephemeralTabs={libraryTabs} active={tab?{paneId:node.id,tabId:tab.id}:undefined} paneLabel={paneLabel} busy={closing} onActivate={target=>libraryTabs.some(item=>item.id===target.tabId)?onActivateLibrary(target.tabId):onActivateTab(target)} onClose={onCloseTabs} onReorder={onReorder} fileMenuItems={fileMenuItems} presentation={presentation} onAdd={browserMode?addBrowserTab:()=>onPickSession?.(node.id)} addLabel={browserMode?(zh?'新标签页':'New tab'):(zh?'打开会话':'Open session')}>
         <div className="workspace-primary-actions" ref={setPrimaryHost}/>
-        {hasCompanions&&companionOwner&&<button type="button" className="icon-btn" aria-label={zh?'会话文件':'Open session files'} title={zh?'会话文件':'Open session files'} aria-pressed={Boolean(tab&&tab.kind!=='session'&&tab.ownerSessionId===companionOwner)} onClick={()=>onOpenSessionFiles(companionOwner)}><Icon name="file"/></button>}
+        {hasCompanions&&companionOwner&&<button type="button" className="icon-btn" aria-label={zh?'会话文件':'Open session files'} title={zh?'会话文件':'Open session files'} aria-pressed={Boolean(tab&&tab.kind!=='session'&&tab.kind!=='library'&&tab.ownerSessionId===companionOwner)} onClick={()=>onOpenSessionFiles(companionOwner)}><Icon name="file"/></button>}
         <button type="button" className="icon-btn" aria-label={zh?'工作区操作':'Workspace actions'} title={zh?'工作区操作':'Workspace actions'} aria-expanded={Boolean(menuAnchor)} onClick={event=>{const anchor=event.currentTarget;setMenuAnchor(current=>current?undefined:anchor);}}><Icon name="more"/></button>
         {menuAnchor&&<CatalogPopover anchor={menuAnchor} label={zh?'工作区操作':'Workspace actions'} onClose={()=>setMenuAnchor(undefined)}><div className="workspace-action-menu" ref={setMenuHost}/></CatalogPopover>}
       </WorkspaceTabBar>}

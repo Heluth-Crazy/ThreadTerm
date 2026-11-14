@@ -9,7 +9,9 @@ test('setup failures read as plain guidance instead of runtime codes', () => {
   assert.match(navigationError(new Error('navigation_java_incompatible: configured JDT LS requires Java 25 or newer; choose a compatible Java executable in Editor navigation settings'), false), /needs Java 25 or newer/);
   assert.match(navigationError(new Error('navigation_java_incompatible: Java version output was not recognized'), false), /could not be read/);
   assert.match(navigationError(new Error('navigation_server_unavailable: java executable was not found'), false), /^Java 21 or newer was not found/);
-  assert.match(navigationError(new Error('navigation_server_unavailable: JDT LS server directory was not found'), false), /JDT LS\) was not found/);
+  const javaSetup = navigationError(new Error('navigation_server_unavailable: JDT LS server directory was not found'), false);
+  assert.match(javaSetup, /Choose Install/);
+  assert.doesNotMatch(javaSetup, /VS Code|navigation_server_unavailable/);
   assert.match(navigationError(new Error('navigation_server_unavailable: pyright-langserver executable was not found'), true), /没有找到这种文件的语言服务/);
   for (const value of [old, new Error('navigation_server_unavailable: x')]) assert.doesNotMatch(navigationError(value, false), /navigation_/);
 });
@@ -54,6 +56,7 @@ test('semantic shortcut mapping excludes diff arrows and unrelated modifiers', (
   assert.equal(key('b', true), 'definition');
   assert.equal(key('F12'), 'definition');
   assert.equal(key('F12', true), 'symbols');
+  assert.equal(key('F12', true, false, true), 'typeDefinition');
   assert.equal(key('ArrowLeft', true, true), 'back');
   assert.equal(key('ArrowRight', false, true), undefined);
   assert.equal(key('b', true, false, true), undefined);

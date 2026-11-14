@@ -872,12 +872,18 @@ export type UsageLedgerProgressEvent = RuntimeEvent<'usage.ledger.progress',Usag
 
 export type EditorNavigationLanguage = 'typescript'|'javascript'|'rust'|'python'|'java';
 export type EditorNavigationToolId = 'typescript'|'rust'|'python'|'java'|'jdtls';
+export type EditorNavigationManagedToolId = 'rust'|'java';
+export type EditorNavigationToolSource = 'Built-in'|'ThreadTerm'|'VS Code'|'System'|'Custom';
 export interface EditorNavigationTools { typescript?:string; rust?:string; python?:string; java?:string; jdtls?:string }
-export interface EditorNavigationDetectedTool { id:EditorNavigationToolId; available:boolean; path?:string; message?:string }
+export interface EditorNavigationDetectedTool { id:EditorNavigationToolId; available:boolean; path?:string; message?:string; source?:EditorNavigationToolSource; version?:string }
 export interface EditorNavigationConfiguration { enabled:boolean; tools:EditorNavigationTools; detected:EditorNavigationDetectedTool[] }
+export interface EditorNavigationInstallStatus { tool:EditorNavigationManagedToolId; state:'idle'|'downloading'|'installing'|'ready'|'failed'|'cancelled'; received?:number; total?:number; message?:string }
+export interface EditorNavigationProjectPolicy { gradle:'ask'|'allow'|'deny'; mavenOnline:boolean; hasGradle:boolean; hasMaven:boolean }
+export interface EditorNavigationReadability { state:'readable'|'blocked'|'inconclusive'; executable?:string; message?:string }
 export interface EditorNavigationStatus { contextId:string; state:'preparing'|'ready'|'failed'; message?:string }
 export interface EditorNavigationDocument { path:string; content:string; version:number }
-export interface EditorNavigationTarget { path:string; line:number; column:number; endLine?:number; endColumn?:number; name?:string }
+/** `targetId` grants one navigation result's read-only library content; it never names a filesystem path. */
+export interface EditorNavigationTarget { path:string; line:number; column:number; endLine?:number; endColumn?:number; name?:string; targetId?:string; readOnly?:true; uri?:string }
 export interface EditorNavigationSymbol { name:string; kind:number; path:string; line:number; column:number; container?:string }
 
 export interface RequestMap {
@@ -887,7 +893,17 @@ export interface RequestMap {
  'editorNavigation.status': [{contextId:string},EditorNavigationStatus];
  'editorNavigation.sync': [{contextId:string;documents:EditorNavigationDocument[]},{accepted:true}];
  'editorNavigation.definition': [{contextId:string;path:string;version:number;line:number;column:number;requestId:string},{targets:EditorNavigationTarget[];truncated:boolean}];
+ 'editorNavigation.typeDefinition': [{contextId:string;path:string;version:number;line:number;column:number;requestId:string},{targets:EditorNavigationTarget[];truncated:boolean}];
+ 'editorNavigation.implementation': [{contextId:string;path:string;version:number;line:number;column:number;requestId:string},{targets:EditorNavigationTarget[];truncated:boolean}];
+ 'editorNavigation.readTarget': [{contextId:string;targetId:string},{path:string;content:string;readOnly:true}];
+ 'editorNavigation.projectPolicy': [{projectId:string;worktreePath?:string},EditorNavigationProjectPolicy];
+ 'editorNavigation.setProjectPolicy': [{projectId:string;worktreePath?:string;gradle?:'allow'|'deny';mavenOnline?:boolean},EditorNavigationProjectPolicy];
+ 'editorNavigation.checkReadability': [{contextId:string;path:string;content:string},EditorNavigationReadability];
  'editorNavigation.documentSymbols': [{contextId:string;path:string;version:number;requestId:string},{symbols:EditorNavigationSymbol[];truncated:boolean}];
+ 'editorNavigation.install': [{tool:EditorNavigationManagedToolId;archivePaths?:string[]},EditorNavigationInstallStatus];
+ 'editorNavigation.installStatus': [{tool:EditorNavigationManagedToolId},EditorNavigationInstallStatus];
+ 'editorNavigation.cancelInstall': [{tool:EditorNavigationManagedToolId},EditorNavigationInstallStatus];
+ 'editorNavigation.removeTool': [{tool:EditorNavigationManagedToolId},EditorNavigationInstallStatus];
  'editorNavigation.cancel': [{contextId:string;requestId:string},{accepted:true}];
  'editorNavigation.release': [{contextId:string},{accepted:true}];
  'usage.ledger.summary':[UsageLedgerRequestMap['usage.ledger.summary'],UsageLedgerSuccessMap['usage.ledger.summary']];
@@ -1249,6 +1265,8 @@ export interface ThreadTermBridge {
  onWindowState(listener:(state:{maximized:boolean})=>void):()=>void;
  subscribeOutput(sessionId:string,cursor:number,onChunk:(chunk:OutputChunk)=>void|Promise<void>):Promise<()=>void>;
  chooseDirectory():Promise<string|null>;
+  /** Local-only archive picker for a hash-verified language-tool install. */
+  chooseLanguageToolArchives(tool:'rust'|'java'):Promise<string[]|null>;
  /** Files picked through the native open dialog. Images within the composer's
   * size budget carry a data URL so they use the existing image attachment path;
   * every other file is a `file` context chip the agent can read by path. */
@@ -1295,7 +1313,7 @@ export const METHODS = ['git.history.plan','git.cherryPick','git.revert','git.re
 // The legacy list predates review-draft RPCs; extend it here so old callers of
 // `validateRequest` accept the additive methods without rebuilding that list.
 (METHODS as unknown as string[]).unshift(
- 'editorNavigation.configuration','editorNavigation.configure','editorNavigation.prepare','editorNavigation.status','editorNavigation.sync','editorNavigation.definition','editorNavigation.documentSymbols','editorNavigation.cancel','editorNavigation.release',
+ 'editorNavigation.configuration','editorNavigation.configure','editorNavigation.prepare','editorNavigation.status','editorNavigation.sync','editorNavigation.definition','editorNavigation.typeDefinition','editorNavigation.implementation','editorNavigation.readTarget','editorNavigation.projectPolicy','editorNavigation.setProjectPolicy','editorNavigation.checkReadability','editorNavigation.documentSymbols','editorNavigation.install','editorNavigation.installStatus','editorNavigation.cancelInstall','editorNavigation.removeTool','editorNavigation.cancel','editorNavigation.release',
  'filesystem.browse','filesystem.preview.read','attachment.upload','attachment.read',
  'filesystem.document.read','filesystem.external.document.read',
  'filesystem.external.readWindow','filesystem.readWindow',
@@ -1311,7 +1329,7 @@ export const METHODS = ['git.history.plan','git.cherryPick','git.revert','git.re
 );
 // The RPC has a RequestMap entry above and must also pass the runtime registry.
 const stringFields: Partial<Record<Method,readonly string[]>> = {
- 'editorNavigation.prepare':['projectId','bufferGroup'],'editorNavigation.status':['contextId'],'editorNavigation.sync':['contextId'],'editorNavigation.definition':['contextId','path','requestId'],'editorNavigation.documentSymbols':['contextId','path','requestId'],'editorNavigation.cancel':['contextId','requestId'],'editorNavigation.release':['contextId'],
+ 'editorNavigation.prepare':['projectId','bufferGroup'],'editorNavigation.status':['contextId'],'editorNavigation.sync':['contextId'],'editorNavigation.definition':['contextId','path','requestId'],'editorNavigation.typeDefinition':['contextId','path','requestId'],'editorNavigation.implementation':['contextId','path','requestId'],'editorNavigation.readTarget':['contextId','targetId'],'editorNavigation.projectPolicy':['projectId'],'editorNavigation.setProjectPolicy':['projectId'],'editorNavigation.checkReadability':['contextId','path'],'editorNavigation.documentSymbols':['contextId','path','requestId'],'editorNavigation.install':['tool'],'editorNavigation.installStatus':['tool'],'editorNavigation.cancelInstall':['tool'],'editorNavigation.removeTool':['tool'],'editorNavigation.cancel':['contextId','requestId'],'editorNavigation.release':['contextId'],
  'filesystem.preview.read':['projectId','path'],'filesystem.document.read':['projectId','path'],
  'filesystem.external.document.read':['id'],
  'attachment.upload':['uploadId','sessionId','name'],'attachment.read':['assetId'],
@@ -1419,8 +1437,20 @@ export function validateRequest(method:unknown,params:unknown):asserts method is
     paths.add(documentPath);
    }
   }
-  if(m==='editorNavigation.definition'&&(!id(params.contextId)||!id(params.requestId)||!path(params.path)||!Number.isSafeInteger(params.version)||Number(params.version)<0||!position(params.line)||!position(params.column))) throw new Error('Invalid editor navigation definition request');
+  if(['editorNavigation.definition','editorNavigation.typeDefinition','editorNavigation.implementation'].includes(m)&&(!id(params.contextId)||!id(params.requestId)||!path(params.path)||!Number.isSafeInteger(params.version)||Number(params.version)<0||!position(params.line)||!position(params.column))) throw new Error('Invalid editor navigation definition request');
+  if(m==='editorNavigation.readTarget'&&(!id(params.contextId)||!id(params.targetId))) throw new Error('Invalid editor navigation target read request');
+  if(m==='editorNavigation.checkReadability'&&(!id(params.contextId)||!path(params.path)||typeof params.content!=='string'||new TextEncoder().encode(params.content).byteLength>1024*1024)) throw new Error('Invalid editor navigation readability check');
+  if(['editorNavigation.projectPolicy','editorNavigation.setProjectPolicy'].includes(m)&&(!id(params.projectId)||(params.worktreePath!==undefined&&!scopePath(params.worktreePath)))) throw new Error('Invalid editor navigation project policy request');
+  if(m==='editorNavigation.setProjectPolicy'&&((params.gradle!==undefined&&!['allow','deny'].includes(String(params.gradle)))||(params.mavenOnline!==undefined&&typeof params.mavenOnline!=='boolean')||(params.gradle===undefined&&params.mavenOnline===undefined))) throw new Error('Invalid editor navigation project policy');
   if(m==='editorNavigation.documentSymbols'&&(!id(params.contextId)||!id(params.requestId)||!path(params.path)||!Number.isSafeInteger(params.version)||Number(params.version)<0)) throw new Error('Invalid editor navigation symbols request');
+  if(['editorNavigation.install','editorNavigation.installStatus','editorNavigation.cancelInstall','editorNavigation.removeTool'].includes(m)) {
+   if(!['rust','java'].includes(String(params.tool))) throw new Error('Invalid editor navigation installer tool');
+   if(m==='editorNavigation.install'&&params.archivePaths!==undefined) {
+    if(!Array.isArray(params.archivePaths)||params.archivePaths.length<1||params.archivePaths.length>3||params.archivePaths.some(value=>!scopePath(value))) throw new Error('Invalid editor navigation installer archive');
+    if(params.tool==='rust'&&params.archivePaths.length!==1) throw new Error('Invalid editor navigation Rust archive');
+    if(params.tool==='java'&&params.archivePaths.length!==3) throw new Error('Invalid editor navigation Java archives');
+   }
+  }
   if(m==='editorNavigation.cancel'&&(!id(params.contextId)||!id(params.requestId))) throw new Error('Invalid editor navigation cancellation');
  }
  if(m==='filesystem.preview.read'||m==='filesystem.document.read'||m==='filesystem.external.document.read'||m==='attachment.upload'||m==='attachment.read') {
@@ -1771,15 +1801,28 @@ export function validateResult<M extends Method>(method:M,result:unknown):assert
   if(method==='editorNavigation.configuration'||method==='editorNavigation.configure') {
    if(typeof value.enabled!=='boolean'||!isRecord(value.tools)||!Array.isArray(value.detected)||value.detected.length>5) throw new Error('Invalid editor navigation configuration');
    for(const [key,item] of Object.entries(value.tools)) if(!['typescript','rust','python','java','jdtls'].includes(key)||typeof item!=='string'||new TextEncoder().encode(item).byteLength>4096) throw new Error('Invalid editor navigation tool path');
-   for(const item of value.detected) if(!isRecord(item)||!['typescript','rust','python','java','jdtls'].includes(String(item.id))||typeof item.available!=='boolean'||(item.path!==undefined&&typeof item.path!=='string')||(item.message!==undefined&&(typeof item.message!=='string'||new TextEncoder().encode(item.message).byteLength>2048))) throw new Error('Invalid detected editor navigation tool');
+   for(const item of value.detected) if(!isRecord(item)||!['typescript','rust','python','java','jdtls'].includes(String(item.id))||typeof item.available!=='boolean'||(item.path!==undefined&&typeof item.path!=='string')||(item.message!==undefined&&(typeof item.message!=='string'||new TextEncoder().encode(item.message).byteLength>2048))||(item.source!==undefined&&!['Built-in','ThreadTerm','VS Code','System','Custom'].includes(String(item.source)))||(item.version!==undefined&&(typeof item.version!=='string'||new TextEncoder().encode(item.version).byteLength>128))) throw new Error('Invalid detected editor navigation tool');
   }
   if(method==='editorNavigation.prepare'||method==='editorNavigation.status') {
    if(!id(value.contextId)||!['preparing','ready','failed'].includes(String(value.state))||(value.message!==undefined&&(typeof value.message!=='string'||new TextEncoder().encode(value.message).byteLength>2048))) throw new Error('Invalid editor navigation status');
   }
   if(['editorNavigation.sync','editorNavigation.cancel','editorNavigation.release'].includes(method)&&value.accepted!==true) throw new Error('Invalid editor navigation acknowledgement');
-  if(method==='editorNavigation.definition') {
+  if(['editorNavigation.install','editorNavigation.installStatus','editorNavigation.cancelInstall','editorNavigation.removeTool'].includes(method)) {
+   if(!['rust','java'].includes(String(value.tool))||!['idle','downloading','installing','ready','failed','cancelled'].includes(String(value.state))||(value.received!==undefined&&(!Number.isSafeInteger(value.received)||Number(value.received)<0))||(value.total!==undefined&&(!Number.isSafeInteger(value.total)||Number(value.total)<0))||(value.received!==undefined&&value.total!==undefined&&Number(value.received)>Number(value.total))||(value.message!==undefined&&(typeof value.message!=='string'||new TextEncoder().encode(value.message).byteLength>2048))) throw new Error('Invalid editor navigation installer status');
+  }
+  if(['editorNavigation.definition','editorNavigation.typeDefinition','editorNavigation.implementation'].includes(method)) {
    if(!Array.isArray(value.targets)||value.targets.length>100||typeof value.truncated!=='boolean') throw new Error('Invalid editor navigation definition result');
-   for(const target of value.targets) if(!isRecord(target)||!path(target.path)||!position(target.line)||!position(target.column)||(target.endLine!==undefined&&!position(target.endLine))||(target.endColumn!==undefined&&!position(target.endColumn))||(target.name!==undefined&&(typeof target.name!=='string'||new TextEncoder().encode(target.name).byteLength>512))) throw new Error('Invalid editor navigation target');
+   const uri=(item:unknown)=>typeof item==='string'&&item.length>0&&new TextEncoder().encode(item).byteLength<=4096&&!/[\u0000\r\n]/.test(item)&&/^[a-z][a-z0-9+.-]*:/i.test(item);
+   for(const target of value.targets) if(!isRecord(target)||!(path(target.path)||(target.readOnly===true&&uri(target.path)))||!position(target.line)||!position(target.column)||(target.endLine!==undefined&&!position(target.endLine))||(target.endColumn!==undefined&&!position(target.endColumn))||(target.name!==undefined&&(typeof target.name!=='string'||new TextEncoder().encode(target.name).byteLength>512))||(target.targetId!==undefined&&!id(target.targetId))||(target.readOnly!==undefined&&target.readOnly!==true)||(target.uri!==undefined&&!uri(target.uri))||((target.targetId!==undefined||target.readOnly===true||target.uri!==undefined)&&!(target.targetId!==undefined&&target.readOnly===true))) throw new Error('Invalid editor navigation target');
+  }
+  if(method==='editorNavigation.readTarget') {
+   if(typeof value.path!=='string'||value.path.length<1||new TextEncoder().encode(value.path).byteLength>4096||/[\u0000\r\n]/.test(value.path)||typeof value.content!=='string'||new TextEncoder().encode(value.content).byteLength>8*1024*1024||value.readOnly!==true) throw new Error('Invalid editor navigation target content');
+  }
+  if(['editorNavigation.projectPolicy','editorNavigation.setProjectPolicy'].includes(method)) {
+   if(!['ask','allow','deny'].includes(String(value.gradle))||typeof value.mavenOnline!=='boolean'||typeof value.hasGradle!=='boolean'||typeof value.hasMaven!=='boolean') throw new Error('Invalid editor navigation project policy');
+  }
+  if(method==='editorNavigation.checkReadability') {
+   if(!['readable','blocked','inconclusive'].includes(String(value.state))||(value.executable!==undefined&&(typeof value.executable!=='string'||!value.executable||new TextEncoder().encode(value.executable).byteLength>4096||/[\u0000\r\n]/.test(value.executable)))||(value.message!==undefined&&(typeof value.message!=='string'||new TextEncoder().encode(value.message).byteLength>2048))||(value.state==='blocked'&&value.executable===undefined)) throw new Error('Invalid editor navigation readability result');
   }
   if(method==='editorNavigation.documentSymbols') {
    if(!Array.isArray(value.symbols)||value.symbols.length>2000||typeof value.truncated!=='boolean') throw new Error('Invalid editor navigation symbols result');

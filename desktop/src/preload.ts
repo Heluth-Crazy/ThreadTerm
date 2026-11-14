@@ -129,6 +129,7 @@ const bridge: ThreadTermBridge & BrowserBridge & BrowserHandoffBridge & Backgrou
     };
   },
   chooseDirectory: (): Promise<string | null> => ipcRenderer.invoke('threadterm:choose-directory') as Promise<string | null>,
+  chooseLanguageToolArchives: (tool): Promise<string[] | null> => ipcRenderer.invoke('threadterm:choose-language-tool-archives', tool) as Promise<string[] | null>,
   attachFiles: () => ipcRenderer.invoke('threadterm:attach-files') as Promise<AttachedFile[]>,
   openExternalFiles: () => ipcRenderer.invoke('threadterm:open-external-files') as Promise<string[]>,
   getPathForFile: file => webUtils.getPathForFile(file),

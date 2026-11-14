@@ -114,7 +114,10 @@ pub(super) fn resolve(
     for argument in &launch.spec.args {
         let path = Path::new(argument);
         if path.is_absolute()
-            && matches!(path.extension().and_then(|value| value.to_str()), Some("js" | "mjs" | "cjs" | "jar"))
+            && matches!(
+                path.extension().and_then(|value| value.to_str()),
+                Some("js" | "mjs" | "cjs" | "jar")
+            )
         {
             validate_server_origin(argument, root)?;
         }
@@ -786,23 +789,79 @@ fn bundle_root() -> Option<PathBuf> {
 }
 
 fn managed_tool_path(command: &str) -> Option<PathBuf> {
-    let relative = match command {
-        "rust-analyzer" => "rust-analyzer/2026-11-02/rust-analyzer.exe",
-        "java" => "temurin-jre/21.0.13+9/bin/java.exe",
-        "jdtls" => "jdtls/1.58.0",
+    let tool = match command {
+        "rust-analyzer" => super::managed::ManagedTool::Rust,
+        "java" => super::managed::ManagedTool::Java,
+        "jdtls" => super::managed::ManagedTool::Jdtls,
         _ => return None,
     };
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
-    if !base.is_absolute() {
-        return None;
+    super::managed::managed_path(Path::new(""), tool)
+}
+
+pub(super) fn tool_metadata(
+    tools: &ToolConfiguration,
+    id: &str,
+    path: Option<&str>,
+) -> (&'static str, Option<&'static str>) {
+    let custom = match id {
+        "typescript" => &tools.typescript,
+        "rust" => &tools.rust,
+        "python" => &tools.python,
+        "java" => &tools.java,
+        "jdtls" => &tools.jdtls,
+        _ => return ("System", None),
+    };
+    if !custom.is_empty() {
+        return ("Custom", None);
     }
-    let path = base.join("ThreadTermV3/language-tools").join(relative);
-    (if command == "jdtls" {
-        path.is_dir()
+    let Some(path) = path else {
+        return ("System", None);
+    };
+    let path = Path::new(path).canonicalize().ok();
+    let command = match id {
+        "typescript" => "typescript-language-server",
+        "python" => "pyright-langserver",
+        "rust" => "rust-analyzer",
+        other => other,
+    };
+    if managed_tool_path(command).and_then(|value| value.canonicalize().ok()) == path
+        && path.is_some()
+    {
+        return (
+            "ThreadTerm",
+            Some(match id {
+                "rust" => "2026-11-02",
+                "java" => "21.0.13+9",
+                "jdtls" => "1.58.0",
+                _ => "",
+            }),
+        );
+    }
+    if bundle_root()
+        .and_then(|root| bundled_entry(&root, command))
+        .and_then(|value| value.canonicalize().ok())
+        == path
+        && path.is_some()
+    {
+        return (
+            "Built-in",
+            Some(if id == "typescript" {
+                "6.0.3 / 5.9.3"
+            } else {
+                "1.1.414"
+            }),
+        );
+    }
+    if path.as_ref().is_some_and(|value| {
+        value
+            .to_string_lossy()
+            .replace('\\', "/")
+            .contains("/.vscode/extensions/")
+    }) {
+        ("VS Code", None)
     } else {
-        path.is_file()
-    })
-    .then_some(path)
+        ("System", None)
+    }
 }
 
 fn bundled_entry(root: &Path, command: &str) -> Option<PathBuf> {

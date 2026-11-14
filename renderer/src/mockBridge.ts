@@ -79,6 +79,7 @@ export function installMockBridge(): void {
     onWindowState: () => () => {},
     subscribeOutput: () => Promise.resolve(() => {}),
     chooseDirectory: () => Promise.resolve(null),
+    chooseLanguageToolArchives: () => Promise.resolve(null),
     attachFiles: () => Promise.resolve([]),
     openExternalFiles: () => Promise.resolve([]),
     chooseSavePath: () => Promise.resolve(null),

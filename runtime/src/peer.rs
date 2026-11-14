@@ -49,6 +49,10 @@ pub(crate) const DENIED_METHODS: &[&str] = &[
 pub(crate) const DESKTOP_EDITOR_NAVIGATION_METHODS: &[&str] = &[
     "editorNavigation.configuration",
     "editorNavigation.configure",
+    "editorNavigation.install",
+    "editorNavigation.installStatus",
+    "editorNavigation.cancelInstall",
+    "editorNavigation.removeTool",
     "editorNavigation.prepare",
     "editorNavigation.status",
     "editorNavigation.sync",

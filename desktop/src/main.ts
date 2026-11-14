@@ -653,6 +653,19 @@ function registerIpc(): void {
     const result = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options);
     return result.canceled ? null : (result.filePaths[0] ?? null);
   });
+  ipcMain.handle('threadterm:choose-language-tool-archives', async (event, tool: unknown) => {
+    assertTrustedRenderer(event);
+    assertLocalMachine(event);
+    if (tool !== 'rust' && tool !== 'java') throw new Error('Invalid language tool archive');
+    const owner = machineBindings.get(event.sender.id).owner;
+    const options = {
+      title: tool === 'java' ? 'Choose Java language tool archives' : 'Choose Rust language tool archive',
+      properties: ['openFile', 'multiSelections'] as Electron.OpenDialogOptions['properties'],
+      filters: [{ name: 'Language tool archives', extensions: ['zip', 'tar', 'gz', 'tgz', 'jar'] }],
+    };
+    const result = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options);
+    return result.canceled ? null : result.filePaths;
+  });
   ipcMain.handle('threadterm:attach-files', async (event) => {
     assertTrustedRenderer(event);
     // QA can point the picker at fixture paths so the real app never opens a native dialog.

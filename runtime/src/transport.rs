@@ -265,6 +265,10 @@ fn request_lane(method: &str) -> Lane {
         method,
         "editorNavigation.configuration"
             | "editorNavigation.configure"
+            | "editorNavigation.install"
+            | "editorNavigation.installStatus"
+            | "editorNavigation.cancelInstall"
+            | "editorNavigation.removeTool"
             | "editorNavigation.prepare"
             | "editorNavigation.status"
             | "editorNavigation.sync"

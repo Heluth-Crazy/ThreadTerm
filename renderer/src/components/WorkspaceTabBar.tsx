@@ -6,6 +6,7 @@ import { useTranslation } from '../i18n';
 import { Icon, SessionIcon } from './PrototypeIcon';
 import { showContextMenu, type ContextMenuItem } from './ContextMenu';
 import { FILE_DRAG_TYPE, fileDragData } from '../fileDrag';
+export type EphemeralLibraryTab={id:string;kind:'library';path:string;content:string;line:number;column:number;readOnly:true};
 
 /** Width of the overflow fade at each strip edge (matches `.workspace-tabs.fade-*`). */
 const TAB_FADE=24;
@@ -16,14 +17,14 @@ type Props={layout:PaneLayout;sessions:Session[];active?:WorkspaceTabTarget;busy
  onActivate:(target:WorkspaceTabTarget)=>void;
  onClose:(target:WorkspaceTabTarget,mode:'current'|'others'|'all')=>void;
  onReorder:(paneId:string,from:number,to:number)=>void;fileMenuItems?:(tab:FileTab)=>ContextMenuItem[];children?:ReactNode;
- paneLabel:string;prefix?:ReactNode;onAdd?:()=>void;addLabel?:string;presentation?:ReadonlyMap<string,WorkspaceTabPresentation>};
-export function WorkspaceTabBar({layout,sessions,active,busy,onActivate,onClose,onReorder,fileMenuItems,children,paneLabel,prefix,onAdd,addLabel,presentation}:Props) {
+ paneLabel:string;prefix?:ReactNode;onAdd?:()=>void;addLabel?:string;presentation?:ReadonlyMap<string,WorkspaceTabPresentation>;ephemeralTabs?:readonly EphemeralLibraryTab[]};
+export function WorkspaceTabBar({layout,sessions,active,busy,onActivate,onClose,onReorder,fileMenuItems,children,paneLabel,prefix,onAdd,addLabel,presentation,ephemeralTabs=[]}:Props) {
  const zh=useTranslation().locale==='zh-CN';
  const strip=useRef<HTMLDivElement>(null);
  const revealActive=useRef<(()=>void)|undefined>(undefined);
  const [fade,setFade]=useState('');
- const tabs=workspaceTabs(layout);
- const openMenu=(target:WorkspaceTabTarget,event:{clientX:number;clientY:number;currentTarget:HTMLElement})=>{const tab=tabs.find(item=>item.paneId===target.paneId&&item.tab.id===target.tabId)?.tab;const fileItems=tab&&isFileTab(tab)?fileMenuItems?.(tab)??[]:[];const browser=tab?.kind==='web';const closeableTabs=browser?tabs.filter(item=>item.tab.kind==='web'):tabs;const blocked=busy?(zh?'正在关闭标签。':'A tab is closing.'):undefined;showContextMenu({x:event.clientX,y:event.clientY,restoreFocus:event.currentTarget.querySelector<HTMLElement>('.workspace-tab-select')??event.currentTarget,items:[...fileItems,...(fileItems.length?[{separator:true,label:''}]:[]),...(['current','others','all'] as const).map(mode=>({id:`${browser?'browser':'workspace'}-tab-close-${mode}`,label:browser?(zh?({current:'关闭当前页面',others:'关闭其他页面',all:'关闭所有页面'}[mode]):({current:'Close page',others:'Close other pages',all:'Close all pages'}[mode])):(zh?({current:'关闭当前',others:'关闭其他',all:'关闭所有'}[mode]):({current:'Close current',others:'Close others',all:'Close all'}[mode])),disabled:busy||(mode==='others'&&closeableTabs.length<2),reason:blocked??(mode==='others'&&closeableTabs.length<2?(zh?'没有其他标签可关闭。':'There are no other tabs to close.'):undefined),onSelect:()=>onClose(target,mode),testId:`${browser?'browser':'workspace'}-tab-close-${mode}`}))]});};
+ const tabs=[...workspaceTabs(layout),...ephemeralTabs.map(tab=>({paneId:layout.kind==='pane'?layout.id:'',tab}))];
+ const openMenu=(target:WorkspaceTabTarget,event:{clientX:number;clientY:number;currentTarget:HTMLElement})=>{const tab=tabs.find(item=>item.paneId===target.paneId&&item.tab.id===target.tabId)?.tab;const fileItems=tab&&tab.kind!=='library'&&isFileTab(tab)?fileMenuItems?.(tab)??[]:[];const browser=tab?.kind==='web';const closeableTabs=browser?tabs.filter(item=>item.tab.kind==='web'):tabs;const blocked=busy?(zh?'正在关闭标签。':'A tab is closing.'):undefined;showContextMenu({x:event.clientX,y:event.clientY,restoreFocus:event.currentTarget.querySelector<HTMLElement>('.workspace-tab-select')??event.currentTarget,items:[...fileItems,...(fileItems.length?[{separator:true,label:''}]:[]),...(['current','others','all'] as const).map(mode=>({id:`${browser?'browser':'workspace'}-tab-close-${mode}`,label:browser?(zh?({current:'关闭当前页面',others:'关闭其他页面',all:'关闭所有页面'}[mode]):({current:'Close page',others:'Close other pages',all:'Close all pages'}[mode])):(zh?({current:'关闭当前',others:'关闭其他',all:'关闭所有'}[mode]):({current:'Close current',others:'Close others',all:'Close all'}[mode])),disabled:busy||(mode==='others'&&closeableTabs.length<2),reason:blocked??(mode==='others'&&closeableTabs.length<2?(zh?'没有其他标签可关闭。':'There are no other tabs to close.'):undefined),onSelect:()=>onClose(target,mode),testId:`${browser?'browser':'workspace'}-tab-close-${mode}`}))]});};
  const onTabContext=(event:MouseEvent<HTMLDivElement>)=>{const element=(event.target as HTMLElement).closest<HTMLElement>('[data-workspace-tab]');if(!element||!event.currentTarget.contains(element))return;event.preventDefault();openMenu({paneId:element.dataset.tabPaneId!,tabId:element.dataset.tabId!},{clientX:event.clientX,clientY:event.clientY,currentTarget:element});};
  const onTabKey=(event:KeyboardEvent<HTMLButtonElement>,target:WorkspaceTabTarget)=>{
   if(event.key==='ContextMenu'||(event.shiftKey&&event.key==='F10')){event.preventDefault();const rect=event.currentTarget.getBoundingClientRect();openMenu(target,{clientX:rect.left+Math.min(16,rect.width/2),clientY:rect.top+Math.min(16,rect.height/2),currentTarget:event.currentTarget});}
@@ -62,8 +63,8 @@ export function WorkspaceTabBar({layout,sessions,active,busy,onActivate,onClose,
   <div className={`workspace-tabs${fade}`} ref={strip} role="tablist" aria-label={paneLabel} onContextMenu={onTabContext}>
    {tabs.map(({paneId,tab},index)=>{
     const session=tab.kind==='session'?sessions.find(item=>item.id===tab.sessionId):undefined;
-    const fallbackTitle=tab.kind==='session'?(session?.title??tab.sessionId):tab.kind==='map'?`${zh?'任务图':'Task map'} · ${sessions.find(item=>item.id===tab.sessionId)?.title??tab.sessionId}`:contentTitle(tab,zh).title;
-    const fallbackLabel=tab.kind==='session'?fallbackTitle:contentTitle(tab,zh).label;
+    const fallbackTitle=tab.kind==='library'?tab.path:tab.kind==='session'?(session?.title??tab.sessionId):tab.kind==='map'?`${zh?'任务图':'Task map'} · ${sessions.find(item=>item.id===tab.sessionId)?.title??tab.sessionId}`:contentTitle(tab,zh).title;
+    const fallbackLabel=tab.kind==='library'?(tab.path.split(/[\\/]/).at(-1)??tab.path):tab.kind==='session'?fallbackTitle:contentTitle(tab,zh).label;
     const details=presentation?.get(tab.id),title=details?.title??fallbackTitle,label=details?.label??fallbackLabel;
     const selected=active?.paneId===paneId&&active.tabId===tab.id;
     const target={paneId,tabId:tab.id},browser=tab.kind==='web';
@@ -73,10 +74,10 @@ export function WorkspaceTabBar({layout,sessions,active,busy,onActivate,onClose,
     const closeLabel=browser?(zh?`关闭页面 ${label}`:`Close page ${label}`):`${zh?'关闭标签':'Close tab'} ${title}`;
     return <div className={`workspace-tab${selected?' active':''}${browser?' browser-page-tab':''}`} key={`${paneId}:${tab.id}`} data-workspace-tab data-tab-kind={tab.kind} data-tab-pane-id={paneId} data-tab-id={tab.id} onAuxClick={event=>{if(event.button===1&&!busy){event.preventDefault();onClose(target,'current');}}}>
      <button type="button" className={`workspace-tab-select${browser?' browser-page-tab-select':''}`} id={tabId} role="tab" aria-selected={selected} aria-controls={panelId} aria-describedby={markerId} tabIndex={selected||(!active&&index===0)?0:-1}
-      title={title} aria-label={title} draggable
+      title={title} aria-label={title} draggable={tab.kind!=='library'}
       onClick={()=>{onActivate(target);if(selected)revealActive.current?.();}}
       onKeyDown={event=>onTabKey(event,target)}
-      onDragStart={event=>{event.dataTransfer.setData('application/x-threadterm-tab',JSON.stringify(target));if(isFileTab(tab))event.dataTransfer.setData(FILE_DRAG_TYPE,fileDragData(tab));}}
+      onDragStart={event=>{event.dataTransfer.setData('application/x-threadterm-tab',JSON.stringify(target));if(tab.kind!=='library'&&isFileTab(tab))event.dataTransfer.setData(FILE_DRAG_TYPE,fileDragData(tab));}}
       onDragOver={event=>{if(event.dataTransfer.types.includes('application/x-threadterm-tab'))event.preventDefault();}}
       onDrop={event=>{
        event.preventDefault();try{const value=JSON.parse(event.dataTransfer.getData('application/x-threadterm-tab')) as WorkspaceTabTarget;
