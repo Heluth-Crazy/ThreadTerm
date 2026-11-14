@@ -34,3 +34,6 @@
 
 ## S4 exact snapshot
 - Rust navigation71/peer25/transport37 and fast13/13 passed. Real semantic probe passed all five languages with no skips; the S4 snapshot excludes S5 readability calls deliberately.
+
+## S5 exact snapshot
+- Navigation74/peer25/transport37; fast13/13. Full semantic + native readability matrix passed with zero skips on the rebuilt/copied binary. Native checks compare unopened files before sync; altered supplied text triggers the exact executable warning for Rust and Java. This is a controlled mismatch fixture, not a protected endpoint certification.

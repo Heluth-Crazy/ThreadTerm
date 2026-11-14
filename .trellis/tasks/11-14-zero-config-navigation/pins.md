@@ -29,3 +29,5 @@ rejected before activation.
 - It preserves existing source attachments and otherwise delegates local FernFlower decompilation, without JDT’s lazy network source lookup. The zero-argument startup health command is required before Java becomes ready.
 
 The earlier JRE-only ZIP (SHA256 2332c0b4cff6bed722da3567c91d5e47568bcba863fa4945d0a8d6fc76158628) was verified but is superseded. Gradle8 reports JAVA_COMPILER missing under that runtime even for import. The same-version private JDK archive includes the JRE and required compiler; no system Java installation is performed.
+
+- Fixed Java8-compatible readability helper class (1886 bytes): SHA256 `7fbcd79e8a97cba80ac3fa72ded1420256e4a38bb4069dc4f6b939a7df2d6fc8`; readable source is next to the embedded class.

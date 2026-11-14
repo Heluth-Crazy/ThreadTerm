@@ -272,6 +272,7 @@ fn request_lane(method: &str) -> Lane {
             | "editorNavigation.projectPolicy"
             | "editorNavigation.setProjectPolicy"
             | "editorNavigation.readTarget"
+            | "editorNavigation.checkReadability"
             | "editorNavigation.prepare"
             | "editorNavigation.status"
             | "editorNavigation.sync"

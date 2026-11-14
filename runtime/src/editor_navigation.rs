@@ -8,6 +8,7 @@ mod manager;
 mod managed;
 mod provisioning;
 mod python_env;
+mod readability;
 mod transport;
 
 use anyhow::Result;

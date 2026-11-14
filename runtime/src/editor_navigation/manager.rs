@@ -1,7 +1,7 @@
 use super::{
-    java_projects::{ProjectPolicy, GradleConsent},
-    libraries::{LibraryGrants, LibraryTarget, MAX_LIBRARY_BYTES},
     adapters::{self, Family, ToolConfiguration},
+    java_projects::{GradleConsent, ProjectPolicy},
+    libraries::{LibraryGrants, LibraryTarget, MAX_LIBRARY_BYTES},
     lsp::{self, Document},
     provisioning::Provisioning,
     transport::Transport,
@@ -72,6 +72,7 @@ struct DetectionState {
 }
 
 struct NavigationContext {
+    executable: Mutex<Option<PathBuf>>,
     libraries: Mutex<LibraryGrants>,
     id: String,
     principal: String,
@@ -187,13 +188,20 @@ impl Manager {
             "editorNavigation.projectPolicy" => self.project_policy(db, params, false),
             "editorNavigation.setProjectPolicy" => self.project_policy(db, params, true),
             "editorNavigation.readTarget" => self.read_target(principal, params),
+            "editorNavigation.checkReadability" => self.check_readability(principal, params),
             "editorNavigation.configure" => self.configure(params),
             "editorNavigation.prepare" => self.prepare(db, principal, params),
             "editorNavigation.status" => self.status(principal, params),
             "editorNavigation.sync" => self.sync(principal, params),
-            "editorNavigation.definition" => self.definition(principal, params, "textDocument/definition"),
-            "editorNavigation.typeDefinition" => self.definition(principal, params, "textDocument/typeDefinition"),
-            "editorNavigation.implementation" => self.definition(principal, params, "textDocument/implementation"),
+            "editorNavigation.definition" => {
+                self.definition(principal, params, "textDocument/definition")
+            }
+            "editorNavigation.typeDefinition" => {
+                self.definition(principal, params, "textDocument/typeDefinition")
+            }
+            "editorNavigation.implementation" => {
+                self.definition(principal, params, "textDocument/implementation")
+            }
             "editorNavigation.documentSymbols" => self.document_symbols(principal, params),
             "editorNavigation.cancel" => self.cancel(principal, params),
             "editorNavigation.release" => self.release(principal, params),
@@ -402,7 +410,8 @@ impl Manager {
         let root = root
             .canonicalize()
             .map_err(|_| anyhow!("navigation_invalid_root"))?;
-        if family == Family::Java && super::java_projects::has_gradle(&root)
+        if family == Family::Java
+            && super::java_projects::has_gradle(&root)
             && ProjectPolicy::load(&self.data_dir, &root)?.gradle == GradleConsent::Ask
         {
             return Err(anyhow!("navigation_gradle_permission_required: Import Gradle project? This runs the project's Gradle build."));
@@ -460,50 +469,211 @@ impl Manager {
         Ok(context.status())
     }
 
-    fn project_policy(&self, db: &crate::db::Database, params: &Value, update: bool) -> Result<Value> {
-        let allowed: &[&str] = if update { &["projectId", "worktreePath", "gradle", "mavenOnline"] } else { &["projectId", "worktreePath"] };
+    fn project_policy(
+        &self,
+        db: &crate::db::Database,
+        params: &Value,
+        update: bool,
+    ) -> Result<Value> {
+        let allowed: &[&str] = if update {
+            &["projectId", "worktreePath", "gradle", "mavenOnline"]
+        } else {
+            &["projectId", "worktreePath"]
+        };
         let object = exact_object(params, allowed, &["projectId"])?;
         let project = bounded_string(object, "projectId", MAX_ID_BYTES)?;
         let worktree = optional_bounded_string(object, "worktreePath", 4096)?;
-        let root = db.transaction(|tx| crate::workspace_services::root_for(tx, project, worktree))?.canonicalize()?;
-        let _guard = if update { Some(self.configure_lock.try_lock().map_err(|_| anyhow!("navigation_busy"))?) } else { None };
+        let root = db
+            .transaction(|tx| crate::workspace_services::root_for(tx, project, worktree))?
+            .canonicalize()?;
+        let _guard = if update {
+            Some(
+                self.configure_lock
+                    .try_lock()
+                    .map_err(|_| anyhow!("navigation_busy"))?,
+            )
+        } else {
+            None
+        };
         let mut policy = ProjectPolicy::load(&self.data_dir, &root)?;
         if update {
             if let Some(value) = object.get("gradle") {
-                policy.gradle = match value.as_str() { Some("allow") => GradleConsent::Allow, Some("deny") => GradleConsent::Deny, _ => return Err(anyhow!("navigation_invalid_params: invalid Gradle choice")) };
+                policy.gradle = match value.as_str() {
+                    Some("allow") => GradleConsent::Allow,
+                    Some("deny") => GradleConsent::Deny,
+                    _ => return Err(anyhow!("navigation_invalid_params: invalid Gradle choice")),
+                };
             }
             if let Some(value) = object.get("mavenOnline") {
-                policy.maven_online = value.as_bool().ok_or_else(|| anyhow!("navigation_invalid_params: mavenOnline must be boolean"))?;
+                policy.maven_online = value.as_bool().ok_or_else(|| {
+                    anyhow!("navigation_invalid_params: mavenOnline must be boolean")
+                })?;
             }
             policy.save(&self.data_dir, &root)?;
-            for context in self.remove_where(|context| context.root == root && context.family == Family::Java) { self.retire(context); }
+            for context in
+                self.remove_where(|context| context.root == root && context.family == Family::Java)
+            {
+                self.retire(context);
+            }
         }
         Ok(policy.value(&root))
     }
 
+    fn check_readability(&self, principal: &str, params: &Value) -> Result<Value> {
+        let object = exact_object(
+            params,
+            &["contextId", "path", "content"],
+            &["contextId", "path", "content"],
+        )?;
+        let context = self.context(
+            principal,
+            bounded_string(object, "contextId", MAX_ID_BYTES)?,
+        )?;
+        let _operation = context.admit_operation()?;
+        if !matches!(context.family, Family::Rust | Family::Java) {
+            return Ok(json!({"state":"inconclusive"}));
+        }
+        let content = object
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("navigation_invalid_params: content must be a string"))?;
+        let path = bounded_string(object, "path", 4096)?;
+        let document = lsp::document(&context.root, path, content.to_owned(), 0)?;
+        let transport = {
+            let state = context
+                .state
+                .lock()
+                .map_err(|_| anyhow!("navigation_internal"))?;
+            if state.phase != Phase::Ready {
+                return Err(anyhow!("navigation_not_ready"));
+            }
+            if state.documents.contains_key(&document.canonical) {
+                return Err(anyhow!(
+                    "navigation_invalid_params: file-access checks require an unopened file"
+                ));
+            }
+            state
+                .transport
+                .clone()
+                .ok_or_else(|| anyhow!("navigation_not_ready"))?
+        };
+        let executable = context
+            .executable
+            .lock()
+            .map_err(|_| anyhow!("navigation_internal"))?
+            .clone()
+            .ok_or_else(|| anyhow!("navigation_not_ready"))?;
+        let epoch = context.generation.load(Ordering::SeqCst);
+        // Never send didOpen/content to the native server for this sample. Rust
+        // returns its own disk/VFS text; Java hashes the file under the exact
+        // same selected java.exe process identity as JDT LS.
+        let matches = if context.family == Family::Rust {
+            transport
+                .request(
+                    "rust-analyzer/viewFileText",
+                    json!({"uri":document.uri}),
+                    LOOKUP_TIMEOUT,
+                    None,
+                    |_| {},
+                )
+                .ok()
+                .and_then(|value| {
+                    value.as_str().map(|text| {
+                        normalize_readability_text(text) == normalize_readability_text(content)
+                    })
+                })
+        } else {
+            super::readability::java_digest(&executable, &document.canonical, &self.data_dir)
+                .ok()
+                .map(|digest| digest == hex::encode(content_digest(content)))
+        };
+        if context.generation.load(Ordering::SeqCst) != epoch {
+            return Err(anyhow!("navigation_stale_context"));
+        }
+        let executable = crate::git_read::plain_path(&executable)
+            .to_string_lossy()
+            .into_owned();
+        Ok(match matches {
+            Some(true) => json!({"state":"readable","executable":executable}),
+            Some(false) => {
+                json!({"state":"blocked","executable":executable,"message":format!("Your file-protection software may need to allow {executable}")})
+            }
+            None => json!({"state":"inconclusive","executable":executable}),
+        })
+    }
+
     fn read_target(&self, principal: &str, params: &Value) -> Result<Value> {
-        let object = exact_object(params, &["contextId", "targetId"], &["contextId", "targetId"])?;
-        let context = self.context(principal, bounded_string(object, "contextId", MAX_ID_BYTES)?)?;
+        let object = exact_object(
+            params,
+            &["contextId", "targetId"],
+            &["contextId", "targetId"],
+        )?;
+        let context = self.context(
+            principal,
+            bounded_string(object, "contextId", MAX_ID_BYTES)?,
+        )?;
         let id = bounded_string(object, "targetId", MAX_ID_BYTES)?;
         let _operation = context.admit_operation()?;
         let epoch = context.generation.load(Ordering::SeqCst);
-        let target = context.libraries.lock().map_err(|_| anyhow!("navigation_internal"))?.target(id)?.clone();
+        let target = context
+            .libraries
+            .lock()
+            .map_err(|_| anyhow!("navigation_internal"))?
+            .target(id)?
+            .clone();
         let (path, content) = match target.target {
             LibraryTarget::File(path) => {
-                let text = context.libraries.lock().map_err(|_| anyhow!("navigation_internal"))?.read_file(id)?;
-                (crate::git_read::plain_path(&path).to_string_lossy().into_owned(), text)
+                let text = context
+                    .libraries
+                    .lock()
+                    .map_err(|_| anyhow!("navigation_internal"))?
+                    .read_file(id)?;
+                (
+                    crate::git_read::plain_path(&path)
+                        .to_string_lossy()
+                        .into_owned(),
+                    text,
+                )
             }
             LibraryTarget::Jdt(uri) => {
-                if context.family != Family::Java { return Err(anyhow!("navigation_unsupported_target")); }
-                let transport = context.state.lock().map_err(|_| anyhow!("navigation_internal"))?.transport.clone().ok_or_else(|| anyhow!("navigation_not_ready"))?;
-                let result = transport.request("java/classFileContents", json!({"uri":uri}), LOOKUP_TIMEOUT, None, |_| {})?;
-                let text = result.as_str().ok_or_else(|| anyhow!("navigation_unsupported_target: no source is available for this class"))?.to_owned();
+                if context.family != Family::Java {
+                    return Err(anyhow!("navigation_unsupported_target"));
+                }
+                let transport = context
+                    .state
+                    .lock()
+                    .map_err(|_| anyhow!("navigation_internal"))?
+                    .transport
+                    .clone()
+                    .ok_or_else(|| anyhow!("navigation_not_ready"))?;
+                let result = transport.request(
+                    "java/classFileContents",
+                    json!({"uri":uri}),
+                    LOOKUP_TIMEOUT,
+                    None,
+                    |_| {},
+                )?;
+                let text = result
+                    .as_str()
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "navigation_unsupported_target: no source is available for this class"
+                        )
+                    })?
+                    .to_owned();
                 (uri, text)
             }
         };
-        if content.len() as u64 > MAX_LIBRARY_BYTES || content.contains('\0') { return Err(anyhow!("navigation_document_too_large")); }
-        if context.generation.load(Ordering::SeqCst) != epoch { return Err(anyhow!("navigation_stale_context")); }
-        *context.last_semantic.lock().map_err(|_| anyhow!("navigation_internal"))? = Instant::now();
+        if content.len() as u64 > MAX_LIBRARY_BYTES || content.contains('\0') {
+            return Err(anyhow!("navigation_document_too_large"));
+        }
+        if context.generation.load(Ordering::SeqCst) != epoch {
+            return Err(anyhow!("navigation_stale_context"));
+        }
+        *context
+            .last_semantic
+            .lock()
+            .map_err(|_| anyhow!("navigation_internal"))? = Instant::now();
         Ok(json!({"path":path,"content":content,"readOnly":true}))
     }
 
@@ -820,6 +990,7 @@ fn startup_worker(manager: Weak<Manager>) {
 impl NavigationContext {
     fn new(principal: &str, root: PathBuf, family: Family, buffer_group: &str) -> Self {
         Self {
+            executable: Mutex::new(None),
             libraries: Mutex::new(LibraryGrants::for_project(&root)),
             id: uuid::Uuid::new_v4().to_string(),
             principal: principal.to_owned(),
@@ -854,7 +1025,16 @@ impl NavigationContext {
                     Phase::Ready => "ready",
                     Phase::Failed => "failed",
                 },
-                state.message.clone().or_else(|| if state.phase == Phase::Preparing { state.transport.as_ref().and_then(|transport| transport.startup_message()) } else { None }),
+                state.message.clone().or_else(|| {
+                    if state.phase == Phase::Preparing {
+                        state
+                            .transport
+                            .as_ref()
+                            .and_then(|transport| transport.startup_message())
+                    } else {
+                        None
+                    }
+                }),
             ),
             Err(_) => (
                 "failed",
@@ -1002,8 +1182,18 @@ impl NavigationContext {
         let (transport, document, definition_supported, _) = self.ready_document(path, version)?;
         let supported = match method {
             "textDocument/definition" => definition_supported,
-            "textDocument/typeDefinition" => self.state.lock().map_err(|_| anyhow!("navigation_internal"))?.type_definition_supported,
-            "textDocument/implementation" => self.state.lock().map_err(|_| anyhow!("navigation_internal"))?.implementation_supported,
+            "textDocument/typeDefinition" => {
+                self.state
+                    .lock()
+                    .map_err(|_| anyhow!("navigation_internal"))?
+                    .type_definition_supported
+            }
+            "textDocument/implementation" => {
+                self.state
+                    .lock()
+                    .map_err(|_| anyhow!("navigation_internal"))?
+                    .implementation_supported
+            }
             _ => return Err(anyhow!("navigation_unsupported_capability")),
         };
         if !supported {
@@ -1026,7 +1216,10 @@ impl NavigationContext {
             return Err(anyhow!("navigation_stale_request"));
         }
         let response = self.server_result(&transport, result)?;
-        self.libraries.lock().map_err(|_| anyhow!("navigation_internal"))?.normalize_result(&self.root, &response)
+        self.libraries
+            .lock()
+            .map_err(|_| anyhow!("navigation_internal"))?
+            .normalize_result(&self.root, &response)
     }
 
     fn document_symbols(&self, path: &str, version: i64, request_id: &str) -> Result<Value> {
@@ -1278,11 +1471,22 @@ fn initialize_context(manager: &Arc<Manager>, context: &Arc<NavigationContext>) 
         let bundle = super::java_projects::local_content_bundle(&context_data)?;
         launch.initialize_options["bundles"] = json!([bundle.to_string_lossy()]);
         if let Some(lombok) = super::managed::managed_lombok_path(&manager.data_dir) {
-            launch.spec.args.insert(0, format!("-javaagent:{}", crate::git_read::plain_path(&lombok).display()));
+            launch.spec.args.insert(
+                0,
+                format!(
+                    "-javaagent:{}",
+                    crate::git_read::plain_path(&lombok).display()
+                ),
+            );
         }
-        launch.initialize_options["extendedClientCapabilities"] = json!({"classFileContentsSupport":true});
+        launch.initialize_options["extendedClientCapabilities"] =
+            json!({"classFileContentsSupport":true});
     }
     let root_uri = lsp::file_uri(&context.root);
+    *context
+        .executable
+        .lock()
+        .map_err(|_| anyhow!("navigation_internal"))? = Some(PathBuf::from(&launch.spec.program));
     let generation = context.generation.load(Ordering::SeqCst);
     let initialize_deadline = Instant::now() + launch.initialization_timeout;
     let transport = Transport::spawn_with_environment(
@@ -1368,8 +1572,10 @@ fn initialize_context(manager: &Arc<Manager>, context: &Arc<NavigationContext>) 
         capability_enabled(response.pointer("/capabilities/definitionProvider"));
     let symbols_supported =
         capability_enabled(response.pointer("/capabilities/documentSymbolProvider"));
-    let type_definition_supported = capability_enabled(response.pointer("/capabilities/typeDefinitionProvider"));
-    let implementation_supported = capability_enabled(response.pointer("/capabilities/implementationProvider"));
+    let type_definition_supported =
+        capability_enabled(response.pointer("/capabilities/typeDefinitionProvider"));
+    let implementation_supported =
+        capability_enabled(response.pointer("/capabilities/implementationProvider"));
     transport.notify("initialized", json!({}))?;
     if let Some(settings) = launch.settings {
         transport.notify(
@@ -1423,6 +1629,10 @@ fn capability_enabled(value: Option<&Value>) -> bool {
         Some(Value::Object(_)) => true,
         _ => false,
     }
+}
+
+fn normalize_readability_text(value: &str) -> String {
+    value.trim_start_matches('\u{feff}').replace("\r\n", "\n")
 }
 
 fn start_idle_reaper(manager: Weak<Manager>) {
@@ -1639,6 +1849,39 @@ mod tests {
             .finish_request(request_id, request.token, epoch)
             .unwrap());
         assert!(!context.requests.lock().unwrap().contains_key(request_id));
+    }
+
+    #[test]
+    fn readability_accepts_source_text_and_retains_document_bounds() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("sample.rs"), "fn sample() {}\n").unwrap();
+        let manager = Manager::new(temp.path());
+        let context = Arc::new(context(temp.path()));
+        manager
+            .contexts
+            .lock()
+            .unwrap()
+            .insert(context.id.clone(), Arc::clone(&context));
+        for content in ["", "fn sample() {\r\n\t}\n"] {
+            let error = manager
+                .check_readability(
+                    "desktop:one",
+                    &json!({"contextId":context.id,"path":"sample.rs","content":content}),
+                )
+                .unwrap_err();
+            assert_eq!(error.to_string(), "navigation_not_ready");
+        }
+        let oversized = "x".repeat(lsp::MAX_DOCUMENT_BYTES + 1);
+        let error = manager
+            .check_readability(
+                "desktop:one",
+                &json!({"contextId":context.id,"path":"sample.rs","content":oversized}),
+            )
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .starts_with("navigation_document_too_large"));
+        manager.shutdown();
     }
 
     #[test]

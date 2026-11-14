@@ -62,3 +62,8 @@
 - Type Definition and Implementation use distinct fixed LSP methods/capability flags with existing bounded/cancel/stale/chooser behavior. Python discovers local and exact-project Poetry environments without executing an interpreter. TS aliases retain normal server behavior and project compiler preference.
 - Exact S4 navigation71, peer25, transport37 tests passed; runtime rebuilt/copied. Actual TS/JS/Python/Rust/Java semantic matrix passed with no skips, including TS alias/declarations, venv, Rust workspace/std, Java class/interface/JDK. Fast gate13/13.
 - Remaining: S5 native readability commit and final bundled self-checkout origin regression fix. Open external checks: protected DSE endpoint, NSIS artifact, full pre-merge check.
+
+## S5 complete
+- Native readability endpoints use scoped unopened samples, never didOpen them, and compare native Rust VFS text or fixed Java-helper digest against editor-visible text. Confirmed mismatch shows selected executable and Copy path; inconclusive does not assert success. No project plaintext shadow copies.
+- Exact S5 navigation74/peer25/transport37 and fast13/13 passed. Full real-server matrix passed with zero skips, including both native normal-readable/altered-blocked cases against the current private Java payload.
+- Remaining: final narrow bundled self-checkout origin regression and acceptance ledger. External gaps remain actual protected endpoint, NSIS artifact, and full check before main merge.

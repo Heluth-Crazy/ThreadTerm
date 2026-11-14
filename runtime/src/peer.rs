@@ -56,6 +56,7 @@ pub(crate) const DESKTOP_EDITOR_NAVIGATION_METHODS: &[&str] = &[
     "editorNavigation.projectPolicy",
     "editorNavigation.setProjectPolicy",
     "editorNavigation.readTarget",
+    "editorNavigation.checkReadability",
     "editorNavigation.prepare",
     "editorNavigation.status",
     "editorNavigation.sync",

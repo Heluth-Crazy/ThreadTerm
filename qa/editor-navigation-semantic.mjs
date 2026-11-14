@@ -46,9 +46,23 @@ async function start() {
   peer = await until(async () => { try { const candidate = await connectPeer(`${pipe}-control`); await candidate.auth((await readFile(join(data, 'runtime.credential'), 'utf8')).trim()); return candidate; } catch { return undefined; } }, 'runtime pipe');
 }
 async function addProject(path, name) { return value(await peer.request('project.add', { path, name, operationId: randomUUID() })); }
-async function semantic({ projectId, id, language, source, token, checks, timeout = 90_000 }) {
+async function semantic({ projectId, id, language, source, token, checks, readability, timeout = 90_000 }) {
   const prepared = value(await peer.request('editorNavigation.prepare', { projectId, bufferGroup: `semantic-${id}`, language }));
   await until(async () => { const status = value(await peer.request('editorNavigation.status', { contextId: prepared.contextId })); if (status.state === 'failed') throw Error(status.message ?? `${id} preparation failed`); return status.state === 'ready'; }, `${id} ready`, timeout);
+  if (readability) {
+    const unopened = await readFile(join(project, readability.path), 'utf8');
+    const normal = value(await peer.request('editorNavigation.checkReadability', { contextId: prepared.contextId, path: readability.path, content: unopened }));
+    if (normal.state === 'inconclusive' && !readability.required) {
+      report.skipped.push({ id, reason: 'rust-analyzer unreadable-file probe is inconclusive on this host' });
+    } else {
+      assert.equal(normal.state, 'readable', `${id} normal unopened file must be readable: ${JSON.stringify(normal)}`);
+      assert.equal(normal.executable, readability.executable, `${id} readable result identifies the selected native executable`);
+      const altered = value(await peer.request('editorNavigation.checkReadability', { contextId: prepared.contextId, path: readability.path, content: `${unopened}\n${readability.comment}` }));
+      assert.equal(altered.state, 'blocked', `${id} changed supplied text must expose a native-reader mismatch`);
+      assert.equal(altered.executable, readability.executable, `${id} block identifies the exact selected executable`);
+      report.checks.push({ id, readability: { normal, altered } });
+    }
+  }
   const content = await readFile(join(project, source), 'utf8');
   await peer.request('editorNavigation.sync', { contextId: prepared.contextId, documents: [{ path: source, content, version: 1 }] });
   for (const check of checks) {
@@ -93,8 +107,8 @@ try {
   await semantic({ projectId: fixtureProject.id, id: 'typescript', language: 'typescript', source: 'src/app.ts', token: 'Dog', checks: [{ method: 'definition', expect: target => target.path === 'src/models.ts' }, { method: 'typeDefinition', token: 'Animal', expect: target => target.path === 'src/models.ts' }, { method: 'implementation', token: 'Animal', expect: target => target.path === 'src/models.ts' }, { method: 'definition', token: 'ExternalThing', expect: target => target.targetId && target.readOnly, library: true }] });
   await semantic({ projectId: fixtureProject.id, id: 'javascript', language: 'javascript', source: 'src/js-app.js', token: 'jsTarget', checks: [{ method: 'definition', expect: target => target.path === 'src/js-target.js' }] });
   await semantic({ projectId: fixtureProject.id, id: 'python-venv', language: 'python', source: 'python_app.py', token: 'PackageThing', checks: [{ method: 'definition', expect: target => target.targetId && target.readOnly, library: true }] });
-  if (manual.rust) await semantic({ projectId: fixtureProject.id, id: 'rust-workspace', language: 'rust', source: 'app/src/main.rs', token: 'shared_value', checks: [{ method: 'definition', expect: target => target.path === 'shared/src/lib.rs' }, { method: 'definition', token: 'Option', expect: target => target.targetId && target.readOnly, library: true }], timeout: 120_000 }); else report.skipped.push({ id: 'rust-workspace', reason: 'no managed Rust tool in manifest' });
-  if (manual.java && manual.jdtls) await semantic({ projectId: fixtureProject.id, id: 'java', language: 'java', source: 'java-src/demo/App.java', token: 'Dog', checks: [{ method: 'definition', expect: target => target.path === 'java-src/demo/Dog.java' }, { method: 'typeDefinition', token: 'Animal', expect: target => target.path === 'java-src/demo/Animal.java' }, { method: 'implementation', token: 'Animal', expect: target => target.path === 'java-src/demo/Dog.java' }, { method: 'definition', token: 'ArrayList', expect: target => target.targetId && target.readOnly, library: true }], timeout: 180_000 }); else report.skipped.push({ id: 'java', reason: 'no managed Java/JDT LS paths in manifest' });
+  if (manual.rust) await semantic({ projectId: fixtureProject.id, id: 'rust-workspace', language: 'rust', source: 'app/src/main.rs', token: 'shared_value', checks: [{ method: 'definition', expect: target => target.path === 'shared/src/lib.rs' }, { method: 'definition', token: 'Option', expect: target => target.targetId && target.readOnly, library: true }], readability: { path: 'shared/src/lib.rs', executable: manual.rust, comment: '// supplied content differs from disk', required: false }, timeout: 120_000 }); else report.skipped.push({ id: 'rust-workspace', reason: 'no managed Rust tool in manifest' });
+  if (manual.java && manual.jdtls) await semantic({ projectId: fixtureProject.id, id: 'java', language: 'java', source: 'java-src/demo/App.java', token: 'Dog', checks: [{ method: 'definition', expect: target => target.path === 'java-src/demo/Dog.java' }, { method: 'typeDefinition', token: 'Animal', expect: target => target.path === 'java-src/demo/Animal.java' }, { method: 'implementation', token: 'Animal', expect: target => target.path === 'java-src/demo/Dog.java' }, { method: 'definition', token: 'ArrayList', expect: target => target.targetId && target.readOnly, library: true }], readability: { path: 'java-src/demo/Dog.java', executable: manual.java, comment: '// supplied content differs from disk', required: true }, timeout: 180_000 }); else report.skipped.push({ id: 'java', reason: 'no managed Java/JDT LS paths in manifest' });
   await policyFixtures(); report.passed = true;
 } catch (error) { report.errors.push(error instanceof Error ? error.stack ?? error.message : String(error)); throw error; }
 finally { if (peer) { await peer.request('runtime.shutdown', { operationId: randomUUID() }).catch(() => {}); peer.close(); } if (daemon?.exitCode === null) daemon.kill(); await mkdir(dirname(reportPath), { recursive: true }); await writeFile(reportPath, JSON.stringify(report, null, 2)); await rm(scratch, { recursive: true, force: true }).catch(() => {}); console.log(JSON.stringify(report, null, 2)); }
