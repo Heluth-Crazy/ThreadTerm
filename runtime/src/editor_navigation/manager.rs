@@ -91,6 +91,8 @@ struct ContextState {
     transport: Option<Arc<Transport>>,
     incremental_sync: bool,
     definition_supported: bool,
+    type_definition_supported: bool,
+    implementation_supported: bool,
     symbols_supported: bool,
     documents: HashMap<PathBuf, Document>,
     version_fences: HashMap<PathBuf, VersionFence>,
@@ -189,7 +191,9 @@ impl Manager {
             "editorNavigation.prepare" => self.prepare(db, principal, params),
             "editorNavigation.status" => self.status(principal, params),
             "editorNavigation.sync" => self.sync(principal, params),
-            "editorNavigation.definition" => self.definition(principal, params),
+            "editorNavigation.definition" => self.definition(principal, params, "textDocument/definition"),
+            "editorNavigation.typeDefinition" => self.definition(principal, params, "textDocument/typeDefinition"),
+            "editorNavigation.implementation" => self.definition(principal, params, "textDocument/implementation"),
             "editorNavigation.documentSymbols" => self.document_symbols(principal, params),
             "editorNavigation.cancel" => self.cancel(principal, params),
             "editorNavigation.release" => self.release(principal, params),
@@ -561,7 +565,7 @@ impl Manager {
         Ok(json!({"accepted":true}))
     }
 
-    fn definition(&self, principal: &str, params: &Value) -> Result<Value> {
+    fn definition(&self, principal: &str, params: &Value, method: &str) -> Result<Value> {
         let object = exact_object(
             params,
             &[
@@ -586,6 +590,7 @@ impl Manager {
             bounded_string(object, "contextId", MAX_ID_BYTES)?,
         )?;
         context.definition(
+            method,
             bounded_string(object, "path", 4_096)?,
             integer(object, "version")?,
             integer(object, "line")?,
@@ -827,6 +832,8 @@ impl NavigationContext {
                 transport: None,
                 incremental_sync: false,
                 definition_supported: false,
+                type_definition_supported: false,
+                implementation_supported: false,
                 symbols_supported: false,
                 documents: HashMap::new(),
                 version_fences: HashMap::new(),
@@ -981,6 +988,7 @@ impl NavigationContext {
 
     fn definition(
         &self,
+        method: &str,
         path: &str,
         version: i64,
         line: i64,
@@ -992,8 +1000,14 @@ impl NavigationContext {
         }
         let _operation = self.admit_operation()?;
         let (transport, document, definition_supported, _) = self.ready_document(path, version)?;
-        if !definition_supported {
-            return Err(anyhow!("navigation_unsupported_capability: language server does not advertise definition support"));
+        let supported = match method {
+            "textDocument/definition" => definition_supported,
+            "textDocument/typeDefinition" => self.state.lock().map_err(|_| anyhow!("navigation_internal"))?.type_definition_supported,
+            "textDocument/implementation" => self.state.lock().map_err(|_| anyhow!("navigation_internal"))?.implementation_supported,
+            _ => return Err(anyhow!("navigation_unsupported_capability")),
+        };
+        if !supported {
+            return Err(anyhow!("navigation_unsupported_capability: this language tool does not support the requested navigation"));
         }
         let (line, character) = lsp::validate_position(&document.content, line, column)?;
         let request = self.begin_request(request_id)?;
@@ -1003,7 +1017,7 @@ impl NavigationContext {
             .lock()
             .map_err(|_| anyhow!("navigation_internal"))? = Instant::now();
         let result = transport.request(
-            "textDocument/definition",
+            method,
             json!({"textDocument":{"uri":document.uri},"position":{"line":line,"character":character}}),
             LOOKUP_TIMEOUT, Some(&request.cancelled),
             |id| request.lsp_id.store(id, Ordering::SeqCst),
@@ -1155,6 +1169,8 @@ impl NavigationContext {
         transport: Arc<Transport>,
         incremental: bool,
         definition_supported: bool,
+        type_definition_supported: bool,
+        implementation_supported: bool,
         symbols_supported: bool,
         generation: u64,
     ) -> Result<()> {
@@ -1193,6 +1209,8 @@ impl NavigationContext {
         state.message = None;
         state.incremental_sync = incremental;
         state.definition_supported = definition_supported;
+        state.type_definition_supported = type_definition_supported;
+        state.implementation_supported = implementation_supported;
         state.symbols_supported = symbols_supported;
         state.transport = Some(transport);
         Ok(())
@@ -1294,6 +1312,8 @@ fn initialize_context(manager: &Arc<Manager>, context: &Arc<NavigationContext>) 
                 "experimental":if context.family == Family::Rust { json!({"serverStatusNotification":true}) } else { json!({}) },
                 "textDocument":{
                     "definition":{"linkSupport":true},
+                    "typeDefinition":{"linkSupport":true},
+                    "implementation":{"linkSupport":true},
                     "documentSymbol":{"hierarchicalDocumentSymbolSupport":true}
                 }
             },
@@ -1348,6 +1368,8 @@ fn initialize_context(manager: &Arc<Manager>, context: &Arc<NavigationContext>) 
         capability_enabled(response.pointer("/capabilities/definitionProvider"));
     let symbols_supported =
         capability_enabled(response.pointer("/capabilities/documentSymbolProvider"));
+    let type_definition_supported = capability_enabled(response.pointer("/capabilities/typeDefinitionProvider"));
+    let implementation_supported = capability_enabled(response.pointer("/capabilities/implementationProvider"));
     transport.notify("initialized", json!({}))?;
     if let Some(settings) = launch.settings {
         transport.notify(
@@ -1388,6 +1410,8 @@ fn initialize_context(manager: &Arc<Manager>, context: &Arc<NavigationContext>) 
         transport,
         sync_kind == 2,
         definition_supported,
+        type_definition_supported,
+        implementation_supported,
         symbols_supported,
         generation,
     )

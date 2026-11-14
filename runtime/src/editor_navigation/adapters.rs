@@ -105,7 +105,13 @@ pub(super) fn resolve(
     let launch = match family {
         Family::TypeScript => typescript(tools, root),
         Family::Rust => rust(tools),
-        Family::Python => python(tools),
+        Family::Python => {
+            let mut launch = python(tools)?;
+            let mut settings = super::python_env::python_settings(root);
+            settings["python"]["analysis"]["diagnosticMode"] = json!("openFilesOnly");
+            launch.settings = Some(settings);
+            Ok(launch)
+        }
         Family::Java => java(tools, context_data),
     }?;
     validate_server_origin(&launch.spec.program, root)?;

@@ -7,6 +7,7 @@ mod java_projects;
 mod manager;
 mod managed;
 mod provisioning;
+mod python_env;
 mod transport;
 
 use anyhow::Result;

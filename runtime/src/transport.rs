@@ -276,6 +276,8 @@ fn request_lane(method: &str) -> Lane {
             | "editorNavigation.status"
             | "editorNavigation.sync"
             | "editorNavigation.definition"
+            | "editorNavigation.typeDefinition"
+            | "editorNavigation.implementation"
             | "editorNavigation.documentSymbols"
             | "editorNavigation.cancel"
             | "editorNavigation.release"

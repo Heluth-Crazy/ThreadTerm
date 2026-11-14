@@ -31,3 +31,6 @@
 - Official Java archive205421281 bytes hash verified, real managed install/corruption/cancel/repair passed. Offline Maven decompiled + attached source and Gradle class targets passed with no host JAVA_HOME/Java PATH.
 - Simulated installed-resource layout ran TS/Python/tsserver as ThreadTerm.exe under resources/language-tools; zero pre-action processes and release cleanup passed.
 - Investigations followed pinpoints and widened traces: missing TokioIO driver, malformed JDT hash, extra library wire field, multiline readability validation, JVM banner parsing, Maven cache prerequisite, lazy source HTTP via JVM thread dump, Gradle compiler requirement, JVM-argument list type, and Project Files focus. No timeout increase or unexplained retry was used as a fix.
+
+## S4 exact snapshot
+- Rust navigation71/peer25/transport37 and fast13/13 passed. Real semantic probe passed all five languages with no skips; the S4 snapshot excludes S5 readability calls deliberately.

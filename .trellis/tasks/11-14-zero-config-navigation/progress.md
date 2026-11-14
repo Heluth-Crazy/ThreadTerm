@@ -57,3 +57,8 @@
 ## S3 complete
 - Java Maven/Gradle import, consent/policy, all-language read-only grants, local Java source/decompiler provider, and Project Files tabs are complete. Private Java includes compiler modules because the JRE-only archive cannot import modern Gradle projects.
 - Done: exact S3 backend and frontend gates plus real managed/Java import/resource-layout probes. Remaining: separate S4 semantic/Python and S5 readability commits/gates, then final top-of-stack acceptance ledger. Open issue: actual protected DSE endpoint and full NSIS installer validation require the owner environment.
+
+## S4 complete
+- Type Definition and Implementation use distinct fixed LSP methods/capability flags with existing bounded/cancel/stale/chooser behavior. Python discovers local and exact-project Poetry environments without executing an interpreter. TS aliases retain normal server behavior and project compiler preference.
+- Exact S4 navigation71, peer25, transport37 tests passed; runtime rebuilt/copied. Actual TS/JS/Python/Rust/Java semantic matrix passed with no skips, including TS alias/declarations, venv, Rust workspace/std, Java class/interface/JDK. Fast gate13/13.
+- Remaining: S5 native readability commit and final bundled self-checkout origin regression fix. Open external checks: protected DSE endpoint, NSIS artifact, full pre-merge check.

@@ -79,6 +79,7 @@ impl LibraryGrants {
         for venv in [root.join(".venv"), root.join("venv")] {
             roots.extend(venv_site_packages(&venv));
         }
+        roots.extend(super::python_env::site_package_roots(root));
         if let Some(tools) = env::var_os("THREADTERM_LANGUAGE_TOOLS_ROOT") {
             roots.push(
                 PathBuf::from(tools)
