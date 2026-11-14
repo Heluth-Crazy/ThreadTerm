@@ -1,8 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import type { RequestResult } from '@threadterm/protocol';
 import { request } from '../bridge';
 import { navigationError, type NavigationLocation } from '../editorNavigation';
 import { SurfaceDialog } from './SurfaceDialog';
+import { showContextMenu } from './ContextMenu';
+import { SettingsSwitch } from './SettingsControls';
+import { Select } from './ui/Select';
+import { WbIcon } from '../workbench/icons';
 import './editor-navigation.css';
 
 export function EditorNavigationChooser({ title, targets, truncated, zh, onClose, onSelect }: { title: string; targets: NavigationLocation[]; truncated: boolean; zh: boolean; onClose: () => void; onSelect: (value: NavigationLocation) => void }) {
@@ -111,25 +115,79 @@ export function EditorNavigationSettings({ zh, onClose, onChanged, projectId, wo
     try { const next = await request('editorNavigation.setProjectPolicy', { projectId, worktreePath, ...patch }); if (mounted.current) setProjectPolicy(next); }
     catch (failure) { if (mounted.current) setError(navigationError(failure, zh)); }
   };
-  return <SurfaceDialog title={zh ? '代码跳转' : 'Code navigation'} onClose={onClose} className="editor-navigation-dialog" footer={<><button className="btn" onClick={() => void load()} disabled={saving}>{zh ? '重新检测' : 'Detect again'}</button><button className="btn btn-primary" onClick={() => void save()} disabled={!value || saving}>{zh ? '保存' : 'Save'}</button></>}>
-    <p className="note">{zh ? '首次跳转或查看符号时才启动。工具只会在你点击安装后下载，设置只保存在这台电脑。' : 'Code help starts only when you use it. Tools download only after you choose Install, and these settings stay on this computer.'}</p>
-    {error && <p role="alert">{error}</p>}
-    {!value && !error && <p>{zh ? '正在检测…' : 'Detecting…'}</p>}
-    {value && <div className="editor-navigation-settings"><div className="editor-navigation-group"><label className="editor-navigation-toggle"><input type="checkbox" checked={value.enabled} onChange={event => setValue({ ...value, enabled: event.target.checked })} /><span>{zh ? '启用代码跳转' : 'Enable code navigation'}</span></label></div>
-      <div className="editor-navigation-group">{languages.map(language => {
-        const tools = language.id === 'java' ? value.detected.filter(tool => tool.id === 'java' || tool.id === 'jdtls') : value.detected.filter(tool => tool.id === language.id);
-        const ready = tools.length > 0 && tools.every(tool => tool.available);
-        const managed = language.managed;
-        const status = managed ? installs[managed] : undefined;
-        const busy = status?.state === 'downloading' || status?.state === 'installing';
-        const details = tools.map(tool => [sourceLabel(tool.source, zh), tool.version, tool.message ?? tool.path].filter(Boolean).join(' · ')).filter(Boolean).join(' / ');
-        return <div className="editor-navigation-tool-row" key={language.id}><div><strong>{language.label}</strong><small>{(managed && removing === managed) ? (zh ? '正在移除…' : 'Removing…') : status?.message ?? (busy ? (zh ? '正在准备…' : 'Preparing…') : details || (ready ? (zh ? '可用' : 'Ready') : (zh ? '尚未准备好' : 'Not ready')))}</small>{status?.total !== undefined && <small>{status.received ?? 0} / {status.total}</small>}</div><div className="editor-navigation-tool-actions">{managed && busy && removing !== managed && <button className="btn btn-sm" onClick={() => void cancelInstall(managed)}>{zh ? '取消' : 'Cancel'}</button>}{managed && !busy && !ready && <button className="btn btn-sm btn-primary" onClick={() => void install(managed)}>{zh ? '安装' : 'Install'}</button>}{managed && !busy && ready && <button className="btn btn-sm" onClick={() => void install(managed)}>{zh ? '修复' : 'Repair'}</button>}{managed && !busy && <button className="btn btn-sm" onClick={() => void installFromFile(managed)}>{zh ? '从文件安装…' : 'Install from file…'}</button>}{managed && !busy && tools.some(tool => tool.source === 'ThreadTerm') && <button className="btn btn-sm" onClick={() => void remove(managed)}>{zh ? '移除' : 'Remove'}</button>}</div></div>;
-      })}</div>
-      <button className="editor-navigation-advanced" type="button" aria-expanded={advanced} onClick={() => setAdvanced(value => !value)}>{advanced ? (zh ? '隐藏高级选项' : 'Hide advanced options') : (zh ? '高级选项' : 'Advanced options')}</button>
-      {advanced && <div className="editor-navigation-group editor-navigation-advanced-fields">{(Object.keys(advancedTools) as Array<keyof typeof advancedTools>).map(id => <label key={id}><span>{advancedTools[id]}</span><input type="text" value={value.tools[id] ?? ''} placeholder={id === 'jdtls' ? (zh ? '服务文件夹' : 'Service folder') : (zh ? '选择已有程序的位置' : 'Choose an existing program location')} onChange={event => setValue({ ...value, tools: { ...value.tools, [id]: event.target.value } })} /><small>{zh ? '留空会按顺序使用 ThreadTerm、应用自带和系统中的工具。' : 'Leave empty to use ThreadTerm, built-in, then system tools in order.'}</small></label>)}</div>}
-      {projectPolicy && (projectPolicy.hasGradle || projectPolicy.hasMaven) && <div className="editor-navigation-group editor-navigation-project-policy">{projectPolicy.hasGradle && <div className="editor-navigation-tool-row"><div><strong>{zh ? 'Gradle 项目' : 'Gradle project'}</strong><small>{projectPolicy.gradle === 'allow' ? (zh ? '已允许导入' : 'Import allowed') : projectPolicy.gradle === 'deny' ? (zh ? '已拒绝导入' : 'Import declined') : (zh ? '跳转时会先询问' : 'Ask before importing')}</small></div>{projectPolicy.gradle !== 'ask' && <button className="btn btn-sm" onClick={() => void updateProjectPolicy({ gradle: projectPolicy.gradle === 'allow' ? 'deny' : 'allow' })}>{projectPolicy.gradle === 'allow' ? (zh ? '拒绝' : 'Decline') : (zh ? '允许' : 'Allow')}</button>}</div>}{projectPolicy.hasMaven && <label className="editor-navigation-toggle"><input type="checkbox" checked={projectPolicy.mavenOnline} onChange={event => void updateProjectPolicy({ mavenOnline: event.target.checked })} /><span>{zh ? '允许 Maven 下载依赖' : 'Allow Maven downloads'}</span></label>}</div>}
-      <p className="note">{zh ? 'Java 项目会先使用本地缓存；运行 Gradle 项目脚本前会询问你。Rust 的生成代码可能无法跳转。' : 'Java uses local caches first and asks before running Gradle project scripts. Rust generated code can be unavailable.'}</p>
-      <p className="note">{zh ? '语言服务按自身权限读取项目；文件兼容模式不会授予它们访问权限。' : 'Language services use their own file access permissions; file compatibility mode does not grant them access.'}</p>
+  // One card per concern, one line per language, as on Settings › Agents (owner 2026-11-14: the reference page):
+  // the state sits at the end, at most one primary button (Install, or Cancel while it runs), the rest under ⋯.
+  const stateOf = (language: typeof languages[number], current: Configuration) => {
+    const tools = language.id === 'java' ? current.detected.filter(tool => tool.id === 'java' || tool.id === 'jdtls') : current.detected.filter(tool => tool.id === language.id);
+    const ready = tools.length > 0 && tools.every(tool => tool.available);
+    const managed = language.managed, status = managed ? installs[managed] : undefined;
+    const busy = status?.state === 'downloading' || status?.state === 'installing';
+    const source = tools.map(tool => sourceLabel(tool.source, zh)).find(Boolean), version = tools.map(tool => tool.version).find(Boolean);
+    const problem = tools.find(tool => !tool.available && tool.message)?.message;
+    const removable = tools.some(tool => tool.source === 'ThreadTerm');
+    const percent = status?.total ? Math.round(((status.received ?? 0) / status.total) * 100) : undefined;
+    const removingThis = Boolean(managed && removing === managed);
+    const kind = removingThis || busy ? 'busy' : status?.state === 'failed' ? 'failed' : ready ? 'ready' : managed ? 'missing' : 'failed';
+    const label = { busy: removingThis ? (zh ? '正在移除' : 'Removing') : status?.state === 'downloading' ? (zh ? `正在下载${percent === undefined ? '' : ` ${percent}%`}` : `Downloading${percent === undefined ? '' : ` ${percent}%`}`) : (zh ? '正在安装' : 'Installing'), failed: zh ? '不可用' : 'Unavailable', ready: zh ? '可用' : 'Ready', missing: zh ? '未安装' : 'Not installed' }[kind];
+    const detail = status?.state === 'failed' ? status.message : ready ? [source, version].filter(Boolean).join(' · ') : managed ? (problem ?? (zh ? '点击安装，无需自己配置。' : 'Install sets it up for you.')) : problem;
+    return { ready, managed, busy, removable, kind, label, detail };
+  };
+  const openMore = (event: ReactMouseEvent<HTMLButtonElement>, language: typeof languages[number], ready: boolean, removable: boolean) => {
+    const anchor = event.currentTarget, box = anchor.getBoundingClientRect(), managed = language.managed;
+    showContextMenu({ x: box.right - 220, y: box.bottom + 4, restoreFocus: anchor, items: [
+      ...(managed && ready ? [{ id: 'repair', label: zh ? '修复' : 'Repair', onSelect: () => void install(managed) }] : []),
+      ...(managed ? [{ id: 'install-file', label: zh ? '从文件安装…' : 'Install from file…', onSelect: () => void installFromFile(managed) }] : []),
+      { id: 'custom', label: zh ? '使用自选位置…' : 'Use a custom location…', onSelect: () => setAdvanced(true) },
+      ...(managed && removable ? [{ id: 'separator', label: '', separator: true }, { id: 'remove', label: zh ? '移除' : 'Remove', danger: true, onSelect: () => void remove(managed) }] : []),
+    ] });
+  };
+  const readyCount = value ? languages.filter(language => stateOf(language, value).ready).length : 0;
+  return <SurfaceDialog title={zh ? '代码跳转' : 'Code navigation'} onClose={onClose} className="editor-navigation-dialog" footer={<><button type="button" className="cg-ghost" onClick={() => void load()} disabled={saving}>{zh ? '重新检测' : 'Detect again'}</button><span className="editor-navigation-footer-gap" /><button className="btn btn-primary" onClick={() => void save()} disabled={!value || saving}>{saving ? (zh ? '正在保存…' : 'Saving…') : (zh ? '保存' : 'Save')}</button></>}>
+    {error && <p className="surface-error" role="alert">{error}</p>}
+    {!value && !error && <p role="status">{zh ? '正在检测…' : 'Detecting…'}</p>}
+    {value && <div className="editor-navigation-settings">
+      <section className="editor-navigation-card">
+        <div className="editor-navigation-row">
+          <div className="editor-navigation-main"><strong>{zh ? '跨文件跳转到定义' : 'Jump to definitions across files'}</strong><small>{zh ? '首次跳转时才启动；工具只在你点击安装后下载，设置只保存在这台电脑。' : 'Starts on your first jump. Tools download only when you click Install, and settings stay on this computer.'}</small></div>
+          <SettingsSwitch aria-label={zh ? '启用代码跳转' : 'Enable code navigation'} checked={value.enabled} onChange={enabled => setValue({ ...value, enabled })}>{''}</SettingsSwitch>
+        </div>
+      </section>
+      <section className="editor-navigation-card" aria-label={zh ? '语言' : 'Languages'}>
+        <div className="editor-navigation-head"><strong>{zh ? '语言' : 'Languages'}</strong><small>{zh ? `${readyCount} 个可用 · ${languages.length - readyCount} 个需要设置` : `${readyCount} ready · ${languages.length - readyCount} need setup`}</small></div>
+        {languages.map(language => {
+          const state = stateOf(language, value), managed = state.managed;
+          return <div className="editor-navigation-row editor-navigation-tool-row" key={language.id}>
+            <div className="editor-navigation-main"><strong>{language.label}</strong>{state.detail && <small>{state.detail}</small>}</div>
+            <span className={`editor-navigation-state is-${state.kind}`}>{state.kind === 'busy' ? <span className="editor-navigation-spin" aria-hidden="true" /> : <span className="editor-navigation-dot" aria-hidden="true" />}{state.label}</span>
+            {managed && state.busy && removing !== managed && <button type="button" className="cg-ghost" onClick={() => void cancelInstall(managed)}>{zh ? '取消' : 'Cancel'}</button>}
+            {managed && !state.busy && !state.ready && <button type="button" className="cg-ghost cg-primary" onClick={() => void install(managed)}>{zh ? '安装' : 'Install'}</button>}
+            <button type="button" className="cg-ghost cg-icon" disabled={state.busy} aria-label={zh ? `${language.label} 的更多操作` : `More actions for ${language.label}`} title={zh ? '更多' : 'More'} onClick={event => openMore(event, language, state.ready, state.removable)}><WbIcon name="more" /></button>
+          </div>;
+        })}
+      </section>
+      {projectPolicy && (projectPolicy.hasGradle || projectPolicy.hasMaven) && <section className="editor-navigation-card editor-navigation-project-policy" aria-label={zh ? '此项目' : 'This project'}>
+        <div className="editor-navigation-head"><strong>{zh ? '此项目' : 'This project'}</strong></div>
+        {projectPolicy.hasGradle && <div className="editor-navigation-row">
+          <div className="editor-navigation-main"><strong>{zh ? '导入 Gradle 项目' : 'Import the Gradle project'}</strong><small>{zh ? '导入会运行项目自己的 Gradle 构建。' : "Importing runs the project's own Gradle build."}</small></div>
+          <Select className="btn-sm" aria-label={zh ? '导入 Gradle 项目' : 'Import the Gradle project'} value={projectPolicy.gradle} onChange={event => { const gradle = event.target.value; if (gradle === 'allow' || gradle === 'deny') void updateProjectPolicy({ gradle }); }}>
+            {projectPolicy.gradle === 'ask' && <option value="ask">{zh ? '跳转时询问' : 'Ask first'}</option>}
+            <option value="allow">{zh ? '允许' : 'Allow'}</option>
+            <option value="deny">{zh ? '不导入' : "Don't import"}</option>
+          </Select>
+        </div>}
+        {projectPolicy.hasMaven && <div className="editor-navigation-row">
+          <div className="editor-navigation-main"><strong>{zh ? '下载缺少的 Maven 依赖' : 'Download missing Maven dependencies'}</strong><small>{zh ? '关闭时只使用本机缓存。' : 'When off, only the local cache is used.'}</small></div>
+          <SettingsSwitch aria-label={zh ? '允许 Maven 下载依赖' : 'Allow Maven downloads'} checked={projectPolicy.mavenOnline} onChange={mavenOnline => void updateProjectPolicy({ mavenOnline })}>{''}</SettingsSwitch>
+        </div>}
+      </section>}
+      <section className="editor-navigation-card">
+        <button className="editor-navigation-row editor-navigation-disclosure" type="button" aria-expanded={advanced} onClick={() => setAdvanced(open => !open)}>
+          <span className="editor-navigation-main"><strong>{zh ? '自选工具位置' : 'Custom tool locations'}</strong><small>{zh ? '留空时依次使用 ThreadTerm、应用自带和系统中的工具。' : 'Leave empty to use ThreadTerm, built-in, then system tools.'}</small></span>
+          <WbIcon name="chevron-right" />
+        </button>
+        {advanced && <div className="editor-navigation-advanced-fields">{(Object.keys(advancedTools) as Array<keyof typeof advancedTools>).map(id => <label key={id}><span>{advancedTools[id]}</span><input type="text" value={value.tools[id] ?? ''} placeholder={id === 'jdtls' ? (zh ? '服务文件夹' : 'Service folder') : (zh ? '选择已有程序的位置' : 'Choose an existing program location')} onChange={event => setValue({ ...value, tools: { ...value.tools, [id]: event.target.value } })} /></label>)}</div>}
+      </section>
+      <p className="editor-navigation-note">{zh ? 'Java 项目会先用本机缓存，运行 Gradle 构建前会先问你。如果文件保护软件拦截了某个工具，ThreadTerm 会告诉你需要放行哪个程序。' : 'Java uses local caches first and asks before running a Gradle build. If file protection software blocks a tool, ThreadTerm names the program to allow.'}</p>
     </div>}
   </SurfaceDialog>;
 }

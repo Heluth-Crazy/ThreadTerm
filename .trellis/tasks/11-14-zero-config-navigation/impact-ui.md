@@ -180,3 +180,12 @@ renderer/src/components/FileWorkspace.tsx
 ## Legacy host probe follow-up
 - Level 3 graph/host trace retained in hosts-level3.txt. The parent probe expected Ctrl+B outside the editor to toggle the side bar, but the unchanged feat/mac-style WorkbenchSideBar uses Ctrl+Alt+B (also visible in the failing capture’s button title). Updated QA to retain the no-semantic Ctrl+B assertion and toggle the side bar with its current shortcut. No production shortcut change.
 - Async Remove probe initially used a nested-scoped Playwright `has` locator; capture proved Install was visible. Corrected that selector; final zero-config UI passed all five scenarios.
+
+## 2026-11-14 (Claude review) — Code navigation dialog in the Settings › Agents grammar
+- Owner reference: Settings › Agents is the best-looking page; controls inside outlined boxes are ghosts.
+- `EditorNavigationSettings` (impact: useEditorNavigation → FileWorkspaceInstance; render only, props unchanged).
+  One card per concern; one line per language with the state at the end (Ready / Not installed / Downloading n% /
+  Unavailable), at most one primary button (Install, or Cancel while it runs); Repair, Install from file…, Use a
+  custom location… and Remove moved under ⋯ (`showContextMenu`). Switches replace the two checkboxes; Gradle is a
+  three-state popup (Ask first / Allow / Don't import). The file-compatibility note is rewritten without jargon.
+- `qa/editor-navigation-zero-config-ui.mjs` opens ⋯ for Install from file… and Remove; PASS.

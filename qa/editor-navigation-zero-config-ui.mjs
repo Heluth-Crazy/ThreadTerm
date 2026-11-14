@@ -58,12 +58,14 @@ try {
 
   // Grouped Settings, offline archive picker, actions and keyboard focus.
   await page.getByRole('button', { name: 'Open language services' }).click(); const settings=page.locator('.editor-navigation-dialog'); await settings.waitFor();
-  for (const label of ['TypeScript / JavaScript', 'Python', 'Rust', 'Java', 'Advanced options']) await settings.getByText(label, { exact: true }).waitFor();
-  await settings.getByRole('button', { name: 'Install from file…' }).nth(0).focus(); assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Install from file…', 'grouped settings actions have a visible keyboard focus target');
-  await settings.getByRole('button', { name: 'Install from file…' }).nth(0).click(); await page.waitForFunction(() => window.qa.calls.some(call => call.method==='editorNavigation.install' && call.params.archivePaths?.[0]==='D:/fixture/rust-analyzer.zip'));
-  await settings.getByRole('button', { name: 'Install from file…' }).nth(1).click(); await page.waitForFunction(() => window.qa.calls.some(call => call.method==='editorNavigation.install' && call.params.archivePaths?.[2]==='D:/fixture/lombok.jar'));
+  for (const label of ['TypeScript / JavaScript', 'Python', 'Rust', 'Java', 'Custom tool locations']) await settings.getByText(label, { exact: true }).waitFor();
+  // One line per language (Settings › Agents grammar): Install is the only visible button; the rest sits under ⋯.
+  const more = name => settings.getByRole('button', { name: `More actions for ${name}`, exact: true }), pick = name => page.getByRole('menuitem', { name, exact: true }).click();
+  await more('Rust').focus(); assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'More actions for Rust', 'grouped settings actions have a visible keyboard focus target');
+  await more('Rust').click(); await pick('Install from file…'); await page.waitForFunction(() => window.qa.calls.some(call => call.method==='editorNavigation.install' && call.params.archivePaths?.[0]==='D:/fixture/rust-analyzer.zip'));
+  await more('Java').click(); await pick('Install from file…'); await page.waitForFunction(() => window.qa.calls.some(call => call.method==='editorNavigation.install' && call.params.archivePaths?.[2]==='D:/fixture/lombok.jar'));
   for (const [theme, width] of [['light',1280], ['light',1440], ['light',1920], ['dark',1280], ['dark',1440], ['dark',1920]]) await shotSettings(theme, width);
-  await settings.getByRole('button', { name: 'Remove' }).click(); await page.waitForFunction(() => window.qa.calls.some(call => call.method==='editorNavigation.removeTool'));
+  await more('Rust').click(); await pick('Remove'); await page.waitForFunction(() => window.qa.calls.some(call => call.method==='editorNavigation.removeTool'));
   await settings.locator('.editor-navigation-tool-row').filter({has:page.getByText('Rust',{exact:true})}).getByRole('button',{name:'Install',exact:true}).waitFor();
   report.checks.push('Mac-style grouped language Settings include selected-archive install, Remove, and focusable controls');
   await page.keyboard.press('Escape'); await settings.waitFor({ state: 'detached' });
