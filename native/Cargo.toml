@@ -1,0 +1,9 @@
+[workspace]
+members = ["gpui-proto", "threadterm-client", "threadterm-protocol", "threadterm-terminal"]
+resolver = "3"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+debug = false

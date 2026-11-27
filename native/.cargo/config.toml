@@ -1,0 +1,3 @@
+# The build output stays where the prototype first put it (moving it needs every app closed).
+[build]
+target-dir = "gpui-proto/target"

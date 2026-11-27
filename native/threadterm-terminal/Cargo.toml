@@ -1,0 +1,8 @@
+[package]
+name = "threadterm-terminal"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Terminal sessions for the native ThreadTerm client: the runtime output pipe, an emulator grid and a GPUI view."
+
+[dependencies]
