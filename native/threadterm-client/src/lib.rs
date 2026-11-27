@@ -152,6 +152,13 @@ pub fn launch_runtime(endpoint: &Endpoint, executable: &Path) -> Result<()> {
     std::fs::create_dir_all(&endpoint.data_dir)?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(endpoint.data_dir.join("runtime.log"))?;
     let mut command = std::process::Command::new(executable);
+    // The Claude agent's worker runs on Node; the desktop app lent it Electron's. A packaged native app ships
+    // `node.exe` beside the runtime; without it the runtime looks for `node` on PATH.
+    if std::env::var_os("THREADTERM_CLAUDE_NODE").is_none()
+        && let Some(node) = executable.parent().map(|dir| dir.join("node.exe")).filter(|path| path.is_file())
+    {
+        command.env("THREADTERM_CLAUDE_NODE", node);
+    }
     command
         .env("THREADTERM_V3_DATA", &endpoint.data_dir)
         .env("THREADTERM_V3_PIPE", &endpoint.pipe_base)
