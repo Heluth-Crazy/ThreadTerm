@@ -61,6 +61,57 @@ fn data_url_of(path: &std::path::Path) -> Option<String> {
 }
 use crate::{MONO_FONT, icon};
 
+/// `ChatSessionOption`: a model, mode or thinking choice the agent offers.
+#[derive(Clone, Debug)]
+struct UiOption {
+    id: String,
+    name: String,
+    value: String,
+    choices: Vec<(String, String)>,
+}
+
+/// The composer's agent UI (`ChatUiState`): options and slash commands. A `chat.ui` event replaces it whole.
+#[derive(Clone, Debug, Default)]
+struct Ui {
+    options: Vec<UiOption>,
+    commands: Vec<(String, String)>,
+}
+
+impl Ui {
+    fn parse(value: &Value) -> Self {
+        let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let options = value
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|options| {
+                options
+                    .iter()
+                    .map(|o| UiOption {
+                        id: text(o, "id"),
+                        name: text(o, "name"),
+                        value: text(o, "value"),
+                        choices: o
+                            .get("choices")
+                            .and_then(Value::as_array)
+                            .map(|c| c.iter().map(|c| (text(c, "value"), text(c, "name"))).collect())
+                            .unwrap_or_default(),
+                    })
+                    .filter(|o| !o.id.is_empty() && !o.choices.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut commands: Vec<(String, String)> = value
+            .get("commands")
+            .and_then(Value::as_array)
+            .map(|c| c.iter().map(|c| (text(c, "name"), text(c, "description"))).filter(|(n, _)| !n.is_empty()).collect())
+            .unwrap_or_default();
+        if let Some(skills) = value.get("skills").and_then(Value::as_array) {
+            commands.extend(skills.iter().map(|s| (text(s, "invocation").trim_start_matches('/').to_owned(), text(s, "description"))).filter(|(n, _)| !n.is_empty()));
+        }
+        Self { options, commands }
+    }
+}
+
 enum Phase {
     Loading,
     Ready,
@@ -108,6 +159,11 @@ pub struct ChatView {
     images_pending: HashSet<String>,
     /// Images to send with the next message (data URL, decoded).
     attachments: Vec<(String, Arc<Image>)>,
+    ui: Ui,
+    /// The option whose choices are listed above the composer.
+    choosing: Option<String>,
+    /// Messages waiting to be sent after the running turn (`chat.queue`): id and text.
+    queue: Vec<(String, String)>,
     _subscriptions: Vec<Subscription>,
     _load: Option<Task<()>>,
     _draft: Option<Task<()>>,
@@ -123,7 +179,11 @@ impl ChatView {
         let composer = cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder).auto_grow(2, 8).submit_on_enter(true));
         let mut subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => this.save_draft_soon(cx),
+                InputEvent::Change => {
+                    this.save_draft_soon(cx);
+                    // The `/` menu and the send button follow the text.
+                    cx.notify();
+                }
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
                 _ => {}
             }),
@@ -168,6 +228,9 @@ impl ChatView {
             images: HashMap::new(),
             images_pending: HashSet::new(),
             attachments: Vec::new(),
+            ui: Ui::default(),
+            choosing: None,
+            queue: Vec::new(),
             _subscriptions: subscriptions,
             _load: None,
             _draft: None,
@@ -184,6 +247,8 @@ impl ChatView {
             this.load(cx);
             this.read_draft(window, cx);
             this.read_connection(cx);
+            this.read_ui(cx);
+            this.read_queue(cx);
         } else {
             this.apply_first_page(Ok(ChatSnapshot { items, revision: 0, has_earlier: false, next_before: None }), cx);
         }
@@ -237,6 +302,19 @@ impl ChatView {
                         self.on_item(event.seq, data.item, cx);
                     }
                 }
+                "chat.ui" => {
+                    if event.data.get("sessionId").and_then(Value::as_str) == Some(self.session_id.as_str()) {
+                        self.ui = Ui::parse(&event.data);
+                        cx.notify();
+                    }
+                }
+                "state.changed" => {
+                    if event.data.get("kind").and_then(Value::as_str) == Some("chat.queue")
+                        && event.data.get("sessionId").and_then(Value::as_str) == Some(self.session_id.as_str())
+                    {
+                        self.read_queue(cx);
+                    }
+                }
                 "chat.connection" => {
                     if event.data.get("sessionId").and_then(Value::as_str) == Some(self.session_id.as_str()) {
                         self.connection = event.data.get("phase").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -264,6 +342,8 @@ impl ChatView {
                 self.connecting = false;
                 self.load(cx);
                 self.read_connection(cx);
+                self.read_ui(cx);
+                self.read_queue(cx);
             }
             StoreEvent::Changed => cx.notify(),
             _ => {}
@@ -506,6 +586,88 @@ impl ChatView {
             });
         })
         .detach();
+    }
+
+    fn read_ui(&mut self, cx: &mut Context<Self>) {
+        let request = self.store.read(cx).request("chat.options", json!({"sessionId": self.session_id}));
+        cx.spawn(async move |this, cx| {
+            if let Ok(state) = request.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.ui = Ui::parse(&state);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn read_queue(&mut self, cx: &mut Context<Self>) {
+        let request = self.store.read(cx).request("chat.queue.read", json!({"sessionId": self.session_id}));
+        cx.spawn(async move |this, cx| {
+            if let Ok(queue) = request.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.queue = queue
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| Some((item.get("id")?.as_str()?.to_owned(), item.get("text").and_then(Value::as_str).unwrap_or_default().to_owned())))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_option(&mut self, option: String, value: String, cx: &mut Context<Self>) {
+        self.choosing = None;
+        let Some(epoch) = self.epoch(cx) else { return };
+        let request = self.store.read(cx).request(
+            "chat.option.set",
+            json!({"sessionId": self.session_id, "optionId": option, "value": value, "leaseEpoch": epoch, "operationId": operation_id()}),
+        );
+        cx.spawn(async move |this, cx| {
+            let outcome = request.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(state) => this.ui = Ui::parse(&state),
+                    Err(error) => this.notice = Some(error.message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn remove_queued(&mut self, item: String, cx: &mut Context<Self>) {
+        let Some(epoch) = self.epoch(cx) else { return };
+        self.queue.retain(|(id, _)| *id != item);
+        let request = self.store.read(cx).request(
+            "chat.queue.remove",
+            json!({"sessionId": self.session_id, "itemId": item, "leaseEpoch": epoch, "operationId": operation_id()}),
+        );
+        cx.spawn(async move |this, cx| {
+            let _ = request.await;
+            let _ = this.update(cx, |this, cx| this.read_queue(cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The `/` menu: commands matching what follows the slash, while the composer holds only that word.
+    fn slash_matches(&self, cx: &App) -> Vec<(String, String)> {
+        let text = self.composer.read(cx).value();
+        let Some(word) = text.strip_prefix('/') else { return Vec::new() };
+        if word.contains(char::is_whitespace) {
+            return Vec::new();
+        }
+        let word = word.to_lowercase();
+        self.ui.commands.iter().filter(|(name, _)| name.to_lowercase().starts_with(&word)).take(8).cloned().collect()
     }
 
     // ── Control ─────────────────────────────────────────────────────────────────────────────────
@@ -1076,6 +1238,83 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// What sits right above the composer: the `/` menu, an option's choices, the queued messages.
+    fn render_above_composer(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = self.p;
+        let zh = self.zh;
+        let panel = || div().w(px(760.)).mb(px(6.)).p(px(4.)).rounded(px(10.)).border_1().border_color(p.border).bg(p.raised).flex().flex_col();
+        let row = |id: SharedString| {
+            div().id(id).min_h(px(30.)).px(px(10.)).py(px(4.)).rounded(px(7.)).flex().items_center().gap(px(10.)).cursor_pointer().hover(move |s| s.bg(p.fill_hover))
+        };
+        let slash = self.slash_matches(cx);
+        if !slash.is_empty() {
+            let _ = window;
+            return Some(
+                panel()
+                    .children(slash.into_iter().map(|(name, description)| {
+                        let insert = format!("/{name} ");
+                        row(SharedString::from(format!("slash-{name}")))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let text = insert.clone();
+                                this.composer.update(cx, |composer, cx| composer.set_value(text, window, cx));
+                                cx.notify();
+                            }))
+                            .child(div().font_family(MONO_FONT).text_size(px(12.5)).text_color(p.text).child(SharedString::from(format!("/{name}"))))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(p.muted).child(SharedString::from(description)))
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if let Some(option) = self.choosing.as_ref().and_then(|id| self.ui.options.iter().find(|o| &o.id == id)) {
+            let current = option.value.clone();
+            return Some(
+                panel()
+                    .child(div().px(px(10.)).py(px(4.)).text_size(px(11.5)).text_color(p.faint).child(SharedString::from(option.name.clone())))
+                    .children(option.choices.iter().map(|(value, name)| {
+                        let (option_id, value_set) = (option.id.clone(), value.clone());
+                        let selected = *value == current;
+                        row(SharedString::from(format!("choice-{}-{value}", option.id)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_option(option_id.clone(), value_set.clone(), cx)))
+                            .child(div().flex_1().text_size(px(12.5)).text_color(p.text).child(SharedString::from(name.clone())))
+                            .when(selected, |this| this.child(icon("circle-check", 13., p.primary)))
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if !self.queue.is_empty() {
+            return Some(
+                panel()
+                    .child(div().px(px(10.)).py(px(4.)).text_size(px(11.5)).text_color(p.faint).child(if zh { "排队中，当前这一轮结束后发送" } else { "Queued; sent after this turn" }))
+                    .children(self.queue.iter().map(|(id, text)| {
+                        let item = id.clone();
+                        div()
+                            .min_h(px(30.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(icon("list-checks", 12., p.faint))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(p.text).child(SharedString::from(text.lines().next().unwrap_or_default().to_owned())))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("unqueue-{id}")))
+                                    .size(px(22.))
+                                    .rounded(px(5.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.fill_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_queued(item.clone(), cx)))
+                                    .child(icon("x", 12., p.muted)),
+                            )
+                    }))
+                    .into_any_element(),
+            );
+        }
+        None
+    }
+
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let zh = self.zh;
@@ -1197,6 +1436,30 @@ impl ChatView {
                             .when(writable, |this| this.cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(|this, _, _, cx| this.attach(cx))))
                             .child(icon("plus", 15., p.muted)),
                     )
+                    .children(self.ui.options.iter().map(|option| {
+                        let label = option.choices.iter().find(|(value, _)| *value == option.value).map(|(_, name)| name.clone()).unwrap_or_else(|| option.value.clone());
+                        let id = option.id.clone();
+                        let open = self.choosing.as_deref() == Some(option.id.as_str());
+                        div()
+                            .id(SharedString::from(format!("option-{}", option.id)))
+                            .h(px(24.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .when(open, |this| this.bg(p.fill_selected))
+                            .when(writable, |this| {
+                                this.cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.choosing = if this.choosing.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) };
+                                    cx.notify();
+                                }))
+                            })
+                            .child(SharedString::from(label))
+                            .child(icon("chevron-down", 11., p.faint))
+                    }))
                     .child(div().flex_1())
                     .when(running, |this| {
                         this.child(
@@ -1309,6 +1572,7 @@ impl Render for ChatView {
                         .child(div().w(px(760.)).px(px(12.)).py(px(4.)).text_size(px(12.)).text_color(rgb(0xff6961)).child(SharedString::from(notice))),
                 )
             })
+            .when_some(self.render_above_composer(window, cx), |this, above| this.child(div().flex().justify_center().child(above)))
             .child(div().flex().justify_center().child(self.render_composer(cx)))
     }
 }
