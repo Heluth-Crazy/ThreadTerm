@@ -39,7 +39,14 @@ const WINDOW: (f32, f32) = (PANEL_WIDTH, 58. + MAX_ROWS as f32 * ROW_HEIGHT + 14
 enum Live {
     Running,
     Approval,
+    /// A turn the island showed working ended with a reply (`inbox.created` kind `reply`) or an error; shown once.
+    Done,
+    Failed,
 }
+
+/// How long a finished card and an approval stay open on their own (`taskIsland.ts`, alert on: 5.2 s; alertHold 5.5).
+const ANNOUNCE: Duration = Duration::from_millis(5200);
+const APPROVAL_HOLD: Duration = Duration::from_millis(5500);
 
 #[derive(Clone)]
 struct Item {
@@ -60,8 +67,14 @@ pub struct Island {
     archived: Vec<String>,
     /// When each live session was first seen live (a turn already running at launch starts at its `updatedAt`).
     since: HashMap<String, SystemTime>,
+    /// Finished cards still announced, until their time.
+    finished: Vec<(Item, std::time::Instant)>,
+    /// The approval sessions already announced, so each opens the panel once.
+    announced: std::collections::HashSet<String>,
+    auto_close: Option<Task<()>>,
     items: Vec<Item>,
     open: bool,
+    hovering: bool,
     leave: Option<Task<()>>,
     ticker: Option<Task<()>>,
     refresh: Option<Task<()>>,
@@ -139,8 +152,12 @@ impl Island {
             projects: Vec::new(),
             archived: Vec::new(),
             since: HashMap::new(),
+            finished: Vec::new(),
+            announced: std::collections::HashSet::new(),
+            auto_close: None,
             items: Vec::new(),
             open: false,
+            hovering: false,
             leave: None,
             ticker: None,
             refresh: None,
@@ -230,6 +247,29 @@ impl Island {
                     self.derive_items(window, cx);
                 }
             }
+            "inbox.created" => {
+                // A reply or a failure from an agent the island showed working: announce it once.
+                let id = data.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_owned();
+                let state = match data.get("kind").and_then(Value::as_str) {
+                    Some("reply") => Live::Done,
+                    Some("error") => Live::Failed,
+                    _ => return,
+                };
+                let Some(since) = self.since.get(&id).copied() else { return };
+                let Some(session) = self.sessions.iter().find(|s| s.id == id) else { return };
+                let item = Item {
+                    session_id: id.clone(),
+                    title: session.title.clone(),
+                    provider: session.terminal_agent.clone().unwrap_or_else(|| session.provider.clone()),
+                    project: session.project_id.as_ref().and_then(|p| self.projects.iter().find(|x| &x.id == p)).map(|p| p.name.clone()),
+                    state,
+                    since,
+                };
+                self.finished.retain(|(old, _)| old.session_id != id);
+                self.finished.push((item, std::time::Instant::now() + ANNOUNCE));
+                self.announce(ANNOUNCE, window, cx);
+                self.derive_items(window, cx);
+            }
             "state.changed" | "session.status" | "session.created" | "session.removed" => {
                 self.refresh = Some(cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor().timer(Duration::from_millis(300)).await;
@@ -266,10 +306,40 @@ impl Island {
                 since,
             });
         }
-        // Waiting for the user first, then the longest-running.
-        items.sort_by(|a, b| (b.state == Live::Approval).cmp(&(a.state == Live::Approval)).then(a.since.cmp(&b.since)));
+        // Finished cards stay for their announcement, unless the session works or waits again.
+        let instant = std::time::Instant::now();
+        self.finished.retain(|(item, until)| *until > instant && !items.iter().any(|live| live.session_id == item.session_id));
+        items.extend(self.finished.iter().map(|(item, _)| item.clone()));
+        // Waiting for the user first, then finished cards, then the longest-running.
+        let rank = |state: Live| match state {
+            Live::Approval => 0,
+            Live::Done | Live::Failed => 1,
+            Live::Running => 2,
+        };
+        items.sort_by(|a, b| rank(a.state).cmp(&rank(b.state)).then(a.since.cmp(&b.since)));
+        // A new request for approval opens the panel once, for a few seconds.
+        let approvals: std::collections::HashSet<String> = items.iter().filter(|i| i.state == Live::Approval).map(|i| i.session_id.clone()).collect();
+        let fresh = approvals.difference(&self.announced).next().is_some();
+        self.announced = approvals;
         self.items = items;
+        if fresh {
+            self.announce(APPROVAL_HOLD, window, cx);
+        }
         self.after_items_changed(window, cx);
+    }
+
+    /// Opens the panel for `hold`, then closes it unless the pointer is on it.
+    fn announce(&mut self, hold: Duration, window: &mut Window, cx: &mut Context<Self>) {
+        self.open = true;
+        self.auto_close = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(hold).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.leave.is_none() && !this.hovering {
+                    this.open = false;
+                }
+                this.derive_items(window, cx);
+            });
+        }));
     }
 
     fn after_items_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -347,6 +417,7 @@ impl Island {
     }
 
     fn hovered(&mut self, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.hovering = hovered;
         if hovered || !self.open {
             self.leave = None;
             return;
@@ -383,8 +454,9 @@ impl Island {
     fn mark(&self, item: &Item, size: f32) -> Div {
         let p = self.p;
         let ring = match item.state {
-            Live::Running => p.running,
+            Live::Running | Live::Done => p.running,
             Live::Approval => rgb(0xff9f0a).into(),
+            Live::Failed => rgb(0xff453a).into(),
         };
         div()
             .flex_none()
@@ -462,7 +534,12 @@ impl Island {
             .children(self.items.iter().take(5).map(|item| {
                 let id = item.session_id.clone();
                 let sub = [Some(item.provider.clone()), item.project.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-                let waiting = item.state == Live::Approval;
+                let (note, note_color): (Option<&str>, Hsla) = match item.state {
+                    Live::Approval => (Some(if zh { "等你批准" } else { "Needs approval" }), rgb(0xff9f0a).into()),
+                    Live::Done => (Some(if zh { "已完成" } else { "Done" }), rgb(0x30d158).into()),
+                    Live::Failed => (Some(if zh { "出错了" } else { "Failed" }), rgb(0xff453a).into()),
+                    Live::Running => (None, hsla(0., 0., 1., 0.8)),
+                };
                 div()
                     .id(SharedString::from(format!("row-{}", item.session_id)))
                     .h(px(ROW_HEIGHT))
@@ -489,8 +566,8 @@ impl Island {
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if waiting { rgb(0xff9f0a).into() } else { hsla(0., 0., 1., 0.8) })
-                            .child(SharedString::from(if waiting { if zh { "等你批准".to_owned() } else { "Approve".to_owned() } } else { clock(item.since) })),
+                            .text_color(note_color)
+                            .child(SharedString::from(note.map_or_else(|| clock(item.since), str::to_owned))),
                     )
                     .child(icon("chevron-right", 13., hsla(0., 0., 1., 0.4)))
             }))
