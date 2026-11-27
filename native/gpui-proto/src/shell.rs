@@ -34,6 +34,16 @@ use crate::desktop::{self, DesktopEvent};
 use crate::new_session::NewSession;
 use crate::pages::{InboxPage, SettingsPage, TerminalsPage};
 
+/// One command the 运行 menu offers: a saved command (`commandId`) or a detected one (`detectedKey`).
+#[derive(Clone, Debug)]
+pub struct RunEntry {
+    name: String,
+    command: String,
+    saved_id: Option<String>,
+    detected_key: Option<String>,
+    group: String,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
     Session,
@@ -95,6 +105,8 @@ pub struct Shell {
     terminals_page: Option<Entity<TerminalsPage>>,
     /// A session's right-click menu: the session and where it opened.
     menu: Option<(String, Point<Pixels>)>,
+    /// 运行: the commands of the open session's project (saved, then detected), while the menu is open.
+    run_menu: Option<Vec<RunEntry>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -147,6 +159,7 @@ impl Shell {
             inbox_page: None,
             terminals_page: None,
             menu: None,
+            run_menu: None,
             _subscriptions: subscriptions,
         };
         if !fixture {
@@ -420,6 +433,152 @@ impl Shell {
         }
         self.page = page;
         cx.notify();
+    }
+
+    /// Where 运行 runs: the open session's project and worktree (or project folder).
+    fn run_scope(&self) -> Option<(String, String)> {
+        let session = self.active.as_ref().and_then(|id| self.sessions.iter().find(|s| &s.id == id))?;
+        let project = session.project_id.clone()?;
+        let cwd = session.worktree_path.clone().or_else(|| self.projects.iter().find(|p| p.id == project).map(|p| p.path.clone()))?;
+        Some((project, cwd))
+    }
+
+    /// Opens the 运行 menu: saved commands (`quickLaunch.list`), then what the runtime detects (`quickLaunch.detect`).
+    fn open_run_menu(&mut self, cx: &mut Context<Self>) {
+        if self.run_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let Some((project, cwd)) = self.run_scope() else { return };
+        self.run_menu = Some(Vec::new());
+        let store = self.store.read(cx);
+        let saved = store.request("quickLaunch.list", serde_json::json!({"projectId": project}));
+        let detected = store.request("quickLaunch.detect", serde_json::json!({"projectId": project, "cwd": cwd}));
+        cx.spawn(async move |this, cx| {
+            let (saved, detected) = futures::join!(saved, detected);
+            let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
+            let mut entries: Vec<RunEntry> = saved
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .map(|c| RunEntry { name: text(c, "name"), command: text(c, "command"), saved_id: Some(text(c, "id")), detected_key: None, group: String::new() })
+                .collect();
+            entries.extend(
+                detected
+                    .ok()
+                    .and_then(|v| v.get("entries").and_then(|e| e.as_array()).cloned())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|e| e.get("missingTool").is_none())
+                    .map(|e| RunEntry { name: text(e, "name"), command: text(e, "command"), saved_id: None, detected_key: Some(text(e, "key")), group: text(e, "group") }),
+            );
+            let _ = this.update(cx, |this, cx| {
+                if this.run_menu.is_some() {
+                    this.run_menu = Some(entries);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Runs a command (`quickLaunch.run`): the runtime starts it in a terminal session, which opens as a tab.
+    fn run(&mut self, entry: RunEntry, cx: &mut Context<Self>) {
+        self.run_menu = None;
+        let Some((project, cwd)) = self.run_scope() else { return };
+        let mut params = serde_json::json!({"projectId": project, "cwd": cwd, "operationId": crate::store::operation_id()});
+        if let Some(id) = entry.saved_id {
+            params["commandId"] = serde_json::json!(id);
+        }
+        if let Some(key) = entry.detected_key {
+            params["detectedKey"] = serde_json::json!(key);
+        }
+        let request = self.store.read(cx).request("quickLaunch.run", params);
+        let store = self.store.clone();
+        cx.spawn(async move |this, cx| {
+            match request.await {
+                Ok(result) => {
+                    let session: Option<Session> = result.get("session").cloned().and_then(|v| serde_json::from_value(v).ok());
+                    if let Some(session) = session {
+                        let id = session.id.clone();
+                        store.update(cx, |store, cx| {
+                            if store.session(&id).is_none() {
+                                store.sessions.push(session);
+                            }
+                            store.reload_soon(cx);
+                        });
+                        let _ = this.update(cx, |this, cx| this.created(id, cx));
+                    }
+                }
+                Err(error) => eprintln!("quickLaunch.run: {error}"),
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_run_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let entries = self.run_menu.clone()?;
+        let p = self.p;
+        let zh = self.zh;
+        Some(
+            div()
+                .id("run-scrim")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.run_menu = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("run-menu")
+                        .absolute()
+                        .left(px(560.))
+                        .top(px(42.))
+                        .w(px(420.))
+                        .max_h(px(420.))
+                        .overflow_y_scroll()
+                        .p(px(4.))
+                        .rounded(px(10.))
+                        .bg(p.raised)
+                        .border_1()
+                        .border_color(p.border)
+                        .shadow(vec![BoxShadow { color: hsla(0., 0., 0., 0.25), offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.), inset: false }])
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(entries.is_empty(), |this| {
+                            this.child(div().px(px(10.)).py(px(10.)).text_size(px(12.5)).text_color(p.muted).child(if zh { "正在查找可运行的命令…" } else { "Looking for commands…" }))
+                        })
+                        .children(entries.into_iter().enumerate().map(|(at, entry)| {
+                            let run = entry.clone();
+                            div()
+                                .id(SharedString::from(format!("run-{at}")))
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(7.))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.fill_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| this.run(run.clone(), cx)))
+                                .child(icon("play", 12., if entry.saved_id.is_some() { p.primary } else { p.muted }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(div().truncate().text_size(px(12.5)).text_color(p.text).child(SharedString::from(entry.name.clone())))
+                                        .child(div().truncate().font_family(crate::MONO_FONT).text_size(px(11.)).text_color(p.muted).child(SharedString::from(entry.command.clone()))),
+                                )
+                                .when(!entry.group.is_empty(), |this| this.child(div().text_size(px(11.)).text_color(p.faint).child(SharedString::from(entry.group.clone()))))
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     /// 收尾 (`sessionSettle.ts`): the session leaves the tree for the 已收尾 shelf; a running one is stopped first.
@@ -913,7 +1072,7 @@ impl Shell {
             )
     }
 
-    fn header(&self, session: Option<&Session>) -> impl IntoElement {
+    fn header(&self, session: Option<&Session>, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let control = |id: &'static str, glyph: &'static str, area: WindowControlArea, danger: bool| {
             div()
@@ -961,6 +1120,30 @@ impl Shell {
                         )
                     }),
             )
+            .when(session.is_some(), |this| {
+                let zh = self.zh;
+                let open = self.run_menu.is_some();
+                this.child(
+                    div()
+                        .id("run-box")
+                        .ml(px(16.))
+                        .w(px(300.))
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(px(7.))
+                        .bg(if open { p.fill_selected } else { p.soft })
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.open_run_menu(cx)))
+                        .child(icon("play", 12., p.muted))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(if zh { "运行" } else { "Run" }))
+                        .child(div().flex_1().text_color(p.muted).child(if zh { "选择命令" } else { "Pick a command" }))
+                        .child(icon("chevron-down", 12., p.faint)),
+                )
+            })
             .child(div().flex_1())
             .child(
                 div()
@@ -1157,11 +1340,12 @@ impl Render for Shell {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.header(session.as_ref()))
+                    .child(self.header(session.as_ref(), cx))
                     .child(self.tab_bar(cx))
                     .child(div().flex_1().min_h_0().child(body)),
             )
             .when_some(menu, |this, menu| this.child(menu))
+            .when_some(self.render_run_menu(cx), |this, menu| this.child(menu))
             .when_some(self.picker.clone(), |this, picker| {
                 this.child(
                     div()
