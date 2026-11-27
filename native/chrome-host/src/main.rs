@@ -218,7 +218,8 @@ fn handle(message: Value) -> Result<Value> {
         "listSessions" => {
             let snapshot = rpc(&mut stream, "list", "runtime.snapshot", json!({}))?;
             let mut sessions = snapshot["sessions"].as_array().ok_or("invalid")?.iter()
-                .filter(|s|s["mode"]=="chat" && s["readOnly"]!=true && s["status"]!="exited")
+                // As `ChatView.tsx::isEnded`: an exited chat that was only released can still be continued.
+                .filter(|s|s["mode"]=="chat" && s["readOnly"]!=true && (s["status"]!="exited" || s["released"]==true))
                 .map(|s|json!({"id":s["id"],"title":s["title"].as_str().unwrap_or("").chars().take(200).collect::<String>(),"updatedAt":s["updatedAt"]})).collect::<Vec<_>>();
             sessions.sort_by(|left, right| {
                 right["updatedAt"].as_str().cmp(&left["updatedAt"].as_str())

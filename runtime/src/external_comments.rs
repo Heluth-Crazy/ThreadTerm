@@ -185,7 +185,8 @@ pub fn add(db: &Database, data: &Path, params: &Value) -> Result<Value> {
     let session_id = field(params, "sessionId", 200)?;
     let session = db
         .session_by_id(session_id)?
-        .filter(|s| s.mode == "chat" && !s.read_only && s.status != "exited")
+        // `ChatView.tsx::isEnded`: an exited chat whose resources were only released can still be continued.
+        .filter(|s| s.mode == "chat" && !s.read_only && (s.status != "exited" || s.released))
         .ok_or_else(|| anyhow!("session_not_found"))?;
     let id = field(params, "id", 36)?;
     ensure!(
@@ -271,6 +272,17 @@ mod tests {
             std::fs::read(shot["path"].as_str().unwrap()).unwrap(),
             bytes
         );
+        // A released chat reads as exited but can be continued; an exited one cannot.
+        db.transaction(|tx| {
+            tx.execute("INSERT INTO sessions(id,title,provider,mode,status,created_at,updated_at,released) VALUES('r','released','codex','chat','exited','t','t',1),('x','ended','codex','chat','exited','t','t',0)",[])?;
+            Ok(())
+        }).unwrap();
+        for (session, accepted) in [("r", true), ("x", false)] {
+            let mut other = request.clone();
+            other["sessionId"] = json!(session);
+            other["id"] = json!(uuid::Uuid::new_v4().to_string());
+            assert_eq!(add(&db, temp.path(), &other).is_ok(), accepted, "{session}");
+        }
         request["sessionId"] = json!("gone");
         assert!(add(&db, temp.path(), &request)
             .unwrap_err()
