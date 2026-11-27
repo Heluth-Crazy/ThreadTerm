@@ -135,6 +135,8 @@ pub struct ProviderCapability {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
+    #[serde(default)]
+    pub revision: i64,
     /// `light`, `dark` or `system`.
     pub theme: Option<String>,
     /// `zh-CN` or `en`.
@@ -149,6 +151,24 @@ pub struct Settings {
     pub lightweight_mode: bool,
 }
 
+/// One 待处理 entry: a session that needs the user or finished (`kind`: approval, waiting, reply, error, quiet,
+/// stalled, completed, failed, interrupted, …).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxItem {
+    pub id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub read: bool,
+}
+
 /// `runtime.snapshot`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -161,9 +181,9 @@ pub struct Snapshot {
     pub settings: Settings,
     #[serde(default)]
     pub providers: Vec<ProviderCapability>,
-    /// Items waiting for the user (待处理); only counted here.
+    /// Items waiting for the user (待处理).
     #[serde(default)]
-    pub inbox: Vec<Value>,
+    pub inbox: Vec<InboxItem>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

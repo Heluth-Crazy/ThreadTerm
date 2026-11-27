@@ -12,6 +12,15 @@ use threadterm_client::protocol::{ChatItem, Session, Worktree};
 use crate::chat::ChatView;
 use crate::desktop::{self, DesktopEvent};
 use crate::new_session::NewSession;
+use crate::pages::{InboxPage, SettingsPage, TerminalsPage};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Page {
+    Session,
+    Inbox,
+    Terminals,
+    Settings,
+}
 use crate::palette::Palette;
 use crate::sidebar::{self, ProjectRow, Row};
 use crate::store::{Link, Store, StoreEvent};
@@ -24,6 +33,8 @@ pub struct Options {
     pub stream_test: bool,
     pub scroll_test: bool,
     pub selection_probe: bool,
+    /// `--page settings|inbox|terminals`: open that page first (screenshots).
+    pub page: Option<String>,
 }
 
 pub struct Shell {
@@ -57,6 +68,12 @@ pub struct Shell {
     /// The accelerators last registered, so a settings change re-registers only when they differ.
     shortcuts: String,
     island: Option<AnyWindowHandle>,
+    page: Page,
+    settings_page: Option<Entity<SettingsPage>>,
+    inbox_page: Option<Entity<InboxPage>>,
+    terminals_page: Option<Entity<TerminalsPage>>,
+    /// A session's right-click menu: the session and where it opened.
+    menu: Option<(String, Point<Pixels>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -103,6 +120,11 @@ impl Shell {
             desktop: None,
             shortcuts: String::new(),
             island: None,
+            page: Page::Session,
+            settings_page: None,
+            inbox_page: None,
+            terminals_page: None,
+            menu: None,
             _subscriptions: subscriptions,
         };
         if !fixture {
@@ -324,6 +346,12 @@ impl Shell {
         if let Some(id) = wanted.or(latest) {
             self.open_session(id, window, cx);
         }
+        match self.options.page.as_deref() {
+            Some("settings") => self.show_page(Page::Settings, window, cx),
+            Some("inbox") => self.show_page(Page::Inbox, window, cx),
+            Some("terminals") => self.show_page(Page::Terminals, window, cx),
+            _ => {}
+        }
     }
 
     fn set_palette(&mut self, p: Palette, cx: &mut Context<Self>) {
@@ -332,13 +360,125 @@ impl Shell {
         for view in self.views.values() {
             view.update(cx, |view, cx| view.set_palette(p, cx));
         }
+        if let Some(page) = &self.settings_page {
+            page.update(cx, |page, cx| {
+                page.p = p;
+                cx.notify();
+            });
+        }
+        if let Some(page) = &self.inbox_page {
+            page.update(cx, |page, cx| {
+                page.p = p;
+                cx.notify();
+            });
+        }
+        if let Some(page) = &self.terminals_page {
+            page.update(cx, |page, cx| {
+                page.p = p;
+                cx.notify();
+            });
+        }
     }
 
     pub fn active_chat(&self) -> Option<Entity<ChatView>> {
         self.active.as_ref().and_then(|id| self.views.get(id)).cloned()
     }
 
+    fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let (store, p, shell) = (self.store.clone(), self.p, cx.weak_entity());
+        match page {
+            Page::Settings if self.settings_page.is_none() => self.settings_page = Some(cx.new(|cx| SettingsPage::new(store, p, window, cx))),
+            Page::Inbox if self.inbox_page.is_none() => self.inbox_page = Some(cx.new(|cx| InboxPage::new(store, shell, p, cx))),
+            Page::Terminals if self.terminals_page.is_none() => self.terminals_page = Some(cx.new(|cx| TerminalsPage::new(store, shell, p, cx))),
+            _ => {}
+        }
+        self.page = page;
+        cx.notify();
+    }
+
+    /// 收尾 (`sessionSettle.ts`): the session leaves the tree for the 已收尾 shelf; a running one is stopped first.
+    fn settle(&mut self, id: &str, cx: &mut Context<Self>) {
+        let running = self.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.status == "running");
+        let id = id.to_owned();
+        self.store.update(cx, |store, cx| {
+            if running {
+                store.write("session.stop", serde_json::json!({"sessionId": id, "operationId": crate::store::operation_id()}), cx);
+            }
+            store.write(
+                "catalog.visibility.update",
+                serde_json::json!({"kind": "session", "id": id, "visibility": "archived", "expectedRevision": 0, "operationId": crate::store::operation_id()}),
+                cx,
+            );
+        });
+    }
+
+    fn session_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (id, at) = self.menu.clone()?;
+        let p = self.p;
+        let zh = self.zh;
+        let session = self.sessions.iter().find(|s| s.id == id)?.clone();
+        let item = |key: &str, label: &str| {
+            div()
+                .id(SharedString::from(format!("menu-{key}")))
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .text_size(px(12.5))
+                .text_color(p.text)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.fill_hover))
+                .child(SharedString::from(label.to_owned()))
+        };
+        let (open_id, settle_id, stop_id) = (id.clone(), id.clone(), id.clone());
+        Some(
+            div()
+                .id("menu-scrim")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.menu = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("session-menu")
+                        .absolute()
+                        .left(at.x)
+                        .top(at.y)
+                        .w(px(180.))
+                        .p(px(4.))
+                        .rounded(px(9.))
+                        .bg(p.raised)
+                        .border_1()
+                        .border_color(p.border)
+                        .shadow(vec![BoxShadow { color: hsla(0., 0., 0., 0.25), offset: point(px(0.), px(6.)), blur_radius: px(18.), spread_radius: px(0.), inset: false }])
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(item("open", if zh { "打开" } else { "Open" }).on_click(cx.listener(move |this, _, window, cx| {
+                            this.menu = None;
+                            this.open_session(open_id.clone(), window, cx);
+                        })))
+                        .when(session.status == "running", |this| {
+                            this.child(item("stop", if zh { "停止" } else { "Stop" }).on_click(cx.listener(move |this, _, _, cx| {
+                                this.menu = None;
+                                let id = stop_id.clone();
+                                this.store.update(cx, |store, cx| store.write("session.stop", serde_json::json!({"sessionId": id, "operationId": crate::store::operation_id()}), cx));
+                                cx.notify();
+                            })))
+                        })
+                        .child(item("settle", if zh { "收尾" } else { "Settle" }).on_click(cx.listener(move |this, _, _, cx| {
+                            this.menu = None;
+                            this.settle(&settle_id, cx);
+                            cx.notify();
+                        }))),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub fn open_session(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = Page::Session;
         if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
             self.closed_projects.remove(&session.project_id.clone().unwrap_or_default());
         }
@@ -436,6 +576,13 @@ impl Shell {
             .when(active, |this| this.bg(p.fill_selected))
             .when(!active, |this| this.hover(move |s| s.bg(p.fill_hover)))
             .on_click(cx.listener(move |this, _, window, cx| this.open_session(id.clone(), window, cx)))
+            .on_mouse_down(MouseButton::Right, {
+                let id = session.id.clone();
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.menu = Some((id.clone(), event.position));
+                    cx.notify();
+                })
+            })
             .child(
                 // A running session keeps a green ring around its agent icon.
                 div()
@@ -546,7 +693,9 @@ impl Shell {
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let zh = self.zh;
+        let current = self.page;
         let nav_row = |id: &'static str, glyph: &'static str, label: String, count: Option<String>| {
+            let page = if id == "inbox" { Page::Inbox } else { Page::Terminals };
             div()
                 .id(id)
                 .h(px(28.))
@@ -556,7 +705,10 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap(px(8.))
+                .cursor_pointer()
+                .when(current == page, |this| this.bg(p.fill_selected))
                 .hover(move |s| s.bg(p.fill_hover))
+                .on_click(cx.listener(move |this, _, window, cx| this.show_page(page, window, cx)))
                 .child(icon(glyph, 15., p.primary))
                 .child(div().flex_1().text_color(p.text).child(label))
                 .when_some(count, |this, count| this.child(div().text_size(px(12.)).text_color(p.muted).child(count)))
@@ -670,7 +822,20 @@ impl Shell {
                     .text_size(px(11.5))
                     .child(div().flex_none().size(px(7.)).rounded_full().bg(link_color))
                     .child(div().flex_1().min_w_0().text_color(p.muted).child(SharedString::from(link_label)))
-                    .child(icon("settings", 15., p.muted)),
+                    .child(
+                        div()
+                            .id("open-settings")
+                            .size(px(26.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .when(current == Page::Settings, |this| this.bg(p.fill_selected))
+                            .hover(move |s| s.bg(p.fill_hover))
+                            .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::Settings, window, cx)))
+                            .child(icon("settings", 15., p.muted)),
+                    ),
             )
     }
 
@@ -829,7 +994,13 @@ impl Render for Shell {
         }
         let p = self.p;
         let session = self.active.as_ref().and_then(|id| self.sessions.iter().find(|s| &s.id == id)).cloned();
-        let body: AnyElement = match (self.active_chat(), &session) {
+        let page: Option<AnyElement> = match self.page {
+            Page::Session => None,
+            Page::Settings => self.settings_page.clone().map(|v| v.into_any_element()),
+            Page::Inbox => self.inbox_page.clone().map(|v| v.into_any_element()),
+            Page::Terminals => self.terminals_page.clone().map(|v| v.into_any_element()),
+        };
+        let body: AnyElement = if let Some(page) = page { page } else { match (self.active_chat(), &session) {
             (Some(chat), _) => chat.into_any_element(),
             (None, Some(session)) => div()
                 .size_full()
@@ -856,7 +1027,8 @@ impl Render for Shell {
                 .child(icon("message-square", 28., p.faint))
                 .child(if self.zh { "从左侧选择一个会话，或新建对话" } else { "Pick a session on the left, or start a chat" })
                 .into_any_element(),
-        };
+        } };
+        let menu = self.session_menu(cx);
         div()
             .size_full()
             .flex()
@@ -875,6 +1047,7 @@ impl Render for Shell {
                     .child(self.tab_bar(cx))
                     .child(div().flex_1().min_h_0().child(body)),
             )
+            .when_some(menu, |this, menu| this.child(menu))
             .when_some(self.picker.clone(), |this, picker| {
                 this.child(
                     div()

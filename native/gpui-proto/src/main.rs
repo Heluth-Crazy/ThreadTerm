@@ -12,6 +12,7 @@ mod chat;
 mod desktop;
 mod island;
 mod new_session;
+mod pages;
 mod palette;
 mod shell;
 mod sidebar;
@@ -157,6 +158,7 @@ fn main() {
         stream_test: flag("--stream-test"),
         scroll_test: flag("--scroll-test"),
         selection_probe: flag("--selection-probe"),
+        page: value("--page"),
     };
     let palette = if theme == Some(false) { Palette::light() } else { Palette::dark() };
     let (island, island_demo) = (flag("--island") || flag("--island-demo"), flag("--island-demo"));

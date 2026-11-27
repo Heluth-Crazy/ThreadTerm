@@ -73,6 +73,7 @@ pub struct Store {
     pub providers: Vec<ProviderCapability>,
     /// Actionable inbox items (`inboxVisibility.ts`).
     pub inbox: usize,
+    pub inbox_items: Vec<threadterm_client::protocol::InboxItem>,
     pub trees: HashMap<String, Vec<Worktree>>,
     /// `(kind, id)` → `archived` / `removed` for catalog entries that are not active.
     pub visibility: HashMap<(String, String), String>,
@@ -84,11 +85,18 @@ pub struct Store {
     debounce: Option<Task<()>>,
     connecting: Option<Task<()>>,
     pub loaded: bool,
+    /// A settings patch refused for a stale revision, sent again after the next snapshot.
+    pending_settings: Option<Value>,
 }
 
 impl EventEmitter<StoreEvent> for Store {}
 
 static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
+
+/// `inboxVisibility.ts::isActionableInboxItem`.
+pub fn actionable(item: &threadterm_client::protocol::InboxItem) -> bool {
+    !item.read && item.kind != "stalled" && item.kind != "reply"
+}
 
 /// A fresh operation id (UUID v4 layout) for a runtime write; retries of the same write reuse theirs.
 pub fn operation_id() -> String {
@@ -140,6 +148,7 @@ impl Store {
             settings: Settings::default(),
             providers: Vec::new(),
             inbox: 0,
+            inbox_items: Vec::new(),
             trees: HashMap::new(),
             visibility: HashMap::new(),
             leases: HashMap::new(),
@@ -149,6 +158,7 @@ impl Store {
             debounce: None,
             connecting: None,
             loaded: false,
+            pending_settings: None,
         }
     }
 
@@ -354,6 +364,9 @@ impl Store {
                     Ok(snapshot) => this.apply(snapshot, catalog.ok(), visibility.ok(), trees),
                     Err(error) => eprintln!("runtime.snapshot: {error:#}"),
                 }
+                if let Some(patch) = this.pending_settings.take() {
+                    this.send_settings(patch, false, cx);
+                }
                 if first {
                     eprintln!("sidebar data in {} ms: {} projects, {} sessions", started.elapsed().as_millis(), this.projects.len(), this.sessions.len());
                     this.loaded = true;
@@ -373,12 +386,8 @@ impl Store {
             .map(|row| ((row.kind, row.id), row.visibility))
             .collect();
         // `inboxVisibility.ts::isActionableInboxItem`.
-        self.inbox = snapshot
-            .inbox
-            .iter()
-            .filter(|item| item.get("read").and_then(Value::as_bool) != Some(true))
-            .filter(|item| !matches!(item.get("kind").and_then(Value::as_str), Some("stalled" | "reply")))
-            .count();
+        self.inbox = snapshot.inbox.iter().filter(|item| actionable(item)).count();
+        self.inbox_items = snapshot.inbox.clone();
         self.projects = match catalog {
             Some(catalog) => catalog
                 .into_iter()
@@ -390,6 +399,63 @@ impl Store {
         self.settings = snapshot.settings;
         self.providers = snapshot.providers;
         self.sessions = snapshot.sessions;
+    }
+
+    /// `settings.update` with the revision last read; a conflict re-reads the settings and tries once more.
+    pub fn update_settings(&mut self, patch: Value, cx: &mut Context<Self>) {
+        self.send_settings(patch, true, cx);
+    }
+
+    fn send_settings(&mut self, patch: Value, retry: bool, cx: &mut Context<Self>) {
+        // Shown at once; the snapshot that follows confirms it.
+        if let Some(language) = patch.get("language").and_then(Value::as_str) {
+            self.settings.language = Some(language.to_owned());
+        }
+        if let Some(theme) = patch.get("theme").and_then(Value::as_str) {
+            self.settings.theme = Some(theme.to_owned());
+        }
+        cx.emit(StoreEvent::Changed);
+        let request = self.request("settings.update", json!({"patch": patch.clone(), "expectedRevision": self.settings.revision, "operationId": operation_id()}));
+        cx.spawn(async move |this, cx| {
+            let outcome = request.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = outcome {
+                    eprintln!("settings.update: {error}");
+                    if retry {
+                        // Retry against the fresh revision once the next snapshot is in.
+                        this.pending_settings = Some(patch);
+                    }
+                }
+                this.reload(false, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Marks 待处理 entries read.
+    pub fn read_inbox(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        if ids.is_empty() {
+            return;
+        }
+        let request = self.request("inbox.read", json!({"ids": ids, "operationId": operation_id()}));
+        cx.spawn(async move |this, cx| {
+            let _ = request.await;
+            let _ = this.update(cx, |this, cx| this.reload(false, cx));
+        })
+        .detach();
+    }
+
+    /// A one-shot write whose result only needs a fresh snapshot afterwards (session actions, visibility changes).
+    pub fn write(&mut self, method: &str, params: Value, cx: &mut Context<Self>) {
+        let request = self.request(method, params);
+        let method = method.to_owned();
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = request.await {
+                eprintln!("{method}: {error}");
+            }
+            let _ = this.update(cx, |this, cx| this.reload(false, cx));
+        })
+        .detach();
     }
 
     // ── Leases ──────────────────────────────────────────────────────────────────────────────────
