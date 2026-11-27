@@ -1,0 +1,4 @@
+# The host keeps its own target folder (register-host.ps1 points Chrome at target/<profile>), not the native
+# workspace's shared one from ../.cargo/config.toml.
+[build]
+target-dir = "target"
