@@ -1,3 +1,4 @@
+import './agent-bundle.js';
 import {zh, say, issue} from './common.js';
 import {crop} from './crop.js';
 

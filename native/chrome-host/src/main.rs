@@ -1,3 +1,4 @@
+mod relay;
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -59,8 +60,20 @@ fn contract() -> Value {
         .clone()
 }
 
-fn authenticate(stream: &mut (impl Read + Write), key: &str, client: &str) -> Result<()> {
+fn authenticate(stream: &mut (impl Read + Write), key: &str, client: &str) -> Result<String> {
     let challenge = read_frame(stream, false, PIPE_MAX).map_err(|_| "handshake")?;
+    let auth = auth_request(&challenge, key, client)?;
+    write_frame(stream, &auth, false, PIPE_MAX)?;
+    let reply = read_frame(stream, false, PIPE_MAX).map_err(|_| "handshake")?;
+    verify_auth(
+        &reply,
+        key,
+        client,
+        auth["nonce"].as_str().ok_or("handshake")?,
+    )
+}
+
+fn auth_request(challenge: &Value, key: &str, client: &str) -> Result<Value> {
     if challenge["kind"] != "challenge" || challenge["protocol"] != 1 {
         return Err("handshake");
     }
@@ -76,20 +89,27 @@ fn authenticate(stream: &mut (impl Read + Write), key: &str, client: &str) -> Re
             .finalize()
             .into_bytes(),
     );
-    write_frame(
-        stream,
-        &json!({"kind":"auth","protocol":1,"contract":contract(),"nonce":nonce,"clientId":client,"hmac":proof}),
-        false,
-        PIPE_MAX,
-    )?;
-    let reply = read_frame(stream, false, PIPE_MAX).map_err(|_| "handshake")?;
+    Ok(
+        json!({"kind":"auth","protocol":1,"contract":contract(),"nonce":nonce,"clientId":client,"hmac":proof}),
+    )
+}
+
+fn verify_auth(reply: &Value, key: &str, client: &str, nonce: &str) -> Result<String> {
     let proof = hex::decode(reply["hmac"].as_str().ok_or("handshake")?).map_err(|_| "handshake")?;
-    if reply["kind"] != "authenticated" || reply["principal"] != client {
+    if reply["kind"] != "authenticated"
+        || reply["principal"] != client
+        || reply["contract"] != contract()
+    {
         return Err("handshake");
     }
     mac(key, &format!("server:1:{client}:{nonce}"))
         .verify_slice(&proof)
-        .map_err(|_| "handshake")
+        .map_err(|_| "handshake")?;
+    reply["epoch"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .ok_or("handshake")
 }
 
 fn rpc(stream: &mut (impl Read + Write), id: &str, method: &str, params: Value) -> Result<Value> {
@@ -188,7 +208,7 @@ fn settings() -> Result<(String, PathBuf)> {
 
 fn command(message: &Value) -> Result<&str> {
     match message["command"].as_str() {
-        Some(name @ ("status" | "listSessions" | "addComment")) => Ok(name),
+        Some(name @ ("status" | "listSessions" | "shareTargets" | "addComment")) => Ok(name),
         _ => Err("unsupported"),
     }
 }
@@ -215,6 +235,22 @@ fn handle(message: Value) -> Result<Value> {
     )?;
     match name {
         "status" => Ok(json!({"ready":true})),
+        "shareTargets" => {
+            let snapshot = rpc(&mut stream, "targets", "runtime.snapshot", json!({}))?;
+            let workspaces = snapshot["workspaces"].as_array().ok_or("invalid")?.iter()
+                .filter(|w| w["projectId"].is_string())
+                .map(|w| {
+                    let project = snapshot["projects"].as_array().and_then(|rows| rows.iter().find(|p| p["id"] == w["projectId"]));
+                    json!({"id":w["id"], "name":w["name"], "revision":w["revision"], "projectId":w["projectId"],
+                        "project":project.map(|p| &p["name"]), "projectRoot":project.map(|p| &p["path"]), "root":w["worktreePath"].as_str().or_else(|| project.and_then(|p| p["path"].as_str()))})
+                }).collect::<Vec<_>>();
+            let sessions = snapshot["sessions"].as_array().ok_or("invalid")?.iter()
+                .filter(|s| s["mode"] == "chat" && s["readOnly"] != true && s["delegation"].is_null()
+                    && s["codeReview"].is_null() && !matches!(s["provider"].as_str(), Some("opencode" | "pi"))
+                    && (s["status"] != "exited" || s["released"] == true))
+                .map(|s| json!({"id":s["id"], "title":s["title"], "projectId":s["projectId"], "root":s["worktreePath"]})).collect::<Vec<_>>();
+            Ok(json!({"workspaces":workspaces,"sessions":sessions}))
+        }
         "listSessions" => {
             let snapshot = rpc(&mut stream, "list", "runtime.snapshot", json!({}))?;
             let mut sessions = snapshot["sessions"].as_array().ok_or("invalid")?.iter()
@@ -237,7 +273,14 @@ fn handle(message: Value) -> Result<Value> {
 }
 
 fn main() {
-    let response = match read_frame(&mut io::stdin().lock(), true, NATIVE_IN).and_then(handle) {
+    let mut input = io::stdin().lock();
+    let response = match read_frame(&mut input, true, NATIVE_IN).and_then(|message| {
+        if message == json!({"command":"connectBrowser"}) {
+            relay::run(&mut input).map(|_| Value::Null)
+        } else {
+            handle(message)
+        }
+    }) {
         Ok(result) => json!({"ok":true,"result":result}),
         Err(code) => json!({"ok":false,"code":code}),
     };
@@ -291,7 +334,7 @@ mod tests {
             (
                 contract(),
                 hex::encode(mac("key", "server:1:client:nonce").finalize().into_bytes()),
-                Ok(()),
+                Ok(String::from("epoch")),
             ),
             (contract(), "00".repeat(32), Err("handshake")),
             (json!(0), String::new(), Err("contract")),
@@ -306,7 +349,7 @@ mod tests {
             .unwrap();
             write_frame(
                 &mut bytes,
-                &json!({"kind":"authenticated","principal":"client","hmac":proof}),
+                &json!({"kind":"authenticated","principal":"client","hmac":proof,"epoch":"epoch","contract":contract()}),
                 false,
                 PIPE_MAX,
             )

@@ -1,3 +1,9 @@
 <!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="ui.css"><title>ThreadTerm</title></head><body>
 <main><h1>ThreadTerm</h1><label for="sessions" id="label"></label><select id="sessions" disabled></select>
-<p id="hint"></p><button id="pick" disabled></button><p role="status" id="status"></p></main><script type="module" src="popup.js"></script></body></html>
+<p id="hint"></p><button id="pick" disabled></button><p role="status" id="status"></p><section aria-labelledby="agent-heading"><h2 id="agent-heading"></h2>
+<ul id="shares"></ul><div id="grant-fields"><p id="tab-origin"></p>
+<label id="workspace-label" for="workspace"></label><select id="workspace"></select>
+<label id="level-label" for="level"></label><select id="level"></select>
+<div id="control-field" hidden><label id="chat-label" for="control-chat"></label><select id="control-chat"></select></div>
+<button id="share" disabled></button></div><p id="agent-status" role="status"></p></section>
+</main><script type="module" src="agent-popup.js"></script><script type="module" src="popup.js"></script></body></html>

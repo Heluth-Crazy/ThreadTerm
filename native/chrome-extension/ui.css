@@ -13,3 +13,10 @@ p { overflow-wrap: anywhere; }
 p:empty { display: none; }
 pre { max-height: 150px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+
+section { margin-top: 18px; border-block-start: 1px solid GrayText; }
+section h2 { font-size: 17px; margin-block: 12px 6px; }
+#shares { list-style: none; margin: 0; padding: 0; }
+#shares li { overflow-wrap: anywhere; padding-block: 8px; }
+#shares p { margin: 4px 0 8px; }
+#share { margin-top: 12px; }

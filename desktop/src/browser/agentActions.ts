@@ -116,7 +116,7 @@ export class BrowserAgentActions {
   private readonly quarantine = new Map<BrowserAgentNativeTab['contents'], { settled: Promise<void>; release(): void }>();
   private readonly destruction = new Map<BrowserAgentNativeTab['contents'], (error: Error) => void>();
 
-  constructor(private readonly capability: { electronVersion: string; available(): boolean }, private readonly clock: { now(): number } = performance) {}
+  constructor(private readonly capability: { electronVersion: string; chromeDebugger?: boolean; available(): boolean }, private readonly clock: { now(): number } = performance) {}
 
   isBusy(contents: BrowserAgentNativeTab['contents']): boolean { return this.busy.has(contents); }
   whenIdle(contents: BrowserAgentNativeTab['contents']): Promise<void> { return this.idle.get(contents)?.settled ?? Promise.resolve(); }
@@ -216,7 +216,7 @@ export class BrowserAgentActions {
   }
 
   private check(context: BrowserAgentActionContext, deadline: number, contents?: BrowserAgentNativeTab['contents'], monotonicDeadline = Infinity): BrowserAgentNativeTab {
-    if (this.capability.electronVersion !== '44.3.0' || !this.capability.available()) throw new ActionError('browser_unavailable');
+    if ((!this.capability.chromeDebugger && this.capability.electronVersion !== '44.3.0') || !this.capability.available()) throw new ActionError('browser_unavailable');
     if (context.signal?.aborted) throw new ActionError(context.signal.reason === 'browser_deadline' ? 'browser_deadline' : 'browser_cancelled');
     if (!Number.isSafeInteger(deadline) || deadline <= Date.now() || this.clock.now() >= monotonicDeadline) throw new ActionError('browser_deadline');
     context.assertAuthorized();

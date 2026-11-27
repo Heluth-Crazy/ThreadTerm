@@ -79,6 +79,8 @@ export interface BrowserAgentNativeTab {
   readonly document: BrowserAgentDocument;
   /** Main derives this from the host window, independently of hidden native tabs. */
   readonly canCaptureScreenshot?: boolean;
+  /** Chrome encodes the bounded image asynchronously in an OffscreenCanvas. */
+  captureScreenshot?(fence: BrowserAgentReadFence): Promise<import('./agentTools.js').BrowserAgentScreenshotResult>;
   /** Main passes the actual webContents object; identity is rechecked after awaits. */
   readonly contents: {
     isDestroyed(): boolean;

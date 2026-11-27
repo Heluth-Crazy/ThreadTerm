@@ -25,6 +25,9 @@ export interface BrowserAgentControllerHost {
   actionCapability?(): boolean;
   canControl?(sourceTabId: string): boolean;
   navigate?(sourceTabId: string, url: string): Promise<{ sharingRevoked: boolean }>;
+  /** Set only by the native Chrome extension after it attaches the debugger to this tab. */
+  externalWorkspace?(sourceTabId: string): string | undefined;
+  readonly chromeDebugger?: boolean;
   readonly electronVersion?: string;
 }
 type Binding = { registration: BrowserRegistration; attachment: BrowserAttachment; workspace: Workspace; origin: string; refs: BrowserAgentSnapshotRefs; grants: BrowserAgentGrants; sessionId?: string };
@@ -84,7 +87,7 @@ export class BrowserAgentController {
     const tab = this.host.getTab(command.tabId);
     if (!tab) throw new BrowserAgentError('browser_tab_not_found', 'Browser tab is unavailable.');
     let record = this.tabs.get(command.tabId);
-    if (!record) { record = { epoch: 0, intent: 0, level: 'off', status: 'idle', viewId: randomUUID(), refs: new BrowserAgentSnapshotRefs(), controls: new Map() }; this.tabs.set(command.tabId, record); }
+    if (!record) { record = { epoch: 0, intent: 0, level: 'off', status: 'idle', viewId: this.host.externalWorkspace?.(command.tabId) ? command.tabId : randomUUID(), refs: new BrowserAgentSnapshotRefs(), controls: new Map() }; this.tabs.set(command.tabId, record); }
     if (command.level === 'off') {
       const sessionId = (command as { sessionId?: unknown }).sessionId;
       if (typeof sessionId === 'string') {
@@ -141,7 +144,7 @@ export class BrowserAgentController {
       record.level = 'off'; record.origin = undefined; record.registration = undefined; record.attachment = undefined; record.workspace = undefined; record.epoch++;
       this.grants.unregister(command.tabId, 'Browser sharing was replaced.'); this.cancelTab(command.tabId, 'Browser sharing was replaced.');
     }
-    record.viewId = randomUUID();
+    record.viewId = this.host.externalWorkspace?.(command.tabId) ? command.tabId : randomUUID();
     let prepared = (): void => undefined;
     record.preparing = new Promise<void>(resolve => { prepared = resolve; });
     record.status = 'sharing'; record.pendingLevel = command.level; record.reason = undefined; this.host.changed(command.tabId);
@@ -155,7 +158,7 @@ export class BrowserAgentController {
       await this.release(previousRegistration, previousAttachment); check();
       const snapshot = await this.runtime.snapshot(); check();
       const workspace = snapshot.workspaces.find(value => value.id === command.workspace.id);
-      if (!workspace || workspace.revision !== command.workspace.revision || !workspace.projectId || !workspaceHasPage(workspace, command.tabId)) throw new BrowserAgentError('browser_unavailable', 'Save this browser tab in its current project workspace before sharing.');
+      if (!workspace || workspace.revision !== command.workspace.revision || !workspace.projectId || !this.workspaceHasPage(workspace, command.tabId)) throw new BrowserAgentError('browser_unavailable', 'Save this browser tab in its current project workspace before sharing.');
       const attached = await this.runtime.browserRequest('browser.attach', { viewId: record.viewId, workspaceId: workspace.id, workspaceRevision: workspace.revision, viewGeneration: tab.document.viewGeneration });
       if (!isBrowserAttachment(attached) || attached.viewGeneration !== expected.viewGeneration) throw new BrowserAgentError('browser_unavailable', 'Browser attachment was not confirmed.');
       attachment = attached; check();
@@ -196,7 +199,7 @@ export class BrowserAgentController {
       check();
       const snapshot = await this.runtime.snapshot(); check();
       const workspace = snapshot.workspaces.find(value => value.id === command.workspace.id);
-      if (!workspace || workspace.revision !== command.workspace.revision || !workspace.projectId || !workspaceHasPage(workspace, command.tabId)) throw new BrowserAgentError('browser_unavailable', 'Save this browser tab in its current project workspace before sharing.');
+      if (!workspace || workspace.revision !== command.workspace.revision || !workspace.projectId || !this.workspaceHasPage(workspace, command.tabId)) throw new BrowserAgentError('browser_unavailable', 'Save this browser tab in its current project workspace before sharing.');
       const attached = await this.runtime.browserRequest('browser.attach', { viewId: record.viewId, workspaceId: workspace.id, workspaceRevision: workspace.revision, viewGeneration: tab.document.viewGeneration, controlSessionId: sessionId });
       if (!isBrowserAttachment(attached) || attached.viewGeneration !== expected.viewGeneration) throw new BrowserAgentError('browser_unavailable', 'Browser attachment was not confirmed.');
       attachment = attached; check();
@@ -300,6 +303,10 @@ export class BrowserAgentController {
     await this.release(binding.registration, binding.attachment);
   }
 
+  private workspaceHasPage(workspace: Workspace, sourceTabId: string): boolean {
+    return this.host.externalWorkspace ? this.host.externalWorkspace(sourceTabId) === workspace.id : workspaceHasPage(workspace, sourceTabId);
+  }
+
   private async refreshBindings(): Promise<void> {
     const generation = ++this.bindingRefresh;
     const bound = [...this.tabs].filter(([, record]) => record.level !== 'off' && record.workspace || record.controls.size);
@@ -310,7 +317,7 @@ export class BrowserAgentController {
       for (const [id, record] of bound) {
         if (this.tabs.get(id) !== record) continue;
         const bindings = [...record.controls.values(), ...(record.registration && record.attachment && record.workspace && record.origin ? [{ registration: record.registration, attachment: record.attachment, workspace: record.workspace, origin: record.origin, refs: record.refs, grants: this.grants }] : [])];
-        if (bindings.some(binding => { const workspace = snapshot.workspaces.find(value => value.id === binding.workspace.id); return !workspace || workspace.projectId !== binding.workspace.projectId || workspace.worktreePath !== binding.workspace.worktreePath || !workspaceHasPage(workspace, id); })) this.invalidate(id, 'Sharing stopped — the workspace changed.');
+        if (bindings.some(binding => { const workspace = snapshot.workspaces.find(value => value.id === binding.workspace.id); return !workspace || workspace.projectId !== binding.workspace.projectId || workspace.worktreePath !== binding.workspace.worktreePath || !this.workspaceHasPage(workspace, id); })) this.invalidate(id, 'Sharing stopped — the workspace changed.');
       }
     } catch { if (generation === this.bindingRefresh) void this.stopAll('Browser workspace validation is unavailable.').catch(() => undefined); }
   }
@@ -397,7 +404,7 @@ export class BrowserAgentController {
       this.assertOperation(operation);
       if (operation.kind === 'action') {
         const target = request.targets[0], binding = this.bindingFor(target)!, fence = operation.fences[0] as BrowserAgentControlFence;
-        this.actions ??= new BrowserAgentActions({ electronVersion: this.host.electronVersion ?? process.versions.electron ?? '', available: () => this.actionCapable() });
+        this.actions ??= new BrowserAgentActions({ chromeDebugger: this.host.chromeDebugger, electronVersion: this.host.electronVersion ?? process.versions.electron ?? '', available: () => this.actionCapable() });
         const source = { title: operation.title ?? '', url: fence.url, origin: fence.origin };
         const ticket = this.actions.execute(request, { fence, source, signal: operation.controller.signal,
           getTab: () => this.host.getTab(target.sourceTabId),
@@ -450,11 +457,16 @@ export class BrowserAgentController {
     catch { return false; }
   }
   private actionCapable(): boolean {
-    try { return !this.disposed && (this.host.electronVersion ?? process.versions.electron) === '44.3.0' && this.host.actionCapability?.() === true; }
+    try { return !this.disposed && (this.host.chromeDebugger === true || (this.host.electronVersion ?? process.versions.electron) === '44.3.0') && this.host.actionCapability?.() === true; }
     catch { return false; }
   }
   private controlCapable(): boolean { return this.actionCapable() || this.evalCapable(); }
-  navigationAdmitted(sourceTabId: string): void { void this.revoke(sourceTabId, 'Sharing stopped — the agent navigated this browser tab.', true).catch(() => undefined); }
+  navigationAdmitted(sourceTabId: string, retireView = false): void {
+    const record = this.tabs.get(sourceTabId);
+    void this.revoke(sourceTabId, 'Sharing stopped — the agent navigated this browser tab.', true).finally(() => {
+      if (retireView && this.tabs.get(sourceTabId) === record) this.tabs.delete(sourceTabId);
+    }).catch(() => undefined);
+  }
   private async releaseNavigation(held: NonNullable<Operation['navigationRelease']>): Promise<void> {
     if (!this.navigationReleases.delete(held)) return;
     await this.release(held.registration, held.attachment);
