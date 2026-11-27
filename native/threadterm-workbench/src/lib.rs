@@ -311,6 +311,10 @@ impl Workbench {
             cx.notify();
         }
     }
+    /// Put the cursor in the search box (the host opened 搜索 from its own switcher).
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.query.update(cx, |input, cx| input.focus(window, cx));
+    }
     /// The open view, while the side bar shows.
     pub fn open_view(&self) -> Option<View> {
         self.visible.then_some(self.view)

@@ -819,7 +819,12 @@ impl Shell {
                 workbench.update(cx, |workbench, cx| workbench.hide(cx));
             } else {
                 self.sync_panel(cx);
-                workbench.update(cx, |workbench, cx| workbench.select_view(view, cx));
+                workbench.update(cx, |workbench, cx| {
+                    workbench.select_view(view, cx);
+                    if view == WbView::Search {
+                        workbench.focus_search(window, cx);
+                    }
+                });
             }
             cx.notify();
             return;
@@ -830,6 +835,9 @@ impl Shell {
             let mut workbench = Workbench::new(client, scope, lang, theme, window, cx);
             workbench.set_strip(false, cx);
             workbench.select_view(view, cx);
+            if view == WbView::Search {
+                workbench.focus_search(window, cx);
+            }
             workbench
         });
         let subscription = cx.subscribe(&workbench, |_, _, event: &WorkbenchEvent, cx| match event {
