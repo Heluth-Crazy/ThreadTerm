@@ -51,12 +51,14 @@ pub enum Page {
     Inbox,
     Terminals,
     Settings,
+    Computers,
 }
 use crate::palette::Palette;
 use crate::sidebar::{self, ProjectRow, Row};
 use crate::store::{Link, Store, StoreEvent};
 use crate::{apply_theme, icon, icon_button, stress, tile};
 
+#[derive(Default)]
 pub struct Options {
     pub fixture: bool,
     pub theme: Option<bool>,
@@ -70,6 +72,10 @@ pub struct Options {
 
 pub struct Shell {
     pub p: Palette,
+    pub(crate) computers: Option<Entity<crate::machines::Computers>>,
+    pub(crate) machine: Option<crate::machines::Machine>,
+    pub(crate) machine_action: Option<crate::machines::Action>,
+    pub(crate) project_form: Option<Entity<crate::machines::ProjectForm>>,
     zh: bool,
     theme_forced: bool,
     fixture: bool,
@@ -116,7 +122,7 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(p: Palette, store: Entity<Store>, fixture_items: Vec<ChatItem>, options: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let subscriptions = vec![cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| match event {
+        let mut subscriptions = vec![cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| match event {
             StoreEvent::Changed | StoreEvent::Ready => {
                 if matches!(event, StoreEvent::Ready)
                     && let (Some(workbench), Some(client)) = (this.wb(), this.store.read(cx).client())
@@ -124,8 +130,13 @@ impl Shell {
                     workbench.update(cx, |workbench, cx| workbench.set_client(client, cx));
                 }
                 this.sync(cx);
+                if matches!(event, StoreEvent::Ready) && this.store.read(cx).is_peer() {
+                    // Output authentication is bound to the new control group after a reconnect.
+                    let ids: Vec<_> = this.terminals.keys().cloned().collect();
+                    for id in ids { this.bind_terminal(&id, window, cx); }
+                }
                 this.open_first(window, cx);
-                if !this.fixture {
+                if !this.fixture && !this.store.read(cx).is_peer() {
                     this.apply_shortcuts(cx);
                     this.apply_island(cx);
                 }
@@ -139,7 +150,20 @@ impl Shell {
             }
         })];
         let fixture = options.fixture;
+        let local = !fixture && !store.read(cx).is_peer();
+        if store.read(cx).is_peer() {
+            subscriptions.push(cx.observe(&store, |s,store,cx| {
+                s.link = store.read(cx).link.clone();
+                cx.notify();
+            }));
+        }
+        let owner = cx.weak_entity();
+        let computers = local.then(|| cx.new(|cx| crate::machines::Computers::new(store.clone(), owner, p, window, cx)));
+        if let Some(hub) = &computers {
+            subscriptions.push(cx.observe(hub, |_, _, cx| cx.notify()));
+        }
         let mut this = Self {
+            computers, machine: None, machine_action: None, project_form: None,
             p,
             zh: true,
             theme_forced: options.theme.is_some(),
@@ -177,7 +201,7 @@ impl Shell {
             workbench: None,
             _subscriptions: subscriptions,
         };
-        if !fixture {
+        if local {
             this.start_desktop(window, cx);
         }
         this.sync(cx);
@@ -356,7 +380,7 @@ impl Shell {
         self.visibility = store.visibility.clone();
         self.inbox = store.inbox;
         let zh = store.zh();
-        desktop::ZH.store(zh, std::sync::atomic::Ordering::Relaxed);
+        if !store.is_peer() { desktop::ZH.store(zh, std::sync::atomic::Ordering::Relaxed); }
         let theme = store.settings.theme.clone();
         let loaded = store.loaded;
         if loaded && !self.fixture {
@@ -393,10 +417,11 @@ impl Shell {
             .filter(|s| s.mode == "chat" && !s.archived && s.code_review.is_none())
             .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
             .map(|s| s.id.clone());
-        if let Some(id) = wanted.or(latest) {
+        if (self.machine_action.is_none() || matches!(self.machine_action, Some(crate::machines::Action::Open))) && let Some(id) = wanted.or(latest) {
             self.open_session(id, window, cx);
         }
         match self.options.page.as_deref() {
+            Some("computers") if self.computers.is_some() => self.show_page(Page::Computers, window, cx),
             Some("settings") => self.show_page(Page::Settings, window, cx),
             Some("inbox") => self.show_page(Page::Inbox, window, cx),
             Some("terminals") => self.show_page(Page::Terminals, window, cx),
@@ -406,6 +431,7 @@ impl Shell {
 
     fn set_palette(&mut self, p: Palette, cx: &mut Context<Self>) {
         self.p = p;
+        if self.machine.is_none() && let Some(hub) = &self.computers { hub.update(cx, |hub, cx| { hub.p = p; cx.notify() }); }
         apply_theme(&p, cx);
         for view in self.views.values() {
             view.update(cx, |view, cx| view.set_palette(p, cx));
@@ -437,14 +463,19 @@ impl Shell {
         }
     }
 
+    pub(crate) fn share_computers(&mut self, hub: Entity<crate::machines::Computers>, cx: &mut Context<Self>) {
+        self._subscriptions.push(cx.observe(&hub, |_, _, cx| cx.notify()));
+        self.computers = Some(hub);
+    }
+
     pub fn active_chat(&self) -> Option<Entity<ChatView>> {
         self.active.as_ref().and_then(|id| self.views.get(id)).cloned()
     }
 
-    fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         let (store, p, shell) = (self.store.clone(), self.p, cx.weak_entity());
         match page {
-            Page::Settings if self.settings_page.is_none() => self.settings_page = Some(cx.new(|cx| SettingsPage::new(store, p, window, cx))),
+            Page::Settings if self.settings_page.is_none() => self.settings_page = Some(cx.new(|cx| SettingsPage::new(store, shell, p, window, cx))),
             Page::Inbox if self.inbox_page.is_none() => self.inbox_page = Some(cx.new(|cx| InboxPage::new(store, shell, p, cx))),
             Page::Terminals if self.terminals_page.is_none() => self.terminals_page = Some(cx.new(|cx| TerminalsPage::new(store, shell, p, cx))),
             _ => {}
@@ -689,8 +720,8 @@ impl Shell {
             self.tabs.push(id.clone());
         }
         let chat_mode = self.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.mode == "chat");
-        if self.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.mode == "terminal") {
-            self.open_terminal(&id, window, cx);
+        if !self.terminals.contains_key(&id) && self.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.mode == "terminal") {
+            self.bind_terminal(&id, window, cx);
         }
         if chat_mode && !self.views.contains_key(&id) {
             let items = if self.fixture && id == "chat-1" { self.fixture_items.clone() } else { Vec::new() };
@@ -823,8 +854,8 @@ impl Shell {
 
     /// A terminal session's view: output from the runtime's output pipe, input and resizes sent with the lease the
     /// shell holds for it while the tab is open.
-    fn open_terminal(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminals.contains_key(id) || self.fixture {
+    fn bind_terminal(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fixture {
             return;
         }
         let store = self.store.read(cx);
@@ -833,7 +864,6 @@ impl Shell {
         let theme = if self.p.dark { TerminalTheme::Dark } else { TerminalTheme::Light };
         let session = id.to_owned();
         let view = cx.new(|cx| TerminalView::new(session.clone(), client, endpoint, std::sync::Arc::new(TermHost(tx)), theme, window, cx));
-        self.store.update(cx, |store, cx| store.acquire(id, cx));
         let store = self.store.clone();
         let task = cx.spawn(async move |_, cx| {
             use futures::StreamExt as _;
@@ -860,7 +890,9 @@ impl Shell {
                 let _ = pending.await;
             }
         });
-        self.terminals.insert(id.to_owned(), (view, task));
+        if self.terminals.insert(id.to_owned(), (view, task)).is_none() {
+            self.store.update(cx, |store, cx| store.acquire(id, cx));
+        }
     }
 
     fn close_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1115,6 +1147,7 @@ impl Shell {
                             .child(icon("square-terminal", 12., hsla(0., 0., 1., 1.))),
                     )
                     .child(div().flex_1())
+                    .when_some(self.machine.as_ref(), |bar, m| bar.child(div().text_color(m.tint()).truncate().child(m.name.clone())))
                     .child(icon_button("toggle-sidebar", "panel-left", &p).bg(p.fill_selected))
                     .child(div().w(px(4.)))
                     .child(icon_button("bell", "bell", &p))
@@ -1148,7 +1181,13 @@ impl Shell {
                     .items_center()
                     .child(div().flex_1().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(p.faint).child(if zh { "项目" } else { "Projects" })),
             )
-            .child(div().id("tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().pb(px(8.)).children(self.tree(cx)))
+            .child(div().id("tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().pb(px(8.)).children({
+                let rows = self.tree(cx);
+                match &self.computers {
+                    Some(hub) => crate::machines::rows(hub, self.machine.as_ref().map_or("local", |m| &m.id), rows, cx),
+                    None => rows,
+                }
+            }))
             .when(settled > 0, |this| {
                 this.child(
                     div()
@@ -1390,6 +1429,21 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.opened_first && let Some(action) = self.machine_action.take() {
+            match action {
+                crate::machines::Action::Open => (),
+                crate::machines::Action::Session(id) => self.open_session(id, window, cx),
+                crate::machines::Action::New(project, path) => {
+                    let mut form = NewSession::new(self.store.clone(), cx.weak_entity(), self.p, self.zh, project);
+                    form.cwd = path;
+                    self.picker = Some(cx.new(|_| form));
+                }
+                crate::machines::Action::AddProject => {
+                    let shell = cx.weak_entity();
+                    self.project_form = Some(cx.new(|cx| crate::machines::ProjectForm::new(self.store.clone(), shell, self.p, window, cx)));
+                }
+            }
+        }
         if let Some(id) = self.pending_open.take() {
             self.open_session(id, window, cx);
         }
@@ -1397,6 +1451,7 @@ impl Render for Shell {
         let session = self.active.as_ref().and_then(|id| self.sessions.iter().find(|s| &s.id == id)).cloned();
         let page: Option<AnyElement> = match self.page {
             Page::Session => None,
+            Page::Computers => self.computers.clone().map(|v| v.into_any_element()),
             Page::Settings => self.settings_page.clone().map(|v| v.into_any_element()),
             Page::Inbox => self.inbox_page.clone().map(|v| v.into_any_element()),
             Page::Terminals => self.terminals_page.clone().map(|v| v.into_any_element()),
@@ -1497,12 +1552,14 @@ impl Render for Shell {
                             }),
                     ),
             )
+            .when_some(self.project_form.clone(), |this, form| this.child(crate::machines::project_overlay(form, cx)))
             .when_some(menu, |this, menu| this.child(menu))
             .when_some(self.render_run_menu(cx), |this, menu| this.child(menu))
             .when_some(self.picker.clone(), |this, picker| {
                 this.child(
                     div()
                         .id("picker-scrim")
+                        .occlude()
                         .absolute()
                         .inset_0()
                         .bg(hsla(0., 0., 0., 0.35))

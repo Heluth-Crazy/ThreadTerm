@@ -13,19 +13,19 @@ use crate::shell::Shell;
 use crate::store::{Store, StoreEvent, actionable};
 use crate::{icon, tile};
 
-fn section(title: &str, p: Palette) -> Div {
+pub(crate) fn section(title: &str, p: Palette) -> Div {
     div().flex_none().mt(px(26.)).mb(px(8.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(p.faint).child(SharedString::from(title.to_owned()))
 }
 
-fn row(p: Palette) -> Div {
+pub(crate) fn row(p: Palette) -> Div {
     div().flex_none().min_h(px(48.)).px(px(14.)).py(px(8.)).flex().items_center().gap(px(12.)).border_b_1().border_color(p.border)
 }
 
-fn card(p: Palette) -> Div {
+pub(crate) fn card(p: Palette) -> Div {
     div().flex_none().rounded(px(12.)).border_1().border_color(p.border).bg(p.raised).overflow_hidden().flex().flex_col()
 }
 
-fn labels(title: &str, detail: Option<&str>, p: Palette) -> Div {
+pub(crate) fn labels(title: &str, detail: Option<&str>, p: Palette) -> Div {
     div()
         .flex_1()
         .min_w_0()
@@ -35,7 +35,7 @@ fn labels(title: &str, detail: Option<&str>, p: Palette) -> Div {
         .when_some(detail.map(str::to_owned), |this, detail| this.child(div().text_size(px(11.5)).text_color(p.muted).child(SharedString::from(detail))))
 }
 
-fn switch(id: impl Into<ElementId>, on: bool, p: Palette) -> Stateful<Div> {
+pub(crate) fn switch(id: impl Into<ElementId>, on: bool, p: Palette) -> Stateful<Div> {
     div()
         .id(id.into())
         .flex_none()
@@ -80,6 +80,7 @@ fn segments(id: &str, options: &[(&str, &str)], current: &str, p: Palette, on_pi
 }
 
 pub struct SettingsPage {
+    shell: WeakEntity<Shell>,
     store: Entity<Store>,
     pub p: Palette,
     show_shortcut: Entity<InputState>,
@@ -88,7 +89,7 @@ pub struct SettingsPage {
 }
 
 impl SettingsPage {
-    pub fn new(store: Entity<Store>, p: Palette, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<Store>, shell: WeakEntity<Shell>, p: Palette, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let shortcuts = store.read(cx).settings.shortcuts.clone().unwrap_or_default();
         let value = |key: &str, default: &str| shortcuts.get(key).and_then(Value::as_str).unwrap_or(default).to_owned();
         let (show, float) = (value("showMainWindow", "CommandOrControl+Shift+Space"), value("floatLastSession", "CommandOrControl+Shift+O"));
@@ -119,7 +120,7 @@ impl SettingsPage {
                 }
             }),
         ];
-        Self { store, p, show_shortcut, float_shortcut, _subscriptions: subscriptions }
+        Self { shell, store, p, show_shortcut, float_shortcut, _subscriptions: subscriptions }
     }
 
     fn save_shortcuts(&mut self, cx: &mut Context<Self>) {
@@ -240,6 +241,12 @@ impl Render for SettingsPage {
                     .flex()
                     .flex_col()
                     .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).text_color(p.text).child(say("Settings", "设置")))
+                    .when(!self.store.read(cx).is_peer() && self.store.read(cx).endpoint().is_some(), |page| {
+                        let shell = self.shell.clone();
+                        page.child(row(p).id("settings-computers").cursor_pointer().on_click(move |_, window, cx| {
+                            let _ = shell.update(cx, |shell, cx| shell.show_page(crate::shell::Page::Computers, window, cx));
+                        }).child(icon("monitor", 16., p.primary)).child(labels(say("Computers", "电脑"), None, p)).child(icon("chevron-right", 14., p.faint)))
+                    })
                     .child(section(say("Appearance", "外观"), p))
                     .child(
                         card(p)

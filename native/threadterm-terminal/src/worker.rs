@@ -221,9 +221,9 @@ impl Worker {
                         return;
                     }
                 };
-                let subscription = Subscription::open(
+                let subscription = Subscription::open_for_client(
                     session.endpoint,
-                    session.client.principal.clone(),
+                    &session.client,
                     session.id,
                     cursor,
                     move |event| {

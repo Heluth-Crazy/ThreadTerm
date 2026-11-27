@@ -11,6 +11,7 @@ mod assets;
 mod chat;
 mod desktop;
 mod island;
+mod machines;
 mod new_session;
 mod pages;
 mod palette;

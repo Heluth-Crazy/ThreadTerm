@@ -8,7 +8,16 @@ description = "Authenticated client of the ThreadTerm runtime's local named pipe
 [dependencies]
 threadterm-protocol = { path = "../threadterm-protocol" }
 anyhow = "1"
-serde = "1"
+serde = { version = "1", features = ["derive"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 futures = "0.3"
 hex = "0.4"
 hmac = "0.12"

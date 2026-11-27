@@ -67,6 +67,8 @@ pub struct Store {
     pub link: Link,
     client: Option<Client>,
     endpoint: Option<Endpoint>,
+    peer: Option<threadterm_client::peer::Profile>,
+    watcher: bool,
     pub projects: Vec<ProjectRow>,
     pub sessions: Vec<Session>,
     pub settings: Settings,
@@ -128,6 +130,17 @@ impl Store {
         this
     }
 
+    pub fn peer(profile: threadterm_client::peer::Profile, watcher: bool, cx: &mut Context<Self>) -> Self {
+        let mut store = Self::empty();
+        store.endpoint = Some(profile.local.clone());
+        store.peer = Some(profile);
+        store.watcher = watcher;
+        store.connect(cx);
+        store
+    }
+
+    pub fn is_peer(&self) -> bool { self.peer.is_some() }
+
     /// The static reference data (`--fixture`): no runtime, nothing written.
     pub fn fixture(projects: Vec<ProjectRow>, sessions: Vec<Session>) -> Self {
         let mut this = Self::empty();
@@ -143,6 +156,8 @@ impl Store {
             link: Link::Connecting,
             client: None,
             endpoint: None,
+            peer: None,
+            watcher: false,
             projects: Vec::new(),
             sessions: Vec::new(),
             settings: Settings::default(),
@@ -206,18 +221,25 @@ impl Store {
             self.link = Link::Connecting;
         }
         cx.notify();
+        let peer = self.peer.clone();
         self.connecting = Some(cx.spawn(async move |this, cx| {
             let started = std::time::Instant::now();
             loop {
                 let (events_tx, events) = futures::channel::mpsc::unbounded();
                 let attempt = endpoint.clone();
-                let connected = cx.background_spawn(async move { Client::connect(&attempt, "threadterm-gpui", events_tx) }).await;
+                let profile = peer.clone();
+                let connected = cx.background_spawn(async move {
+                    match profile {
+                        Some(p) => Client::connect_peer(p, "native-peer", events_tx),
+                        None => Client::connect(&attempt, "threadterm-gpui", events_tx),
+                    }
+                }).await;
                 match connected {
                     Ok(client) => {
                         let _ = this.update(cx, |this, cx| this.on_connected(client, events, cx));
                         return;
                     }
-                    Err(error) if threadterm_client::runtime_not_running(&error) => {
+                    Err(error) if peer.is_none() && threadterm_client::runtime_not_running(&error) => {
                         let launched = this
                             .update(cx, |this, cx| {
                                 if this.started_runtime {
@@ -251,7 +273,7 @@ impl Store {
                     Err(error) => {
                         let reason = format!("{error:#}");
                         // Another contract will not change by retrying; everything else (a busy pipe) might.
-                        let retrying = !reason.contains("contract");
+                        let retrying = !["contract", "pin-mismatch", "alpn-mismatch"].iter().any(|s| reason.contains(s));
                         let _ = this.update(cx, |this, cx| {
                             this.link = Link::Failed { reason: reason.clone(), retrying };
                             cx.notify();
@@ -270,6 +292,16 @@ impl Store {
         self.generation += 1;
         let generation = self.generation;
         eprintln!("connected to the runtime (epoch {}, {})", client.epoch, client.principal);
+        if self.watcher {
+            self.loaded = false;
+            self.connecting = Some(cx.spawn(async move |this, cx| {
+                let result = crate::machines::watcher::follow(&client, &mut events, &this, cx).await;
+                if let Err(error) = result {
+                    let _ = this.update(cx, |s, cx| s.on_closed(format!("{error:#}"), cx));
+                }
+            }));
+            return;
+        }
         self.client = Some(client);
         self.link = Link::Connected;
         self.connecting = Some(cx.spawn(async move |this, cx| {
