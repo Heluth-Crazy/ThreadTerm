@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "ThreadTerm Page Comments",
+  "version": "0.1.0",
+  "minimum_chrome_version": "127",
+  "description": "Pick a page element or area and add a comment to a ThreadTerm chat draft.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsoidUnwkX9wYqIf/fVOnuYtqbYVpYCrJFwoE8XeaMvwGmoZcbZDycixYBX4OV+wjoAxnlneokL4CQULVI6jQbOE8NnECeEIldyBPu/TQZniRKxAaerNdTYDkgbtUoWJ3NKwOPV38tnZ1tZUEyduW6h7YQZMzQW2yXpd6t/2z/SUQw2J1Ucq8hZpuesvY5rx2H43xaa0f1eTt1BYKXt6T88F1E71Cx/dQcqTfsZINKOLKXgDfEhicMCsGy0hFO4V+eGh5OG2d/ZkRGCcgTnLW/j+jWTwNRhQDqSgEYjNSwFDlJXlY4D9bj9lIj1oAsnRAJWf95AzV//xl4FLSj9MrtQIDAQAB",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "contextMenus",
+    "nativeMessaging",
+    "storage"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Comment in ThreadTerm"
+  },
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+U"
+      }
+    }
+  }
+}

@@ -1906,6 +1906,10 @@ impl RuntimeService {
         }
         self.touch_idle_request(&request.method, &request.params);
         let outcome = (|| -> Result<Value> {
+            if request.method == "pageComments.add" {
+                if principal.starts_with("peer:") { anyhow::bail!("permission_denied"); }
+                return crate::external_comments::add(&self.db, &self.config.data_dir, &request.params);
+            }
             if let Some(value) = crate::host_files::dispatch(&self.db, &request.method, &request.params)? { return Ok(value); }
             if let Some(value) = crate::attachments::dispatch(&self.db, &self.config.data_dir, &request.method, &request.params)? { return Ok(value); }
             if let Some(value) = crate::usage_ledger::dispatch(&self.db, &request.method, &request.params)? { return Ok(value); }

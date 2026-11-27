@@ -7,7 +7,7 @@ export function designNoteChips(text: string): DesignNoteChip[] {
   const targets = new Map<string, string>();
   const shots = new Map<string,string>(); let currentPin:string|undefined;
   for(const line of text.slice(0,divider).split(/\r?\n/)) {
-    const target=line.match(/^- \[(P\d+)\] ([^\n(]+?)(?: \([^\n]*\))?$/); if(target){currentPin=target[1];targets.set(target[1]!,target[2]!.trim());}
+    const target=line.match(/^- \[(P\d+)\] ([^\n(]+?)(?: \([^\n]*\)(?:(?:\. Contains: |。包含：)[^\n]*)?)?$/); if(target){currentPin=target[1];targets.set(target[1]!,target[2]!.trim());}
     const shot=line.match(/\[shot:([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\]/i); if(currentPin&&shot)shots.set(currentPin,shot[1]!);
   }
   const chips: DesignNoteChip[] = [];

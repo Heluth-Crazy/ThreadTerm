@@ -1,6 +1,18 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "RequestResult<\"pageComments.add\">": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
     "RequestResult<\"editorNavigation.configuration\">": {
       "$ref": "#/definitions/EditorNavigationConfiguration"
     },
@@ -11622,6 +11634,32 @@
     }
   },
   "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "pageComments.add"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22pageComments.add%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
     {
       "type": "object",
       "properties": {
