@@ -32,10 +32,10 @@ if "--drag" in args:  # --drag x1,y1,x2,y2: a posted left-button drag in client 
     drag = [int(v) for v in args[at + 1].split(",")]
     args = args[:at] + args[at + 2:]
 clicks = []
-while "--click" in args:  # --click x,y[,pause] (repeatable): a posted left click in client coordinates, in order
-    at = args.index("--click")
+while "--click" in args or "--rclick" in args:  # --click / --rclick x,y[,pause] (repeatable): posted left / right clicks
+    at = min(args.index(flag) for flag in ("--click", "--rclick") if flag in args)
     values = [float(v) for v in args[at + 1].split(",")]
-    clicks.append((int(values[0]), int(values[1]), values[2] if len(values) > 2 else 0.8))
+    clicks.append((int(values[0]), int(values[1]), values[2] if len(values) > 2 else 0.8, args[at] == "--rclick"))
     args = args[:at] + args[at + 2:]
 hold = 0.0
 if "--hold" in args:  # --hold <seconds>: wait after the clicks and typing, before the capture (slow reads)
@@ -103,12 +103,16 @@ user32.SetForegroundWindow(hwnd)
 if size:
     user32.SetWindowPos(hwnd, 0, 0, 0, size[0], size[1], 0x2 | 0x4)  # SWP_NOMOVE | SWP_NOZORDER
 time.sleep(0.8)
-for x, y, pause in clicks:
+for x, y, pause, right in clicks:
     at = (y << 16) | x
     user32.PostMessageW(hwnd, 0x0200, 0, at)  # WM_MOUSEMOVE
     time.sleep(0.05)
-    user32.PostMessageW(hwnd, 0x0201, 1, at)  # WM_LBUTTONDOWN
-    user32.PostMessageW(hwnd, 0x0202, 0, at)  # WM_LBUTTONUP
+    if right:
+        user32.PostMessageW(hwnd, 0x0204, 2, at)  # WM_RBUTTONDOWN
+        user32.PostMessageW(hwnd, 0x0205, 0, at)  # WM_RBUTTONUP
+    else:
+        user32.PostMessageW(hwnd, 0x0201, 1, at)  # WM_LBUTTONDOWN
+        user32.PostMessageW(hwnd, 0x0202, 0, at)  # WM_LBUTTONUP
     time.sleep(pause)
 if drag:
     x1, y1, x2, y2 = drag

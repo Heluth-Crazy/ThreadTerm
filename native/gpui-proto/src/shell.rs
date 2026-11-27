@@ -10,6 +10,10 @@ use gpui_kit::*;
 use threadterm_client::protocol::{ChatItem, Session, Worktree};
 
 use crate::chat::ChatView;
+use menus::{Dialog, MenuTarget};
+
+mod menus;
+mod settle;
 use threadterm_workbench::{Language as WbLanguage, Scope as WbScope, View as WbView, Workbench, WorkbenchEvent, WorkbenchTheme};
 use threadterm_terminal::{TerminalHost, TerminalTheme, TerminalView};
 
@@ -104,8 +108,18 @@ pub struct Shell {
     settings_page: Option<Entity<SettingsPage>>,
     inbox_page: Option<Entity<InboxPage>>,
     terminals_page: Option<Entity<TerminalsPage>>,
-    /// A session's right-click menu: the session and where it opened.
-    menu: Option<(String, Point<Pixels>)>,
+    /// A right-click menu (`shell/menus.rs`): a session's, project's or branch's, and where it opened.
+    menu: Option<(MenuTarget, Point<Pixels>)>,
+    /// The rename or delete dialog a menu opened.
+    dialog: Option<Dialog>,
+    /// A refused menu action, shown for a few seconds.
+    menu_issue: Option<String>,
+    menu_issue_task: Option<Task<()>>,
+    /// The 已收尾 shelf: open or not, how many rows it shows, and the 撤销 notice after a settle.
+    settled_open: bool,
+    settled_shown: usize,
+    settle_notice: Option<(Vec<String>, String)>,
+    settle_notice_task: Option<Task<()>>,
     /// 运行: the commands of the open session's project (saved, then detected), while the menu is open.
     run_menu: Option<Vec<RunEntry>>,
     /// The right-hand workbench (files, search, Source Control, agent changes), made on first use, with the language
@@ -173,6 +187,13 @@ impl Shell {
             inbox_page: None,
             terminals_page: None,
             menu: None,
+            dialog: None,
+            menu_issue: None,
+            menu_issue_task: None,
+            settled_open: false,
+            settled_shown: 10,
+            settle_notice: None,
+            settle_notice_task: None,
             run_menu: None,
             workbench: None,
             _subscriptions: subscriptions,
@@ -599,87 +620,6 @@ impl Shell {
         )
     }
 
-    /// 收尾 (`sessionSettle.ts`): the session leaves the tree for the 已收尾 shelf; a running one is stopped first.
-    fn settle(&mut self, id: &str, cx: &mut Context<Self>) {
-        let running = self.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.status == "running");
-        let id = id.to_owned();
-        self.store.update(cx, |store, cx| {
-            if running {
-                store.write("session.stop", serde_json::json!({"sessionId": id, "operationId": crate::store::operation_id()}), cx);
-            }
-            store.write(
-                "catalog.visibility.update",
-                serde_json::json!({"kind": "session", "id": id, "visibility": "archived", "expectedRevision": 0, "operationId": crate::store::operation_id()}),
-                cx,
-            );
-        });
-    }
-
-    fn session_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (id, at) = self.menu.clone()?;
-        let p = self.p;
-        let zh = self.zh;
-        let session = self.sessions.iter().find(|s| s.id == id)?.clone();
-        let item = |key: &str, label: &str| {
-            div()
-                .id(SharedString::from(format!("menu-{key}")))
-                .h(px(28.))
-                .px(px(10.))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .text_size(px(12.5))
-                .text_color(p.text)
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.fill_hover))
-                .child(SharedString::from(label.to_owned()))
-        };
-        let (open_id, settle_id, stop_id) = (id.clone(), id.clone(), id.clone());
-        Some(
-            div()
-                .id("menu-scrim")
-                .absolute()
-                .inset_0()
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    this.menu = None;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .id("session-menu")
-                        .absolute()
-                        .left(at.x)
-                        .top(at.y)
-                        .w(px(180.))
-                        .p(px(4.))
-                        .rounded(px(9.))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.border)
-                        .shadow(vec![BoxShadow { color: hsla(0., 0., 0., 0.25), offset: point(px(0.), px(6.)), blur_radius: px(18.), spread_radius: px(0.), inset: false }])
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(item("open", if zh { "打开" } else { "Open" }).on_click(cx.listener(move |this, _, window, cx| {
-                            this.menu = None;
-                            this.open_session(open_id.clone(), window, cx);
-                        })))
-                        .when(session.status == "running", |this| {
-                            this.child(item("stop", if zh { "停止" } else { "Stop" }).on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = None;
-                                let id = stop_id.clone();
-                                this.store.update(cx, |store, cx| store.write("session.stop", serde_json::json!({"sessionId": id, "operationId": crate::store::operation_id()}), cx));
-                                cx.notify();
-                            })))
-                        })
-                        .child(item("settle", if zh { "收尾" } else { "Settle" }).on_click(cx.listener(move |this, _, _, cx| {
-                            this.menu = None;
-                            this.settle(&settle_id, cx);
-                            cx.notify();
-                        }))),
-                )
-                .into_any_element(),
-        )
-    }
-
     pub fn open_session(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.page = Page::Session;
         if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
@@ -933,7 +873,7 @@ impl Shell {
             .on_mouse_down(MouseButton::Right, {
                 let id = session.id.clone();
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.menu = Some((id.clone(), event.position));
+                    this.menu = Some((MenuTarget::Session(id.clone()), event.position));
                     cx.notify();
                 })
             })
@@ -988,6 +928,13 @@ impl Shell {
         for entry in tree.rows() {
             out.push(match entry {
                 Row::Project { id, name, open, count } => row(SharedString::from(format!("project-{id}")), 8.)
+                    .on_mouse_down(MouseButton::Right, {
+                        let id = id.clone();
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.menu = Some((MenuTarget::Project(id.clone()), event.position));
+                            cx.notify();
+                        })
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.closed_projects.remove(&id) {
                             this.closed_projects.insert(id.clone());
@@ -999,6 +946,20 @@ impl Shell {
                     .when(!open && count > 0, |this| this.child(div().text_size(px(11.)).text_color(p.faint).child(SharedString::from(count.to_string()))))
                     .into_any_element(),
                 Row::Branch { key, name, attention } => row(SharedString::from(format!("branch-{key}")), 22.)
+                    .on_mouse_down(MouseButton::Right, {
+                        let key = key.clone();
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            // The branch key is the worktree's canonical path.
+                            let found = this.trees.iter().find_map(|(project, trees)| {
+                                trees.iter().find(|t| crate::sidebar::canonical(&t.path) == key).map(|t| (project.clone(), t.clone()))
+                            });
+                            if let Some((project_id, tree)) = found {
+                                let name = tree.branch.clone().unwrap_or_else(|| crate::shell::menus::display_path(&tree.path));
+                                this.menu = Some((MenuTarget::Branch { project_id, path: tree.path, name }, event.position));
+                                cx.notify();
+                            }
+                        })
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.closed_branches.remove(&key) {
                             this.closed_branches.insert(key.clone());
@@ -1078,7 +1039,7 @@ impl Shell {
             active: self.active.as_deref(),
             zh,
         };
-        let (terminals, settled) = (tree.terminal_count(), tree.settled_count());
+        let terminals = tree.terminal_count();
         let (link_label, link_color) = match &self.link {
             _ if self.fixture => (if zh { "示例数据" } else { "Sample data" }.to_owned(), p.muted),
             Link::Connecting => (if zh { "正在连接运行时…" } else { "Connecting…" }.to_owned(), p.muted),
@@ -1149,22 +1110,7 @@ impl Shell {
                     .child(div().flex_1().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(p.faint).child(if zh { "项目" } else { "Projects" })),
             )
             .child(div().id("tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().pb(px(8.)).children(self.tree(cx)))
-            .when(settled > 0, |this| {
-                this.child(
-                    div()
-                        .h(px(30.))
-                        .mx(px(10.))
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(12.))
-                        .text_color(p.muted)
-                        .child(icon("chevron-right", 12., p.faint))
-                        .child(if zh { "已收尾" } else { "Settled" })
-                        .child(div().text_color(p.faint).child(SharedString::from(settled.to_string()))),
-                )
-            })
+            .child(self.render_settled(cx))
             .child(
                 div()
                     .min_h(px(40.))
@@ -1470,7 +1416,9 @@ impl Render for Shell {
                 .child(if self.zh { "从左侧选择一个会话，或新建对话" } else { "Pick a session on the left, or start a chat" })
                 .into_any_element(),
         } };
-        let menu = self.session_menu(cx);
+        let menu = self.render_menu(cx);
+        let dialog = self.render_dialog(cx);
+        let issue = self.render_issue();
         div()
             .size_full()
             .flex()
@@ -1498,6 +1446,8 @@ impl Render for Shell {
                     ),
             )
             .when_some(menu, |this, menu| this.child(menu))
+            .when_some(dialog, |this, dialog| this.child(dialog))
+            .when_some(issue, |this, issue| this.child(issue))
             .when_some(self.render_run_menu(cx), |this, menu| this.child(menu))
             .when_some(self.picker.clone(), |this, picker| {
                 this.child(

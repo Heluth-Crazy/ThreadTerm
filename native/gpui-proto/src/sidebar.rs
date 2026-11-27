@@ -122,20 +122,6 @@ impl<'a> Tree<'a> {
         self.visibility.get(&(kind.to_owned(), id.to_owned())).map_or("active", String::as_str)
     }
 
-    /// Settled sessions (`sessionSettle.ts::settledSessions`): archived, in an active project, without their parent.
-    pub fn settled_count(&self) -> usize {
-        let settled: Vec<&Session> = self
-            .sessions
-            .iter()
-            .filter(|s| {
-                self.visibility("session", &s.id) == "archived"
-                    && s.project_id.as_deref().is_some_and(|project| self.visibility("project", project) == "active")
-            })
-            .collect();
-        let ids: HashSet<&str> = settled.iter().map(|s| s.id.as_str()).collect();
-        settled.iter().filter(|s| s.delegation.as_ref().is_none_or(|d| !ids.contains(d.parent_session_id.as_str()))).count()
-    }
-
     /// The 所有终端 badge (`App.tsx`): every session the snapshot lists as not archived, settled ones excluded.
     pub fn terminal_count(&self) -> usize {
         self.sessions.iter().filter(|s| !s.archived && self.visibility("session", &s.id) == "active").count()

@@ -125,6 +125,13 @@ pub struct Session {
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
+    pub bookmarked: bool,
+    /// The revision `session.organize` (pin, bookmark) and the catalogue compare against.
+    #[serde(default)]
+    pub organization_revision: i64,
+    /// The agent's own conversation id; without it the session cannot be continued later (nor released).
+    pub native_id: Option<String>,
+    #[serde(default)]
     pub read_only: bool,
     #[serde(default)]
     pub followed: bool,
@@ -152,6 +159,8 @@ pub struct ProviderCapability {
     #[serde(default)]
     pub terminal: bool,
     pub version: Option<String>,
+    /// `none` when the tool cannot continue a terminal later (such a terminal cannot be released).
+    pub terminal_resume_capture: Option<String>,
     /// `authenticated`, `unauthenticated` or `unknown`.
     pub auth: Option<String>,
     pub reason: Option<String>,
