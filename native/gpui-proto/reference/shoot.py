@@ -1,6 +1,8 @@
 """Launch the GPUI prototype, wait for its window, screenshot the client area, report timing and memory, then close it.
 
-Usage: python -I shoot.py <exe> <out.png> [prototype args...]
+Usage: python -I shoot.py <exe> <out.png> [--wait <seconds>] [--type <text>] [prototype args...]
+
+The prototype's stderr (its timing lines) is printed after it closes.
 """
 import ctypes
 import ctypes.wintypes as wt
@@ -9,6 +11,8 @@ import sys
 import time
 
 from PIL import ImageGrab
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 user32 = ctypes.windll.user32
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -20,6 +24,16 @@ typed = None
 if "--type" in args:  # --type <text>: click the composer and type, through posted window messages (no real cursor)
     at = args.index("--type")
     typed = args[at + 1]
+    args = args[:at] + args[at + 2:]
+drag = None
+if "--drag" in args:  # --drag x1,y1,x2,y2: a posted left-button drag in client coordinates (selection checks)
+    at = args.index("--drag")
+    drag = [int(v) for v in args[at + 1].split(",")]
+    args = args[:at] + args[at + 2:]
+wait = 2.5
+if "--wait" in args:  # --wait <seconds>: how long to let data load before the capture
+    at = args.index("--wait")
+    wait = float(args[at + 1])
     args = args[:at] + args[at + 2:]
 TITLE = "ThreadTerm (GPUI prototype)"
 
@@ -57,7 +71,7 @@ def memory(pid):
 
 
 started = time.time()
-proc = subprocess.Popen([exe, *args])
+proc = subprocess.Popen([exe, *args], stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
 hwnd = None
 while time.time() - started < 30 and not hwnd:
     time.sleep(0.05)
@@ -66,18 +80,31 @@ shown = time.time() - started
 if not hwnd:
     proc.kill()
     sys.exit("no window")
-time.sleep(2.5)  # let fonts, images and the scroll-to-end settle
+time.sleep(wait)  # let the data load and fonts, images and the scroll-to-end settle
 user32.ShowWindow(hwnd, 9)
 user32.SetForegroundWindow(hwnd)
 time.sleep(0.8)
+if drag:
+    x1, y1, x2, y2 = drag
+    at = lambda x, y: (y << 16) | x
+    user32.PostMessageW(hwnd, 0x0200, 0, at(x1, y1))
+    time.sleep(0.05)
+    user32.PostMessageW(hwnd, 0x0201, 1, at(x1, y1))  # WM_LBUTTONDOWN
+    for step in range(1, 21):
+        time.sleep(0.03)
+        user32.PostMessageW(hwnd, 0x0200, 1, at(x1 + (x2 - x1) * step // 20, y1 + (y2 - y1) * step // 20))  # MK_LBUTTON
+    time.sleep(0.05)
+    user32.PostMessageW(hwnd, 0x0202, 0, at(x2, y2))
+    time.sleep(1.5)
 if typed:
     lparam = lambda x, y: (y << 16) | x
     user32.PostMessageW(hwnd, 0x0201, 1, lparam(820, 795))  # WM_LBUTTONDOWN in the composer
     user32.PostMessageW(hwnd, 0x0202, 0, lparam(820, 795))
     time.sleep(0.4)
     for ch in typed:
+        print(f"post {ch!r} qpc={time.perf_counter():.6f}")
         user32.PostMessageW(hwnd, 0x0102, ord(ch), 1)  # WM_CHAR
-        time.sleep(0.02)
+        time.sleep(0.12)
     time.sleep(0.6)
 rect = wt.RECT()
 user32.GetClientRect(hwnd, ctypes.byref(rect))
@@ -105,3 +132,7 @@ if not ok: print("PrintWindow failed")
 ws, private = memory(proc.pid)
 print(f"window visible after {shown*1000:.0f} ms; client {rect.right}x{rect.bottom}; working set {ws:.0f} MB, private {private:.0f} MB")
 proc.terminate()
+try:
+    print(proc.communicate(timeout=10)[1])
+except subprocess.TimeoutExpired:
+    proc.kill()

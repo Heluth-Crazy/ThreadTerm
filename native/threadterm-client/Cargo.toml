@@ -1,0 +1,20 @@
+[package]
+name = "threadterm-client"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Authenticated client of the ThreadTerm runtime's local named pipes, usable from any async executor."
+
+[dependencies]
+threadterm-protocol = { path = "../threadterm-protocol" }
+anyhow = "1"
+serde = "1"
+futures = "0.3"
+hex = "0.4"
+hmac = "0.12"
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "macros"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }

@@ -1,0 +1,234 @@
+//! The runtime wire types a native ThreadTerm client reads. Names and shapes follow `protocol/index.ts`; only the
+//! fields the native UI uses are typed, and unknown fields are ignored, so a newer runtime still parses.
+
+use serde::Deserialize;
+use serde_json::Value;
+
+/// The wire protocol version used in the HMAC handshake (`PROTOCOL_VERSION` in `runtime/src/lib.rs`).
+pub const PROTOCOL_VERSION: u32 = 1;
+/// The semantic contract (`PROTOCOL_CONTRACT` in `runtime/src/lib.rs`, `protocol/contract.json`). The runtime
+/// refuses a client of another contract, so this has to follow the runtime it talks to.
+pub const PROTOCOL_CONTRACT: u32 = 21;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+/// One row of `project.catalog.list`: a project with its sidebar order and Git summary.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCatalogItem {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub sort_order: f64,
+    #[serde(default)]
+    pub git: Option<CatalogGit>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogGit {
+    #[serde(default)]
+    pub available: bool,
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub pending: bool,
+}
+
+/// `worktree.list`: a project's Git worktrees (its branches in the sidebar).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Worktree {
+    pub id: String,
+    pub path: String,
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub is_main: bool,
+    #[serde(default)]
+    pub missing: bool,
+}
+
+/// `catalog.visibility.list` rows: archived or removed projects, worktrees and sessions.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogVisibility {
+    pub kind: String,
+    pub id: String,
+    pub visibility: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionActivity {
+    pub state: String,
+    #[serde(default)]
+    pub revision: i64,
+    pub turn_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDelegation {
+    pub id: String,
+    pub parent_session_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    pub id: String,
+    pub project_id: Option<String>,
+    pub worktree_path: Option<String>,
+    pub title: String,
+    pub provider: String,
+    /// `terminal` or `chat`.
+    pub mode: String,
+    pub status: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub followed: bool,
+    pub sort_order: Option<f64>,
+    pub activity: Option<SessionActivity>,
+    pub delegation: Option<SessionDelegation>,
+    pub group: Option<Value>,
+    pub run: Option<Value>,
+    pub code_review: Option<Value>,
+    pub terminal_agent: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCapability {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    /// `light`, `dark` or `system`.
+    pub theme: Option<String>,
+    /// `zh-CN` or `en`.
+    pub language: Option<String>,
+}
+
+/// `runtime.snapshot`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub epoch: String,
+    pub revision: i64,
+    pub projects: Vec<Project>,
+    pub sessions: Vec<Session>,
+    #[serde(default)]
+    pub settings: Settings,
+    #[serde(default)]
+    pub providers: Vec<ProviderCapability>,
+    /// Items waiting for the user (待处理); only counted here.
+    #[serde(default)]
+    pub inbox: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatPart {
+    /// `text`, `thinking`, `tool`, `approval`, `usage`, `error`, `status`, `subagent` or `plan`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub text: Option<String>,
+    pub tool_name: Option<String>,
+    pub tool_id: Option<String>,
+    pub status: Option<String>,
+    pub data: Option<Value>,
+    /// Codex marks prose as `commentary` or `final_answer`.
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub automatic: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatItem {
+    pub id: String,
+    /// `user`, `assistant`, `system` or `tool`.
+    pub role: String,
+    #[serde(default)]
+    pub parts: Vec<ChatPart>,
+    #[serde(default)]
+    pub created_at: String,
+    pub turn_id: Option<String>,
+    pub elapsed_ms: Option<f64>,
+    /// `completed`, `interrupted`, `failed`, `inProgress` or `unknown`.
+    pub turn_status: Option<String>,
+    pub turn_origin: Option<String>,
+    pub turn_model: Option<String>,
+    /// `ChatContextUsage`: input, output, cache and generation time of the turn.
+    pub turn_usage: Option<Value>,
+}
+
+/// `chat.snapshot`: the newest page, or the page before `before`. `revision` is the outbox sequence read in the same
+/// transaction, so live `chat.item` events with a higher `seq` apply on top of it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSnapshot {
+    pub items: Vec<ChatItem>,
+    pub revision: i64,
+    #[serde(default)]
+    pub has_earlier: bool,
+    pub next_before: Option<String>,
+}
+
+/// A runtime event frame on the control pipe.
+#[derive(Clone, Debug, Deserialize)]
+pub struct RuntimeEvent {
+    pub event: String,
+    #[serde(default)]
+    pub epoch: String,
+    #[serde(default)]
+    pub seq: i64,
+    #[serde(default)]
+    pub data: Value,
+}
+
+/// `chat.item` event data: a whole item that replaces the one with the same id (a user item with no parts removes it).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatItemEvent {
+    pub session_id: String,
+    pub item: ChatItem,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_chat_item_event_and_ignores_unknown_fields() {
+        let event: RuntimeEvent = serde_json::from_value(serde_json::json!({
+            "v": 1, "event": "chat.item", "epoch": "e", "seq": 7,
+            "data": {"sessionId": "s", "item": {"id": "i", "role": "tool", "createdAt": "t", "future": true,
+                "parts": [{"type": "tool", "toolName": "Read", "status": "completed", "data": {"x": 1}}]}}
+        }))
+        .unwrap();
+        let data: ChatItemEvent = serde_json::from_value(event.data).unwrap();
+        assert_eq!(data.item.parts[0].tool_name.as_deref(), Some("Read"));
+        assert_eq!(event.seq, 7);
+    }
+}

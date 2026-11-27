@@ -1,30 +1,45 @@
-//! ThreadTerm main window, rebuilt in GPUI to judge visual fidelity against the React UI.
-//! Static data from `reference/fixture.json` (the same fixture the reference screenshots use); no runtime.
+//! ThreadTerm's main window in GPUI, as another client of the running runtime (read-only: it never takes a session's
+//! lease, so the Electron app keeps working beside it). `--fixture` shows the static reference data instead.
 //!
-//!   cargo run -- [--light] [--top]
+//!   cargo run -- [--fixture] [--light|--dark] [--session <id>] [--scroll-test|--stream-test]
+//!   cargo run -- --island | --island-demo
+//!
+//! The runtime is found like the desktop app finds it: `THREADTERM_V3_PIPE` / `THREADTERM_V3_DATA`, else the per-user
+//! defaults.
 
 mod assets;
+mod chat;
+mod island;
 mod palette;
+mod sidebar;
+mod stress;
+mod turns;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use futures::StreamExt as _;
 use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use serde_json::Value;
+use serde_json::{Value, json};
+use threadterm_client::protocol::{CatalogVisibility, ChatItem, ChatItemEvent, ProjectCatalogItem, Session, SessionActivity, Snapshot, Worktree};
+use threadterm_client::{Client, Endpoint, Incoming};
 
+use chat::ChatView;
 use palette::Palette;
+use sidebar::{ProjectRow, Row};
 
 const FIXTURE: &str = include_str!("../reference/fixture.json");
-const UI_FONT: &str = "Segoe UI";
-const MONO_FONT: &str = "Cascadia Mono";
+pub const UI_FONT: &str = "Segoe UI";
+pub const MONO_FONT: &str = "Cascadia Mono";
 
 // ── Small building blocks ────────────────────────────────────────────────────────────────────────
 
-fn icon(name: &str, size: f32, color: Hsla) -> Svg {
+pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
     svg()
         .path(SharedString::from(format!("icons/{name}.svg")))
         .size(px(size))
@@ -38,9 +53,11 @@ fn tile(provider: &str, size: f32, p: &Palette) -> Div {
         "claude" => (rgb(0xE8947A), rgb(0xD3694A)),
         "codex" => (rgb(0xA99CFF), rgb(0x3D46F2)),
         "kimi" | "pi" => (rgb(0x34343A), rgb(0x111114)),
-        _ => (p.shell_a.to_rgb(), p.shell_b.to_rgb()),
+        "shell" | "custom" | "" => (p.shell_a.to_rgb(), p.shell_b.to_rgb()),
+        _ => (rgb(0x34343A), rgb(0x111114)),
     };
     let brand = matches!(provider, "claude" | "codex" | "kimi" | "pi");
+    let lettered = !brand && provider != "shell";
     let mark_scale = if provider == "codex" { 0.84 } else { 0.72 };
     div()
         .flex_none()
@@ -56,6 +73,13 @@ fn tile(provider: &str, size: f32, p: &Palette) -> Div {
         .justify_center()
         .child(if brand {
             img(SharedString::from(format!("tiles/{provider}.svg"))).size(px(size * mark_scale)).into_any_element()
+        } else if lettered {
+            div()
+                .text_size(px(size * 0.62))
+                .font_weight(FontWeight::BOLD)
+                .text_color(hsla(0., 0., 1., 0.92))
+                .child(SharedString::from(provider.chars().next().unwrap_or('?').to_ascii_uppercase().to_string()))
+                .into_any_element()
         } else {
             svg().path("tiles/shell.svg").size(px(size * 0.72)).text_color(p.shell_ink).into_any_element()
         })
@@ -76,85 +100,447 @@ fn icon_button(id: impl Into<ElementId>, name: &str, p: &Palette) -> Stateful<Di
         .child(icon(name, 15., p.muted))
 }
 
-// ── Fixture ──────────────────────────────────────────────────────────────────────────────────────
-
-struct Session {
-    id: String,
-    project: String,
-    title: String,
-    provider: String,
-    status: String,
-}
-
-struct Project {
-    id: String,
-    name: String,
-}
-
-struct Turn {
-    user: String,
-    summary: String,
-    answer: String,
-    footer: String,
-}
-
-fn load_fixture() -> (Vec<Project>, Vec<Session>, Vec<Turn>) {
-    let fx: Value = serde_json::from_str(FIXTURE).expect("fixture.json");
-    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
-    let projects = fx["projects"].as_array().unwrap().iter().map(|p| Project { id: s(&p["id"]), name: s(&p["name"]) }).collect();
-    let sessions = fx["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| Session { id: s(&v["id"]), project: s(&v["projectId"]), title: s(&v["title"]), provider: s(&v["provider"]), status: s(&v["status"]) })
-        .collect();
-    let items = fx["items"].as_array().unwrap();
-    let mut turns = Vec::new();
-    let mut user = String::new();
-    for item in items {
-        let parts = item["parts"].as_array().unwrap();
-        if item["role"] == "user" {
-            user = parts.iter().map(|part| s(&part["text"])).collect::<Vec<_>>().join("\n");
-            continue;
-        }
-        let tools = |name: &str| parts.iter().filter(|part| part["type"] == "tool" && part["toolName"] == name).count();
-        let elapsed = item["elapsedMs"].as_u64().unwrap_or(0) / 1000;
-        let summary = format!(
-            "用时 {}m {}s · 查看 {} 个文件 · 搜索 {} 次 · 运行 {} 条命令 · 修改 {} 个文件",
-            elapsed / 60, elapsed % 60, tools("Read"), tools("Grep"), tools("commandExecution"), tools("Edit"),
-        );
-        let answer = parts.iter().filter(|part| part["phase"] == "final_answer").map(|part| s(&part["text"])).collect::<Vec<_>>().join("\n\n");
-        let usage = &item["turnUsage"];
-        let k = |v: &Value| format!("{:.1}k", v.as_f64().unwrap_or(0.) / 1000.);
-        let footer = format!("{} · {} 输入 · {} 输出", s(&item["turnModel"]), k(&usage["inputTokens"]), k(&usage["outputTokens"]));
-        turns.push(Turn { user: std::mem::take(&mut user), summary, answer, footer });
-    }
-    (projects, sessions, turns)
-}
-
 // ── The window ───────────────────────────────────────────────────────────────────────────────────
+
+enum Link {
+    Fixture,
+    Connecting,
+    Connected(Client),
+    Failed(String),
+}
+
+struct Options {
+    fixture: bool,
+    theme: Option<bool>,
+    session: Option<String>,
+    stream_test: bool,
+    scroll_test: bool,
+    selection_probe: bool,
+}
 
 struct Shell {
     p: Palette,
-    projects: Vec<Project>,
+    zh: bool,
+    theme_forced: bool,
+    link: Link,
+    projects: Vec<ProjectRow>,
     sessions: Vec<Session>,
-    turns: Vec<Turn>,
-    active: String,
+    trees: HashMap<String, Vec<Worktree>>,
+    visibility: HashMap<(String, String), String>,
+    closed_projects: HashSet<String>,
+    closed_branches: HashSet<String>,
+    open_folds: HashSet<String>,
+    inbox: usize,
+    active: Option<String>,
+    chat: Option<Entity<ChatView>>,
+    fixture_items: Vec<ChatItem>,
     composer: Entity<TextareaState>,
-    chat_scroll: ScrollHandle,
-    scroll_to_end: bool,
+    refresh: Option<Task<()>>,
+    options: Options,
+    status: Option<String>,
+    window: AnyWindowHandle,
 }
 
 impl Shell {
-    fn new(p: Palette, top: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (projects, sessions, turns) = load_fixture();
+    fn new(p: Palette, options: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| TextareaState::new(window, cx).placeholder("发送消息，或输入 / 命令").auto_grow(2, 8));
-        Self { p, projects, sessions, turns, active: "chat-1".into(), composer, chat_scroll: ScrollHandle::new(), scroll_to_end: !top }
+        let mut this = Self {
+            p,
+            zh: true,
+            theme_forced: options.theme.is_some(),
+            link: Link::Connecting,
+            projects: Vec::new(),
+            sessions: Vec::new(),
+            trees: HashMap::new(),
+            visibility: HashMap::new(),
+            closed_projects: HashSet::new(),
+            closed_branches: HashSet::new(),
+            open_folds: HashSet::new(),
+            inbox: 0,
+            active: None,
+            chat: None,
+            fixture_items: Vec::new(),
+            composer,
+            refresh: None,
+            options,
+            status: None,
+            window: window.window_handle(),
+        };
+        if this.options.fixture {
+            this.load_fixture(cx);
+        } else {
+            this.connect(cx);
+        }
+        if this.options.stream_test {
+            let composer = this.composer.clone();
+            stress::watch_typing(&composer, window, cx);
+        }
+        if this.options.selection_probe {
+            stress::report_selection(window, cx);
+        }
+        this
+    }
+
+    fn load_fixture(&mut self, cx: &mut Context<Self>) {
+        let fx: Value = serde_json::from_str(FIXTURE).expect("fixture.json");
+        self.link = Link::Fixture;
+        self.projects = fx["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| ProjectRow { id: p["id"].as_str().unwrap().into(), name: p["name"].as_str().unwrap().into(), path: p["path"].as_str().unwrap_or_default().into(), git: false })
+            .collect();
+        self.sessions = serde_json::from_value(fx["sessions"].clone()).expect("fixture sessions");
+        self.fixture_items = serde_json::from_value(fx["items"].clone()).expect("fixture items");
+        self.open_session("chat-1".into(), cx);
+    }
+
+    fn connect(&mut self, cx: &mut Context<Self>) {
+        self.link = Link::Connecting;
+        let (events_tx, mut events) = futures::channel::mpsc::unbounded();
+        let endpoint = match Endpoint::from_env() {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                self.link = Link::Failed(format!("{error:#}"));
+                return;
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let connected = cx.background_spawn(async move { Client::connect(&endpoint, "gpui-proto", events_tx) }).await;
+            let client = match connected {
+                Ok(client) => client,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.link = Link::Failed(format!("{error:#}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            eprintln!("connected to the runtime in {} ms (epoch {})", started.elapsed().as_millis(), client.epoch);
+            let _ = this.update(cx, |this, cx| {
+                this.link = Link::Connected(client);
+                this.reload(true, cx);
+            });
+            while let Some(incoming) = events.next().await {
+                if this.update(cx, |this, cx| this.on_incoming(incoming, cx)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn client(&self) -> Option<Client> {
+        match &self.link {
+            Link::Connected(client) => Some(client.clone()),
+            _ => None,
+        }
+    }
+
+    /// Reads the snapshot, the project catalog, the visibility list and every Git project's worktrees again.
+    fn reload(&mut self, first: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.client() else { return };
+        let started = Instant::now();
+        let snapshot = client.call::<Snapshot>("runtime.snapshot", json!({}));
+        let catalog = client.call::<Vec<ProjectCatalogItem>>("project.catalog.list", json!({}));
+        let visibility = client.call::<Vec<CatalogVisibility>>("catalog.visibility.list", json!({}));
+        self.refresh = Some(cx.spawn(async move |this, cx| {
+            let (snapshot, catalog, visibility) = futures::join!(snapshot, catalog, visibility);
+            let git: Vec<String> = catalog
+                .as_ref()
+                .map(|items| items.iter().filter(|item| item.git.as_ref().is_some_and(|git| git.available)).map(|item| item.id.clone()).collect())
+                .unwrap_or_default();
+            let lists = futures::future::join_all(git.iter().map(|id| client.call::<Vec<Worktree>>("worktree.list", json!({"projectId": id})))).await;
+            let trees: HashMap<String, Vec<Worktree>> = git.into_iter().zip(lists).filter_map(|(id, list)| list.ok().map(|list| (id, list))).collect();
+            let _ = this.update(cx, |this, cx| {
+                match snapshot {
+                    Ok(snapshot) => this.apply_snapshot(snapshot, catalog.ok(), visibility.ok(), trees, first, cx),
+                    Err(error) => this.status = Some(format!("runtime.snapshot: {error:#}")),
+                }
+                if first {
+                    eprintln!("sidebar data in {} ms: {} projects, {} sessions", started.elapsed().as_millis(), this.projects.len(), this.sessions.len());
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn apply_snapshot(
+        &mut self,
+        snapshot: Snapshot,
+        catalog: Option<Vec<ProjectCatalogItem>>,
+        visibility: Option<Vec<CatalogVisibility>>,
+        trees: HashMap<String, Vec<Worktree>>,
+        first: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if first {
+            self.zh = snapshot.settings.language.as_deref() != Some("en");
+            if !self.theme_forced {
+                let dark = snapshot.settings.theme.as_deref() != Some("light");
+                if dark != self.p.dark {
+                    self.set_palette(if dark { Palette::dark() } else { Palette::light() }, cx);
+                }
+            }
+        }
+        self.visibility = visibility
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| row.visibility != "active")
+            .map(|row| ((row.kind, row.id), row.visibility))
+            .collect();
+        // `inboxVisibility.ts::isActionableInboxItem`.
+        self.inbox = snapshot
+            .inbox
+            .iter()
+            .filter(|item| item.get("read").and_then(Value::as_bool) != Some(true))
+            .filter(|item| !matches!(item.get("kind").and_then(Value::as_str), Some("stalled" | "reply")))
+            .count();
+        self.projects = match catalog {
+            Some(catalog) => catalog
+                .into_iter()
+                .map(|item| ProjectRow { git: item.git.as_ref().is_some_and(|git| git.available), id: item.id, name: item.name, path: item.path })
+                .collect(),
+            None => snapshot.projects.into_iter().map(|project| ProjectRow { id: project.id, name: project.name, path: project.path, git: false }).collect(),
+        };
+        if std::env::var_os("THREADTERM_GPUI_DEBUG").is_some() {
+            for (project, list) in &trees {
+                for tree in list {
+                    eprintln!("tree {project} {:?} {:?} main={} missing={}", tree.path, tree.branch, tree.is_main, tree.missing);
+                }
+            }
+        }
+        self.trees = trees;
+        self.sessions = snapshot.sessions;
+        if first {
+            let wanted = self.options.session.clone().filter(|id| self.sessions.iter().any(|s| &s.id == id));
+            let latest = || {
+                self.sessions
+                    .iter()
+                    .filter(|s| s.mode == "chat" && !s.archived && s.code_review.is_none())
+                    .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+                    .map(|s| s.id.clone())
+            };
+            if let Some(id) = wanted.or_else(latest) {
+                self.open_session(id, cx);
+            }
+        }
+    }
+
+    fn set_palette(&mut self, p: Palette, cx: &mut Context<Self>) {
+        self.p = p;
+        apply_theme(&p, cx);
+        if let Some(chat) = &self.chat {
+            chat.update(cx, |chat, cx| chat.set_palette(p, cx));
+        }
+    }
+
+    fn on_incoming(&mut self, incoming: Incoming, cx: &mut Context<Self>) {
+        let event = match incoming {
+            Incoming::Event(event) => event,
+            Incoming::Closed(reason) => {
+                self.link = Link::Failed(reason);
+                cx.notify();
+                return;
+            }
+        };
+        match event.event.as_str() {
+            "chat.item" => {
+                let Ok(data) = serde_json::from_value::<ChatItemEvent>(event.data) else { return };
+                if let Some(chat) = &self.chat
+                    && chat.read(cx).session_id == data.session_id
+                {
+                    chat.update(cx, |chat, cx| chat.on_item(event.seq, data.item, cx));
+                }
+            }
+            "session.activity" => {
+                let id = event.data.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_owned();
+                let Ok(activity) = serde_json::from_value::<SessionActivity>(event.data.get("activity").cloned().unwrap_or_default()) else { return };
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id)
+                    && session.activity.as_ref().is_none_or(|old| old.revision <= activity.revision)
+                {
+                    session.activity = Some(activity);
+                    cx.notify();
+                }
+            }
+            "state.changed" | "session.status" | "session.created" | "session.removed" | "runtime.cursor" => {
+                // Debounced: a burst of changes reads the snapshot once.
+                self.refresh = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    let _ = this.update(cx, |this, cx| this.reload(false, cx));
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    fn open_session(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.active.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
+            self.closed_projects.remove(&session.project_id.clone().unwrap_or_default());
+        }
+        let chat_mode = self.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.mode == "chat");
+        self.active = Some(id.clone());
+        self.chat = chat_mode.then(|| {
+            let (client, items) = match &self.link {
+                Link::Fixture => (None, if id == "chat-1" { self.fixture_items.clone() } else { Vec::new() }),
+                _ => (self.client(), Vec::new()),
+            };
+            let (p, zh) = (self.p, self.zh);
+            cx.new(|cx| ChatView::new(id, client, items, p, zh, cx))
+        });
+        if let Some(chat) = &self.chat {
+            if self.options.stream_test {
+                stress::stream_into(chat.clone(), self.window, cx);
+            } else if self.options.scroll_test {
+                stress::scroll_through(chat.clone(), self.window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn session_row(&self, session: &Session, depth: usize, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.p;
+        let active = self.active.as_deref() == Some(session.id.as_str());
+        let id = session.id.clone();
+        let attention = sidebar::attention(session);
+        let ended = sidebar::ended(session);
+        let provider = if session.mode == "terminal" { session.terminal_agent.clone().unwrap_or_else(|| "shell".into()) } else { session.provider.clone() };
+        let dot = match attention {
+            "needs" => Some(Hsla::from(rgb(if p.dark { 0xff9f0a } else { 0xff9500 }))),
+            "failed" => Some(Hsla::from(rgb(if p.dark { 0xff453a } else { 0xff3b30 }))),
+            _ => None,
+        };
+        div()
+            .id(SharedString::from(format!("session-{}", session.id)))
+            .h(px(28.))
+            .mt(px(1.))
+            .mx(px(10.))
+            .pl(px(34. + 16. * depth as f32))
+            .pr(px(10.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .when(active, |this| this.bg(p.fill_selected))
+            .when(!active, |this| this.hover(move |s| s.bg(p.fill_hover)))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_session(id.clone(), cx)))
+            .child(
+                // A running session keeps a green ring around its agent icon.
+                div()
+                    .flex_none()
+                    .size(px(20.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(attention == "running", |this| this.border_1().border_color(p.running))
+                    .when(ended, |this| this.opacity(0.55))
+                    .child(tile(&provider, 16., &p)),
+            )
+            .child(div().flex_1().min_w_0().truncate().text_color(if ended { p.muted } else { p.text }).child(SharedString::from(session.title.clone())))
+            .when_some(dot, |this, color| this.child(div().flex_none().size(px(7.)).rounded_full().bg(color)))
+            .into_any_element()
+    }
+
+    fn tree(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = self.p;
+        let zh = self.zh;
+        let tree = sidebar::Tree {
+            projects: &self.projects,
+            sessions: &self.sessions,
+            trees: &self.trees,
+            visibility: &self.visibility,
+            closed_projects: &self.closed_projects,
+            closed_branches: &self.closed_branches,
+            open_folds: &self.open_folds,
+            active: self.active.as_deref(),
+            zh,
+        };
+        let row = move |id: SharedString, pad: f32| {
+            div()
+                .id(id)
+                .h(px(28.))
+                .mt(px(1.))
+                .mx(px(10.))
+                .pl(px(pad))
+                .pr(px(10.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.fill_hover))
+        };
+        let mut out = Vec::new();
+        for entry in tree.rows() {
+            out.push(match entry {
+                Row::Project { id, name, open, count } => row(SharedString::from(format!("project-{id}")), 8.)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.closed_projects.remove(&id) {
+                            this.closed_projects.insert(id.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(icon(if open { "folder-open" } else { "folder" }, 15., p.primary))
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(SharedString::from(name)))
+                    .when(!open && count > 0, |this| this.child(div().text_size(px(11.)).text_color(p.faint).child(SharedString::from(count.to_string()))))
+                    .into_any_element(),
+                Row::Branch { key, name, attention } => row(SharedString::from(format!("branch-{key}")), 22.)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.closed_branches.remove(&key) {
+                            this.closed_branches.insert(key.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(icon("git-branch", 14., p.muted))
+                    .child(div().flex_1().min_w_0().truncate().text_color(p.text).child(SharedString::from(name)))
+                    .when(attention == "needs", |this| this.child(div().size(px(7.)).rounded_full().bg(rgb(0xff9f0a))))
+                    .when(attention == "running", |this| this.child(div().size(px(7.)).rounded_full().bg(p.running)))
+                    .into_any_element(),
+                Row::OtherBranches { project_id, count, open } => row(SharedString::from(format!("other-{project_id}")), 22.)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.open_folds.remove(&project_id) {
+                            this.open_folds.insert(project_id.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(div().flex_1().text_size(px(12.)).text_color(p.muted).child(SharedString::from(match (open, zh) {
+                        (true, true) => "收起其他分支".to_owned(),
+                        (true, false) => "Hide other branches".to_owned(),
+                        (false, true) => format!("其他 {count} 个分支"),
+                        (false, false) => format!("{count} other branches"),
+                    })))
+                    .into_any_element(),
+                Row::OlderSessions { key, count, open } => row(SharedString::from(format!("older-{key}")), 36.)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.open_folds.remove(&key) {
+                            this.open_folds.insert(key.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(div().flex_1().text_size(px(12.)).text_color(p.muted).child(SharedString::from(match (open, zh) {
+                        (true, true) => "收起较早的会话".to_owned(),
+                        (true, false) => "Hide older sessions".to_owned(),
+                        (false, true) => format!("更早的 {count} 个会话"),
+                        (false, false) => format!("{count} older sessions"),
+                    })))
+                    .into_any_element(),
+                Row::Session { session, depth } => self.session_row(session, depth, cx),
+            });
+        }
+        out
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
-        let nav_row = |id: &'static str, glyph: &'static str, label: &'static str, count: Option<&'static str>| {
+        let zh = self.zh;
+        let nav_row = |id: &'static str, glyph: &'static str, label: String, count: Option<String>| {
             div()
                 .id(id)
                 .h(px(28.))
@@ -169,67 +555,24 @@ impl Shell {
                 .child(div().flex_1().text_color(p.text).child(label))
                 .when_some(count, |this, count| this.child(div().text_size(px(12.)).text_color(p.muted).child(count)))
         };
-        let mut tree: Vec<AnyElement> = Vec::new();
-        for project in &self.projects {
-            tree.push(
-                div()
-                    .id(SharedString::from(format!("project-{}", project.id)))
-                    .h(px(28.))
-                    .mx(px(10.))
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .hover(move |s| s.bg(p.fill_hover))
-                    .child(icon("folder", 15., p.primary))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(SharedString::from(project.name.clone())))
-                    .into_any_element(),
-            );
-            for session in self.sessions.iter().filter(|s| s.project == project.id) {
-                let active = session.id == self.active;
-                let id = session.id.clone();
-                tree.push(
-                    div()
-                        .id(SharedString::from(format!("session-{}", session.id)))
-                        .h(px(28.))
-                        .mt(px(1.))
-                        .mx(px(10.))
-                        .pl(px(36.))
-                        .pr(px(8.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .relative()
-                        .cursor_pointer()
-                        .when(active, |this| this.bg(p.fill_selected))
-                        .when(!active, |this| this.hover(move |s| s.bg(p.fill_hover)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.active = id.clone();
-                            cx.notify();
-                        }))
-                        .child(tile(&session.provider, 16., &p))
-                        .child(div().flex_1().min_w_0().truncate().text_color(p.text).child(SharedString::from(session.title.clone())))
-                        .when(session.status == "running" && !active, |this| this.child(div().size(px(6.)).rounded_full().bg(p.running)))
-                        .when(active, |this| {
-                            this.child(
-                                div()
-                                    .size(px(20.))
-                                    .rounded(px(5.))
-                                    .bg(p.fill_selected)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon("check", 12., p.text)),
-                            )
-                            .child(div().absolute().right(px(-8.)).top(px(7.)).child(icon("ellipsis", 14., p.muted)))
-                        })
-                        .into_any_element(),
-                );
-            }
-        }
-
+        let tree = sidebar::Tree {
+            projects: &self.projects,
+            sessions: &self.sessions,
+            trees: &self.trees,
+            visibility: &self.visibility,
+            closed_projects: &self.closed_projects,
+            closed_branches: &self.closed_branches,
+            open_folds: &self.open_folds,
+            active: self.active.as_deref(),
+            zh,
+        };
+        let (terminals, settled) = (tree.terminal_count(), tree.settled_count());
+        let (link_label, link_color) = match &self.link {
+            Link::Fixture => (if zh { "示例数据" } else { "Sample data" }.to_owned(), p.muted),
+            Link::Connecting => (if zh { "正在连接运行时…" } else { "Connecting…" }.to_owned(), p.muted),
+            Link::Connected(_) => (if zh { "已连接运行时（只读）" } else { "Connected (read-only)" }.to_owned(), p.running),
+            Link::Failed(reason) => (format!("{}{reason}", if zh { "未连接：" } else { "Not connected: " }), rgb(0xff6961).into()),
+        };
         div()
             .w(px(244.))
             .h_full()
@@ -238,7 +581,6 @@ impl Shell {
             .flex()
             .flex_col()
             .text_size(px(13.))
-            // Top row: logo, sidebar toggle, inbox bell, new chat.
             .child(
                 div()
                     .h(px(46.))
@@ -263,7 +605,6 @@ impl Shell {
                     .child(div().w(px(4.)))
                     .child(icon_button("new-chat", "square-pen", &p)),
             )
-            // Search.
             .child(
                 div()
                     .mx(px(10.))
@@ -275,13 +616,12 @@ impl Shell {
                     .items_center()
                     .gap(px(6.))
                     .child(icon("search", 14., p.faint))
-                    .child(div().flex_1().text_color(p.faint).child("搜索"))
+                    .child(div().flex_1().text_color(p.faint).child(if zh { "搜索" } else { "Search" }))
                     .child(div().text_size(px(11.)).text_color(p.faint).child("Ctrl K")),
             )
             .child(div().h(px(9.)))
-            .child(nav_row("inbox", "inbox", "待处理", None))
-            .child(nav_row("terminals", "square-terminal", "所有终端", Some("4")))
-            // Projects header with the Projects / Recent switch.
+            .child(nav_row("inbox", "inbox", if zh { "待处理" } else { "Inbox" }.into(), (self.inbox > 0).then(|| self.inbox.to_string())))
+            .child(nav_row("terminals", "square-terminal", if zh { "所有终端" } else { "Terminals" }.into(), (terminals > 0).then(|| terminals.to_string())))
             .child(
                 div()
                     .mt(px(14.))
@@ -290,54 +630,41 @@ impl Shell {
                     .h(px(22.))
                     .flex()
                     .items_center()
-                    .child(div().flex_1().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(p.faint).child("项目"))
-                    .child(
-                        div()
-                            .flex()
-                            .p(px(2.))
-                            .rounded(px(6.))
-                            .bg(p.fill_hover)
-                            .text_size(px(11.))
-                            .child(div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(p.control).text_color(p.text).font_weight(FontWeight::SEMIBOLD).child("项目"))
-                            .child(div().px(px(6.)).py(px(1.)).text_color(p.muted).child("最近")),
-                    )
-                    .child(div().w(px(6.)))
-                    .child(icon("ellipsis", 14., p.faint)),
+                    .child(div().flex_1().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(p.faint).child(if zh { "项目" } else { "Projects" })),
             )
-            .child(div().id("tree").flex_1().overflow_y_scroll().flex().flex_col().children(tree))
-            // Account footer.
+            .child(div().id("tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().pb(px(8.)).children(self.tree(cx)))
+            .when(settled > 0, |this| {
+                this.child(
+                    div()
+                        .h(px(30.))
+                        .mx(px(10.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .text_color(p.muted)
+                        .child(icon("chevron-right", 12., p.faint))
+                        .child(if zh { "已收尾" } else { "Settled" })
+                        .child(div().text_color(p.faint).child(SharedString::from(settled.to_string()))),
+                )
+            })
             .child(
                 div()
-                    .h(px(56.))
+                    .min_h(px(40.))
                     .px(px(16.))
+                    .py(px(8.))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .size(px(26.))
-                            .rounded_full()
-                            .bg(p.fill_selected)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("user", 14., p.muted)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_size(px(12.5)).text_color(p.text).child("本地用户"))
-                            .child(div().text_size(px(11.)).text_color(p.muted).child("本地配置")),
-                    )
-                    .child(icon("chevron-up", 14., p.muted))
-                    .child(div().w(px(12.)))
+                    .gap(px(8.))
+                    .text_size(px(11.5))
+                    .child(div().flex_none().size(px(7.)).rounded_full().bg(link_color))
+                    .child(div().flex_1().min_w_0().text_color(p.muted).child(SharedString::from(link_label)))
                     .child(icon("settings", 15., p.muted)),
             )
     }
 
-    fn header(&self, session: &Session) -> impl IntoElement {
+    fn header(&self, session: Option<&Session>) -> impl IntoElement {
         let p = self.p;
         let control = |id: &'static str, glyph: &'static str, area: WindowControlArea, danger: bool| {
             div()
@@ -351,6 +678,10 @@ impl Shell {
                 .hover(move |s| if danger { s.bg(rgb(0xe81123)) } else { s.bg(p.fill_hover) })
                 .child(icon(glyph, 14., p.text))
         };
+        let title = session.map(|s| s.title.clone()).unwrap_or_default();
+        let project = session.and_then(|s| s.project_id.as_ref()).and_then(|id| self.projects.iter().find(|p| &p.id == id));
+        let place = session.and_then(|s| s.worktree_path.clone()).or_else(|| project.map(|p| p.path.clone())).unwrap_or_default();
+        let leaf = place.rsplit(['/', '\\']).next().unwrap_or_default().to_owned();
         div()
             .h(px(46.))
             .flex_none()
@@ -366,39 +697,22 @@ impl Shell {
                     .w(px(286.))
                     .flex()
                     .flex_col()
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(SharedString::from(session.title.clone())))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .text_size(px(11.))
-                            .text_color(p.muted)
-                            .child("ThreadTerm-v3 ·")
-                            .child(icon("git-branch", 10., p.muted))
-                            .child("ThreadTerm-v3"),
-                    ),
-            )
-            // Run box.
-            .child(
-                div()
-                    .w(px(380.))
-                    .h(px(28.))
-                    .px(px(10.))
-                    .rounded(px(7.))
-                    .bg(p.soft)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(12.))
-                    .child(icon("play", 12., p.muted))
-                    .child(div().size(px(6.)).rounded_full().bg(p.faint))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("运行"))
-                    .child(div().flex_1().text_color(p.muted).child("选择命令"))
-                    .child(icon("chevrons-up-down", 12., p.faint)),
+                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(SharedString::from(title)))
+                    .when_some(project, |this, project| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(11.))
+                                .text_color(p.muted)
+                                .child(SharedString::from(format!("{} ·", project.name)))
+                                .child(icon("git-branch", 10., p.muted))
+                                .child(SharedString::from(leaf)),
+                        )
+                    }),
             )
             .child(div().flex_1())
-            // Tool group.
             .child(
                 div()
                     .h(px(30.))
@@ -427,7 +741,7 @@ impl Shell {
             )
     }
 
-    fn tab_bar(&self, session: &Session) -> impl IntoElement {
+    fn tab_bar(&self, session: Option<&Session>) -> impl IntoElement {
         let p = self.p;
         div()
             .h(px(44.))
@@ -437,101 +751,27 @@ impl Shell {
             .pr(px(12.))
             .flex()
             .items_end()
-            .child(
-                div()
-                    .h(px(34.))
-                    .w(px(164.))
-                    .px(px(10.))
-                    .rounded_t(px(8.))
-                    .bg(p.bg)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(tile(&session.provider, 14., &p))
-                    .child(div().flex_1().truncate().text_color(p.text).child(SharedString::from(session.title.clone())))
-                    .child(icon("x", 12., p.muted)),
-            )
+            .when_some(session, |this, session| {
+                this.child(
+                    div()
+                        .h(px(34.))
+                        .w(px(164.))
+                        .px(px(10.))
+                        .rounded_t(px(8.))
+                        .bg(p.bg)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(tile(&session.provider, 14., &p))
+                        .child(div().flex_1().truncate().text_color(p.text).child(SharedString::from(session.title.clone())))
+                        .child(icon("x", 12., p.muted)),
+                )
+            })
             .child(div().h(px(34.)).px(px(12.)).flex().items_center().child(icon("plus", 15., p.muted)))
             .child(div().flex_1())
             .child(div().h(px(34.)).flex().items_center().child(icon("ellipsis", 15., p.muted)))
-    }
-
-    fn turn(&self, index: usize, turn: &Turn) -> impl IntoElement {
-        let p = self.p;
-        let code_block = {
-            let mut s = StyleRefinement::default();
-            s = s
-                .bg(p.raised)
-                .rounded(px(9.))
-                .px(px(12.))
-                .py(px(10.))
-                .border_1()
-                .border_color(p.border)
-                .font_family(MONO_FONT)
-                .text_size(px(12.))
-                .line_height(px(19.8));
-            s
-        };
-        let style = TextViewStyle::default()
-            .paragraph_gap(rems(0.55))
-            .heading_font_size(|level, _| px(match level { 1 => 19., 2 => 15.93, _ => 14. }))
-            .code_block(code_block)
-            .inline_code(HighlightStyle { background_color: Some(p.soft), ..Default::default() })
-            .table({
-                let mut s = StyleRefinement::default().bg(hsla(0., 0., 0., 0.)).rounded(px(0.));
-                s.overflow.x = Some(Overflow::Scroll);
-                s
-            })
-            .table_head(StyleRefinement::default().bg(hsla(0., 0., 0., 0.)).font_weight(FontWeight::BOLD))
-            .table_cell(StyleRefinement::default().px(px(8.)).py(px(5.)));
-        div()
-            .flex()
-            .flex_col()
-            // User bubble.
-            .child(
-                div().flex().justify_end().child(
-                    div()
-                        .max_w(px(560.))
-                        .px(px(14.))
-                        .py(px(8.))
-                        .rounded(px(18.))
-                        .bg(p.bubble)
-                        .text_color(p.text)
-                        .text_size(px(13.5))
-                        .line_height(px(21.6))
-                        .child(SharedString::from(turn.user.clone())),
-                ),
-            )
-            // The turn's activity fold, closed.
-            .child(
-                div()
-                    .mt(px(18.))
-                    .ml(px(-8.))
-                    .h(px(28.))
-                    .px(px(8.))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(12.5))
-                    .text_color(p.muted)
-                    .hover(move |s| s.bg(p.fill_hover))
-                    .child(icon("check", 12., p.muted))
-                    .child(div().flex_1().child(SharedString::from(turn.summary.clone())))
-                    .child(icon("chevron-right", 13., p.faint)),
-            )
-            // The answer.
-            .child(
-                div()
-                    .mt(px(20.))
-                    .text_size(px(13.5))
-                    .line_height(px(22.3))
-                    .text_color(p.text)
-                    .child(TextView::markdown(SharedString::from(format!("answer-{index}")), SharedString::from(turn.answer.clone())).selectable(true).style(style).code_block_actions(|_, _, _| div())),
-            )
-            .child(div().mt(px(24.)).text_size(px(11.)).text_color(p.muted).child(SharedString::from(turn.footer.clone())))
     }
 
     fn composer(&self) -> impl IntoElement {
@@ -567,23 +807,9 @@ impl Shell {
                     .child(div().flex_1())
                     .child(
                         div()
-                            .h(px(24.))
-                            .px(px(8.))
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .text_size(px(12.))
-                            .text_color(p.muted)
-                            .hover(move |s| s.bg(p.fill_hover))
-                            .child("Opus 5.5")
-                            .child(icon("chevron-down", 12., p.faint)),
-                    )
-                    .child(
-                        div()
                             .size(px(28.))
                             .rounded_full()
-                            .bg(p.primary)
+                            .bg(p.primary.opacity(0.45))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -594,20 +820,26 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
-        if self.scroll_to_end {
-            self.scroll_to_end = false;
-            cx.on_next_frame(window, |this, _, cx| {
-                this.chat_scroll.scroll_to_bottom();
-                cx.notify();
-            });
-        }
-        let session = self.sessions.iter().find(|s| s.id == self.active).unwrap_or(&self.sessions[0]);
-        let turns: Vec<AnyElement> = if session.id == "chat-1" {
-            self.turns.iter().enumerate().map(|(i, t)| self.turn(i, t).into_any_element()).collect()
-        } else {
-            vec![div().pt(px(120.)).flex().justify_center().text_color(p.muted).child("（原型只带了一段示例对话）").into_any_element()]
+        let session = self.active.as_ref().and_then(|id| self.sessions.iter().find(|s| &s.id == id)).cloned();
+        let body: AnyElement = match (&self.chat, &session) {
+            (Some(chat), _) => chat.clone().into_any_element(),
+            (None, Some(session)) => div()
+                .size_full()
+                .pt(px(120.))
+                .flex()
+                .justify_center()
+                .text_color(p.muted)
+                .child(SharedString::from(if session.mode == "terminal" {
+                    if self.zh { "终端会话：试点暂不包含终端视图" } else { "Terminal sessions are not part of this pilot" }
+                } else if self.zh {
+                    "（无内容）"
+                } else {
+                    "(empty)"
+                }))
+                .into_any_element(),
+            (None, None) => div().size_full().into_any_element(),
         };
         div()
             .size_full()
@@ -623,17 +855,12 @@ impl Render for Shell {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.header(session))
-                    .child(self.tab_bar(session))
-                    .child(
-                        div()
-                            .id("chat")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.chat_scroll)
-                            .child(div().w(px(676.)).mx_auto().pt(px(26.)).pb(px(40.)).children(turns)),
-                    )
+                    .child(self.header(session.as_ref()))
+                    .child(self.tab_bar(session.as_ref()))
+                    .child(div().flex_1().min_h_0().child(body))
+                    .when_some(self.status.clone(), |this, status| {
+                        this.child(div().px(px(20.)).py(px(4.)).text_size(px(11.)).text_color(p.muted).child(SharedString::from(status)))
+                    })
                     .child(div().flex().justify_center().child(self.composer())),
             )
     }
@@ -673,20 +900,28 @@ fn apply_theme(p: &Palette, cx: &mut App) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let light = args.iter().any(|a| a == "--light");
-    let top = args.iter().any(|a| a == "--top");
-    let palette = if light { Palette::light() } else { Palette::dark() };
-    let started = std::time::Instant::now();
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let theme = if flag("--light") { Some(false) } else if flag("--dark") { Some(true) } else { None };
+    let options = Options { fixture: flag("--fixture"), theme, session: value("--session"), stream_test: flag("--stream-test"), scroll_test: flag("--scroll-test"), selection_probe: flag("--selection-probe") };
+    let palette = if theme == Some(false) { Palette::light() } else { Palette::dark() };
+    let (island, island_demo) = (flag("--island") || flag("--island-demo"), flag("--island-demo"));
+    let started = Instant::now();
 
     gpui_kit::application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         apply_theme(&palette, cx);
-        let options = WindowOptions {
+        let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1420.), px(880.)), cx))),
             titlebar: Some(TitlebarOptions { title: Some("ThreadTerm (GPUI prototype)".into()), appears_transparent: true, traffic_light_position: None }),
             ..Default::default()
         };
-        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(palette, top, window, cx))).expect("open window");
+        if island {
+            island::open(island_demo, cx);
+            eprintln!("island opened after {} ms", started.elapsed().as_millis());
+            return;
+        }
+        gpui_kit::open_window(window_options, cx, |window, cx| cx.new(|cx| Shell::new(palette, options, window, cx))).expect("open window");
         eprintln!("window opened after {} ms", started.elapsed().as_millis());
     });
 }

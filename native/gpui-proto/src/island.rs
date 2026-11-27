@@ -1,0 +1,627 @@
+//! `--island`: the task island (任务岛) as a native window — pilot B.
+//!
+//! A borderless, always-on-top tool window at the top centre of the primary screen. It never takes focus: the window
+//! has `WS_EX_NOACTIVATE`, and a subclass answers `WM_MOUSEACTIVATE` with `MA_NOACTIVATE` (GPUI's own handler would
+//! activate it). Instead of a transparent full-width overlay with a global mouse hook for click-through (the Electron
+//! island's design, which made the cursor stutter on 11-25), the window is exactly as large as the island: the pill,
+//! or the open panel, and it moves and resizes with it.
+//!
+//! Behaviour follows `desktop/src/taskIslandModel.ts` and the owner's 11-16 design: it shows running and
+//! waiting-for-approval sessions while ThreadTerm is not in front and no full-screen app runs; it hides when nothing is
+//! live; a click opens the panel, leaving it closes after 1.4 s; 查看 asks the runtime to present the session
+//! (`session.present`), which the desktop app answers by opening it.
+//!
+//! `--island-demo` feeds three synthetic sessions instead of the runtime's, to judge the look, focus and idle cost.
+
+use std::collections::HashMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures::StreamExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use serde_json::{Value, json};
+use threadterm_client::protocol::{CatalogVisibility, Project, Session, SessionActivity, Snapshot};
+use threadterm_client::{Client, Endpoint, Incoming};
+
+use crate::palette::Palette;
+use crate::{icon, tile};
+
+const PILL_HEIGHT: f32 = 36.;
+const TOP: f32 = 8.;
+const PANEL_WIDTH: f32 = 420.;
+const ROW_HEIGHT: f32 = 52.;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Live {
+    Running,
+    Approval,
+}
+
+#[derive(Clone)]
+struct Item {
+    session_id: String,
+    title: String,
+    provider: String,
+    project: Option<String>,
+    state: Live,
+    since: SystemTime,
+}
+
+pub struct Island {
+    p: Palette,
+    zh: bool,
+    client: Option<Client>,
+    sessions: Vec<Session>,
+    projects: Vec<Project>,
+    archived: Vec<String>,
+    /// When each live session was first seen live (a turn already running at launch starts at its `updatedAt`).
+    since: HashMap<String, SystemTime>,
+    items: Vec<Item>,
+    open: bool,
+    leave: Option<Task<()>>,
+    ticker: Option<Task<()>>,
+    refresh: Option<Task<()>>,
+    shown: Option<bool>,
+    box_size: Size<Pixels>,
+    demo: bool,
+    status: Option<String>,
+}
+
+/// `taskIslandModel.ts::liveState`, without `input` (the Electron island shows it only once it has read a pending
+/// question from the transcript, which this pilot does not).
+fn live_state(session: &Session) -> Option<Live> {
+    if session.read_only || matches!(session.status.as_str(), "exited" | "interrupted" | "error") {
+        return None;
+    }
+    let state = match &session.activity {
+        Some(activity) => activity.state.as_str(),
+        None if session.mode != "chat" => return None,
+        None => match session.status.as_str() {
+            "waiting" => "awaiting_approval",
+            "running" => "running",
+            _ => return None,
+        },
+    };
+    match state {
+        "running" => Some(Live::Running),
+        "awaiting_approval" => Some(Live::Approval),
+        _ => None,
+    }
+}
+
+/// `2026-11-27T10:00:00.000Z` → a time; anything else → `None`.
+fn parse_utc(text: &str) -> Option<SystemTime> {
+    let (date, time) = text.split_once('T')?;
+    let mut date = date.split('-').map(|part| part.parse::<i64>().ok());
+    let (year, month, day) = (date.next()??, date.next()??, date.next()??);
+    let time = time.trim_end_matches('Z');
+    let time = time.split(['+', 'Z']).next()?;
+    let mut clock = time.split(':');
+    let (hour, minute) = (clock.next()?.parse::<i64>().ok()?, clock.next()?.parse::<i64>().ok()?);
+    let second = clock.next().and_then(|s| s.split('.').next()).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second;
+    (seconds >= 0).then(|| UNIX_EPOCH + Duration::from_secs(seconds as u64))
+}
+
+fn clock(since: SystemTime) -> String {
+    let seconds = SystemTime::now().duration_since(since).unwrap_or_default().as_secs();
+    if seconds >= 3600 {
+        format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    } else {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+impl Island {
+    pub fn new(demo: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(windows)]
+        win::never_activate(window);
+        let mut this = Self {
+            p: Palette::dark(),
+            zh: true,
+            client: None,
+            sessions: Vec::new(),
+            projects: Vec::new(),
+            archived: Vec::new(),
+            since: HashMap::new(),
+            items: Vec::new(),
+            open: false,
+            leave: None,
+            ticker: None,
+            refresh: None,
+            shown: None,
+            box_size: size(px(0.), px(0.)),
+            demo,
+            status: None,
+        };
+        if demo {
+            let ago = |seconds: u64| SystemTime::now() - Duration::from_secs(seconds);
+            this.items = vec![
+                Item { session_id: "demo-1".into(), title: "修复登录超时".into(), provider: "codex".into(), project: Some("ThreadTerm".into()), state: Live::Running, since: ago(193) },
+                Item { session_id: "demo-2".into(), title: "重构设置页".into(), provider: "claude".into(), project: Some("ThreadTerm".into()), state: Live::Approval, since: ago(43) },
+                Item { session_id: "demo-3".into(), title: "分析崩溃日志".into(), provider: "kimi".into(), project: Some("WeaveVec".into()), state: Live::Running, since: ago(611) },
+            ];
+            this.after_items_changed(window, cx);
+        } else {
+            this.connect(window, cx);
+        }
+        this
+    }
+
+    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (events_tx, mut events) = futures::channel::mpsc::unbounded();
+        let endpoint = match Endpoint::from_env() {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                self.status = Some(format!("{error:#}"));
+                return;
+            }
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let connected = cx.background_spawn(async move { Client::connect(&endpoint, "gpui-island", events_tx) }).await;
+            let client = match connected {
+                Ok(client) => client,
+                Err(error) => {
+                    eprintln!("island: not connected: {error:#}");
+                    return;
+                }
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.client = Some(client);
+                this.reload(window, cx);
+            });
+            while let Some(incoming) = events.next().await {
+                let alive = this.update_in(cx, |this, window, cx| match incoming {
+                    Incoming::Event(event) => this.on_event(&event.event, event.data, window, cx),
+                    Incoming::Closed(reason) => eprintln!("island: runtime connection closed: {reason}"),
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else { return };
+        let snapshot = client.call::<Snapshot>("runtime.snapshot", json!({}));
+        let visibility = client.call::<Vec<CatalogVisibility>>("catalog.visibility.list", json!({}));
+        self.refresh = Some(cx.spawn_in(window, async move |this, cx| {
+            let (snapshot, visibility) = futures::join!(snapshot, visibility);
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Ok(snapshot) = snapshot {
+                    this.zh = snapshot.settings.language.as_deref() != Some("en");
+                    this.sessions = snapshot.sessions;
+                    this.projects = snapshot.projects;
+                }
+                if let Ok(visibility) = visibility {
+                    this.archived = visibility.into_iter().filter(|row| row.kind == "session" && row.visibility != "active").map(|row| row.id).collect();
+                }
+                this.derive_items(window, cx);
+            });
+        }));
+    }
+
+    fn on_event(&mut self, event: &str, data: Value, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            "session.activity" => {
+                let id = data.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_owned();
+                let Ok(activity) = serde_json::from_value::<SessionActivity>(data.get("activity").cloned().unwrap_or_default()) else { return };
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id)
+                    && session.activity.as_ref().is_none_or(|old| old.revision <= activity.revision)
+                {
+                    session.activity = Some(activity);
+                    self.derive_items(window, cx);
+                }
+            }
+            "state.changed" | "session.status" | "session.created" | "session.removed" => {
+                self.refresh = Some(cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    let _ = this.update_in(cx, |this, window, cx| this.reload(window, cx));
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    /// `taskIslandModel.ts::islandSources`: visible, unarchived, live sessions; a delegate's or a code reviewer's
+    /// running turn belongs to the agent that started it.
+    fn derive_items(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = SystemTime::now();
+        let mut items = Vec::new();
+        for session in &self.sessions {
+            if session.archived || self.archived.contains(&session.id) {
+                continue;
+            }
+            let Some(state) = live_state(session) else {
+                self.since.remove(&session.id);
+                continue;
+            };
+            if state == Live::Running && (session.delegation.is_some() || session.code_review.is_some()) {
+                continue;
+            }
+            let since = *self.since.entry(session.id.clone()).or_insert_with(|| parse_utc(&session.updated_at).filter(|t| *t <= now).unwrap_or(now));
+            items.push(Item {
+                session_id: session.id.clone(),
+                title: session.title.clone(),
+                provider: session.terminal_agent.clone().unwrap_or_else(|| session.provider.clone()),
+                project: session.project_id.as_ref().and_then(|id| self.projects.iter().find(|p| &p.id == id)).map(|p| p.name.clone()),
+                state,
+                since,
+            });
+        }
+        // Waiting for the user first, then the longest-running.
+        items.sort_by(|a, b| (b.state == Live::Approval).cmp(&(a.state == Live::Approval)).then(a.since.cmp(&b.since)));
+        self.items = items;
+        self.after_items_changed(window, cx);
+    }
+
+    fn after_items_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.items.is_empty() {
+            self.open = false;
+            self.ticker = None;
+        } else if self.ticker.is_none() {
+            // One repaint a second for the clocks, and the foreground / full-screen check; nothing while hidden.
+            // THREADTERM_ISLAND_BLOCK_MS (test only): block the UI thread that long every 3 s, as the 11-25 stutter audit
+            // did to Electron's main thread, to show that a stalled island cannot hold the system cursor.
+            let block = std::env::var("THREADTERM_ISLAND_BLOCK_MS").ok().and_then(|ms| ms.parse::<u64>().ok());
+            self.ticker = Some(cx.spawn_in(window, async move |this, cx| {
+                for tick in 0u64.. {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if let Some(ms) = block
+                        && tick % 3 == 2
+                    {
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                    if this.update_in(cx, |this, window, cx| this.place(window, cx)).is_err() {
+                        return;
+                    }
+                }
+            }));
+        }
+        self.place(window, cx);
+    }
+
+    fn panel_size(&self) -> Size<Pixels> {
+        let rows = self.items.len().min(5) as f32;
+        size(px(PANEL_WIDTH), px(58. + rows * ROW_HEIGHT + 14.))
+    }
+
+    fn pill_size(&self) -> Size<Pixels> {
+        size(px(if self.items.len() == 1 { 300. } else { 240. }), px(PILL_HEIGHT))
+    }
+
+    /// Shows, hides, moves and resizes the window to the island's current box.
+    fn place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        let blocked = win::app_in_front() || win::fullscreen_app();
+        #[cfg(not(windows))]
+        let blocked = false;
+        let show = !self.items.is_empty() && (self.demo || !blocked);
+        let target = if self.open { self.panel_size() } else { self.pill_size() };
+        if show && target != self.box_size {
+            self.box_size = target;
+            #[cfg(windows)]
+            win::set_box(window, target, px(TOP));
+        }
+        if self.shown != Some(show) {
+            self.shown = Some(show);
+            #[cfg(windows)]
+            win::show(window, show);
+        }
+        if show {
+            cx.notify();
+        }
+        if std::env::var_os("THREADTERM_GPUI_DEBUG").is_some() {
+            eprintln!("island place: open={} target={:?} bounds={:?} viewport={:?} scale={}", self.open, target, window.bounds(), window.viewport_size(), window.scale_factor());
+        }
+    }
+
+    fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open = !self.open;
+        self.leave = None;
+        self.place(window, cx);
+    }
+
+    fn hovered(&mut self, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if hovered || !self.open {
+            self.leave = None;
+            return;
+        }
+        self.leave = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1400)).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.open = false;
+                this.place(window, cx);
+            });
+        }));
+    }
+
+    fn present(&mut self, session_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open = false;
+        self.place(window, cx);
+        let Some(client) = self.client.clone() else {
+            eprintln!("island: 查看 {session_id} (demo)");
+            return;
+        };
+        let operation = format!("gpui-island-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis());
+        let request = client.request(
+            "session.present",
+            json!({"sessionId": session_id, "placement": "workspace", "presentation": "focused", "operationId": operation}),
+        );
+        cx.background_spawn(async move {
+            if let Err(error) = request.await {
+                eprintln!("island: session.present failed: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn mark(&self, item: &Item, size: f32) -> Div {
+        let p = self.p;
+        let ring = match item.state {
+            Live::Running => p.running,
+            Live::Approval => rgb(0xff9f0a).into(),
+        };
+        div()
+            .flex_none()
+            .size(px(size + 4.))
+            .rounded(px((size + 4.) * 0.3))
+            .border_2()
+            .border_color(ring)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(tile(&item.provider, size, &p))
+    }
+
+    fn render_pill(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = self.p;
+        let zh = self.zh;
+        let waiting = self.items.iter().filter(|item| item.state == Live::Approval).count();
+        let first = &self.items[0];
+        let (label, color) = match (self.items.len(), waiting) {
+            (1, 0) => (first.title.clone(), hsla(0., 0., 1., 0.95)),
+            (1, _) => (if zh { "等你批准".into() } else { "Needs approval".into() }, rgb(0xff9f0a).into()),
+            (n, 0) => (if zh { format!("{n} 个任务") } else { format!("{n} tasks") }, hsla(0., 0., 1., 0.95)),
+            (_, w) => (if zh { format!("{w} 个等你处理") } else { format!("{w} need you") }, rgb(0xff9f0a).into()),
+        };
+        let oldest = self.items.iter().map(|item| item.since).min().unwrap_or(first.since);
+        div()
+            .id("pill")
+            .size_full()
+            .rounded_full()
+            .bg(rgb(0x000000))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx)))
+            .child(div().flex().children(self.items.iter().take(3).enumerate().map(|(i, item)| {
+                self.mark(item, 18.).when(i > 0, |this| this.ml(px(-8.)))
+            })))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(SharedString::from(label)))
+            .child(
+                div()
+                    .pr(px(8.))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if waiting > 0 { rgb(0xff9f0a).into() } else { p.running })
+                    .child(SharedString::from(clock(oldest))),
+            )
+    }
+
+    fn render_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let zh = self.zh;
+        let running = self.items.iter().filter(|item| item.state == Live::Running).count();
+        div()
+            .id("panel")
+            .size_full()
+            .rounded(px(26.))
+            .bg(rgb(0x000000))
+            .px(px(18.))
+            .pt(px(14.))
+            .flex()
+            .flex_col()
+            .on_hover(cx.listener(|this, hovered: &bool, window, cx| this.hovered(*hovered, window, cx)))
+            .child(
+                div()
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(hsla(0., 0., 1., 0.95)).child(if zh { "正在运行" } else { "Running" }))
+                    .child(div().px(px(7.)).rounded_full().bg(rgb(0x30d158).opacity(0.18)).text_size(px(11.)).text_color(rgb(0x30d158)).child(SharedString::from(running.to_string())))
+                    .child(div().flex_1())
+                    .child(div().text_size(px(12.)).text_color(hsla(0., 0., 1., 0.55)).child(if zh { "点一项查看" } else { "Click to open" })),
+            )
+            .children(self.items.iter().take(5).map(|item| {
+                let id = item.session_id.clone();
+                let sub = [Some(item.provider.clone()), item.project.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                let waiting = item.state == Live::Approval;
+                div()
+                    .id(SharedString::from(format!("row-{}", item.session_id)))
+                    .h(px(ROW_HEIGHT))
+                    .mx(px(-8.))
+                    .px(px(8.))
+                    .rounded(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.present(id.clone(), window, cx)))
+                    .child(self.mark(item, 26.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(hsla(0., 0., 1., 0.95)).child(SharedString::from(item.title.clone())))
+                            .child(div().truncate().text_size(px(11.5)).text_color(hsla(0., 0., 1., 0.55)).child(SharedString::from(sub))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if waiting { rgb(0xff9f0a).into() } else { hsla(0., 0., 1., 0.8) })
+                            .child(SharedString::from(if waiting { if zh { "等你批准".to_owned() } else { "Approve".to_owned() } } else { clock(item.since) })),
+                    )
+                    .child(icon("chevron-right", 13., hsla(0., 0., 1., 0.4)))
+            }))
+    }
+}
+
+impl Render for Island {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::env::var_os("THREADTERM_GPUI_DEBUG").is_some() {
+            eprintln!("island render: open={} viewport={:?}", self.open, window.viewport_size());
+        }
+        let body = if self.items.is_empty() {
+            div().id("empty")
+        } else if self.open {
+            self.render_panel(cx)
+        } else {
+            self.render_pill(cx)
+        };
+        div().size_full().font_family(crate::UI_FONT).child(body)
+    }
+}
+
+pub fn open(demo: bool, cx: &mut App) {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(TOP)), size(px(300.), px(PILL_HEIGHT))))),
+        titlebar: None,
+        focus: false,
+        show: false,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    };
+    gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Island::new(demo, window, cx))).expect("open the island window");
+}
+
+#[cfg(windows)]
+mod win {
+    use gpui_kit::{Pixels, Size, Window};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{
+        DefSubclassProc, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+        SetWindowSubclass,
+    };
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId,
+        HWND_TOPMOST, MA_NOACTIVATE, SM_CXSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
+    };
+
+    fn hwnd(window: &Window) -> Option<HWND> {
+        match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+            RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
+            _ => None,
+        }
+    }
+
+    unsafe extern "system" fn no_activate(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
+        if msg == WM_MOUSEACTIVATE {
+            return MA_NOACTIVATE as LRESULT;
+        }
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
+    /// Clicks on the island never activate it, so the app the user works in keeps the keyboard.
+    pub fn never_activate(window: &Window) {
+        let Some(hwnd) = hwnd(window) else { return };
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE as isize);
+            SetWindowSubclass(hwnd, Some(no_activate), 0x7417, 0);
+        }
+    }
+
+    /// Centres a `box_size` window at the top of the primary screen.
+    pub fn set_box(window: &Window, box_size: Size<Pixels>, top: Pixels) {
+        let Some(hwnd) = hwnd(window) else { return };
+        unsafe {
+            let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.;
+            let (w, h) = ((f32::from(box_size.width) * scale).round() as i32, (f32::from(box_size.height) * scale).round() as i32);
+            let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+            let y = (f32::from(top) * scale).round() as i32;
+            SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        }
+    }
+
+    pub fn show(window: &Window, show: bool) {
+        let Some(hwnd) = hwnd(window) else { return };
+        unsafe {
+            ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+    }
+
+    /// ThreadTerm (the Electron app, or this client's main window) is the foreground app.
+    pub fn app_in_front() -> bool {
+        unsafe {
+            let foreground = GetForegroundWindow();
+            if foreground.is_null() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(foreground, &mut pid);
+            pid == std::process::id() || process_name(pid).is_some_and(|name| name.eq_ignore_ascii_case("ThreadTerm.exe"))
+        }
+    }
+
+    fn process_name(pid: u32) -> Option<String> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let mut buffer = [0u16; 512];
+            let mut length = buffer.len() as u32;
+            let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut length) != 0;
+            CloseHandle(process);
+            ok.then(|| String::from_utf16_lossy(&buffer[..length as usize])).and_then(|path| path.rsplit('\\').next().map(str::to_owned))
+        }
+    }
+
+    /// A full-screen app, game or presentation has the screen (`system.notificationState` busy / d3d / presentation).
+    pub fn fullscreen_app() -> bool {
+        unsafe {
+            let mut state = 0;
+            SHQueryUserNotificationState(&mut state) == 0
+                && matches!(state, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: gpui's glob brings its own `test` attribute along.
+    use super::{UNIX_EPOCH, parse_utc};
+
+    #[test]
+    fn parses_runtime_timestamps() {
+        let t = parse_utc("2026-11-27T10:00:00.000Z").unwrap();
+        assert_eq!(t.duration_since(UNIX_EPOCH).unwrap().as_secs(), 1_795_773_600);
+        assert!(parse_utc("2026-11-27T10:00:00.068742300+00:00").is_some());
+        assert!(parse_utc("yesterday").is_none());
+    }
+}

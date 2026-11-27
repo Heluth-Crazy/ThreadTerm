@@ -1,0 +1,10 @@
+[package]
+name = "threadterm-protocol"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The subset of ThreadTerm's runtime wire types a native client reads. Mirrors protocol/index.ts."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
