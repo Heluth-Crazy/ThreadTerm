@@ -1229,7 +1229,7 @@ impl Shell {
                             .child(icon("square-terminal", 12., hsla(0., 0., 1., 1.))),
                     )
                     .child(div().flex_1())
-                    .when_some(self.machine.as_ref(), |bar, m| bar.child(div().text_color(m.tint()).truncate().child(m.name.clone())))
+                    .when_some(self.machine.as_ref(), |bar, m| bar.child(div().max_w(px(110.)).mr(px(8.)).text_color(m.tint()).truncate().child(m.name.clone())))
                     .child(icon_button("toggle-sidebar", "panel-left", &p).bg(p.fill_selected).on_click(cx.listener(|this, _, _, cx| {
                         this.sidebar_collapsed = true;
                         cx.notify();
