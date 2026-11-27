@@ -3,10 +3,15 @@ import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import vm from 'node:vm';
+
+test('external Chrome ships the current shared isolated picker',()=>{
+ execFileSync(process.execPath,[resolve(import.meta.dirname,'../native/chrome-extension/build.mjs'),'--check'],{windowsHide:true});
+});
 
 const scratchBase=resolve(process.env.THREADTERM_QA_SCRATCH ?? tmpdir());await mkdir(scratchBase,{recursive:true});
 const require=createRequire(import.meta.url),root=await mkdtemp(join(scratchBase,'tt-browser-comments-unit-'));

@@ -253,9 +253,14 @@ export async function readBrowserAgentTool(grants: BrowserAgentGrants, refs: Bro
     if (level !== undefined && !['error', 'warning', 'info', 'debug', 'log'].includes(level)) throw new BrowserAgentError('browser_invalid_arguments', 'Unsupported browser console level.');
     if (tool === 'browser_screenshot') {
       const captureTab = (): BrowserAgentNativeTab => { const tab = scope.check(); if (tab.canCaptureScreenshot === false) throw new BrowserAgentError('browser_unavailable', 'Browser screenshots are unavailable while the app window is hidden or minimized.'); return tab; };
-      const { contents } = captureTab();
+      const tab = captureTab(), { contents } = tab;
       if (pendingCaptures.has(contents)) throw new BrowserAgentError('browser_unavailable', 'A browser screenshot capture is still pending.');
       pendingCaptures.add(contents);
+      if (tab.captureScreenshot) {
+        const capture = Promise.resolve().then(() => captureTab().captureScreenshot!(context.fence));
+        void capture.finally(() => pendingCaptures.delete(contents)).catch(() => undefined);
+        const result = await scope.wait(capture); captureTab(); return result;
+      }
       let pending: Promise<BrowserAgentImage>;
       try { pending = contents.capturePage(undefined, { stayHidden: true, stayAwake: true }); }
       catch (error) { pendingCaptures.delete(contents); throw error; }

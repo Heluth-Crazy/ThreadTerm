@@ -110,6 +110,7 @@ import './chat-viewport.css';
 import './mac-chat.css';
 import { PageShotDrafts } from './PageComments';
 import { usePageShotDraft } from '../pageShotDraft';
+import { receiveExternalComments } from '../externalPageComments';
 
 type RepairNotice = { kind: 'rebuilt'; total: number } | { kind: 'unchanged' | 'superseded' | 'failed' };
 
@@ -1271,6 +1272,24 @@ export function ChatView({ session, delegates = [], delegatedBy, onOpenSession, 
   const stoppedDraftUsable = released && controllable && discoveryClear && !busy && draftLoaded
     && recovery === undefined && overlay !== 'full' && leaseSessionId.current === session.id && lease.current !== undefined;
   const composerEditableNow = composerEditable(composerStateRef.current) || stoppedDraftUsable;
+  const externalReady=composerEditable(composerStateRef.current) && !draftFailed && !imageReading && surface?.actionsVisible!==false;
+  useEffect(()=>{
+    if(!externalReady) return;
+    return receiveExternalComments(session.id,zh,{
+      ready:()=>leaseSessionId.current===session.id && lease.current!==undefined && composerEditable(composerStateRef.current) && !imageReadingRef.current && Boolean(composeRef.current?.getClientRects().length),
+      apply:async(note,image,id)=>{
+        const epoch=lease.current;
+        if(epoch===undefined) throw new Error('Chat is read-only');
+        const before=currentText.current;
+        if(!before.includes(`[shot:${id}]`)){
+          attachImagesRef.current([image]);
+          changeTextRef.current(before?before+'\n\n'+note:note);
+        }
+        await persistCompose(currentText.current,epoch);
+      },
+      issue:()=>setError(copy('Could not load a page comment. Its draft was kept.','无法载入页面评论，草稿已保留。')),
+    });
+  },[session.id,zh,externalReady]);
   // Losing control, a connection change or a pending recovery choice cancels an
   // outstanding session pick before it can mutate the catalogue.
   useEffect(() => { if (!composerEditable(composerStateRef.current)) pickTicket.current = undefined; }, [writable, ended, busy, draftLoaded, overlay, recovery]);

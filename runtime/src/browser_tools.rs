@@ -542,7 +542,13 @@ struct WorkspacePages {
     panel: Vec<String>,
 }
 impl WorkspacePages {
-    fn has(&self, source: &str) -> bool {
+    fn has(&self, attachment: &Attachment, source: &str) -> bool {
+        // External tabs have no saved pane. Only this authenticated host's own
+        // ephemeral view may stand in for saved membership.
+        if attachment.principal.starts_with("chrome-browser-") {
+            return source == attachment.view_id
+                && source.strip_prefix("chrome-tab:").is_some_and(|s| uuid::Uuid::parse_str(s).is_ok());
+        }
         contains_web(&self.layout, source, 0) || self.panel.iter().any(|id| id == source)
     }
 }
@@ -1169,7 +1175,7 @@ impl BrowserTools {
                 let (current_scope, layout) = self
                     .db
                     .transaction(|tx| workspace(tx, &a.workspace_id, Some(p.workspace_revision)))?;
-                if current_scope != a.scope || !layout.has(&p.source_tab_id) {
+                if current_scope != a.scope || !layout.has(&a, &p.source_tab_id) {
                     return Err(anyhow!("browser_workspace_conflict"));
                 }
                 let mut state = self.state.lock().map_err(|_| anyhow!("browser_internal"))?;
@@ -1307,7 +1313,7 @@ impl BrowserTools {
                     || target
                         .tabs
                         .iter()
-                        .any(|r| !layout.has(&r.source_tab_id))
+                        .any(|r| !layout.has(&target.attachment, &r.source_tab_id))
                 {
                     return Err(anyhow!("browser_tab_not_found"));
                 }
@@ -4075,6 +4081,22 @@ mod tests {
         assert!(receiver.try_recv().is_err());
         assert!(f.db.events_after(0).unwrap().is_empty());
         f.assert_drained();
+    }
+    #[test]
+    fn external_tab_requires_its_own_authenticated_view() {
+        let f = Fixture::new();
+        let principal = "chrome-browser-123";
+        let _control = f.tools.connect_control(principal).unwrap();
+        let (sender, _receiver) = mpsc::channel(8);
+        let _presence = f.tools.connect(principal, "one", sender).unwrap();
+        let source = format!("chrome-tab:{}", uuid::Uuid::new_v4());
+        let attachment = f.tools.desktop_dispatch(principal, "one", "browser.attach",
+            &json!({"viewId":source,"workspaceId":"workspace","workspaceRevision":1,"viewGeneration":1})).unwrap();
+        let register = |id: &str, revision: i64| f.tools.desktop_dispatch(principal, "one", "browser.registerTab",
+            &json!({"sourceTabId":id,"workspaceRevision":revision,"attachmentId":attachment["attachmentId"],"attachmentGeneration":attachment["attachmentGeneration"]}));
+        assert!(register("web", 1).is_err());
+        assert!(register(&source, 2).is_err());
+        assert_eq!(register(&source, 1).unwrap()["sourceTabId"], source);
     }
     #[test]
     fn a_side_bar_browser_page_saved_with_the_workspace_can_be_shared() {

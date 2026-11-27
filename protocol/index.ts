@@ -7,7 +7,7 @@ export interface BrowserEvalApprovalRead {
 }
 export const PROTOCOL_VERSION = 1 as const;
 /** Semantic contract includes remote-machine peer handshakes and device profiles. Framing/HMAC still use PROTOCOL_VERSION. */
-export const PROTOCOL_CONTRACT = 21 as const;
+export const PROTOCOL_CONTRACT = 22 as const;
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 /** Largest answer the runtime writes for one request. A bigger answer is a typed
  * `response_too_large` error for that request; the connection stays open. */
@@ -890,6 +890,7 @@ export interface EditorNavigationTarget { path:string; line:number; column:numbe
 export interface EditorNavigationSymbol { name:string; kind:number; path:string; line:number; column:number; container?:string }
 
 export interface RequestMap {
+ 'pageComments.add': [{sessionId:string;id:string;body:string;pick:PagePick;png:string},{id:string}];
  'editorNavigation.configuration': [{},EditorNavigationConfiguration];
  'editorNavigation.configure': [{enabled:boolean;tools:EditorNavigationTools},EditorNavigationConfiguration];
  'editorNavigation.prepare': [{projectId:string;worktreePath?:string;bufferGroup:string;language:EditorNavigationLanguage},EditorNavigationStatus];
@@ -1319,6 +1320,7 @@ export const METHODS = ['git.history.plan','git.cherryPick','git.revert','git.re
 // The legacy list predates review-draft RPCs; extend it here so old callers of
 // `validateRequest` accept the additive methods without rebuilding that list.
 (METHODS as unknown as string[]).unshift(
+ 'pageComments.add',
  'editorNavigation.configuration','editorNavigation.configure','editorNavigation.prepare','editorNavigation.status','editorNavigation.sync','editorNavigation.definition','editorNavigation.documentSymbols','editorNavigation.cancel','editorNavigation.release',
  'filesystem.browse','filesystem.preview.read','attachment.upload','attachment.read',
  'filesystem.document.read','filesystem.external.document.read',
@@ -1422,6 +1424,12 @@ export function validateRequest(method:unknown,params:unknown):asserts method is
  if(!isRecord(params)) throw new Error('Request parameters must be an object');
  if(!validateWireRequest({v:1,id:'boundary',method,params})) throw new Error('Request does not match the protocol schema');
  const m=method as Method;
+ if(m==='pageComments.add') {
+  const {id,body,png,sessionId,pick}=params;
+  if(typeof id!=='string'||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id) ||
+     typeof body!=='string'||!body.trim()||body.length>4000 || typeof png!=='string'||!png.length||png.length>873816 ||
+     typeof sessionId!=='string'||!sessionId.trim()||sessionId.length>200 || !isRecord(pick)||pick.shot!==undefined) throw new Error('Invalid page comment');
+ }
  if(m.startsWith('editorNavigation.')) {
   const id=(value:unknown)=>typeof value==='string'&&value.length>0&&new TextEncoder().encode(value).byteLength<=256&&!/[\u0000-\u001f\u007f-\u009f]/.test(value);
   // Worktree selectors are absolute host paths; document paths below stay relative.

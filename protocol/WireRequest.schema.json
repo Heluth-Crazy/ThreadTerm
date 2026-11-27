@@ -1,6 +1,313 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "RequestParams<\"pageComments.add\">": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "pick": {
+          "$ref": "#/definitions/PagePick"
+        },
+        "png": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "id",
+        "body",
+        "pick",
+        "png"
+      ],
+      "additionalProperties": false
+    },
+    "PagePick": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "viewport": {
+          "type": "object",
+          "properties": {
+            "width": {
+              "type": "number"
+            },
+            "height": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "width",
+            "height"
+          ],
+          "additionalProperties": false
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageElementTarget"
+            },
+            {
+              "$ref": "#/definitions/PageAreaTarget"
+            }
+          ]
+        },
+        "elements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PageElementTarget"
+          }
+        },
+        "cssEdits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PageCssEdit"
+          }
+        },
+        "textEdits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PageTextEdit"
+          }
+        },
+        "toChat": {
+          "type": "boolean"
+        },
+        "shot": {
+          "$ref": "#/definitions/PageShot"
+        }
+      },
+      "required": [
+        "url",
+        "title",
+        "viewport",
+        "target"
+      ],
+      "additionalProperties": false
+    },
+    "PageElementTarget": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "element"
+        },
+        "selector": {
+          "type": "string"
+        },
+        "tag": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "attributes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "html": {
+          "type": "string"
+        },
+        "rect": {
+          "$ref": "#/definitions/PageRect"
+        },
+        "source": {
+          "$ref": "#/definitions/PageSourceHint"
+        },
+        "components": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "computedStyles": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "styles": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "selector",
+        "tag",
+        "label",
+        "attributes",
+        "html",
+        "rect"
+      ],
+      "additionalProperties": false
+    },
+    "PageRect": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "width": {
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
+      "additionalProperties": false,
+      "description": "Page comments (desktop bridge only; never sent to the runtime). Rects are CSS pixels in the page viewport. Every string from a pick comes from an untrusted page: the desktop bounds and validates it, the renderer shows it as text."
+    },
+    "PageSourceHint": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": "number"
+        },
+        "column": {
+          "type": "number"
+        },
+        "framework": {
+          "type": "string",
+          "enum": [
+            "react",
+            "vue",
+            "svelte",
+            "attribute"
+          ]
+        }
+      },
+      "required": [
+        "file",
+        "framework"
+      ],
+      "additionalProperties": false,
+      "description": "Best-effort dev-build hint for where an element is defined (React _debugSource, Vue __file, Svelte __svelte_meta, code-inspector data attributes). Paths are as the page reports them (absolute or project-relative)."
+    },
+    "PageAreaTarget": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "area"
+        },
+        "rect": {
+          "$ref": "#/definitions/PageRect"
+        },
+        "elements": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "rect",
+        "elements"
+      ],
+      "additionalProperties": false
+    },
+    "PageCssEdit": {
+      "type": "object",
+      "properties": {
+        "property": {
+          "type": "string"
+        },
+        "before": {
+          "type": "string"
+        },
+        "after": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "property",
+        "before",
+        "after"
+      ],
+      "additionalProperties": false
+    },
+    "PageTextEdit": {
+      "type": "object",
+      "properties": {
+        "selector": {
+          "type": "string"
+        },
+        "before": {
+          "type": "string"
+        },
+        "after": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "selector",
+        "before",
+        "after"
+      ],
+      "additionalProperties": false
+    },
+    "PageShot": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "width": {
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        },
+        "thumbnail": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "path",
+        "width",
+        "height",
+        "thumbnail"
+      ],
+      "additionalProperties": false,
+      "description": "A saved screenshot of the pick: the full image is a file in the app's data folder (agents can open `path`); the thumbnail (≤ 240 px wide JPEG data URL) is kept with the comment."
+    },
     "RequestParams<\"editorNavigation.configuration\">": {
       "type": "object",
       "additionalProperties": false
@@ -6999,6 +7306,32 @@
     }
   },
   "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "pageComments.add"
+        },
+        "params": {
+          "$ref": "#/definitions/RequestParams%3C%22pageComments.add%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
     {
       "type": "object",
       "properties": {
