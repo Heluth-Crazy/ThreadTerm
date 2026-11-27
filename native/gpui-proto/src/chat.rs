@@ -13,7 +13,10 @@
 //! lease (another window controls the session) everything reads, nothing writes.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use base64::Engine as _;
 
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
@@ -24,7 +27,38 @@ use threadterm_client::protocol::{ChatItem, ChatItemEvent, ChatSnapshot};
 
 use crate::palette::Palette;
 use crate::store::{LeaseState, Store, StoreEvent, operation_id};
-use crate::turns::{self, Turn};
+use crate::turns::{self, ImageRef, Turn};
+
+/// `chatImages.ts`: at most four images, 4 MiB of data URLs in all.
+const MAX_IMAGES: usize = 4;
+const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// A `data:image/…;base64,…` URL as an image GPUI can draw.
+fn decode_data_url(url: &str) -> Option<Arc<Image>> {
+    let (head, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    let format = match head {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" => ImageFormat::Jpeg,
+        "image/gif" => ImageFormat::Gif,
+        "image/webp" => ImageFormat::Webp,
+        _ => return None,
+    };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+    Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+/// A picked file as a data URL, when it is an image the agents accept.
+fn data_url_of(path: &std::path::Path) -> Option<String> {
+    let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return None,
+    };
+    let bytes = std::fs::read(path).ok()?;
+    Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+}
 use crate::{MONO_FONT, icon};
 
 enum Phase {
@@ -69,6 +103,11 @@ pub struct ChatView {
     /// What is being sent right now (`send`, `cancel`, an approval id), so its button waits.
     busy: Option<String>,
     notice: Option<String>,
+    /// Decoded message images by `ImageRef::key` (`None`: could not be read), and the ones being read.
+    images: HashMap<String, Option<Arc<Image>>>,
+    images_pending: HashSet<String>,
+    /// Images to send with the next message (data URL, decoded).
+    attachments: Vec<(String, Arc<Image>)>,
     _subscriptions: Vec<Subscription>,
     _load: Option<Task<()>>,
     _draft: Option<Task<()>>,
@@ -126,6 +165,9 @@ impl ChatView {
             resume: false,
             busy: None,
             notice: None,
+            images: HashMap::new(),
+            images_pending: HashSet::new(),
+            attachments: Vec::new(),
             _subscriptions: subscriptions,
             _load: None,
             _draft: None,
@@ -397,6 +439,75 @@ impl ChatView {
         Some(state)
     }
 
+    /// A message image, decoded once; a stored one is read from the runtime the first time it is drawn.
+    fn image(&mut self, turn: usize, image: &ImageRef, cx: &mut Context<Self>) -> Option<Arc<Image>> {
+        let key = image.key();
+        if let Some(found) = self.images.get(&key) {
+            return found.clone();
+        }
+        match image {
+            ImageRef::Inline(url) => {
+                let decoded = decode_data_url(url);
+                self.images.insert(key, decoded.clone());
+                decoded
+            }
+            ImageRef::Stored { item_id, part, index } => {
+                if self.images_pending.insert(key.clone()) {
+                    let request = self.store.read(cx).request(
+                        "chat.image.read",
+                        json!({"sessionId": self.session_id, "itemId": item_id, "part": part, "index": index}),
+                    );
+                    cx.spawn(async move |this, cx| {
+                        let decoded = request.await.ok().and_then(|value| value.get("data").and_then(Value::as_str).and_then(decode_data_url));
+                        let _ = this.update(cx, |this, cx| {
+                            this.images_pending.remove(&key);
+                            this.images.insert(key, decoded);
+                            if turn < this.turns.len() {
+                                this.list.remeasure_items(turn..turn + 1);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                None
+            }
+        }
+    }
+
+    /// The composer's + : pick images to send with the next message.
+    fn attach(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(if self.zh { "添加图片".into() } else { "Add images".into() }),
+        });
+        let zh = self.zh;
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let urls = cx.background_spawn(async move { paths.iter().filter_map(|path| data_url_of(path)).collect::<Vec<_>>() }).await;
+            let _ = this.update(cx, |this, cx| {
+                for url in urls {
+                    let total: usize = this.attachments.iter().map(|(u, _)| u.len()).sum::<usize>() + url.len();
+                    if this.attachments.len() >= MAX_IMAGES || total > MAX_IMAGE_BYTES {
+                        this.notice = Some(if zh {
+                            "最多四张 PNG、JPEG、GIF 或 WebP 图片，总大小不超过 4 MiB。".into()
+                        } else {
+                            "Up to four PNG, JPEG, GIF or WebP images, 4 MiB in all.".into()
+                        });
+                        break;
+                    }
+                    if let Some(image) = decode_data_url(&url) {
+                        this.attachments.push((url, image));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     // ── Control ─────────────────────────────────────────────────────────────────────────────────
 
     fn lease(&self, cx: &App) -> Option<LeaseState> {
@@ -544,7 +655,7 @@ impl ChatView {
     /// Enter: sends the composer text, or queues it while a turn runs. A released chat is resumed first.
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().trim().to_owned();
-        if text.is_empty() || self.busy.is_some() {
+        if (text.is_empty() && self.attachments.is_empty()) || self.busy.is_some() {
             return;
         }
         if !self.writable(cx) {
@@ -560,7 +671,10 @@ impl ChatView {
         let session = self.session_id.clone();
         let store = self.store.clone();
         let method = if queue { "chat.queue.add" } else { "chat.send" };
-        let params = json!({"sessionId": session, "text": text, "operationId": operation_id(), "leaseEpoch": epoch});
+        let mut params = json!({"sessionId": session, "text": text, "operationId": operation_id(), "leaseEpoch": epoch});
+        if !self.attachments.is_empty() {
+            params["images"] = json!(self.attachments.iter().map(|(url, _)| url.clone()).collect::<Vec<_>>());
+        }
         cx.spawn_in(window, async move |this, cx| {
             if resume {
                 let connect = store.read_with(cx, |store, _| {
@@ -582,6 +696,7 @@ impl ChatView {
                 match outcome {
                     Ok(_) => {
                         this.resume = false;
+                        this.attachments.clear();
                         this.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
                         this.save_draft(cx);
                     }
@@ -829,7 +944,8 @@ impl ChatView {
             return div().into_any_element();
         }
         let answer = (!turn.answer.is_empty()).then(|| self.answer_state(index, cx));
-        let user = self.user_state(index, cx);
+        let user = self.user_state(index, cx).filter(|_| turn.user.as_ref().is_some_and(|text| !text.trim().is_empty()));
+        let user_images: Vec<Option<Arc<Image>>> = turn.user_images.clone().iter().map(|image| self.image(index, image, cx)).collect();
         let style = self.text_style();
         let elapsed = turn.elapsed_ms.map(|ms| turns::duration(ms, zh));
         let open = self.open_folds.contains(&turn.key);
@@ -874,6 +990,20 @@ impl ChatView {
                                     .child(TextView::new(&user).selectable(true)),
                             ),
                         )
+                    })
+                    .when(!user_images.is_empty(), |this| {
+                        this.child(div().mt(px(8.)).flex().justify_end().gap(px(8.)).children(user_images.into_iter().map(|image| match image {
+                            Some(image) => img(image).max_w(px(240.)).max_h(px(180.)).rounded(px(10.)).into_any_element(),
+                            None => div()
+                                .size(px(96.))
+                                .rounded(px(10.))
+                                .bg(p.soft)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon("image", 18., p.faint))
+                                .into_any_element(),
+                        })))
                     })
                     .when_some(fold_label, |this, label| {
                         let live = turn.live();
@@ -954,7 +1084,7 @@ impl ChatView {
         let hint = self.control_hint(cx);
         let busy_lease = matches!(self.lease(cx), Some(LeaseState::Busy | LeaseState::Lost(_)));
         let stopped = writable && self.stopped(cx);
-        let empty = self.composer.read(cx).value().trim().is_empty();
+        let empty = self.composer.read(cx).value().trim().is_empty() && self.attachments.is_empty();
         div()
             .w(px(760.))
             .flex_none()
@@ -1014,6 +1144,34 @@ impl ChatView {
                         }),
                 )
             })
+            .when(!self.attachments.is_empty(), |this| {
+                this.child(div().px(px(8.)).pt(px(10.)).flex().gap(px(8.)).children(self.attachments.iter().enumerate().map(|(at, (_, image))| {
+                    div()
+                        .relative()
+                        .child(img(image.clone()).size(px(56.)).rounded(px(8.)).object_fit(ObjectFit::Cover))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("remove-attachment-{at}")))
+                                .absolute()
+                                .top(px(-6.))
+                                .right(px(-6.))
+                                .size(px(18.))
+                                .rounded_full()
+                                .bg(p.text)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if at < this.attachments.len() {
+                                        this.attachments.remove(at);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(icon("x", 10., p.bg)),
+                        )
+                })))
+            })
             .child(
                 div()
                     .px(px(8.))
@@ -1028,7 +1186,17 @@ impl ChatView {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(div().size(px(28.)).flex().items_center().justify_center().child(icon("plus", 15., p.muted)))
+                    .child(
+                        div()
+                            .id("attach")
+                            .size(px(28.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(writable, |this| this.cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(|this, _, _, cx| this.attach(cx))))
+                            .child(icon("plus", 15., p.muted)),
+                    )
                     .child(div().flex_1())
                     .when(running, |this| {
                         this.child(

@@ -10,6 +10,43 @@ use std::collections::HashSet;
 
 use threadterm_client::protocol::{ChatItem, ChatPart};
 
+/// An image attached to a user message: inline (`data.images`) or kept by the runtime (`data.imageRefs`, read with
+/// `chat.image.read`), as `chatImages.ts` describes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImageRef {
+    Inline(String),
+    Stored { item_id: String, part: usize, index: usize },
+}
+
+impl ImageRef {
+    pub fn key(&self) -> String {
+        match self {
+            ImageRef::Inline(url) => format!("inline:{}:{}", url.len(), &url[url.len().saturating_sub(48)..]),
+            ImageRef::Stored { item_id, part, index } => format!("{item_id}:{part}:{index}"),
+        }
+    }
+}
+
+fn images_of(item: &ChatItem) -> Vec<ImageRef> {
+    let mut images = Vec::new();
+    for part in &item.parts {
+        let Some(data) = part.data.as_ref() else { continue };
+        if let Some(inline) = data.get("images").and_then(|v| v.as_array()) {
+            images.extend(inline.iter().filter_map(|v| v.as_str()).filter(|v| v.starts_with("data:image/")).map(|v| ImageRef::Inline(v.to_owned())));
+        }
+        if let Some(refs) = data.get("imageRefs").and_then(|v| v.as_array()) {
+            images.extend(refs.iter().filter_map(|r| {
+                Some(ImageRef::Stored {
+                    item_id: r.get("itemId")?.as_str()?.to_owned(),
+                    part: r.get("part")?.as_u64()? as usize,
+                    index: r.get("index")?.as_u64()? as usize,
+                })
+            }));
+        }
+    }
+    images
+}
+
 /// One row inside an opened activity fold.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
@@ -96,6 +133,7 @@ pub struct Turn {
     /// Stable across updates: the user item's id, or the first item's.
     pub key: String,
     pub user: Option<String>,
+    pub user_images: Vec<ImageRef>,
     pub fold: Option<Fold>,
     pub answer: String,
     pub errors: Vec<String>,
@@ -451,6 +489,7 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
     fold.steps = steps;
     Turn {
         key: first.id.clone(),
+        user_images: if is_user(first) { images_of(first) } else { Vec::new() },
         user,
         fold: (process || fold.commentary > 0).then_some(fold),
         answer: answer_parts.join("\n\n"),
