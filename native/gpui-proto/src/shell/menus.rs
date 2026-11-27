@@ -24,6 +24,8 @@ pub enum MenuTarget {
 }
 
 pub enum Dialog {
+    /// 添加项目 (`AddProjectDialog.tsx`): the folder picked, and its display name (the folder's, until edited).
+    AddProject { path: String, input: Entity<InputState>, busy: bool, issue: Option<String>, _sub: Subscription },
     Rename { session: Option<String>, project: Option<String>, input: Entity<InputState>, busy: bool, issue: Option<String>, _sub: Subscription },
     Delete { id: String, title: String, active: bool, busy: bool, issue: Option<String> },
 }
@@ -264,6 +266,67 @@ impl Shell {
                         if let Some(Dialog::Rename { busy, issue, .. }) = this.dialog.as_mut() {
                             *busy = false;
                             *issue = Some(error.message);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 添加项目: pick a folder (`prompt_for_paths`), then confirm its name in the dialog.
+    pub(super) fn add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let path = path.to_string_lossy().to_string();
+            let _ = this.update_in(cx, |this, window, cx| {
+                let name = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or_default().to_owned();
+                let input = cx.new(|cx| {
+                    let mut state = InputState::new(window, cx);
+                    state.set_value(name, window, cx);
+                    state
+                });
+                input.update(cx, |input, cx| input.focus(window, cx));
+                let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.save_project(cx);
+                    }
+                });
+                this.dialog = Some(Dialog::AddProject { path, input, busy: false, issue: None, _sub: sub });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_project(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::AddProject { path, input, busy, .. }) = self.dialog.as_mut() else { return };
+        if *busy {
+            return;
+        }
+        *busy = true;
+        let name = input.read(cx).value().trim().to_owned();
+        let mut params = json!({"path": path, "operationId": operation_id()});
+        if !name.is_empty() {
+            params["name"] = json!(name);
+        }
+        let request = self.store.read(cx).request("project.add", params);
+        let store = self.store.clone();
+        let zh = self.zh;
+        cx.spawn(async move |this, cx| {
+            let outcome = request.await;
+            store.update(cx, |store, cx| store.reload_soon(cx));
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(_) => this.dialog = None,
+                    Err(error) => {
+                        if let Some(Dialog::AddProject { busy, issue, .. }) = this.dialog.as_mut() {
+                            *busy = false;
+                            *issue = Some(if error.message.is_empty() { (if zh { "项目未添加。" } else { "Project was not added." }).to_owned() } else { error.message });
                         }
                     }
                 }
@@ -515,6 +578,32 @@ impl Shell {
                 .child(text)
         };
         let (title, body, footer): (&str, AnyElement, AnyElement) = match dialog {
+            Dialog::AddProject { path, input, busy, issue, .. } => (
+                t("Add project", "添加项目"),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(div().text_size(px(12.)).text_color(p.muted).child(t("Choose a local directory. No command is started automatically.", "选择本地目录，不会自动运行命令。")))
+                    .child(div().text_size(px(11.5)).text_color(p.faint).child(t("Directory", "目录路径")))
+                    .child(div().font_family(crate::MONO_FONT).text_size(px(12.)).text_color(p.text).child(SharedString::from(display_path(path))))
+                    .child(div().text_size(px(11.5)).text_color(p.faint).child(t("Name", "名称")))
+                    .child(Input::new(input))
+                    .when_some(issue.clone(), |this, issue| this.child(div().text_size(px(12.)).text_color(rgb(0xff453a)).child(SharedString::from(issue))))
+                    .into_any_element(),
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, _, cx| {
+                        this.dialog = None;
+                        cx.notify();
+                    })))
+                    .child(
+                        button("dialog-add", if *busy { t("Adding…", "正在添加…") } else { t("Add project", "添加项目") }, true, false)
+                            .on_click(cx.listener(|this, _, _, cx| this.save_project(cx))),
+                    )
+                    .into_any_element(),
+            ),
             Dialog::Rename { session, input, busy, issue, .. } => (
                 if session.is_some() { t("Rename session", "重命名会话") } else { t("Rename project", "重命名项目") },
                 div()
@@ -581,7 +670,10 @@ impl Shell {
                 .items_start()
                 .pt(px(140.))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    let busy = matches!(this.dialog, Some(Dialog::Rename { busy: true, .. } | Dialog::Delete { busy: true, .. }));
+                    let busy = matches!(
+                        this.dialog,
+                        Some(Dialog::Rename { busy: true, .. } | Dialog::Delete { busy: true, .. } | Dialog::AddProject { busy: true, .. })
+                    );
                     if !busy {
                         this.dialog = None;
                         cx.notify();

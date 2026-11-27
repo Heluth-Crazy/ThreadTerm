@@ -1131,7 +1131,21 @@ impl Shell {
                     .h(px(22.))
                     .flex()
                     .items_center()
-                    .child(div().flex_1().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(p.faint).child(if zh { "项目" } else { "Projects" })),
+                    .child(div().flex_1().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(p.faint).child(if zh { "项目" } else { "Projects" }))
+                    .child(
+                        div()
+                            .id("add-project")
+                            .size(px(20.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.fill_hover))
+                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(if zh { "添加项目" } else { "Add project" }).build(window, cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.add_project(window, cx)))
+                            .child(icon("plus", 13., p.muted)),
+                    ),
             )
             .child(div().id("tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().pb(px(8.)).children(self.tree(cx)))
             .child(self.render_settled(cx))
