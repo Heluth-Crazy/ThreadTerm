@@ -10,6 +10,7 @@ use gpui_kit::*;
 use threadterm_client::protocol::{ChatItem, Session, Worktree};
 
 use crate::chat::ChatView;
+use threadterm_workbench::{Language as WbLanguage, Scope as WbScope, View as WbView, Workbench, WorkbenchEvent, WorkbenchTheme};
 use threadterm_terminal::{TerminalHost, TerminalTheme, TerminalView};
 
 /// What a terminal view asks of its session; the shell sends it with the session's lease, in order.
@@ -107,6 +108,9 @@ pub struct Shell {
     menu: Option<(String, Point<Pixels>)>,
     /// 运行: the commands of the open session's project (saved, then detected), while the menu is open.
     run_menu: Option<Vec<RunEntry>>,
+    /// The right-hand workbench (files, search, Source Control, agent changes), made on first use, with the language
+    /// it was made in (a language change makes it again).
+    workbench: Option<(Entity<Workbench>, bool, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -114,6 +118,11 @@ impl Shell {
     pub fn new(p: Palette, store: Entity<Store>, fixture_items: Vec<ChatItem>, options: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| match event {
             StoreEvent::Changed | StoreEvent::Ready => {
+                if matches!(event, StoreEvent::Ready)
+                    && let (Some(workbench), Some(client)) = (this.wb(), this.store.read(cx).client())
+                {
+                    workbench.update(cx, |workbench, cx| workbench.set_client(client, cx));
+                }
                 this.sync(cx);
                 this.open_first(window, cx);
                 if !this.fixture {
@@ -122,7 +131,12 @@ impl Shell {
                 }
             }
             StoreEvent::Lease(_) => this.sync(cx),
-            StoreEvent::Runtime(event) => this.notify(event, window, cx),
+            StoreEvent::Runtime(event) => {
+                this.notify(event, window, cx);
+                if let Some(workbench) = this.wb() {
+                    workbench.update(cx, |workbench, cx| workbench.on_runtime_event(event, cx));
+                }
+            }
         })];
         let fixture = options.fixture;
         let mut this = Self {
@@ -160,6 +174,7 @@ impl Shell {
             terminals_page: None,
             menu: None,
             run_menu: None,
+            workbench: None,
             _subscriptions: subscriptions,
         };
         if !fixture {
@@ -398,6 +413,9 @@ impl Shell {
         let theme = if p.dark { TerminalTheme::Dark } else { TerminalTheme::Light };
         for (view, _) in self.terminals.values() {
             view.update(cx, |view, cx| view.set_theme(theme, cx));
+        }
+        if let Some(workbench) = self.wb() {
+            workbench.update(cx, |workbench, cx| workbench.set_theme(Self::panel_theme(&p), cx));
         }
         if let Some(page) = &self.settings_page {
             page.update(cx, |page, cx| {
@@ -679,9 +697,18 @@ impl Shell {
             let (p, zh, store, session) = (self.p, self.zh, self.store.clone(), id.clone());
             let view = cx.new(|cx| ChatView::new(session, store, items, p, zh, window, cx));
             let shell = cx.entity().downgrade();
+            let panel_shell = shell.clone();
             view.update(cx, |view, _| {
                 view.on_open = Some(std::rc::Rc::new(move |id: String, window: &mut Window, cx: &mut App| {
                     let _ = shell.update(cx, |shell, cx| shell.open_session(id, window, cx));
+                }));
+                // Opens the panel on the view; already open there, it stays open.
+                view.on_panel = Some(std::rc::Rc::new(move |target: WbView, window: &mut Window, cx: &mut App| {
+                    let _ = panel_shell.update(cx, |shell, cx| {
+                        if shell.panel_view(cx) != Some(target) {
+                            shell.toggle_panel(target, window, cx);
+                        }
+                    });
                 }));
             });
             if self.options.stream_test {
@@ -703,7 +730,95 @@ impl Shell {
             }
             store.set_visible(&id, true);
         });
+        self.sync_panel(cx);
         cx.notify();
+    }
+
+    // ── Workbench panel ─────────────────────────────────────────────────────────────────────────
+
+    fn panel_theme(p: &Palette) -> WorkbenchTheme {
+        WorkbenchTheme {
+            background: p.bg,
+            panel: p.bg,
+            text: p.text,
+            muted: p.muted,
+            faint: p.faint,
+            border: p.border,
+            hover: p.fill_hover,
+            selected: p.fill_selected,
+            accent: p.primary,
+            success: if p.dark { rgb(0x30d158).into() } else { rgb(0x1a7f37).into() },
+            warning: if p.dark { rgb(0xff9f0a).into() } else { rgb(0xb35900).into() },
+            danger: if p.dark { rgb(0xff453a).into() } else { rgb(0xd70015).into() },
+            ui_font: crate::UI_FONT.into(),
+            mono_font: crate::MONO_FONT.into(),
+        }
+    }
+
+    /// The panel follows the open session's project and worktree (else the first project).
+    fn panel_scope(&self) -> Option<WbScope> {
+        let session = self.active.as_ref().and_then(|id| self.sessions.iter().find(|s| &s.id == id));
+        match session.and_then(|s| s.project_id.clone().map(|project| (project, s.worktree_path.clone()))) {
+            Some((project_id, worktree_path)) => Some(WbScope { project_id, worktree_path }),
+            None => self.projects.first().map(|p| WbScope { project_id: p.id.clone(), worktree_path: None }),
+        }
+    }
+
+    /// Tells the panel its scope and the sessions in it (their turns refresh it; the open one is its 智能体改动).
+    fn sync_panel(&mut self, cx: &mut Context<Self>) {
+        let Some(workbench) = self.wb() else { return };
+        let Some(scope) = self.panel_scope() else { return };
+        let same = |a: &Option<String>, b: &Option<String>| a.as_deref().map(crate::sidebar::canonical) == b.as_deref().map(crate::sidebar::canonical);
+        let members: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| s.project_id.as_deref() == Some(scope.project_id.as_str()) && same(&s.worktree_path, &scope.worktree_path))
+            .map(|s| s.id.clone())
+            .collect();
+        let active = self.active.clone();
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_scope(scope, cx);
+            workbench.set_sessions(members, active, cx);
+        });
+    }
+
+    /// A header tool button: opens the panel on that view, or closes it when that view is already open.
+    pub fn toggle_panel(&mut self, view: WbView, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.as_ref().is_some_and(|(_, zh, _)| *zh != self.zh) {
+            self.workbench = None;
+        }
+        if let Some(workbench) = self.wb() {
+            if workbench.read(cx).open_view() == Some(view) {
+                workbench.update(cx, |workbench, cx| workbench.hide(cx));
+            } else {
+                self.sync_panel(cx);
+                workbench.update(cx, |workbench, cx| workbench.select_view(view, cx));
+            }
+            cx.notify();
+            return;
+        }
+        let (Some(client), Some(scope)) = (self.store.read(cx).client(), self.panel_scope()) else { return };
+        let (lang, theme) = (if self.zh { WbLanguage::Chinese } else { WbLanguage::English }, Self::panel_theme(&self.p));
+        let workbench = cx.new(|cx| {
+            let mut workbench = Workbench::new(client, scope, lang, theme, window, cx);
+            workbench.set_strip(false, cx);
+            workbench.select_view(view, cx);
+            workbench
+        });
+        let subscription = cx.subscribe(&workbench, |_, _, event: &WorkbenchEvent, cx| match event {
+            WorkbenchEvent::Closed => cx.notify(),
+        });
+        self.workbench = Some((workbench, self.zh, subscription));
+        self.sync_panel(cx);
+        cx.notify();
+    }
+
+    fn wb(&self) -> Option<Entity<Workbench>> {
+        self.workbench.as_ref().map(|(workbench, _, _)| workbench.clone())
+    }
+
+    fn panel_view(&self, cx: &App) -> Option<WbView> {
+        self.workbench.as_ref().and_then(|(workbench, _, _)| workbench.read(cx).open_view())
     }
 
     /// A terminal session's view: output from the runtime's output pipe, input and resizes sent with the lease the
@@ -1080,6 +1195,7 @@ impl Shell {
 
     fn header(&self, session: Option<&Session>, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
+        let panel = self.panel_view(cx);
         let control = |id: &'static str, glyph: &'static str, area: WindowControlArea, danger: bool| {
             div()
                 .id(id)
@@ -1159,11 +1275,33 @@ impl Shell {
                     .bg(p.soft)
                     .flex()
                     .items_center()
-                    .child(icon_button("files", "file", &p))
-                    .child(icon_button("find", "search", &p))
-                    .child(icon_button("git", "git-branch", &p))
-                    .child(icon_button("diff", "diff", &p))
-                    .child(icon_button("browser", "globe", &p)),
+                    .children(
+                        [
+                            ("files", "file", WbView::Files, "文件", "Files"),
+                            ("find", "search", WbView::Search, "搜索", "Search"),
+                            ("git", "git-branch", WbView::SourceControl, "源代码管理", "Source Control"),
+                            ("diff", "diff", WbView::AgentChanges, "智能体改动", "Agent changes"),
+                        ]
+                        .into_iter()
+                        .map(|(id, name, view, zh_tip, en_tip)| {
+                            let open = panel == Some(view);
+                            let tip = if self.zh { zh_tip } else { en_tip };
+                            div()
+                                .id(id)
+                                .flex_none()
+                                .size(px(28.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .when(open, |this| this.bg(p.fill_selected))
+                                .hover(move |s| s.bg(p.fill_hover))
+                                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+                                .on_click(cx.listener(move |this, _, window, cx| this.toggle_panel(view, window, cx)))
+                                .child(icon(name, 15., if open { p.primary } else { p.muted }))
+                        }),
+                    ),
             )
             .child(div().w(px(8.)))
             .child(icon_button("info", "info", &p))
@@ -1264,6 +1402,7 @@ impl Render for Shell {
             Page::Terminals => self.terminals_page.clone().map(|v| v.into_any_element()),
         };
         let terminal = self.active.as_ref().and_then(|id| self.terminals.get(id)).map(|(view, _)| view.clone());
+        let panel = self.workbench.as_ref().filter(|(workbench, _, _)| workbench.read(cx).open_view().is_some()).map(|(workbench, _, _)| workbench.clone());
         let body: AnyElement = if let Some(page) = page { page } else if let Some(terminal) = terminal {
             let id = self.active.clone().unwrap_or_default();
             let busy = matches!(self.store.read(cx).lease(&id), Some(crate::store::LeaseState::Busy | crate::store::LeaseState::Lost(_)));
@@ -1347,8 +1486,16 @@ impl Render for Shell {
                     .flex()
                     .flex_col()
                     .child(self.header(session.as_ref(), cx))
-                    .child(self.tab_bar(cx))
-                    .child(div().flex_1().min_h_0().child(body)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(self.tab_bar(cx)).child(div().flex_1().min_h_0().child(body)))
+                            .when_some(panel, |this, panel| {
+                                this.child(div().w(px(440.)).flex_none().h_full().border_l_1().border_color(p.border).child(panel))
+                            }),
+                    ),
             )
             .when_some(menu, |this, menu| this.child(menu))
             .when_some(self.render_run_menu(cx), |this, menu| this.child(menu))

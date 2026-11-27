@@ -6,8 +6,10 @@
 //! changed (`refreshTriggers.ts`: a Git change in the same worktree, a turn of this chat or one of its delegates
 //! ending). The last numbers stay while a refresh runs; an answer older than the newest request is dropped.
 //!
-//! Not here yet: Claude's native subagents (`useNativeSubagents`), the message-list section, the turn's diff dialog
-//! and the change rows' links into Source Control (those come with the workbench panel).
+//! The change rows open the workbench panel (the turn and the session on 智能体改动, the branch on 源代码管理).
+//!
+//! Not here yet: Claude's native subagents (`useNativeSubagents`), the message-list section and the turn's own diff
+//! dialog (the panel's 智能体改动 lists the same checkpoints).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -20,6 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
 use threadterm_client::protocol::{ChatItem, RuntimeEvent, Session};
+use threadterm_workbench::View as WbView;
 
 use super::ChatView;
 use crate::island::parse_utc;
@@ -421,15 +424,26 @@ impl ChatView {
                 Some(if base.as_deref() == Some(name.as_str()) { format!("{name} · {}", copy("uncommitted", "未提交")) } else { name })
             });
             let mut section = div().flex().flex_col().gap(px(2.)).child(section_head(copy("Changes", "变更"), head, docked && delegates.is_empty(), &p, cx));
+            // A row opens the workbench: the turn and the session on 智能体改动, the branch on 源代码管理.
+            let link = |row: Div, id: &'static str, view: WbView, cx: &mut Context<Self>| {
+                row.id(id).rounded(px(6.)).cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(move |this, _, window, cx| {
+                    this.overview.open = false;
+                    if let Some(on_panel) = this.on_panel.clone() {
+                        on_panel(view, window, cx);
+                    }
+                }))
+            };
             if let Some((files, previous)) = turn {
                 let label = if previous { copy("Previous changes", "上次改动") } else { copy("This turn", "本轮改动") };
-                section = section.child(change_row("file-diff", label, files as usize, None, &p, zh));
+                section = section.child(link(change_row("file-diff", label, files as usize, None, &p, zh), "overview-turn", WbView::AgentChanges, cx));
             }
             if let Some(stat) = session_changes {
-                section = section.child(change_row("message-square", copy("This session", "本会话"), stat.files, Some(stat), &p, zh));
+                let row = change_row("message-square", copy("This session", "本会话"), stat.files, Some(stat), &p, zh);
+                section = section.child(link(row, "overview-session", WbView::AgentChanges, cx));
             }
             if let Some((stat, _, _)) = branch_changes {
-                section = section.child(change_row("git-branch", copy("Current branch", "当前分支"), stat.files, Some(stat), &p, zh));
+                let row = change_row("git-branch", copy("Current branch", "当前分支"), stat.files, Some(stat), &p, zh);
+                section = section.child(link(row, "overview-branch", WbView::SourceControl, cx));
             }
             card = card.child(section);
         }

@@ -180,6 +180,8 @@ pub struct ChatView {
     overview: overview::State,
     /// Opens another session in the shell (a delegate row of the overview).
     pub on_open: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
+    /// Opens the workbench panel on a view (the overview's change rows).
+    pub on_panel: Option<Rc<dyn Fn(threadterm_workbench::View, &mut Window, &mut App)>>,
     /// The `@` matches for the text as it is now (computed before drawing).
     mention_matches_cached: Vec<String>,
     /// Picks in open question forms: approval id → question id → chosen option labels.
@@ -263,6 +265,7 @@ impl ChatView {
             mention_matches_cached: Vec::new(),
             overview: overview::State::default(),
             on_open: None,
+            on_panel: None,
             choosing: None,
             queue: Vec::new(),
             _subscriptions: subscriptions,

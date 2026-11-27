@@ -78,7 +78,7 @@ pub fn order_sessions(sessions: &mut [&Session]) {
 
 /// Paths compare the way `sameCanonicalScope` does on Windows: slashes, case and a verbatim `\\?\` prefix do not
 /// matter (Git reports some worktrees with it and some without).
-fn canonical(path: &str) -> String {
+pub(crate) fn canonical(path: &str) -> String {
     let path = path.replace('\\', "/");
     let path = path.strip_prefix("//?/").unwrap_or(&path);
     path.trim_end_matches('/').to_lowercase()

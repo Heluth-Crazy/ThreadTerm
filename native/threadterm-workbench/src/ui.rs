@@ -744,6 +744,7 @@ impl Render for Workbench {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.visible && this.view == view && this.target.is_none() {
                             this.visible = false;
+                            cx.emit(WorkbenchEvent::Closed);
                             cx.notify()
                         } else {
                             this.select_view(view, cx);
@@ -760,7 +761,7 @@ impl Render for Workbench {
             .text_size(px(13.))
             .text_color(self.theme.text)
             .bg(self.theme.background)
-            .child(strip);
+            .when(self.strip, |this| this.child(strip));
         if self.visible {
             let mut header = line()
                 .h(px(38.))
@@ -816,6 +817,7 @@ impl Render for Workbench {
                     self.icon("close", Glyph::X, self.t("Close side bar", "关闭侧栏"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.visible = false;
+                            cx.emit(WorkbenchEvent::Closed);
                             cx.notify()
                         })),
                 );

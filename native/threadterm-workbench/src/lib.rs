@@ -112,7 +112,16 @@ struct Confirmation {
     snapshot: Fingerprints,
 }
 
+/// What the panel tells its host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkbenchEvent {
+    /// The user closed the side bar (its close button, or the open view's switcher button).
+    Closed,
+}
+
 pub struct Workbench {
+    /// The host draws the view switcher itself (the app's header tool group): hide the panel's own strip.
+    strip: bool,
     client: Client,
     scope: Scope,
     lang: Language,
@@ -153,6 +162,8 @@ pub struct Workbench {
     tickets: HashMap<String, u64>,
     _subscriptions: Vec<Subscription>,
 }
+impl EventEmitter<WorkbenchEvent> for Workbench {}
+
 impl Workbench {
     pub fn new(
         client: Client,
@@ -209,6 +220,7 @@ impl Workbench {
             }
         }));
         let mut this = Self {
+            strip: true,
             client,
             scope,
             lang,
@@ -281,6 +293,30 @@ impl Workbench {
         self.debounce = None;
         self.reset_message(cx);
         self.refresh(cx)
+    }
+    /// Show or hide the panel's own view switcher (hidden when the host's header switches views).
+    pub fn set_strip(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.strip = show;
+        cx.notify();
+    }
+    pub fn set_theme(&mut self, theme: WorkbenchTheme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
+    /// Close the side bar (the host's switcher pressed the open view again).
+    pub fn hide(&mut self, cx: &mut Context<Self>) {
+        if self.visible {
+            self.leave_detail(cx);
+            self.visible = false;
+            cx.notify();
+        }
+    }
+    /// The open view, while the side bar shows.
+    pub fn open_view(&self) -> Option<View> {
+        self.visible.then_some(self.view)
+    }
+    pub fn scope(&self) -> &Scope {
+        &self.scope
     }
     pub fn set_client(&mut self, client: Client, cx: &mut Context<Self>) {
         self.client = client;
