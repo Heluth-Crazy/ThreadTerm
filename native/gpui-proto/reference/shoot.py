@@ -1,6 +1,6 @@
 """Launch the GPUI prototype, wait for its window, screenshot the client area, report timing and memory, then close it.
 
-Usage: python -I shoot.py <exe> <out.png> [--wait <seconds>] [--type <text>] [--type-here]
+Usage: python -I shoot.py <exe> <out.png> [--wait <seconds>] [--type <text>] [--type-here] [--enter]
                           [--click|--rclick|--hover x,y[,pause]]... [--size WxH] [--hold <seconds>]
                           [--drag x1,y1,x2,y2] [prototype args...]
 
@@ -114,6 +114,9 @@ if __name__ == "__main__":
     type_here = "--type-here" in args
     if type_here:
         args.remove("--type-here")
+    enter = "--enter" in args  # --enter: press Return after typing (the composer sends on Enter)
+    if enter:
+        args.remove("--enter")
     hold = 0.0
     if "--hold" in args:  # --hold <seconds>: wait after the clicks and typing, before the capture (slow reads)
         at = args.index("--hold")
@@ -182,6 +185,10 @@ if __name__ == "__main__":
             user32.PostMessageW(hwnd, 0x0102, ord(ch), 1)  # WM_CHAR
             time.sleep(0.12)
         time.sleep(0.6)
+        if enter:
+            user32.PostMessageW(hwnd, 0x0100, 0x0D, 0x001C0001)  # WM_KEYDOWN VK_RETURN
+            user32.PostMessageW(hwnd, 0x0101, 0x0D, 0xC01C0001)  # WM_KEYUP
+            time.sleep(0.4)
     time.sleep(hold)
     w, h = capture(hwnd, out)
     ws, private = memory(proc.pid)
