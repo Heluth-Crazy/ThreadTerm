@@ -126,7 +126,11 @@ fn clock(since: SystemTime) -> String {
 impl Island {
     pub fn new(demo: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         #[cfg(windows)]
-        win::never_activate(window);
+        {
+            win::never_activate(window);
+            // Until something is live the window has no region: nothing to see and nothing to click.
+            win::clear(window);
+        }
         let mut this = Self {
             p: Palette::dark(),
             zh: true,
@@ -320,7 +324,13 @@ impl Island {
         if self.shown != Some(show) {
             self.shown = Some(show);
             #[cfg(windows)]
-            win::show(window, show);
+            {
+                if !show {
+                    win::clear(window);
+                    self.box_size = size(px(0.), px(0.));
+                }
+                win::show(window, show);
+            }
         }
         if show {
             cx.notify();
@@ -534,7 +544,7 @@ mod win {
     use gpui_kit::Window;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, SetWindowRgn};
+    use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, CreateRectRgn, CreateRoundRectRgn, SetWindowRgn};
     use windows_sys::Win32::UI::Shell::{
         DefSubclassProc, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
         SetWindowSubclass,
@@ -584,6 +594,14 @@ mod win {
             let px = |v: f32| (v * scale).round() as i32;
             let region = CreateRoundRectRgn(dx + px(left), dy, dx + px(left + width) + 1, dy + px(height) + 1, px(radius * 2.), px(radius * 2.));
             SetWindowRgn(hwnd, region, 1);
+        }
+    }
+
+    /// An empty region: the window neither draws nor takes clicks anywhere.
+    pub fn clear(window: &Window) {
+        let Some(hwnd) = hwnd(window) else { return };
+        unsafe {
+            SetWindowRgn(hwnd, CreateRectRgn(0, 0, 0, 0), 1);
         }
     }
 
