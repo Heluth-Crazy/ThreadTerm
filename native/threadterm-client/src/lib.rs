@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 pub use threadterm_protocol as protocol;
-use threadterm_protocol::{PROTOCOL_CONTRACT, PROTOCOL_VERSION, RuntimeEvent};
+use threadterm_protocol::{PROTOCOL_VERSION, RuntimeEvent, SUPPORTED_CONTRACTS};
 
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 type HmacSha256 = Hmac<Sha256>;
@@ -127,6 +127,59 @@ fn current_sid() -> Result<String> {
 #[cfg(not(windows))]
 fn current_sid() -> Result<String> {
     Ok(std::env::var("USER").unwrap_or_else(|_| "unknown".to_owned()))
+}
+
+/// The connection failed because no runtime listens on the pipe (as opposed to one that refused this client).
+pub fn runtime_not_running(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+/// Where the runtime executable is: `THREADTERM_V3_RUNTIME`, else `runtime/threadterm-v3-runtime.exe` beside this
+/// program (the packaged layout, as the desktop app ships it).
+pub fn runtime_executable() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("THREADTERM_V3_RUNTIME") {
+        return Some(PathBuf::from(path)).filter(|path| path.is_file());
+    }
+    let beside = std::env::current_exe().ok()?.parent()?.join("runtime").join("threadterm-v3-runtime.exe");
+    beside.is_file().then_some(beside)
+}
+
+/// Starts the runtime as the desktop app does (`runtime-client.ts::launchRuntimeIfNeeded`): a detached, windowless
+/// daemon with the data directory in its environment and its stderr appended to `runtime.log` there.
+pub fn launch_runtime(endpoint: &Endpoint, executable: &Path) -> Result<()> {
+    std::fs::create_dir_all(&endpoint.data_dir)?;
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(endpoint.data_dir.join("runtime.log"))?;
+    let mut command = std::process::Command::new(executable);
+    command
+        .env("THREADTERM_V3_DATA", &endpoint.data_dir)
+        .env("THREADTERM_V3_PIPE", &endpoint.pipe_base)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(log);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+        // The daemon outlives this app; it must not inherit this app's own stdio (a parent reading our output would
+        // otherwise wait for the runtime to exit). Its stdio is set explicitly above.
+        for std_handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            unsafe {
+                let handle = GetStdHandle(std_handle);
+                if !handle.is_null() && handle as isize != -1 {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    command.spawn().with_context(|| format!("starting {}", executable.display()))?;
+    Ok(())
 }
 
 /// What the control connection delivers besides replies.
@@ -316,7 +369,7 @@ async fn open_and_authenticate(
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) && std::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(error) => return Err(anyhow!("connecting to {pipe}: {error}")),
+            Err(error) => return Err(anyhow::Error::new(error).context(format!("connecting to {pipe}"))),
         }
     };
     let epoch = tokio::time::timeout(Duration::from_secs(10), authenticate(&mut stream, credential, client_id))
@@ -343,16 +396,16 @@ async fn authenticate<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         bail!("the runtime sent an invalid challenge");
     }
     let contract = challenge.get("contract").and_then(Value::as_u64);
-    if contract != Some(PROTOCOL_CONTRACT as u64) {
+    let Some(contract) = contract.filter(|c| SUPPORTED_CONTRACTS.iter().any(|known| u64::from(*known) == *c)) else {
         bail!(
-            "the runtime speaks contract {}, this client {PROTOCOL_CONTRACT}",
+            "the runtime speaks contract {}, this client {SUPPORTED_CONTRACTS:?}",
             contract.map_or_else(|| "(none)".to_owned(), |value| value.to_string())
         );
-    }
+    };
     let nonce = challenge.get("nonce").and_then(Value::as_str).context("runtime challenge nonce")?;
     let mut mac = HmacSha256::new_from_slice(credential.as_bytes())?;
     mac.update(format!("{PROTOCOL_VERSION}:{client_id}:{nonce}").as_bytes());
-    let auth = json!({"kind": "auth", "clientId": client_id, "protocol": PROTOCOL_VERSION, "contract": PROTOCOL_CONTRACT,
+    let auth = json!({"kind": "auth", "clientId": client_id, "protocol": PROTOCOL_VERSION, "contract": contract,
         "nonce": nonce, "hmac": hex::encode(mac.finalize().into_bytes())});
     write_json(stream, &auth).await?;
     let reply = read_json(stream).await?;
@@ -420,7 +473,7 @@ mod tests {
     #[tokio::test]
     async fn handshake_matches_the_runtime() {
         let (client, server) = tokio::io::duplex(64 * 1024);
-        let runtime = tokio::spawn(fake_runtime(server, "secret", PROTOCOL_CONTRACT));
+        let runtime = tokio::spawn(fake_runtime(server, "secret", 21));
         let mut client = client;
         let epoch = authenticate(&mut client, "secret", "native-test").await.unwrap();
         assert_eq!(epoch, "epoch-1");
@@ -428,9 +481,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_runtime_of_contract_22_is_answered_in_22() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let runtime = tokio::spawn(async move {
+            let mut server = server;
+            write_json(&mut server, &json!({"kind":"challenge","nonce":"n","protocol":1,"contract":22})).await.unwrap();
+            read_json(&mut server).await.unwrap()
+        });
+        let mut client = client;
+        let _ = tokio::time::timeout(Duration::from_millis(200), authenticate(&mut client, "secret", "native-test")).await;
+        assert_eq!(runtime.await.unwrap()["contract"], 22);
+    }
+
+    #[test]
+    fn a_missing_pipe_reads_as_not_running() {
+        let error = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound)).context("connecting to x");
+        assert!(runtime_not_running(&error));
+        assert!(!runtime_not_running(&anyhow!("the runtime's proof is wrong")));
+    }
+
+    #[tokio::test]
     async fn another_contract_is_refused_before_the_proof() {
         let (client, server) = tokio::io::duplex(64 * 1024);
-        let _runtime = tokio::spawn(fake_runtime(server, "secret", PROTOCOL_CONTRACT + 1));
+        let _runtime = tokio::spawn(fake_runtime(server, "secret", 20));
         let mut client = client;
         let error = authenticate(&mut client, "secret", "native-test").await.unwrap_err();
         assert!(error.to_string().contains("contract"), "{error}");

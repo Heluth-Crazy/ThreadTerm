@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use threadterm_client::protocol::{Session, Worktree};
 
+#[derive(Clone, Debug)]
 pub struct ProjectRow {
     pub id: String,
     pub name: String,

@@ -10,8 +10,43 @@ use std::collections::HashSet;
 
 use threadterm_client::protocol::{ChatItem, ChatPart};
 
+/// One row inside an opened activity fold.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Step {
+    /// `thinking`, `commentary`, `command`, `read`, `search`, `edit`, `delegate`, `mcp`, `tool` or `approval`.
+    pub kind: &'static str,
+    pub title: String,
+    pub detail: Option<String>,
+    /// `running`, `completed`, `failed`, `cancelled` or none.
+    pub status: Option<String>,
+}
+
+/// A request for the user (`ChatApprovalCard.tsx`): a permission with choices, or a question this client cannot answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Approval {
+    pub approval_id: String,
+    pub turn_id: Option<String>,
+    pub title: String,
+    pub request_type: Option<String>,
+    pub command: Option<String>,
+    pub choices: Vec<Choice>,
+    /// `pending`, `resolved`, `answered`, `dismissed`, `expired`, ….
+    pub status: String,
+    /// A question or form this client does not render yet; answered in the desktop app.
+    pub unsupported: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub id: String,
+    pub label: String,
+    /// `allow`, `deny`, `cancel` or `other`.
+    pub kind: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fold {
+    pub steps: Vec<Step>,
     /// Delegates started (`delegate_start`) and other delegation calls (status, wait, result...).
     pub delegates: usize,
     pub followed_delegates: usize,
@@ -70,6 +105,141 @@ pub struct Turn {
     pub status: Option<String>,
     /// `turnFooter.ts`: `111k 输入 · 335 输出 · 15 tok/s · 110.5k 缓存`.
     pub usage: Vec<String>,
+    /// The provider's turn id (what `chat.cancel` stops).
+    pub turn_id: Option<String>,
+    /// Requests for the user still open in this turn, and decided ones (shown in the fold).
+    pub approvals: Vec<Approval>,
+}
+
+fn approval(item: &ChatItem, part: &ChatPart, zh: bool) -> Option<Approval> {
+    let data = part.data.as_ref()?;
+    let text = |key: &str| data.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+    let approval_id = text("approvalId").or_else(|| data.get("approvalId").map(|v| v.to_string()))?;
+    let choices: Vec<Choice> = data
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .map(|choices| {
+            choices
+                .iter()
+                .filter_map(|choice| {
+                    Some(Choice {
+                        id: choice.get("choiceId")?.as_str()?.to_owned(),
+                        label: choice.get("label")?.as_str()?.to_owned(),
+                        kind: choice.get("kind").and_then(|v| v.as_str()).unwrap_or("other").to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // `orderChoices`: allow first, then other, deny, cancel.
+    let mut choices = choices;
+    let rank = |kind: &str| match kind {
+        "allow" => 0,
+        "other" => 1,
+        "deny" => 2,
+        _ => 3,
+    };
+    choices.sort_by_key(|choice| rank(&choice.kind));
+    let request_type = text("requestType");
+    let title = text("title").filter(|title| Some(title) != request_type.as_ref()).unwrap_or_else(|| {
+        let kind = request_type.clone().unwrap_or_default();
+        let (en, cn) = if kind.contains("fileChange") {
+            ("Approve file changes", "批准文件修改")
+        } else if kind.contains("commandExecution") {
+            ("Approve command", "批准命令")
+        } else {
+            ("Approval required", "需要批准")
+        };
+        (if zh { cn } else { en }).to_owned()
+    });
+    let interaction = text("interaction").unwrap_or_default();
+    let command = data
+        .get("details")
+        .and_then(|d| d.get("command").or_else(|| d.get("cmd")))
+        .or_else(|| data.get("command"))
+        .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))));
+    Some(Approval {
+        approval_id,
+        turn_id: item.turn_id.clone().or_else(|| text("turnId")),
+        title,
+        request_type,
+        command,
+        unsupported: matches!(interaction.as_str(), "question" | "plan" | "userInput" | "elicitation")
+            || data.get("submittable").and_then(|v| v.as_bool()) == Some(false),
+        choices,
+        status: part.status.clone().unwrap_or_else(|| "pending".into()),
+    })
+}
+
+/// The fold row for a tool call: what it did and on what, as `toolActivity.ts::toolEntry` words it (a subset).
+fn tool_step(part: &ChatPart, zh: bool) -> Step {
+    let name = part.tool_name.clone().unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    let data = part.data.as_ref();
+    let find = |keys: &[&str]| -> Option<String> {
+        let data = data?;
+        for scope in [Some(data), data.get("input"), data.get("arguments"), data.get("args")].into_iter().flatten() {
+            for key in keys {
+                if let Some(value) = scope.get(*key) {
+                    if let Some(text) = value.as_str() {
+                        return Some(text.to_owned());
+                    }
+                    if let Some(items) = value.as_array() {
+                        let joined = items.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ");
+                        if !joined.is_empty() {
+                            return Some(joined);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+    let say = |en: &str, cn: &str| (if zh { cn } else { en }).to_owned();
+    let status = part.status.clone().map(|s| match s.as_str() {
+        "complete" | "completed" | "success" => "completed".to_owned(),
+        "inProgress" | "running" | "pending" | "started" => "running".to_owned(),
+        "error" | "failed" => "failed".to_owned(),
+        other => other.to_owned(),
+    });
+    let short = |text: String| {
+        let line = text.lines().next().unwrap_or_default().trim().to_owned();
+        if line.chars().count() > 120 { format!("{}…", line.chars().take(120).collect::<String>()) } else { line }
+    };
+    let delegation = data
+        .and_then(|d| (d.get("server").and_then(|v| v.as_str()) == Some("threadterm")).then(|| d.get("tool").and_then(|v| v.as_str()).map(str::to_owned)).flatten())
+        .or_else(|| lower.strip_prefix("mcp__").unwrap_or(&lower).strip_prefix("threadterm__").map(str::to_owned));
+    let (kind, title, detail) = if let Some(tool) = delegation.filter(|t| t.starts_with("delegate_")) {
+        let title = match tool.as_str() {
+            "delegate_start" => say("Start delegate", "启动委派"),
+            "delegate_status" => say("Check delegates", "查看委派状态"),
+            "delegate_wait" => say("Wait for delegates", "等待委派"),
+            "delegate_result" => say("Read delegate result", "读取委派结果"),
+            "delegate_respond" => say("Answer delegate", "答复委派"),
+            "delegate_cancel" => say("Stop delegate", "停止委派"),
+            _ => tool.clone(),
+        };
+        ("delegate", title, find(&["title", "task", "prompt"]).map(short))
+    } else if lower.contains("command") || lower.contains("bash") || lower.contains("shell") || lower == "exec" {
+        ("command", say("Run", "运行"), find(&["command", "cmd"]).map(short))
+    } else if lower == "mcptoolcall" || data.is_some_and(|d| d.get("server").is_some()) {
+        let server = find(&["server"]).unwrap_or_default();
+        let tool = find(&["tool"]).unwrap_or(name.clone());
+        ("mcp", if server.is_empty() { tool } else { format!("{server}: {tool}") }, None)
+    } else if lower.contains("patch") || lower.contains("edit") || lower.contains("write") || lower == "filechange" {
+        let files = data.and_then(|d| d.get("changes").or_else(|| d.get("files"))).and_then(|v| v.as_array()).map(|a| {
+            a.iter().filter_map(|f| f.get("path").and_then(|p| p.as_str()).map(str::to_owned)).collect::<Vec<_>>()
+        });
+        let detail = find(&["file_path", "filePath", "path"]).or_else(|| files.filter(|f| !f.is_empty()).map(|f| f.join(", ")));
+        ("edit", say("Edit", "修改"), detail.map(short))
+    } else if lower.contains("grep") || lower.contains("glob") || lower.contains("search") || lower.starts_with("web") {
+        ("search", say("Search", "搜索"), find(&["pattern", "query", "glob", "url"]).map(short))
+    } else if lower.contains("read") || lower == "view" || lower == "open" {
+        ("read", say("Read", "读取"), find(&["file_path", "filePath", "path"]).map(short))
+    } else {
+        ("tool", name.clone(), find(&["title", "description"]).map(short))
+    };
+    Step { kind, title, detail, status }
 }
 
 /// `chatPresentation.ts::formatChatDuration`: `用时 31s`, `用时 1m 10s`.
@@ -192,6 +362,8 @@ fn is_card(part: &ChatPart) -> bool {
 }
 
 pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
+    let mut steps: Vec<Step> = Vec::new();
+    let mut approvals: Vec<Approval> = Vec::new();
     let first = &items[0];
     let user = is_user(first).then(|| {
         first.parts.iter().filter_map(text_of).collect::<Vec<_>>().join("\n")
@@ -214,15 +386,23 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
                     process = true;
                     last_process = Some(index);
                     count_tool(part, &mut fold, &mut read, &mut edited);
+                    steps.push(tool_step(part, zh));
                 }
                 "thinking" => {
                     process = true;
                     fold.thinking += 1;
                     last_process = Some(index);
+                    if let Some(text) = part.text.as_deref().filter(|t| !t.trim().is_empty()) {
+                        steps.push(Step { kind: "thinking", title: if zh { "思考".into() } else { "Thinking".into() }, detail: Some(text.trim().to_owned()), status: None });
+                    }
                 }
                 "approval" => {
                     process = true;
                     last_process = Some(index);
+                    if let Some(request) = approval(item, part, zh) {
+                        approvals.retain(|old| old.approval_id != request.approval_id);
+                        approvals.push(request);
+                    }
                 }
                 "error" => errors.extend(part.text.clone().filter(|text| !text.trim().is_empty())),
                 "text" if item.role == "assistant" && !is_card(part) => {
@@ -237,6 +417,14 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
     fold.explored += read.len();
     fold.edited = edited.len();
 
+    // Commentary (prose that is not the answer) is listed in the fold where it was said.
+    let commentary_of = |answer: &[&str]| -> Vec<Step> {
+        prose
+            .iter()
+            .filter(|(_, text, _)| !answer.contains(text))
+            .map(|(_, text, _)| Step { kind: "commentary", title: if zh { "说明".into() } else { "Note".into() }, detail: Some(text.trim().to_owned()), status: None })
+            .collect()
+    };
     let answer_parts: Vec<&str> = if phased {
         let finals: Vec<&str> = prose.iter().filter(|(_, _, phase)| *phase == Some("final_answer")).map(|(_, text, _)| *text).collect();
         fold.commentary += prose.len() - finals.len();
@@ -259,6 +447,8 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
     let settled = body.iter().rev().find(|item| item.turn_status.is_some());
     let status = settled.and_then(|item| item.turn_status.clone());
     fold.running = status.as_deref() == Some("inProgress");
+    steps.extend(commentary_of(&answer_parts));
+    fold.steps = steps;
     Turn {
         key: first.id.clone(),
         user,
@@ -269,6 +459,8 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
         model: body.iter().find_map(|item| item.turn_model.clone()),
         status,
         usage: usage_segments(body, zh),
+        turn_id: body.iter().rev().find_map(|item| item.turn_id.clone()),
+        approvals,
     }
 }
 
@@ -448,5 +640,23 @@ mod tests {
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].usage, ["552 输出"]);
         assert!(turns[1].user.is_none() && turns[1].answer.is_empty());
+    }
+
+    #[test]
+    fn approvals_and_steps_are_kept_for_the_card_and_the_open_fold() {
+        let items = vec![
+            item(json!({"id":"u1","role":"user","turnId":"t","parts":[{"type":"text","text":"run it"}]})),
+            item(json!({"id":"a1","role":"assistant","turnId":"t","turnStatus":"inProgress","parts":[
+                {"type":"tool","toolName":"commandExecution","status":"inProgress","data":{"command":"npm test"}},
+                {"type":"approval","approvalId":"ap1","status":"pending","data":{"approvalId":"ap1","requestType":"commandExecution",
+                  "choices":[{"choiceId":"deny","label":"Deny","kind":"deny","scope":"once"},{"choiceId":"ok","label":"Allow","kind":"allow","scope":"once"}]}}]})),
+        ];
+        let turn = &segment(&items, true)[0];
+        assert_eq!(turn.turn_id.as_deref(), Some("t"));
+        let request = &turn.approvals[0];
+        assert_eq!((request.title.as_str(), request.status.as_str()), ("批准命令", "pending"));
+        assert_eq!(request.choices.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["ok", "deny"]);
+        let step = &turn.fold.as_ref().unwrap().steps[0];
+        assert_eq!((step.kind, step.detail.as_deref(), step.status.as_deref()), ("command", Some("npm test"), Some("running")));
     }
 }

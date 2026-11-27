@@ -1,0 +1,533 @@
+//! The app's view of the runtime: one authenticated connection (the runtime is started when none runs, and the
+//! connection is re-made when it drops), the data the sidebar and pages read (snapshot, project catalog, worktrees,
+//! visibility), live events for the views, and session leases.
+//!
+//! Leases follow `renderer/src/controlLease.ts`: a session is claimed once while any view holds it, renewed every
+//! 10 s with whether it is visible, and released when the last holder lets go. A claim refused because another client
+//! holds the session leaves it read-only here until that client lets go (or, for a terminal, the user takes over).
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures::StreamExt as _;
+use gpui_kit::*;
+use serde_json::{Value, json};
+use threadterm_client::protocol::{
+    CatalogVisibility, ProjectCatalogItem, ProviderCapability, RuntimeEvent, Session, SessionActivity, Settings, Snapshot, Worktree,
+};
+use threadterm_client::{Client, Endpoint, Incoming, RequestError};
+
+use crate::sidebar::ProjectRow;
+
+/// How long a session lease lives without renewal is the runtime's business; the desktop renews every 10 s.
+const RENEW_EVERY: Duration = Duration::from_secs(10);
+/// How long a freshly started runtime gets to open its pipe.
+const START_WAIT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Link {
+    Connecting,
+    /// No runtime was running; this app started one and waits for it.
+    Starting,
+    Connected,
+    /// Not connected; the reason, and whether another attempt is scheduled.
+    Failed { reason: String, retrying: bool },
+}
+
+#[derive(Clone)]
+pub enum StoreEvent {
+    /// Connected (again) and the first snapshot is in: views re-read what they show.
+    Ready,
+    /// The snapshot, the catalog, the worktrees or the visibility changed.
+    Changed,
+    Runtime(Rc<RuntimeEvent>),
+    /// A session's lease changed state.
+    Lease(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LeaseState {
+    Claiming,
+    Held(i64),
+    /// Another client (usually another ThreadTerm window or app) controls the session.
+    Busy,
+    Lost(String),
+}
+
+struct Slot {
+    refs: usize,
+    state: LeaseState,
+    visible: bool,
+    _task: Option<Task<()>>,
+}
+
+pub struct Store {
+    pub link: Link,
+    client: Option<Client>,
+    endpoint: Option<Endpoint>,
+    pub projects: Vec<ProjectRow>,
+    pub sessions: Vec<Session>,
+    pub settings: Settings,
+    pub providers: Vec<ProviderCapability>,
+    /// Actionable inbox items (`inboxVisibility.ts`).
+    pub inbox: usize,
+    pub trees: HashMap<String, Vec<Worktree>>,
+    /// `(kind, id)` → `archived` / `removed` for catalog entries that are not active.
+    pub visibility: HashMap<(String, String), String>,
+    leases: HashMap<String, Slot>,
+    /// Bumped on every new connection, so work started for an old one is dropped.
+    generation: u64,
+    started_runtime: bool,
+    reload: Option<Task<()>>,
+    debounce: Option<Task<()>>,
+    connecting: Option<Task<()>>,
+    pub loaded: bool,
+}
+
+impl EventEmitter<StoreEvent> for Store {}
+
+static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
+
+/// A fresh operation id (UUID v4 layout) for a runtime write; retries of the same write reuse theirs.
+pub fn operation_id() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+    let mix = |mut x: u64| {
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        x ^ (x >> 33)
+    };
+    let counter = NEXT_OPERATION.fetch_add(1, Ordering::Relaxed);
+    let a = mix(now ^ (u64::from(std::process::id()) << 32) ^ counter);
+    let b = mix(a ^ now.rotate_left(17) ^ counter.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    format!(
+        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        a >> 32,
+        (a >> 16) & 0xffff,
+        a & 0x0fff,
+        0x8000 | ((b >> 48) & 0x3fff),
+        b & 0xffff_ffff_ffff
+    )
+}
+
+impl Store {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let mut this = Self::empty();
+        this.connect(cx);
+        this
+    }
+
+    /// The static reference data (`--fixture`): no runtime, nothing written.
+    pub fn fixture(projects: Vec<ProjectRow>, sessions: Vec<Session>) -> Self {
+        let mut this = Self::empty();
+        this.link = Link::Failed { reason: "fixture".into(), retrying: false };
+        this.projects = projects;
+        this.sessions = sessions;
+        this.loaded = true;
+        this
+    }
+
+    fn empty() -> Self {
+        Self {
+            link: Link::Connecting,
+            client: None,
+            endpoint: None,
+            projects: Vec::new(),
+            sessions: Vec::new(),
+            settings: Settings::default(),
+            providers: Vec::new(),
+            inbox: 0,
+            trees: HashMap::new(),
+            visibility: HashMap::new(),
+            leases: HashMap::new(),
+            generation: 0,
+            started_runtime: false,
+            reload: None,
+            debounce: None,
+            connecting: None,
+            loaded: false,
+        }
+    }
+
+    pub fn client(&self) -> Option<Client> {
+        self.client.clone()
+    }
+
+    pub fn zh(&self) -> bool {
+        self.settings.language.as_deref() != Some("en")
+    }
+
+    pub fn session(&self, id: &str) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
+    /// A request on the current connection; fails at once while disconnected.
+    pub fn request(&self, method: &str, params: Value) -> impl std::future::Future<Output = Result<Value, RequestError>> + 'static + use<> {
+        let client = self.client.clone();
+        let method = method.to_owned();
+        async move {
+            match client {
+                Some(client) => client.request(&method, params).await,
+                None => Err(RequestError { code: Some("disconnected".into()), message: "ThreadTerm 运行时未连接".into() }),
+            }
+        }
+    }
+
+    // ── Connection ──────────────────────────────────────────────────────────────────────────────
+
+    fn connect(&mut self, cx: &mut Context<Self>) {
+        let endpoint = match self.endpoint.clone().map(Ok).unwrap_or_else(Endpoint::from_env) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                self.link = Link::Failed { reason: format!("{error:#}"), retrying: false };
+                return;
+            }
+        };
+        self.endpoint = Some(endpoint.clone());
+        if !matches!(self.link, Link::Starting) {
+            self.link = Link::Connecting;
+        }
+        cx.notify();
+        self.connecting = Some(cx.spawn(async move |this, cx| {
+            let started = std::time::Instant::now();
+            loop {
+                let (events_tx, events) = futures::channel::mpsc::unbounded();
+                let attempt = endpoint.clone();
+                let connected = cx.background_spawn(async move { Client::connect(&attempt, "threadterm-gpui", events_tx) }).await;
+                match connected {
+                    Ok(client) => {
+                        let _ = this.update(cx, |this, cx| this.on_connected(client, events, cx));
+                        return;
+                    }
+                    Err(error) if threadterm_client::runtime_not_running(&error) => {
+                        let launched = this
+                            .update(cx, |this, cx| {
+                                if this.started_runtime {
+                                    return true;
+                                }
+                                match threadterm_client::runtime_executable() {
+                                    Some(exe) => match threadterm_client::launch_runtime(&endpoint, &exe) {
+                                        Ok(()) => {
+                                            this.started_runtime = true;
+                                            this.link = Link::Starting;
+                                            cx.notify();
+                                            true
+                                        }
+                                        Err(error) => {
+                                            this.link = Link::Failed { reason: format!("{error:#}"), retrying: true };
+                                            cx.notify();
+                                            false
+                                        }
+                                    },
+                                    None => {
+                                        this.link = Link::Failed { reason: "运行时没有运行，也没找到可启动的运行时".into(), retrying: true };
+                                        cx.notify();
+                                        false
+                                    }
+                                }
+                            })
+                            .unwrap_or(false);
+                        let wait = if launched && started.elapsed() < START_WAIT { 250 } else { 2000 };
+                        cx.background_executor().timer(Duration::from_millis(wait)).await;
+                    }
+                    Err(error) => {
+                        let reason = format!("{error:#}");
+                        // Another contract will not change by retrying; everything else (a busy pipe) might.
+                        let retrying = !reason.contains("contract");
+                        let _ = this.update(cx, |this, cx| {
+                            this.link = Link::Failed { reason: reason.clone(), retrying };
+                            cx.notify();
+                        });
+                        if !retrying {
+                            return;
+                        }
+                        cx.background_executor().timer(Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        }));
+    }
+
+    fn on_connected(&mut self, client: Client, mut events: futures::channel::mpsc::UnboundedReceiver<Incoming>, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let generation = self.generation;
+        eprintln!("connected to the runtime (epoch {}, {})", client.epoch, client.principal);
+        self.client = Some(client);
+        self.link = Link::Connected;
+        self.connecting = Some(cx.spawn(async move |this, cx| {
+            while let Some(incoming) = events.next().await {
+                let alive = this.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return;
+                    }
+                    match incoming {
+                        Incoming::Event(event) => this.on_event(event, cx),
+                        Incoming::Closed(reason) => this.on_closed(reason, cx),
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        }));
+        // Every lease of the old connection is gone with it; claim again for the views that still hold them.
+        let held: Vec<String> = self.leases.iter().filter(|(_, slot)| slot.refs > 0).map(|(id, _)| id.clone()).collect();
+        for id in held {
+            self.claim(id, cx);
+        }
+        self.reload(true, cx);
+    }
+
+    fn on_closed(&mut self, reason: String, cx: &mut Context<Self>) {
+        eprintln!("runtime connection closed: {reason}");
+        self.client = None;
+        self.link = Link::Failed { reason, retrying: true };
+        let ids: Vec<String> = self.leases.keys().cloned().collect();
+        for id in ids {
+            if let Some(slot) = self.leases.get_mut(&id) {
+                slot.state = LeaseState::Lost("disconnected".into());
+                slot._task = None;
+            }
+            cx.emit(StoreEvent::Lease(id));
+        }
+        cx.notify();
+        self.connecting = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |this, cx| this.connect(cx));
+        }));
+    }
+
+    fn on_event(&mut self, event: RuntimeEvent, cx: &mut Context<Self>) {
+        match event.event.as_str() {
+            "session.activity" => {
+                let id = event.data.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_owned();
+                if let Ok(activity) = serde_json::from_value::<SessionActivity>(event.data.get("activity").cloned().unwrap_or_default())
+                    && let Some(session) = self.sessions.iter_mut().find(|s| s.id == id)
+                    && session.activity.as_ref().is_none_or(|old| old.revision <= activity.revision)
+                {
+                    session.activity = Some(activity);
+                    cx.emit(StoreEvent::Changed);
+                    cx.notify();
+                }
+            }
+            "state.changed" | "session.status" | "session.created" | "session.removed" | "runtime.cursor" | "inbox.created"
+            | "inbox.resolved" => self.reload_soon(cx),
+            _ => {}
+        }
+        cx.emit(StoreEvent::Runtime(Rc::new(event)));
+    }
+
+    // ── Data ────────────────────────────────────────────────────────────────────────────────────
+
+    /// A burst of changes reads the snapshot once.
+    pub fn reload_soon(&mut self, cx: &mut Context<Self>) {
+        self.debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            let _ = this.update(cx, |this, cx| this.reload(false, cx));
+        }));
+    }
+
+    /// Reads the snapshot, the project catalog, the visibility list and every Git project's worktrees.
+    pub fn reload(&mut self, first: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.client() else { return };
+        let generation = self.generation;
+        let started = std::time::Instant::now();
+        let snapshot = client.call::<Snapshot>("runtime.snapshot", json!({}));
+        let catalog = client.call::<Vec<ProjectCatalogItem>>("project.catalog.list", json!({}));
+        let visibility = client.call::<Vec<CatalogVisibility>>("catalog.visibility.list", json!({}));
+        self.reload = Some(cx.spawn(async move |this, cx| {
+            let (snapshot, catalog, visibility) = futures::join!(snapshot, catalog, visibility);
+            let git: Vec<String> = catalog
+                .as_ref()
+                .map(|items| items.iter().filter(|item| item.git.as_ref().is_some_and(|git| git.available)).map(|item| item.id.clone()).collect())
+                .unwrap_or_default();
+            let lists = futures::future::join_all(git.iter().map(|id| client.call::<Vec<Worktree>>("worktree.list", json!({"projectId": id})))).await;
+            let trees: HashMap<String, Vec<Worktree>> = git.into_iter().zip(lists).filter_map(|(id, list)| list.ok().map(|list| (id, list))).collect();
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                match snapshot {
+                    Ok(snapshot) => this.apply(snapshot, catalog.ok(), visibility.ok(), trees),
+                    Err(error) => eprintln!("runtime.snapshot: {error:#}"),
+                }
+                if first {
+                    eprintln!("sidebar data in {} ms: {} projects, {} sessions", started.elapsed().as_millis(), this.projects.len(), this.sessions.len());
+                    this.loaded = true;
+                    cx.emit(StoreEvent::Ready);
+                }
+                cx.emit(StoreEvent::Changed);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn apply(&mut self, snapshot: Snapshot, catalog: Option<Vec<ProjectCatalogItem>>, visibility: Option<Vec<CatalogVisibility>>, trees: HashMap<String, Vec<Worktree>>) {
+        self.visibility = visibility
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| row.visibility != "active")
+            .map(|row| ((row.kind, row.id), row.visibility))
+            .collect();
+        // `inboxVisibility.ts::isActionableInboxItem`.
+        self.inbox = snapshot
+            .inbox
+            .iter()
+            .filter(|item| item.get("read").and_then(Value::as_bool) != Some(true))
+            .filter(|item| !matches!(item.get("kind").and_then(Value::as_str), Some("stalled" | "reply")))
+            .count();
+        self.projects = match catalog {
+            Some(catalog) => catalog
+                .into_iter()
+                .map(|item| ProjectRow { git: item.git.as_ref().is_some_and(|git| git.available), id: item.id, name: item.name, path: item.path })
+                .collect(),
+            None => snapshot.projects.into_iter().map(|p| ProjectRow { id: p.id, name: p.name, path: p.path, git: false }).collect(),
+        };
+        self.trees = trees;
+        self.settings = snapshot.settings;
+        self.providers = snapshot.providers;
+        self.sessions = snapshot.sessions;
+    }
+
+    // ── Leases ──────────────────────────────────────────────────────────────────────────────────
+
+    pub fn lease(&self, id: &str) -> Option<&LeaseState> {
+        self.leases.get(id).map(|slot| &slot.state)
+    }
+
+    pub fn epoch(&self, id: &str) -> Option<i64> {
+        match self.lease(id) {
+            Some(LeaseState::Held(epoch)) => Some(*epoch),
+            _ => None,
+        }
+    }
+
+    /// One more holder of `id`'s lease; the first one claims it.
+    pub fn acquire(&mut self, id: &str, cx: &mut Context<Self>) {
+        let slot = self.leases.entry(id.to_owned()).or_insert(Slot { refs: 0, state: LeaseState::Claiming, visible: true, _task: None });
+        slot.refs += 1;
+        if slot.refs == 1 || matches!(slot.state, LeaseState::Lost(_)) {
+            self.claim(id.to_owned(), cx);
+        }
+    }
+
+    /// One holder fewer; the last one releases the lease.
+    pub fn release(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(slot) = self.leases.get_mut(id) else { return };
+        slot.refs = slot.refs.saturating_sub(1);
+        if slot.refs > 0 {
+            return;
+        }
+        let held = self.epoch(id);
+        self.leases.remove(id);
+        if let Some(epoch) = held {
+            let request = self.request("session.release", json!({"sessionId": id, "leaseEpoch": epoch}));
+            cx.background_spawn(async move {
+                let _ = request.await;
+            })
+            .detach();
+        }
+    }
+
+    pub fn set_visible(&mut self, id: &str, visible: bool) {
+        if let Some(slot) = self.leases.get_mut(id) {
+            slot.visible = visible;
+        }
+    }
+
+    /// Takes a terminal over from the client that controls it (the runtime allows this for terminals only).
+    pub fn take_over(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.claim_with(id.to_owned(), true, cx);
+    }
+
+    /// Asks again for a lease another client held; it may have let go.
+    pub fn retry_lease(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.leases.get(id).is_some_and(|slot| slot.refs > 0) {
+            self.claim(id.to_owned(), cx);
+        }
+    }
+
+    fn claim(&mut self, id: String, cx: &mut Context<Self>) {
+        self.claim_with(id, false, cx);
+    }
+
+    fn claim_with(&mut self, id: String, takeover: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.client() else { return };
+        let Some(slot) = self.leases.get_mut(&id) else { return };
+        slot.state = LeaseState::Claiming;
+        let generation = self.generation;
+        let mut params = json!({"sessionId": id, "clientId": client.principal});
+        if takeover {
+            params["takeover"] = json!(true);
+        }
+        let claim = client.request("session.claim", params);
+        let session = id.clone();
+        slot._task = Some(cx.spawn(async move |this, cx| {
+            let outcome = claim.await;
+            let epoch = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return None;
+                }
+                let slot = this.leases.get_mut(&session)?;
+                let epoch = match outcome {
+                    Ok(value) => value.get("leaseEpoch").and_then(Value::as_i64),
+                    Err(error) => {
+                        slot.state = if error.to_string().contains("lease_held") { LeaseState::Busy } else { LeaseState::Lost(error.to_string()) };
+                        None
+                    }
+                };
+                if let Some(epoch) = epoch {
+                    slot.state = LeaseState::Held(epoch);
+                }
+                cx.emit(StoreEvent::Lease(session.clone()));
+                cx.notify();
+                epoch
+            });
+            let Ok(Some(epoch)) = epoch else { return };
+            // Renew while held; a failed renewal means another client or a reconnect fenced this one out.
+            loop {
+                cx.background_executor().timer(RENEW_EVERY).await;
+                let Ok(Some(request)) = this.update(cx, |this, _| {
+                    let slot = this.leases.get(&session)?;
+                    (this.generation == generation && slot.state == LeaseState::Held(epoch))
+                        .then(|| this.request("session.renew", json!({"sessionId": session, "leaseEpoch": epoch, "visible": slot.visible})))
+                }) else {
+                    return;
+                };
+                if let Err(error) = request.await {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(slot) = this.leases.get_mut(&session) {
+                            slot.state = LeaseState::Lost(error.to_string());
+                        }
+                        cx.emit(StoreEvent::Lease(session.clone()));
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// Sessions whose leases this app holds (for the status line).
+    pub fn held(&self) -> HashSet<String> {
+        self.leases.iter().filter(|(_, slot)| matches!(slot.state, LeaseState::Held(_))).map(|(id, _)| id.clone()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::operation_id;
+
+    #[test]
+    fn operation_ids_are_uuid_shaped_and_distinct() {
+        let a = operation_id();
+        let b = operation_id();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 36);
+        assert_eq!(&a[14..15], "4");
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
+    }
+}

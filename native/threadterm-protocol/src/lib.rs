@@ -9,6 +9,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// The semantic contract (`PROTOCOL_CONTRACT` in `runtime/src/lib.rs`, `protocol/contract.json`). The runtime
 /// refuses a client of another contract, so this has to follow the runtime it talks to.
 pub const PROTOCOL_CONTRACT: u32 = 21;
+/// Contracts whose methods this client uses unchanged: it answers a runtime of any of them in that runtime's contract.
+/// 22 only added `pageComments.add` (proto/chrome-bridge).
+pub const SUPPORTED_CONTRACTS: [u32; 2] = [21, 22];
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,6 +107,9 @@ pub struct Session {
     pub read_only: bool,
     #[serde(default)]
     pub followed: bool,
+    /// The process tree was stopped to free resources; the conversation resumes when it is opened (status `exited`).
+    #[serde(default)]
+    pub released: bool,
     pub sort_order: Option<f64>,
     pub activity: Option<SessionActivity>,
     pub delegation: Option<SessionDelegation>,
@@ -118,6 +124,12 @@ pub struct Session {
 pub struct ProviderCapability {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub chat: bool,
+    #[serde(default)]
+    pub terminal: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

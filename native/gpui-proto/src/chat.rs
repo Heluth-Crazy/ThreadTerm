@@ -1,21 +1,29 @@
-//! One chat session's transcript, read from the runtime: the newest `chat.snapshot` page, older pages on demand, and
-//! live `chat.item` events on top (as `chatState.ts`: events with a `seq` above the snapshot's `revision` apply, an
-//! item replaces the one with its id, a user item with no parts is removed).
+//! One chat session: its transcript and its composer.
 //!
-//! Turns live in a virtual list (`gpui::list`): only the visible turns are laid out, and an update re-measures just
-//! the turn it touched. Each turn's answer keeps one Markdown state entity, so streaming re-parses that text only.
+//! Transcript: the newest `chat.snapshot` page, older pages on demand, and live `chat.item` events on top (as
+//! `chatState.ts`: events with a `seq` above the snapshot's `revision` apply, an item replaces the one with its id, a
+//! user item with no parts is removed). Turns live in a virtual list (`gpui::list`): only the visible turns are laid
+//! out, and an update re-measures just the turn it touched. Each turn's answer keeps one Markdown state entity, so
+//! streaming re-parses that text only.
+//!
+//! Control (as `ChatView.tsx`): the view holds the session's lease through the store. With it, the chat is connected
+//! (`chat.connect`; a released chat only on an explicit 继续 or send), the draft is read and saved
+//! (`chat.draft.read` / `chat.draft.save` with its revision), Enter sends (`chat.send`, or `chat.queue.add` while a
+//! turn runs), the stop button cancels the running turn, and approval buttons answer (`chat.approve`). Without the
+//! lease (another window controls the session) everything reads, nothing writes.
 
-use std::collections::HashMap;
-use std::time::Instant;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use serde_json::json;
-use threadterm_client::Client;
-use threadterm_client::protocol::{ChatItem, ChatSnapshot};
+use serde_json::{Value, json};
+use threadterm_client::protocol::{ChatItem, ChatItemEvent, ChatSnapshot};
 
 use crate::palette::Palette;
+use crate::store::{LeaseState, Store, StoreEvent, operation_id};
 use crate::turns::{self, Turn};
 use crate::{MONO_FONT, icon};
 
@@ -27,13 +35,15 @@ enum Phase {
 
 pub struct ChatView {
     pub session_id: String,
-    client: Option<Client>,
+    store: Entity<Store>,
+    /// False for the static reference data: nothing is read from or written to a runtime.
+    live: bool,
     p: Palette,
     zh: bool,
     items: Vec<ChatItem>,
     starts: Vec<usize>,
     turns: Vec<Turn>,
-    /// Each turn's answer Markdown state, with the text it holds.
+    /// Each turn's Markdown / bubble state, with the text it holds.
     answers: HashMap<String, (String, Entity<TextViewState>)>,
     list: ListState,
     phase: Phase,
@@ -46,17 +56,51 @@ pub struct ChatView {
     /// How long the first page took: request, parse, segmentation (ms), and the first frame after it.
     pub timing: Option<(u128, u128)>,
     first_frame_pending: bool,
+    /// Activity folds the user opened, by turn key.
+    open_folds: HashSet<String>,
+    composer: Entity<TextareaState>,
+    draft_revision: Option<i64>,
+    draft_saved: String,
+    draft_loaded: bool,
+    /// `chat.connection` phase: `disconnected`, `connecting`, `ready`, `failed` or `unavailable`.
+    connection: String,
+    connecting: bool,
+    resume: bool,
+    /// What is being sent right now (`send`, `cancel`, an approval id), so its button waits.
+    busy: Option<String>,
+    notice: Option<String>,
+    _subscriptions: Vec<Subscription>,
     _load: Option<Task<()>>,
+    _draft: Option<Task<()>>,
 }
 
 impl ChatView {
-    /// A view over `items` (fixture mode) or, with a client, over the runtime's transcript of `session_id`.
-    pub fn new(session_id: String, client: Option<Client>, items: Vec<ChatItem>, p: Palette, zh: bool, cx: &mut Context<Self>) -> Self {
+    /// The runtime's chat `session_id`, or, without a runtime (`--fixture`), a view over `items`.
+    pub fn new(session_id: String, store: Entity<Store>, items: Vec<ChatItem>, p: Palette, zh: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let live = store.read(cx).client().is_some();
         let list = ListState::new(0, ListAlignment::Bottom, px(1200.));
         list.set_follow_mode(FollowMode::Tail);
+        let placeholder = if zh { "发送消息，或输入 / 命令" } else { "Send a message" };
+        let composer = cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder).auto_grow(2, 8).submit_on_enter(true));
+        let mut subscriptions = vec![
+            cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.save_draft_soon(cx),
+                InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+                _ => {}
+            }),
+            cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| this.on_store(event, window, cx)),
+        ];
+        let release_store = store.clone();
+        let release_id = session_id.clone();
+        subscriptions.push(cx.on_release(move |_, cx| {
+            if live {
+                release_store.update(cx, |store, cx| store.release(&release_id, cx));
+            }
+        }));
         let mut this = Self {
             session_id,
-            client,
+            store,
+            live,
             p,
             zh,
             items: Vec::new(),
@@ -72,7 +116,19 @@ impl ChatView {
             opened: Instant::now(),
             timing: None,
             first_frame_pending: false,
+            open_folds: HashSet::new(),
+            composer,
+            draft_revision: None,
+            draft_saved: String::new(),
+            draft_loaded: false,
+            connection: String::new(),
+            connecting: false,
+            resume: false,
+            busy: None,
+            notice: None,
+            _subscriptions: subscriptions,
             _load: None,
+            _draft: None,
         };
         let weak = cx.weak_entity();
         this.list.set_scroll_handler(move |event, _, cx| {
@@ -80,13 +136,19 @@ impl ChatView {
                 let _ = weak.update(cx, |this, cx| this.load_earlier(cx));
             }
         });
-        if this.client.is_some() {
+        if live {
+            let id = this.session_id.clone();
+            this.store.update(cx, |store, cx| store.acquire(&id, cx));
             this.load(cx);
+            this.read_draft(window, cx);
+            this.read_connection(cx);
         } else {
             this.apply_first_page(Ok(ChatSnapshot { items, revision: 0, has_earlier: false, next_before: None }), cx);
         }
         this
     }
+
+    // ── Test hooks ──────────────────────────────────────────────────────────────────────────────
 
     /// Scrolls the transcript by `distance` (negative is up), as a wheel would.
     pub fn scroll_by(&mut self, distance: Pixels, cx: &mut Context<Self>) {
@@ -112,14 +174,64 @@ impl ChatView {
         matches!(self.phase, Phase::Ready)
     }
 
+    pub fn composer(&self) -> &Entity<TextareaState> {
+        &self.composer
+    }
+
     pub fn set_palette(&mut self, p: Palette, cx: &mut Context<Self>) {
         self.p = p;
         self.list.remeasure();
         cx.notify();
     }
 
+    // ── Store events ────────────────────────────────────────────────────────────────────────────
+
+    fn on_store(&mut self, event: &StoreEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            StoreEvent::Runtime(event) => match event.event.as_str() {
+                "chat.item" => {
+                    let Ok(data) = serde_json::from_value::<ChatItemEvent>(event.data.clone()) else { return };
+                    if data.session_id == self.session_id {
+                        self.on_item(event.seq, data.item, cx);
+                    }
+                }
+                "chat.connection" => {
+                    if event.data.get("sessionId").and_then(Value::as_str) == Some(self.session_id.as_str()) {
+                        self.connection = event.data.get("phase").and_then(Value::as_str).unwrap_or_default().to_owned();
+                        if self.connection == "ready" {
+                            self.connecting = false;
+                        }
+                        self.maybe_connect(cx);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+            StoreEvent::Lease(id) if *id == self.session_id => {
+                self.maybe_connect(cx);
+                if !self.draft_loaded {
+                    self.read_draft(window, cx);
+                }
+                cx.notify();
+            }
+            StoreEvent::Ready => {
+                // A new connection: re-read everything this view shows.
+                self.phase = Phase::Loading;
+                self.buffered = Some(Vec::new());
+                self.connection.clear();
+                self.connecting = false;
+                self.load(cx);
+                self.read_connection(cx);
+            }
+            StoreEvent::Changed => cx.notify(),
+            _ => {}
+        }
+    }
+
+    // ── Transcript ──────────────────────────────────────────────────────────────────────────────
+
     fn load(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = &self.client else { return };
+        let Some(client) = self.store.read(cx).client() else { return };
         let request = client.call::<ChatSnapshot>("chat.snapshot", json!({"sessionId": self.session_id}));
         self._load = Some(cx.spawn(async move |this, cx| {
             let result = request.await;
@@ -159,7 +271,7 @@ impl ChatView {
             return;
         }
         let Some(before) = self.next_before.clone() else { return };
-        let Some(client) = &self.client else { return };
+        let Some(client) = self.store.read(cx).client() else { return };
         self.loading_earlier = true;
         let request = client.call::<ChatSnapshot>("chat.snapshot", json!({"sessionId": self.session_id, "before": before}));
         cx.spawn(async move |this, cx| {
@@ -167,7 +279,7 @@ impl ChatView {
             let _ = this.update(cx, |this, cx| {
                 this.loading_earlier = false;
                 let Ok(page) = result else { return };
-                let known: std::collections::HashSet<String> = this.items.iter().map(|item| item.id.clone()).collect();
+                let known: HashSet<String> = this.items.iter().map(|item| item.id.clone()).collect();
                 let mut older: Vec<ChatItem> = page.items.into_iter().filter(|item| !known.contains(&item.id)).collect();
                 this.has_earlier = page.has_earlier;
                 this.next_before = page.next_before;
@@ -233,7 +345,6 @@ impl ChatView {
     fn rebuild(&mut self) {
         self.starts = turns::turn_starts(&self.items);
         self.turns = turns::segment(&self.items, self.zh);
-        // Answer states of turns whose text changed are refreshed when they render.
     }
 
     fn refresh_turn(&mut self, turn: usize, cx: &mut Context<Self>) {
@@ -286,6 +397,271 @@ impl ChatView {
         Some(state)
     }
 
+    // ── Control ─────────────────────────────────────────────────────────────────────────────────
+
+    fn lease(&self, cx: &App) -> Option<LeaseState> {
+        self.store.read(cx).lease(&self.session_id).cloned()
+    }
+
+    fn epoch(&self, cx: &App) -> Option<i64> {
+        self.store.read(cx).epoch(&self.session_id)
+    }
+
+    /// `ChatView.tsx::isEnded`: read-only, or exited without merely having been released.
+    fn ended(&self, cx: &App) -> bool {
+        self.store.read(cx).session(&self.session_id).is_some_and(|s| s.read_only || (s.status == "exited" && !s.released))
+    }
+
+    /// A released chat (resources freed, or exited after a release): it reconnects only on an explicit 继续 or send.
+    fn stopped(&self, cx: &App) -> bool {
+        self.connection != "ready" && self.store.read(cx).session(&self.session_id).is_some_and(|s| s.released || s.status == "exited")
+    }
+
+    fn writable(&self, cx: &App) -> bool {
+        self.live && self.epoch(cx).is_some() && !self.ended(cx)
+    }
+
+    /// The turn the agent is working on, if any.
+    fn live_turn(&self) -> Option<&Turn> {
+        self.turns.iter().rev().find(|turn| turn.live())
+    }
+
+    fn read_connection(&mut self, cx: &mut Context<Self>) {
+        let request = self.store.read(cx).request("chat.connection", json!({"sessionId": self.session_id}));
+        cx.spawn(async move |this, cx| {
+            if let Ok(state) = request.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.connection = state.get("phase").and_then(Value::as_str).unwrap_or_default().to_owned();
+                    this.maybe_connect(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Connects the chat once this view controls it, as the desktop does: never a released chat on its own.
+    fn maybe_connect(&mut self, cx: &mut Context<Self>) {
+        let Some(epoch) = self.epoch(cx) else { return };
+        // The phase is known only once `chat.connection` answered; until then there is nothing to decide.
+        let needs = matches!(self.connection.as_str(), "disconnected" | "connecting");
+        let held_back = self.stopped(cx) && !self.resume;
+        if !self.live || self.connecting || !needs || held_back {
+            return;
+        }
+        if self.store.read(cx).session(&self.session_id).is_some_and(|s| s.read_only) {
+            return;
+        }
+        self.connecting = true;
+        let request = self.store.read(cx).request(
+            "chat.connect",
+            json!({"sessionId": self.session_id, "leaseEpoch": epoch, "operationId": operation_id(), "resume": self.resume}),
+        );
+        cx.spawn(async move |this, cx| {
+            let outcome = request.await;
+            let _ = this.update(cx, |this, cx| {
+                this.connecting = false;
+                match outcome {
+                    Ok(state) => this.connection = state.get("phase").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    // The runtime refuses an automatic reconnect to a released chat; that is not an error to show.
+                    Err(error) if error.code.as_deref() == Some("session_resume_required") || error.message.contains("session_resume_required") => {}
+                    Err(error) => this.notice = Some(error.message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn read_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.live || self.draft_loaded {
+            return;
+        }
+        let request = self.store.read(cx).request("chat.draft.read", json!({"sessionId": self.session_id}));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(draft) = request.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let text = draft.get("text").and_then(Value::as_str).unwrap_or_default().to_owned();
+                this.draft_revision = draft.get("revision").and_then(Value::as_i64);
+                this.draft_saved = text.clone();
+                this.draft_loaded = true;
+                // Text typed before the draft arrived wins; an empty composer shows the saved draft.
+                if this.composer.read(cx).value().is_empty() && !text.is_empty() {
+                    this.composer.update(cx, |composer, cx| composer.set_value(text, window, cx));
+                }
+                this.maybe_connect(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Saves the composer text 700 ms after the last change (`chat.draft.save` with the revision last seen).
+    fn save_draft_soon(&mut self, cx: &mut Context<Self>) {
+        if !self.draft_loaded || !self.writable(cx) {
+            return;
+        }
+        self._draft = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(700)).await;
+            let _ = this.update(cx, |this, cx| this.save_draft(cx));
+        }));
+    }
+
+    fn save_draft(&mut self, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().to_string();
+        let (Some(epoch), Some(revision)) = (self.epoch(cx), self.draft_revision) else { return };
+        if text == self.draft_saved {
+            return;
+        }
+        let request = self.store.read(cx).request(
+            "chat.draft.save",
+            json!({"sessionId": self.session_id, "text": text, "expectedRevision": revision, "leaseEpoch": epoch, "operationId": operation_id()}),
+        );
+        self._draft = Some(cx.spawn(async move |this, cx| {
+            let outcome = request.await;
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(saved) => {
+                    this.draft_revision = saved.get("revision").and_then(Value::as_i64);
+                    this.draft_saved = saved.get("text").and_then(Value::as_str).unwrap_or_default().to_owned();
+                }
+                Err(_) => {
+                    // Another writer moved the revision on: take its revision, keep what is typed here.
+                    let read = this.store.read(cx).request("chat.draft.read", json!({"sessionId": this.session_id}));
+                    cx.spawn(async move |this, cx| {
+                        if let Ok(draft) = read.await {
+                            let _ = this.update(cx, |this, cx| {
+                                this.draft_revision = draft.get("revision").and_then(Value::as_i64);
+                                this.draft_saved = draft.get("text").and_then(Value::as_str).unwrap_or_default().to_owned();
+                                this.save_draft_soon(cx);
+                            });
+                        }
+                    })
+                    .detach();
+                }
+            });
+        }));
+    }
+
+    /// Enter: sends the composer text, or queues it while a turn runs. A released chat is resumed first.
+    pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().trim().to_owned();
+        if text.is_empty() || self.busy.is_some() {
+            return;
+        }
+        if !self.writable(cx) {
+            self.notice = Some(if self.zh { "这个会话现在不能发送：".to_owned() + &self.control_hint(cx) } else { "This chat cannot send now.".into() });
+            cx.notify();
+            return;
+        }
+        let Some(epoch) = self.epoch(cx) else { return };
+        let queue = self.live_turn().is_some();
+        let resume = self.stopped(cx);
+        self.busy = Some("send".into());
+        self.notice = None;
+        let session = self.session_id.clone();
+        let store = self.store.clone();
+        let method = if queue { "chat.queue.add" } else { "chat.send" };
+        let params = json!({"sessionId": session, "text": text, "operationId": operation_id(), "leaseEpoch": epoch});
+        cx.spawn_in(window, async move |this, cx| {
+            if resume {
+                let connect = store.read_with(cx, |store, _| {
+                    store.request("chat.connect", json!({"sessionId": session, "leaseEpoch": epoch, "operationId": operation_id(), "resume": true}))
+                });
+                if let Err(error) = connect.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.busy = None;
+                        this.notice = Some(error.message);
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+            let request = store.read_with(cx, |store, _| store.request(method, params));
+            let outcome = request.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                match outcome {
+                    Ok(_) => {
+                        this.resume = false;
+                        this.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
+                        this.save_draft(cx);
+                    }
+                    Err(error) => this.notice = Some(error.message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        let (Some(epoch), Some(turn_id)) = (self.epoch(cx), self.live_turn().and_then(|turn| turn.turn_id.clone())) else { return };
+        self.busy = Some("cancel".into());
+        let request = self.store.read(cx).request("chat.cancel", json!({"sessionId": self.session_id, "turnId": turn_id, "leaseEpoch": epoch}));
+        cx.spawn(async move |this, cx| {
+            let outcome = request.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                if let Err(error) = outcome {
+                    this.notice = Some(error.message);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn approve(&mut self, turn_id: Option<String>, approval_id: String, choice_id: String, cx: &mut Context<Self>) {
+        let Some(epoch) = self.epoch(cx) else { return };
+        let Some(turn_id) = turn_id else { return };
+        self.busy = Some(approval_id.clone());
+        let request = self.store.read(cx).request(
+            "chat.approve",
+            json!({"sessionId": self.session_id, "turnId": turn_id, "approvalId": approval_id, "choiceId": choice_id, "leaseEpoch": epoch, "operationId": operation_id()}),
+        );
+        cx.spawn(async move |this, cx| {
+            let outcome = request.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                if let Err(error) = outcome {
+                    this.notice = Some(error.message);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Why the composer cannot write, in the app's words; empty when it can.
+    fn control_hint(&self, cx: &App) -> String {
+        let zh = self.zh;
+        let say = |en: &str, cn: &str| (if zh { cn } else { en }).to_owned();
+        if !self.live {
+            return say("Sample data", "示例数据");
+        }
+        if self.ended(cx) {
+            return say("This session has ended", "这个会话已结束");
+        }
+        match self.lease(cx) {
+            None | Some(LeaseState::Claiming) => say("Connecting…", "正在连接…"),
+            Some(LeaseState::Busy) => say("Another window controls this chat", "另一个窗口正在控制这个会话"),
+            Some(LeaseState::Lost(_)) => say("Control of this chat was lost", "已失去这个会话的控制"),
+            Some(LeaseState::Held(_)) => {
+                if self.stopped(cx) {
+                    say("Stopped — send or Continue to resume", "已停止 — 发送或点继续即可恢复")
+                } else if self.connection == "failed" || self.connection == "unavailable" {
+                    say("The agent is not connected", "智能体未连接")
+                } else {
+                    String::new()
+                }
+            }
+        }
+    }
+
+    // ── Rendering ───────────────────────────────────────────────────────────────────────────────
+
     fn text_style(&self) -> TextViewStyle {
         let p = self.p;
         let code_block = StyleRefinement::default()
@@ -316,33 +692,162 @@ impl ChatView {
             .table_cell(StyleRefinement::default().px(px(8.)).py(px(5.)))
     }
 
+    fn render_step(&self, step: &turns::Step) -> AnyElement {
+        let p = self.p;
+        let glyph = match step.kind {
+            "thinking" => "brain",
+            "commentary" => "message-square",
+            "command" => "terminal",
+            "read" => "file-text",
+            "search" => "search",
+            "edit" => "pencil",
+            "delegate" => "users",
+            _ => "code",
+        };
+        let (status_icon, status_color): (Option<&str>, Hsla) = match step.status.as_deref() {
+            Some("running") => (Some("loader"), p.primary),
+            Some("failed") => (Some("circle-x"), rgb(0xff453a).into()),
+            Some("cancelled") => (Some("circle-alert"), p.muted),
+            _ => (None, p.muted),
+        };
+        let prose = matches!(step.kind, "thinking" | "commentary");
+        div()
+            .flex()
+            .gap(px(8.))
+            .py(px(3.))
+            .child(div().pt(px(3.)).child(icon(glyph, 12., p.faint)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().text_size(px(12.5)).text_color(p.text).child(SharedString::from(step.title.clone())))
+                            .when_some(step.detail.clone().filter(|_| !prose), |this, detail| {
+                                this.child(div().flex_1().min_w_0().truncate().font_family(MONO_FONT).text_size(px(11.5)).text_color(p.muted).child(SharedString::from(detail)))
+                            }),
+                    )
+                    .when_some(step.detail.clone().filter(|_| prose), |this, detail| {
+                        let short: String = detail.chars().take(600).collect();
+                        this.child(div().text_size(px(12.)).line_height(px(18.)).text_color(p.muted).child(SharedString::from(short)))
+                    }),
+            )
+            .when_some(status_icon, |this, name| this.child(div().pt(px(3.)).child(icon(name, 12., status_color))))
+            .into_any_element()
+    }
+
+    fn render_approval(&self, request: &turns::Approval, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.p;
+        let zh = self.zh;
+        let pending = request.status == "pending";
+        let writable = self.writable(cx);
+        let busy = self.busy.as_deref() == Some(request.approval_id.as_str());
+        let outcome = match request.status.as_str() {
+            "resolved" | "answered" => Some(if zh { "决定已发送" } else { "Decision sent" }),
+            "dismissed" => Some(if zh { "已忽略" } else { "Dismissed" }),
+            "expired" | "failed" | "outcomeUnknown" => Some(if zh { "已失效" } else { "No longer active" }),
+            _ => None,
+        };
+        div()
+            .mt(px(14.))
+            .p(px(12.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(if pending { Hsla::from(rgb(0xff9f0a)).opacity(0.55) } else { p.border })
+            .bg(p.raised)
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon("shield-check", 14., if pending { rgb(0xff9f0a).into() } else { p.muted }))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).text_color(p.text).child(SharedString::from(request.title.clone())))
+                    .child(div().flex_1())
+                    .when_some(outcome, |this, outcome| this.child(div().text_size(px(11.5)).text_color(p.muted).child(outcome))),
+            )
+            .when_some(request.command.clone(), |this, command| {
+                this.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(7.))
+                        .bg(p.soft)
+                        .font_family(MONO_FONT)
+                        .text_size(px(12.))
+                        .text_color(p.text)
+                        .child(SharedString::from(command)),
+                )
+            })
+            .when(pending && request.unsupported, |this| {
+                this.child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
+                    "这个请求需要填写内容，请在桌面版里回答。"
+                } else {
+                    "This request needs a form answer; answer it in the desktop app."
+                }))
+            })
+            .when(pending && !request.unsupported && !request.choices.is_empty(), |this| {
+                this.child(div().flex().flex_wrap().gap(px(8.)).children(request.choices.iter().map(|choice| {
+                    let allow = choice.kind == "allow";
+                    let enabled = writable && self.busy.is_none();
+                    let (turn, approval, id) = (request.turn_id.clone(), request.approval_id.clone(), choice.id.clone());
+                    div()
+                        .id(SharedString::from(format!("choice-{}-{}", request.approval_id, choice.id)))
+                        .h(px(28.))
+                        .px(px(12.))
+                        .rounded(px(7.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(allow, |this| this.bg(p.primary).text_color(hsla(0., 0., 1., 1.)))
+                        .when(!allow, |this| this.bg(p.control).border_1().border_color(p.border).text_color(p.text))
+                        .when(!enabled, |this| this.opacity(0.5))
+                        .when(enabled, |this| {
+                            this.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.approve(turn.clone(), approval.clone(), id.clone(), cx)))
+                        })
+                        .child(SharedString::from(if busy { "…".to_owned() } else { choice.label.clone() }))
+                })))
+            })
+            .into_any_element()
+    }
+
     fn render_turn(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
         let Some(turn) = self.turns.get(index).cloned() else { return div().into_any_element() };
         // A record with nothing to show (a usage-only or empty completion record of its own turn) takes no space.
-        if turn.user.is_none() && turn.fold.is_none() && turn.answer.is_empty() && turn.errors.is_empty() {
+        if turn.user.is_none() && turn.fold.is_none() && turn.answer.is_empty() && turn.errors.is_empty() && turn.approvals.is_empty() {
             return div().into_any_element();
         }
         let answer = (!turn.answer.is_empty()).then(|| self.answer_state(index, cx));
         let user = self.user_state(index, cx);
         let style = self.text_style();
         let elapsed = turn.elapsed_ms.map(|ms| turns::duration(ms, zh));
+        let open = self.open_folds.contains(&turn.key);
         let fold_label = turn.fold.as_ref().map(|fold| {
             let counts = fold.label(zh);
             let lead = if turn.live() { Some(if zh { "正在处理".to_owned() } else { "Working".to_owned() }) } else { elapsed.clone() };
             [lead, (!counts.is_empty()).then_some(counts)].into_iter().flatten().collect::<Vec<_>>().join(" · ")
         });
+        let steps = turn.fold.as_ref().map(|fold| fold.steps.clone()).unwrap_or_default();
         // `turnFooter.ts`: the model and the token figures; the duration heads the fold when there is one.
-        let footer = [
-            turn.fold.is_none().then_some(()).and(elapsed.clone()),
-            turn.model.clone(),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(turn.usage.iter().cloned())
-        .collect::<Vec<_>>()
-        .join(" · ");
+        let footer = [turn.fold.is_none().then_some(()).and(elapsed.clone()), turn.model.clone()]
+            .into_iter()
+            .flatten()
+            .chain(turn.usage.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let key = turn.key.clone();
+        let approvals: Vec<AnyElement> = turn.approvals.iter().map(|request| self.render_approval(request, cx)).collect();
         div()
             .w_full()
             .flex()
@@ -374,6 +879,7 @@ impl ChatView {
                         let live = turn.live();
                         this.child(
                             div()
+                                .id(SharedString::from(format!("fold-{key}")))
                                 .mt(px(18.))
                                 .ml(px(-8.))
                                 .h(px(28.))
@@ -384,12 +890,34 @@ impl ChatView {
                                 .gap(px(8.))
                                 .text_size(px(12.5))
                                 .text_color(p.muted)
+                                .cursor_pointer()
                                 .hover(move |s| s.bg(p.fill_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.open_folds.remove(&key) {
+                                        this.open_folds.insert(key.clone());
+                                    }
+                                    this.list.remeasure_items(index..index + 1);
+                                    cx.notify();
+                                }))
                                 .child(icon(if live { "loader" } else { "check" }, 12., if live { p.primary } else { p.muted }))
                                 .child(div().flex_1().truncate().child(SharedString::from(label)))
-                                .child(icon("chevron-right", 13., p.faint)),
+                                .child(icon(if open { "chevron-down" } else { "chevron-right" }, 13., p.faint)),
                         )
                     })
+                    .when(open && !steps.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .mt(px(4.))
+                                .ml(px(4.))
+                                .pl(px(12.))
+                                .border_l_1()
+                                .border_color(p.border)
+                                .flex()
+                                .flex_col()
+                                .children(steps.iter().map(|step| self.render_step(step))),
+                        )
+                    })
+                    .children(approvals)
                     .when_some(answer, |this, state| {
                         this.child(
                             div()
@@ -416,6 +944,122 @@ impl ChatView {
                     }),
             )
             .into_any_element()
+    }
+
+    fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.p;
+        let zh = self.zh;
+        let writable = self.writable(cx);
+        let running = self.live_turn().is_some();
+        let hint = self.control_hint(cx);
+        let busy_lease = matches!(self.lease(cx), Some(LeaseState::Busy | LeaseState::Lost(_)));
+        let stopped = writable && self.stopped(cx);
+        let empty = self.composer.read(cx).value().trim().is_empty();
+        div()
+            .w(px(760.))
+            .flex_none()
+            .mb(px(16.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.composer)
+            .shadow(vec![BoxShadow { color: hsla(0., 0., 0., 0.08), offset: point(px(0.), px(2.)), blur_radius: px(12.), spread_radius: px(-2.), inset: false }])
+            .px(px(7.))
+            .pb(px(7.))
+            .flex()
+            .flex_col()
+            .when(!hint.is_empty(), |this| {
+                this.child(
+                    div()
+                        .px(px(8.))
+                        .pt(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(12.))
+                        .text_color(p.muted)
+                        .child(SharedString::from(hint))
+                        .when(busy_lease, |this| {
+                            this.child(
+                                div()
+                                    .id("retry-lease")
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .bg(p.soft)
+                                    .text_color(p.text)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let id = this.session_id.clone();
+                                        this.store.update(cx, |store, cx| store.retry_lease(&id, cx));
+                                    }))
+                                    .child(if zh { "重试" } else { "Retry" }),
+                            )
+                        })
+                        .when(stopped, |this| {
+                            this.child(
+                                div()
+                                    .id("resume")
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .bg(p.soft)
+                                    .text_color(p.text)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.resume = true;
+                                        this.maybe_connect(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(if zh { "继续" } else { "Continue" }),
+                            )
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .px(px(8.))
+                    .pt(px(10.))
+                    .text_size(px(13.5))
+                    .line_height(px(20.25))
+                    .child(Textarea::new(&self.composer).appearance(false).bordered(false).text_size(px(13.5))),
+            )
+            .child(
+                div()
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().size(px(28.)).flex().items_center().justify_center().child(icon("plus", 15., p.muted)))
+                    .child(div().flex_1())
+                    .when(running, |this| {
+                        this.child(
+                            div()
+                                .id("stop")
+                                .size(px(28.))
+                                .rounded_full()
+                                .bg(p.text)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(writable, |this| this.cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.stop(cx))))
+                                .child(icon("square", 11., p.bg)),
+                        )
+                    })
+                    .when(!running || !empty, |this| {
+                        this.child(
+                            div()
+                                .id("send")
+                                .size(px(28.))
+                                .rounded_full()
+                                .bg(p.primary)
+                                .when(!writable || empty || self.busy.is_some(), |this| this.opacity(0.45))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(writable, |this| this.cursor_pointer().on_click(cx.listener(|this, _, window, cx| this.send(window, cx))))
+                                .child(icon(if self.busy.as_deref() == Some("send") { "loader" } else { "arrow-up" }, 15., hsla(0., 0., 1., 1.))),
+                        )
+                    }),
+            )
     }
 }
 
@@ -470,7 +1114,7 @@ impl Render for ChatView {
         if matches!(self.phase, Phase::Ready) && self.has_earlier && !self.loading_earlier && self.list.logical_scroll_top().item_ix <= 1 {
             self.load_earlier(cx);
         }
-        match &self.phase {
+        let transcript = match &self.phase {
             Phase::Loading => div().size_full().into_any_element(),
             Phase::Failed(message) => div()
                 .size_full()
@@ -483,6 +1127,20 @@ impl Render for ChatView {
             Phase::Ready => list(self.list.clone(), cx.processor(|this, index: usize, _window, cx| this.render_turn(index, cx)))
                 .size_full()
                 .into_any_element(),
-        }
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().child(transcript))
+            .when_some(self.notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .child(div().w(px(760.)).px(px(12.)).py(px(4.)).text_size(px(12.)).text_color(rgb(0xff6961)).child(SharedString::from(notice))),
+                )
+            })
+            .child(div().flex().justify_center().child(self.render_composer(cx)))
     }
 }
