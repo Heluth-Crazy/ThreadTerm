@@ -160,6 +160,8 @@ pub struct ChatView {
     /// Images to send with the next message (data URL, decoded).
     attachments: Vec<(String, Arc<Image>)>,
     ui: Ui,
+    /// Picks in open question forms: approval id → question id → chosen option labels.
+    picks: HashMap<String, HashMap<String, Vec<String>>>,
     /// The option whose choices are listed above the composer.
     choosing: Option<String>,
     /// Messages waiting to be sent after the running turn (`chat.queue`): id and text.
@@ -229,6 +231,7 @@ impl ChatView {
             images_pending: HashSet::new(),
             attachments: Vec::new(),
             ui: Ui::default(),
+            picks: HashMap::new(),
             choosing: None,
             queue: Vec::new(),
             _subscriptions: subscriptions,
@@ -911,6 +914,28 @@ impl ChatView {
         cx.notify();
     }
 
+    /// `chat.answer`: a question form's picks, a dismissal, or a plan decision.
+    fn answer(&mut self, turn_id: Option<String>, approval_id: String, response: Value, cx: &mut Context<Self>) {
+        let (Some(epoch), Some(turn_id)) = (self.epoch(cx), turn_id) else { return };
+        self.busy = Some(approval_id.clone());
+        let request = self.store.read(cx).request(
+            "chat.answer",
+            json!({"sessionId": self.session_id, "turnId": turn_id, "approvalId": approval_id, "leaseEpoch": epoch, "operationId": operation_id(), "response": response}),
+        );
+        cx.spawn(async move |this, cx| {
+            let outcome = request.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                if let Err(error) = outcome {
+                    this.notice = Some(error.message);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Why the composer cannot write, in the app's words; empty when it can.
     fn control_hint(&self, cx: &App) -> String {
         let zh = self.zh;
@@ -1064,14 +1089,150 @@ impl ChatView {
                         .child(SharedString::from(command)),
                 )
             })
+            .when_some(request.plan.clone().filter(|_| request.interaction == "plan"), |this, plan| {
+                this.child(
+                    div()
+                        .id(SharedString::from(format!("plan-{}", request.approval_id)))
+                        .max_h(px(260.))
+                        .overflow_y_scroll()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(7.))
+                        .bg(p.soft)
+                        .text_size(px(12.5))
+                        .line_height(px(19.))
+                        .text_color(p.text)
+                        .child(SharedString::from(plan)),
+                )
+            })
+            .when(pending && request.interaction == "plan", |this| {
+                let enabled = writable && self.busy.is_none();
+                let button = |key: &'static str, label: &'static str, primary: bool| {
+                    let (turn, approval) = (request.turn_id.clone(), request.approval_id.clone());
+                    div()
+                        .id(SharedString::from(format!("plan-{key}-{}", request.approval_id)))
+                        .h(px(28.))
+                        .px(px(12.))
+                        .rounded(px(7.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(primary, |this| this.bg(p.primary).text_color(hsla(0., 0., 1., 1.)))
+                        .when(!primary, |this| this.bg(p.control).border_1().border_color(p.border).text_color(p.text))
+                        .when(!enabled, |this| this.opacity(0.5))
+                        .when(enabled, |this| {
+                            this.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.answer(turn.clone(), approval.clone(), json!({"action": key}), cx)))
+                        })
+                        .child(label)
+                };
+                this.child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(button("approve", if zh { "批准并执行" } else { "Approve & build" }, true))
+                        .child(button("request_changes", if zh { "要求修改" } else { "Request changes" }, false))
+                        .child(button("abandon", if zh { "放弃" } else { "Abandon" }, false)),
+                )
+            })
+            .when(pending && request.interaction == "question" && !request.unsupported, |this| {
+                let enabled = writable && self.busy.is_none();
+                let picked = self.picks.get(&request.approval_id).cloned().unwrap_or_default();
+                let complete = request.questions.iter().all(|q| picked.get(&q.id).is_some_and(|v| !v.is_empty()));
+                let (turn, approval) = (request.turn_id.clone(), request.approval_id.clone());
+                let (dismiss_turn, dismiss_approval) = (request.turn_id.clone(), request.approval_id.clone());
+                this.children(request.questions.iter().map(|question| {
+                    let chosen = picked.get(&question.id).cloned().unwrap_or_default();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(div().text_size(px(12.5)).text_color(p.text).child(SharedString::from(if question.question.is_empty() { question.header.clone() } else { question.question.clone() })))
+                        .child(div().flex().flex_wrap().gap(px(6.)).children(question.options.iter().map(|option| {
+                            let selected = chosen.contains(option);
+                            let (approval, qid, label, multi) = (request.approval_id.clone(), question.id.clone(), option.clone(), question.multi);
+                            div()
+                                .id(SharedString::from(format!("pick-{}-{}-{option}", request.approval_id, question.id)))
+                                .h(px(28.))
+                                .px(px(10.))
+                                .rounded(px(7.))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.5))
+                                .border_1()
+                                .when(selected, |this| this.border_color(p.primary).bg(p.primary.opacity(0.12)).text_color(p.primary))
+                                .when(!selected, |this| this.border_color(p.border).bg(p.control).text_color(p.text))
+                                .when(enabled, |this| {
+                                    this.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                        let slot = this.picks.entry(approval.clone()).or_default().entry(qid.clone()).or_default();
+                                        if slot.contains(&label) {
+                                            slot.retain(|l| *l != label);
+                                        } else if multi {
+                                            slot.push(label.clone());
+                                        } else {
+                                            *slot = vec![label.clone()];
+                                        }
+                                        cx.notify();
+                                    }))
+                                })
+                                .child(SharedString::from(option.clone()))
+                        })))
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("submit-{}", request.approval_id)))
+                                .h(px(28.))
+                                .px(px(12.))
+                                .rounded(px(7.))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .bg(p.primary)
+                                .text_color(hsla(0., 0., 1., 1.))
+                                .when(!enabled || !complete, |this| this.opacity(0.5))
+                                .when(enabled && complete, |this| {
+                                    this.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                        let values = this.picks.get(&approval).cloned().unwrap_or_default();
+                                        this.answer(turn.clone(), approval.clone(), json!({"action": "submit", "values": values}), cx);
+                                    }))
+                                })
+                                .child(if zh { "提交" } else { "Submit" }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("dismiss-{}", request.approval_id)))
+                                .h(px(28.))
+                                .px(px(12.))
+                                .rounded(px(7.))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.5))
+                                .bg(p.control)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_color(p.text)
+                                .when(!enabled, |this| this.opacity(0.5))
+                                .when(enabled, |this| {
+                                    this.cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| this.answer(dismiss_turn.clone(), dismiss_approval.clone(), json!({"action": "dismiss"}), cx)))
+                                })
+                                .child(if zh { "忽略" } else { "Dismiss" }),
+                        ),
+                )
+            })
             .when(pending && request.unsupported, |this| {
                 this.child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
-                    "这个请求需要填写内容，请在桌面版里回答。"
+                    "这个请求需要填写表单或打开链接，这个版本还不能在这里回答。"
                 } else {
-                    "This request needs a form answer; answer it in the desktop app."
+                    "This request needs a form or a link; this version cannot answer it here yet."
                 }))
             })
-            .when(pending && !request.unsupported && !request.choices.is_empty(), |this| {
+            .when(pending && !request.unsupported && request.interaction != "question" && request.interaction != "plan" && !request.choices.is_empty(), |this| {
                 this.child(div().flex().flex_wrap().gap(px(8.)).children(request.choices.iter().map(|choice| {
                     let allow = choice.kind == "allow";
                     let enabled = writable && self.busy.is_none();

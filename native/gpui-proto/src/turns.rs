@@ -69,8 +69,23 @@ pub struct Approval {
     pub choices: Vec<Choice>,
     /// `pending`, `resolved`, `answered`, `dismissed`, `expired`, ….
     pub status: String,
-    /// A question or form this client does not render yet; answered in the desktop app.
+    /// A form this client does not render yet (free-form fields, an external URL).
     pub unsupported: bool,
+    /// `permission`, `question`, `plan`, `userInput`, `elicitation` or empty.
+    pub interaction: String,
+    /// A `questions` form (`ChatQuestionCard.tsx`): pick one or several options per question.
+    pub questions: Vec<Question>,
+    /// The plan text of a plan approval (`PlanApprovalCard.tsx`).
+    pub plan: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Question {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub multi: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -196,14 +211,47 @@ fn approval(item: &ChatItem, part: &ChatPart, zh: bool) -> Option<Approval> {
         .and_then(|d| d.get("command").or_else(|| d.get("cmd")))
         .or_else(|| data.get("command"))
         .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))));
+    let form = data.get("form");
+    let questions: Vec<Question> = form
+        .filter(|form| form.get("kind").and_then(|v| v.as_str()) == Some("questions"))
+        .and_then(|form| form.get("questions"))
+        .and_then(|v| v.as_array())
+        .map(|questions| {
+            questions
+                .iter()
+                .filter_map(|q| {
+                    Some(Question {
+                        id: q.get("id")?.as_str()?.to_owned(),
+                        header: q.get("header").and_then(|v| v.as_str()).unwrap_or_default().to_owned(),
+                        question: q.get("question").and_then(|v| v.as_str()).unwrap_or_default().to_owned(),
+                        options: q
+                            .get("options")
+                            .and_then(|v| v.as_array())
+                            .map(|o| o.iter().filter_map(|o| o.get("label").and_then(|l| l.as_str()).map(str::to_owned)).collect())
+                            .unwrap_or_default(),
+                        multi: q.get("multiSelect").and_then(|v| v.as_bool()).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let form_kind = form.and_then(|f| f.get("kind")).and_then(|v| v.as_str()).unwrap_or_default();
+    let unsupported = match interaction.as_str() {
+        "plan" => false,
+        "question" => form_kind != "questions" || questions.iter().any(|q| q.options.is_empty()),
+        "userInput" | "elicitation" => true,
+        _ => data.get("submittable").and_then(|v| v.as_bool()) == Some(false),
+    };
     Some(Approval {
         approval_id,
         turn_id: item.turn_id.clone().or_else(|| text("turnId")),
         title,
         request_type,
         command,
-        unsupported: matches!(interaction.as_str(), "question" | "plan" | "userInput" | "elicitation")
-            || data.get("submittable").and_then(|v| v.as_bool()) == Some(false),
+        unsupported,
+        plan: data.get("plan").and_then(|v| v.as_str()).map(str::to_owned),
+        questions,
+        interaction,
         choices,
         status: part.status.clone().unwrap_or_else(|| "pending".into()),
     })
@@ -697,5 +745,23 @@ mod tests {
         assert_eq!(request.choices.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["ok", "deny"]);
         let step = &turn.fold.as_ref().unwrap().steps[0];
         assert_eq!((step.kind, step.detail.as_deref(), step.status.as_deref()), ("command", Some("npm test"), Some("running")));
+    }
+
+    #[test]
+    fn question_forms_and_plans_are_answerable_here() {
+        let items = vec![
+            item(json!({"id":"u1","role":"user","turnId":"t","parts":[{"type":"text","text":"ask me"}]})),
+            item(json!({"id":"a1","role":"assistant","turnId":"t","parts":[
+                {"type":"approval","approvalId":"q1","status":"pending","data":{"approvalId":"q1","interaction":"question","choices":[],
+                  "form":{"kind":"questions","questions":[{"id":"color","question":"Which colour?","options":[{"label":"Red"},{"label":"Blue"}],"multiSelect":false,"allowOther":false,"secret":false}]}}},
+                {"type":"approval","approvalId":"p1","status":"pending","data":{"approvalId":"p1","interaction":"plan","plan":"1. Do it","choices":[]}},
+                {"type":"approval","approvalId":"f1","status":"pending","data":{"approvalId":"f1","interaction":"question","choices":[],"form":{"kind":"url","message":"Sign in","url":"https://x"}}}]})),
+        ];
+        let turn = &segment(&items, true)[0];
+        let question = &turn.approvals[0];
+        assert!(!question.unsupported);
+        assert_eq!(question.questions[0].options, ["Red", "Blue"]);
+        assert_eq!(turn.approvals[1].plan.as_deref(), Some("1. Do it"));
+        assert!(turn.approvals[2].unsupported);
     }
 }
