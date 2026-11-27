@@ -1,0 +1,8 @@
+[package]
+name = "threadterm-workbench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The workbench panel of the native ThreadTerm client: files, search, source control, file viewer."
+
+[dependencies]
