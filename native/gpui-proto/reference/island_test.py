@@ -45,6 +45,13 @@ def rect(hwnd):
     return r.left, r.top, r.right - r.left, r.bottom - r.top
 
 
+def region(hwnd):
+    """The window region's bounding box in window coordinates: the part of the window that exists for the mouse."""
+    r = wt.RECT()
+    kind = user32.GetWindowRgnBox(hwnd, ctypes.byref(r))
+    return (r.left, r.top, r.right - r.left, r.bottom - r.top) if kind > 1 else None
+
+
 def capture(hwnd, path):
     _, _, w, h = rect(hwnd)
     hdc = user32.GetDC(hwnd)
@@ -140,27 +147,32 @@ print(f"island visible after {(time.time() - started) * 1000:.0f} ms")
 time.sleep(1.5)
 x, y, w, h = rect(hwnd)
 screen = user32.GetSystemMetrics(0)
-print(f"pill rect {x},{y} {w}x{h}; centred: {abs((x + w / 2) - screen / 2) <= 1}")
+print(f"window {x},{y} {w}x{h}; centred: {abs((x + w / 2) - screen / 2) <= 1}")
+rx, ry, rw, rh = region(hwnd)
+print(f"pill region {rx},{ry} {rw}x{rh}")
 capture(hwnd, f"{out}/island-pill.png")
 print(f"foreground unchanged after showing: {user32.GetForegroundWindow() == front_before}")
 
-post_click(hwnd, w // 2, h // 2)
+# Client coordinates: the region box minus the frame offset (the client area starts at the window's left edge here).
+post_click(hwnd, rx + rw // 2, ry + rh // 2)
 time.sleep(0.6)
-x2, y2, w2, h2 = rect(hwnd)
-print(f"after a posted click: {x2},{y2} {w2}x{h2} (panel open: {h2 > h})")
+_, _, w2, h2 = region(hwnd)
+print(f"after a posted click: region {w2}x{h2} (panel open: {h2 > rh})")
 capture(hwnd, f"{out}/island-panel.png")
 print(f"foreground unchanged after the posted click: {user32.GetForegroundWindow() == front_before}")
 
 # Leave: the panel closes 1.4 s after the pointer leaves.
 user32.PostMessageW(hwnd, 0x02A3, 0, 0)  # WM_MOUSELEAVE
 time.sleep(2.2)
-x3, y3, w3, h3 = rect(hwnd)
-print(f"after leaving: {w3}x{h3} (closed: {h3 == h})")
+_, _, w3, h3 = region(hwnd)
+print(f"after leaving: region {w3}x{h3} (closed: {h3 == rh})")
 
 if real_click:
-    real_click_at(x3 + w3 // 2, y3 + h3 // 2)
+    real_click_at(x + rx + rw // 2, y + ry + rh // 2)
     time.sleep(0.4)
-    print(f"foreground unchanged after a real click: {user32.GetForegroundWindow() == front_before}; panel open: {rect(hwnd)[3] > h}")
+    print(f"foreground unchanged after a real click: {user32.GetForegroundWindow() == front_before}; panel open: {region(hwnd)[3] > rh}")
+    # A click beside the pill must reach the window below (the region ends at the pill).
+    print(f"window under a point beside the pill is the island: {user32.WindowFromPoint(wt.POINT(x + 5, y + 5)) == hwnd}")
     user32.PostMessageW(hwnd, 0x02A3, 0, 0)
     time.sleep(2.2)
 

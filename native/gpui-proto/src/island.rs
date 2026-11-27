@@ -2,9 +2,10 @@
 //!
 //! A borderless, always-on-top tool window at the top centre of the primary screen. It never takes focus: the window
 //! has `WS_EX_NOACTIVATE`, and a subclass answers `WM_MOUSEACTIVATE` with `MA_NOACTIVATE` (GPUI's own handler would
-//! activate it). Instead of a transparent full-width overlay with a global mouse hook for click-through (the Electron
-//! island's design, which made the cursor stutter on 11-25), the window is exactly as large as the island: the pill,
-//! or the open panel, and it moves and resizes with it.
+//! activate it). Instead of a transparent overlay with a global mouse hook for click-through (the Electron island's
+//! design, which made the cursor stutter on 11-25), the window has a fixed size (the largest panel) and a window
+//! region shaped like what it shows: the pill, or the open panel. Clicks outside the region go to the windows below,
+//! decided by the system, with no hook and no polling.
 //!
 //! Behaviour follows `desktop/src/taskIslandModel.ts` and the owner's 11-16 design: it shows running and
 //! waiting-for-approval sessions while ThreadTerm is not in front and no full-screen app runs; it hides when nothing is
@@ -30,6 +31,9 @@ const PILL_HEIGHT: f32 = 36.;
 const TOP: f32 = 8.;
 const PANEL_WIDTH: f32 = 420.;
 const ROW_HEIGHT: f32 = 52.;
+const MAX_ROWS: usize = 5;
+/// The window: the largest panel. What is drawn sits at its top centre.
+const WINDOW: (f32, f32) = (PANEL_WIDTH, 58. + MAX_ROWS as f32 * ROW_HEIGHT + 14.);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Live {
@@ -291,7 +295,7 @@ impl Island {
     }
 
     fn panel_size(&self) -> Size<Pixels> {
-        let rows = self.items.len().min(5) as f32;
+        let rows = self.items.len().min(MAX_ROWS) as f32;
         size(px(PANEL_WIDTH), px(58. + rows * ROW_HEIGHT + 14.))
     }
 
@@ -299,7 +303,7 @@ impl Island {
         size(px(if self.items.len() == 1 { 300. } else { 240. }), px(PILL_HEIGHT))
     }
 
-    /// Shows, hides, moves and resizes the window to the island's current box.
+    /// Shows or hides the window and shapes its region to the island's current box.
     fn place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(windows)]
         let blocked = win::app_in_front() || win::fullscreen_app();
@@ -309,8 +313,9 @@ impl Island {
         let target = if self.open { self.panel_size() } else { self.pill_size() };
         if show && target != self.box_size {
             self.box_size = target;
+            let radius = if self.open { 26. } else { PILL_HEIGHT / 2. };
             #[cfg(windows)]
-            win::set_box(window, target, px(TOP));
+            win::shape(window, (WINDOW.0 - f32::from(target.width)) / 2., f32::from(target.width), f32::from(target.height), radius);
         }
         if self.shown != Some(show) {
             self.shown = Some(show);
@@ -487,6 +492,7 @@ impl Render for Island {
         if std::env::var_os("THREADTERM_GPUI_DEBUG").is_some() {
             eprintln!("island render: open={} viewport={:?}", self.open, window.viewport_size());
         }
+        let target = if self.open { self.panel_size() } else { self.pill_size() };
         let body = if self.items.is_empty() {
             div().id("empty")
         } else if self.open {
@@ -494,16 +500,25 @@ impl Render for Island {
         } else {
             self.render_pill(cx)
         };
-        div().size_full().font_family(crate::UI_FONT).child(body)
+        // Drawn at the top centre of the fixed window; the region (see `place`) matches this box.
+        div()
+            .size_full()
+            .flex()
+            .justify_center()
+            .items_start()
+            .font_family(crate::UI_FONT)
+            .child(div().flex_none().w(target.width).h(target.height).child(body))
     }
 }
 
 pub fn open(demo: bool, cx: &mut App) {
+    let screen = cx.primary_display().map(|display| display.bounds()).unwrap_or(Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.))));
+    let origin = point(screen.origin.x + (screen.size.width - px(WINDOW.0)) / 2., screen.origin.y + px(TOP));
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(TOP)), size(px(300.), px(PILL_HEIGHT))))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(WINDOW.0), px(WINDOW.1))))),
         titlebar: None,
         focus: false,
-        show: false,
+        show: true,
         kind: WindowKind::PopUp,
         is_movable: false,
         is_resizable: false,
@@ -516,18 +531,18 @@ pub fn open(demo: bool, cx: &mut App) {
 
 #[cfg(windows)]
 mod win {
-    use gpui_kit::{Pixels, Size, Window};
+    use gpui_kit::Window;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, SetWindowRgn};
     use windows_sys::Win32::UI::Shell::{
         DefSubclassProc, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
         SetWindowSubclass,
     };
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId,
-        HWND_TOPMOST, MA_NOACTIVATE, SM_CXSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
+        GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, MA_NOACTIVATE,
+        SW_HIDE, SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
     };
 
     fn hwnd(window: &Window) -> Option<HWND> {
@@ -554,15 +569,21 @@ mod win {
         }
     }
 
-    /// Centres a `box_size` window at the top of the primary screen.
-    pub fn set_box(window: &Window, box_size: Size<Pixels>, top: Pixels) {
+    /// Limits the window, for drawing and for the mouse, to a rounded box at `left`,0 of the client area (logical
+    /// pixels). Outside it the window does not exist for clicks.
+    pub fn shape(window: &Window, left: f32, width: f32, height: f32, radius: f32) {
         let Some(hwnd) = hwnd(window) else { return };
         unsafe {
             let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.;
-            let (w, h) = ((f32::from(box_size.width) * scale).round() as i32, (f32::from(box_size.height) * scale).round() as i32);
-            let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
-            let y = (f32::from(top) * scale).round() as i32;
-            SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            // The region is in window coordinates; the client area may sit inside a frame GPUI keeps.
+            let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetWindowRect(hwnd, &mut frame);
+            let mut client = POINT { x: 0, y: 0 };
+            ClientToScreen(hwnd, &mut client);
+            let (dx, dy) = (client.x - frame.left, client.y - frame.top);
+            let px = |v: f32| (v * scale).round() as i32;
+            let region = CreateRoundRectRgn(dx + px(left), dy, dx + px(left + width) + 1, dy + px(height) + 1, px(radius * 2.), px(radius * 2.));
+            SetWindowRgn(hwnd, region, 1);
         }
     }
 
