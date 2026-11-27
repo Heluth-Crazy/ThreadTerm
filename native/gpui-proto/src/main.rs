@@ -14,6 +14,7 @@ mod island;
 mod new_session;
 mod pages;
 mod palette;
+mod group;
 mod shell;
 mod sidebar;
 mod store;

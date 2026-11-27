@@ -6714,10 +6714,12 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "embed-resource",
  "futures",
  "gpui-kit",
  "raw-window-handle",
+ "regex",
  "serde_json",
  "threadterm-client",
  "threadterm-terminal",

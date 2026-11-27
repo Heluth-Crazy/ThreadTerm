@@ -11,6 +11,8 @@ base64 = "0.22"
 futures = "0.3"
 raw-window-handle = "0.6"
 serde_json = "1"
+regex = "1"
+chrono = "0.4"
 threadterm-client = { path = "../threadterm-client" }
 threadterm-terminal = { path = "../threadterm-terminal" }
 threadterm-workbench = { path = "../threadterm-workbench" }
