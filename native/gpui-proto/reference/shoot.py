@@ -4,6 +4,7 @@ Usage: python -I shoot.py <exe> <out.png> [--wait <seconds>] [--type <text>] [--
                           [--click|--rclick|--hover x,y[,pause]]... [--size WxH] [--hold <seconds>]
                           [--drag x1,y1,x2,y2] [prototype args...]
 
+To capture an existing window: python -I shoot.py --capture <pid> <hwnd> <out.png>
 The prototype's stderr (its timing lines) is printed after it closes. `capture` and `find_window` can be imported.
 """
 import ctypes
@@ -80,6 +81,16 @@ def capture(hwnd, out):
         user32.ReleaseDC(hwnd, hdc)
     return w, h
 
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--capture"]:
+    # Capture a window of a caller-owned process without launching or closing it.
+    pid, hwnd, out = sys.argv[2:]
+    owner = wt.DWORD()
+    user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(owner))
+    if not owner.value or owner.value != int(pid):
+        sys.exit("Window does not belong to requested PID")
+    capture(int(hwnd), out)
+    sys.exit(0)
 
 if __name__ == "__main__":
     exe, out, *args = sys.argv[1:]

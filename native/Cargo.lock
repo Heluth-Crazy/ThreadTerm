@@ -5227,6 +5227,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6697,14 +6703,23 @@ name = "threadterm-client"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "chrono",
  "futures",
  "hex",
  "hmac",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "threadterm-protocol",
  "tokio",
+ "tokio-rustls",
+ "url",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 
@@ -6718,12 +6733,16 @@ dependencies = [
  "embed-resource",
  "futures",
  "gpui-kit",
+ "qrcode",
  "raw-window-handle",
  "regex",
+ "serde",
  "serde_json",
+ "tempfile",
  "threadterm-client",
  "threadterm-terminal",
  "threadterm-workbench",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 

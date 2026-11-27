@@ -19,13 +19,14 @@ pub struct NewSession {
     p: Palette,
     zh: bool,
     project: Option<String>,
+    pub(crate) cwd: Option<String>,
     busy: bool,
     error: Option<String>,
 }
 
 impl NewSession {
     pub fn new(store: Entity<Store>, shell: WeakEntity<Shell>, p: Palette, zh: bool, project: Option<String>) -> Self {
-        Self { store, shell, p, zh, project, busy: false, error: None }
+        Self { store, shell, p, zh, project, cwd: None, busy: false, error: None }
     }
 
     /// `mode`: `chat` with an agent, or `terminal` with the `shell` provider (新建终端).
@@ -41,7 +42,7 @@ impl NewSession {
         self.busy = true;
         let request = store.request(
             "session.create",
-            json!({"projectId": project.id, "cwd": project.path, "provider": provider, "mode": mode, "operationId": operation_id()}),
+            json!({"projectId": project.id, "cwd": self.cwd.as_ref().unwrap_or(&project.path), "provider": provider, "mode": mode, "operationId": operation_id()}),
         );
         let (store, shell) = (self.store.clone(), self.shell.clone());
         cx.spawn(async move |this, cx| {
@@ -134,6 +135,7 @@ impl Render for NewSession {
                     .when(selected, |this| this.bg(p.primary.opacity(0.16)).text_color(p.primary))
                     .when(!selected, |this| this.bg(p.soft).text_color(p.text))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cwd = None;
                         this.project = Some(id.clone());
                         cx.notify();
                     }))

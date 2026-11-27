@@ -7,6 +7,7 @@
 //! carry the same `id`, interleaved with `{v,event,epoch,seq,data}` events.
 
 pub mod output;
+pub mod peer;
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::channel::{mpsc, oneshot};
 use hmac::{Hmac, Mac};
@@ -228,6 +229,7 @@ pub struct Client {
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
     pub epoch: String,
     pub principal: String,
+    peer_output: Option<peer::OutputGroup>,
 }
 
 static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
@@ -237,13 +239,34 @@ impl Client {
     /// has finished, so a wrong contract or credential is reported here. Events (all of them; this client does not
     /// filter) go to `events`.
     pub fn connect(endpoint: &Endpoint, client_name: &str, events: mpsc::UnboundedSender<Incoming>) -> Result<Self> {
+        let pipe = endpoint.control_pipe();
+        let credential = endpoint.credential()?;
+        Self::start(client_name, events, move |id| async move {
+            let (stream, epoch) = open_and_authenticate(&pipe, &credential, &id).await?;
+            Ok((Box::new(stream) as peer::Stream, epoch, id, None))
+        })
+    }
+
+    pub fn connect_peer(profile: peer::Profile, client_name: &str, events: mpsc::UnboundedSender<Incoming>) -> Result<Self> {
+        Self::start(client_name, events, move |_| async move {
+            let id = uuid::Uuid::new_v4().to_string();
+            let (stream, epoch, principal) = profile.authenticate("control", &id, None).await?;
+            let group = peer::OutputGroup { profile, id, epoch: epoch.clone() };
+            Ok((stream, epoch, principal, Some(group)))
+        })
+    }
+
+    fn start<F, Fut>(client_name: &str, events: mpsc::UnboundedSender<Incoming>, connect: F) -> Result<Self>
+    where
+        F: FnOnce(String) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(peer::Stream, String, String, Option<peer::OutputGroup>)>>,
+    {
         let client_id = format!(
             "{client_name}-{}-{}",
             std::process::id(),
             NEXT_CLIENT.fetch_add(1, Ordering::Relaxed)
         );
-        let credential = endpoint.credential()?;
-        let pipe = endpoint.control_pipe();
+
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<Client>>();
         std::thread::Builder::new()
             .name("threadterm-runtime-client".into())
@@ -255,7 +278,12 @@ impl Client {
                         return;
                     }
                 };
-                runtime.block_on(serve(pipe, credential, client_id, events, ready_tx));
+                runtime.block_on(async move {
+                    match connect(client_id).await {
+                        Ok((stream, epoch, principal, group)) => serve(stream, epoch, principal, group, events, ready_tx).await,
+                        Err(error) => { let _ = ready_tx.send(Err(error)); }
+                    }
+                });
             })?;
         ready_rx.recv().context("runtime client thread ended during the handshake")?
     }
@@ -286,21 +314,19 @@ impl Client {
 }
 
 async fn serve(
-    pipe: String,
-    credential: String,
-    client_id: String,
+    stream: peer::Stream,
+    epoch: String,
+    principal: String,
+    peer_output: Option<peer::OutputGroup>,
     events: mpsc::UnboundedSender<Incoming>,
     ready: std::sync::mpsc::Sender<Result<Client>>,
 ) {
-    let (stream, epoch) = match open_and_authenticate(&pipe, &credential, &client_id).await {
-        Ok(connected) => connected,
-        Err(error) => {
-            let _ = ready.send(Err(error));
-            return;
-        }
-    };
+    let peer = peer_output.is_some();
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+    heartbeat.tick().await;
+    let mut last_frame = tokio::time::Instant::now();
     let (commands_tx, mut commands) = tokio::sync::mpsc::unbounded_channel::<Command>();
-    let _ = ready.send(Ok(Client { commands: commands_tx, epoch, principal: client_id }));
+    let _ = ready.send(Ok(Client { commands: commands_tx, epoch, principal, peer_output }));
     let (mut reader, mut writer) = tokio::io::split(stream);
     // Frames are read in their own task: a partial read must never be cancelled by the select below.
     let (frames_tx, mut frames) = tokio::sync::mpsc::channel::<Result<Vec<u8>>>(256);
@@ -317,7 +343,13 @@ async fn serve(
     let mut next_id = 0u64;
     let reason = loop {
         tokio::select! {
+            _ = heartbeat.tick(), if peer => {
+                if last_frame.elapsed() >= Duration::from_secs(45) { break "Computer heartbeat timed out".into(); }
+                let ping = json!({"v":PROTOCOL_VERSION,"id":"heartbeat","method":"runtime.health","params":{}});
+                if let Err(error) = write_json(&mut writer, &ping).await { break error.to_string(); }
+            }
             frame = frames.recv() => {
+                last_frame = tokio::time::Instant::now();
                 let frame = match frame {
                     Some(Ok(frame)) => frame,
                     Some(Err(error)) => break error.to_string(),

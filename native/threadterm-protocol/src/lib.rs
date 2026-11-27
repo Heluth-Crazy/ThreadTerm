@@ -82,6 +82,8 @@ pub struct SessionActivity {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDelegation {
+    /// The sidebar tree preset sends only parentSessionId and state.
+    #[serde(default)]
     pub id: String,
     pub parent_session_id: String,
     /// `starting`, `running`, `awaiting_parent`, `awaiting_user`, `cancelling`, `cancel_failed`, `completed`,
@@ -192,6 +194,8 @@ pub struct Settings {
     pub shortcuts: Option<Value>,
     #[serde(default, rename = "lightweightMode")]
     pub lightweight_mode: bool,
+    #[serde(default)]
+    pub remote_machines: Value,
 }
 
 /// One 待处理 entry: a session that needs the user or finished (`kind`: approval, waiting, reply, error, quiet,

@@ -28,6 +28,28 @@ impl Subscription {
         endpoint: Endpoint,
         principal: String,
         session: String,
+        cursor: u64,
+        consume: impl FnMut(Output<'_>) + Send + 'static,
+    ) -> Result<Self> {
+        Self::subscribe(endpoint, principal, None, session, cursor, consume)
+    }
+
+    /// Bind peer output to the control connection's authenticated group and epoch.
+    pub fn open_for_client(
+        endpoint: Endpoint,
+        client: &super::Client,
+        session: String,
+        cursor: u64,
+        consume: impl FnMut(Output<'_>) + Send + 'static,
+    ) -> Result<Self> {
+        Self::subscribe(endpoint, client.principal.clone(), client.peer_output.clone(), session, cursor, consume)
+    }
+
+    fn subscribe(
+        endpoint: Endpoint,
+        principal: String,
+        peer: Option<super::peer::OutputGroup>,
+        session: String,
         mut cursor: u64,
         mut consume: impl FnMut(Output<'_>) + Send + 'static,
     ) -> Result<Self> {
@@ -43,14 +65,20 @@ impl Subscription {
                     let mut delay = Duration::from_millis(100);
                     loop {
                         let connect = async {
-                            open_and_authenticate(&pipe, &endpoint.credential()?, &principal).await
+                            if let Some(group) = &peer {
+                                let (stream, _, _) = group.profile.authenticate("output", &group.id, Some(&group.epoch)).await?;
+                                Ok::<_, anyhow::Error>(stream)
+                            } else {
+                                let (stream, _) = open_and_authenticate(&pipe, &endpoint.credential()?, &principal).await?;
+                                Ok(Box::new(stream) as super::peer::Stream)
+                            }
                         };
                         let connected = tokio::select! {
                             _ = &mut stopped => return,
                             result = connect => result,
                         };
                         let error = match connected {
-                            Ok((mut stream, _)) => {
+                            Ok(mut stream) => {
                                 delay = Duration::from_millis(100);
                                 match follow(
                                     &mut stream,
