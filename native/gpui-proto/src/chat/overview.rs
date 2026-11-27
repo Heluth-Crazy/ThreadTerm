@@ -284,7 +284,7 @@ impl ChatView {
                     return None;
                 }
                 // `review.list` is newest first: the last ready checkpoint is the session's first snapshot.
-                let from = state.get("checkpoints")?.as_array()?.iter().filter(|c| c.get("status").and_then(Value::as_str) == Some("ready")).last()?.get("id")?.as_str()?.to_owned();
+                let from = state.get("checkpoints")?.as_array()?.iter().rfind(|c| c.get("status").and_then(Value::as_str) == Some("ready"))?.get("id")?.as_str()?.to_owned();
                 let request = changes_store.read_with(cx, |store, _| store.request("review.changes", json!({"sessionId": id, "from": from})));
                 let files = request.await.ok()?.get("files")?.as_array()?.clone();
                 Some(stat_of(&files, "added", "removed"))

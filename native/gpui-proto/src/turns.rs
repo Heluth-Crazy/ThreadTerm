@@ -353,7 +353,7 @@ fn compact_tokens(value: f64) -> String {
 /// The footer's token segments, from the turn's saved usage or its last usage part.
 fn usage_segments(items: &[ChatItem], zh: bool) -> Vec<String> {
     let saved = items.iter().rev().find_map(|item| item.turn_usage.clone());
-    let part = items.iter().flat_map(|item| &item.parts).filter(|part| part.kind == "usage").last().and_then(|part| part.data.clone());
+    let part = items.iter().flat_map(|item| &item.parts).rfind(|part| part.kind == "usage").and_then(|part| part.data.clone());
     let number = |value: &serde_json::Value, keys: &[&str]| keys.iter().find_map(|key| value.get(*key).and_then(|v| v.as_f64())).filter(|v| *v >= 0.);
     let (usage, keys_in, keys_out, keys_read, keys_write): (serde_json::Value, &[&str], &[&str], &[&str], &[&str]) = match (saved, part) {
         (Some(saved), _) => (saved, &["inputTokens"], &["outputTokens"], &["cacheReadTokens"], &["cacheWriteTokens"]),

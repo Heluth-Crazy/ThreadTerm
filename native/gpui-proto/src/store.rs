@@ -6,7 +6,7 @@
 //! 10 s with whether it is visible, and released when the last holder lets go. A claim refused because another client
 //! holds the session leaves it read-only here until that client lets go (or, for a terminal, the user takes over).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -618,11 +618,6 @@ impl Store {
                 }
             }
         }));
-    }
-
-    /// Sessions whose leases this app holds (for the status line).
-    pub fn held(&self) -> HashSet<String> {
-        self.leases.iter().filter(|(_, slot)| matches!(slot.state, LeaseState::Held(_))).map(|(id, _)| id.clone()).collect()
     }
 }
 
