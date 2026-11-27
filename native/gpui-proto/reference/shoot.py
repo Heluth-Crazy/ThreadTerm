@@ -3,6 +3,7 @@
 Usage: python -I shoot.py <exe> <out.png> [--wait <seconds>] [--type <text>] [--click x,y]... [--size WxH]
                           [--drag x1,y1,x2,y2] [prototype args...]
 
+To capture an existing window: python -I shoot.py --capture <pid> <hwnd> <out.png>
 The prototype's stderr (its timing lines) is printed after it closes.
 """
 import ctypes
@@ -19,6 +20,42 @@ user32 = ctypes.windll.user32
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
 psapi = ctypes.windll.psapi
 kernel32 = ctypes.windll.kernel32
+
+def capture(hwnd, out):
+    rect = wt.RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(rect))
+    gdi32 = ctypes.windll.gdi32
+    w, h = rect.right, rect.bottom
+    hdc = user32.GetDC(hwnd)
+    mem = gdi32.CreateCompatibleDC(hdc)
+    bmp = gdi32.CreateCompatibleBitmap(hdc, w, h)
+    gdi32.SelectObject(mem, bmp)
+    # PW_CLIENTONLY | PW_RENDERFULLCONTENT: captures DirectX/composition content even when covered.
+    ok = user32.PrintWindow(hwnd, mem, 0x1 | 0x2)
+    class BIH(ctypes.Structure):
+        _fields_ = [("biSize", wt.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long), ("biPlanes", wt.WORD),
+                    ("biBitCount", wt.WORD), ("biCompression", wt.DWORD), ("biSizeImage", wt.DWORD), ("biXPelsPerMeter", ctypes.c_long),
+                    ("biYPelsPerMeter", ctypes.c_long), ("biClrUsed", wt.DWORD), ("biClrImportant", wt.DWORD)]
+    header = BIH(ctypes.sizeof(BIH), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+    buffer = ctypes.create_string_buffer(w * h * 4)
+    gdi32.GetDIBits(mem, bmp, 0, h, buffer, ctypes.byref(header), 0)
+    from PIL import Image
+    Image.frombuffer("RGB", (w, h), buffer, "raw", "BGRX", 0, 1).save(out)
+    gdi32.DeleteObject(bmp); gdi32.DeleteDC(mem); user32.ReleaseDC(hwnd, hdc)
+    if not ok:
+        raise RuntimeError("PrintWindow failed")
+    return rect
+
+
+# Capture a specific window belonging to a caller-owned process without launching or closing it.
+if sys.argv[1:2] == ["--capture"]:
+    pid, hwnd, out = sys.argv[2:]
+    owner = wt.DWORD()
+    user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(owner))
+    if not owner.value or owner.value != int(pid):
+        sys.exit("Window does not belong to requested PID")
+    capture(int(hwnd), out)
+    sys.exit(0)
 
 exe, out, *args = sys.argv[1:]
 typed = None
@@ -133,33 +170,13 @@ if typed:
         time.sleep(0.12)
     time.sleep(0.6)
 time.sleep(hold)
-rect = wt.RECT()
-user32.GetClientRect(hwnd, ctypes.byref(rect))
-origin = wt.POINT(0, 0)
-user32.ClientToScreen(hwnd, ctypes.byref(origin))
-gdi32 = ctypes.windll.gdi32
-w, h = rect.right, rect.bottom
-hdc = user32.GetDC(hwnd)
-mem = gdi32.CreateCompatibleDC(hdc)
-bmp = gdi32.CreateCompatibleBitmap(hdc, w, h)
-gdi32.SelectObject(mem, bmp)
-# PW_CLIENTONLY | PW_RENDERFULLCONTENT: captures DirectX/composition content even when covered.
-ok = user32.PrintWindow(hwnd, mem, 0x1 | 0x2)
-class BIH(ctypes.Structure):
-    _fields_ = [("biSize", wt.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long), ("biPlanes", wt.WORD),
-                ("biBitCount", wt.WORD), ("biCompression", wt.DWORD), ("biSizeImage", wt.DWORD), ("biXPelsPerMeter", ctypes.c_long),
-                ("biYPelsPerMeter", ctypes.c_long), ("biClrUsed", wt.DWORD), ("biClrImportant", wt.DWORD)]
-header = BIH(ctypes.sizeof(BIH), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
-buffer = ctypes.create_string_buffer(w * h * 4)
-gdi32.GetDIBits(mem, bmp, 0, h, buffer, ctypes.byref(header), 0)
-from PIL import Image
-Image.frombuffer("RGB", (w, h), buffer, "raw", "BGRX", 0, 1).save(out)
-gdi32.DeleteObject(bmp); gdi32.DeleteDC(mem); user32.ReleaseDC(hwnd, hdc)
-if not ok: print("PrintWindow failed")
-ws, private = memory(proc.pid)
-print(f"window visible after {shown*1000:.0f} ms; client {rect.right}x{rect.bottom}; working set {ws:.0f} MB, private {private:.0f} MB")
-proc.terminate()
 try:
-    print(proc.communicate(timeout=10)[1])
-except subprocess.TimeoutExpired:
-    proc.kill()
+    rect = capture(hwnd, out)
+    ws, private = memory(proc.pid)
+    print(f"window visible after {shown*1000:.0f} ms; client {rect.right}x{rect.bottom}; working set {ws:.0f} MB, private {private:.0f} MB")
+finally:
+    proc.terminate()
+    try:
+        print(proc.communicate(timeout=10)[1])
+    except subprocess.TimeoutExpired:
+        proc.kill()
