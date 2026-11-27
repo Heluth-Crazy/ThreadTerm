@@ -139,6 +139,14 @@ pub struct Settings {
     pub theme: Option<String>,
     /// `zh-CN` or `en`.
     pub language: Option<String>,
+    /// Notification switches (`native`, `attention`, `completed`, `sound`, `island`, `islandAlert`, `islandToasts`, …).
+    #[serde(default)]
+    pub notifications: Option<Value>,
+    /// Global shortcut accelerators by action (`showMainWindow`, `floatLastSession`).
+    #[serde(default)]
+    pub shortcuts: Option<Value>,
+    #[serde(default, rename = "lightweightMode")]
+    pub lightweight_mode: bool,
 }
 
 /// `runtime.snapshot`.

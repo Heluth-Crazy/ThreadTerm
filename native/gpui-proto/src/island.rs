@@ -82,6 +82,10 @@ pub struct Island {
     box_size: Size<Pixels>,
     demo: bool,
     status: Option<String>,
+    /// In the app: its store (no second connection) and how 查看 opens a session in the main window.
+    _store: Option<Entity<crate::store::Store>>,
+    open_session: Option<std::rc::Rc<dyn Fn(String, &mut App)>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// `taskIslandModel.ts::liveState`, without `input` (the Electron island shows it only once it has read a pending
@@ -137,7 +141,13 @@ fn clock(since: SystemTime) -> String {
 }
 
 impl Island {
-    pub fn new(demo: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        demo: bool,
+        store: Option<Entity<crate::store::Store>>,
+        open_session: Option<std::rc::Rc<dyn Fn(String, &mut App)>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         #[cfg(windows)]
         {
             win::never_activate(window);
@@ -165,6 +175,9 @@ impl Island {
             box_size: size(px(0.), px(0.)),
             demo,
             status: None,
+            _store: store.clone(),
+            open_session,
+            _subscriptions: Vec::new(),
         };
         if demo {
             let ago = |seconds: u64| SystemTime::now() - Duration::from_secs(seconds);
@@ -174,10 +187,34 @@ impl Island {
                 Item { session_id: "demo-3".into(), title: "分析崩溃日志".into(), provider: "kimi".into(), project: Some("WeaveVec".into()), state: Live::Running, since: ago(611) },
             ];
             this.after_items_changed(window, cx);
+        } else if let Some(store) = store {
+            this._subscriptions.push(cx.subscribe_in(&store, window, |this, store, event: &crate::store::StoreEvent, window, cx| {
+                use crate::store::StoreEvent;
+                match event {
+                    StoreEvent::Changed | StoreEvent::Ready => this.sync_from(store.clone(), window, cx),
+                    StoreEvent::Runtime(event) if event.event == "inbox.created" => this.on_event(&event.event, event.data.clone(), window, cx),
+                    _ => {}
+                }
+            }));
+            this.sync_from(store, window, cx);
         } else {
             this.connect(window, cx);
         }
         this
+    }
+
+    /// In the app: the sessions, projects and settled list come from the shared store.
+    fn sync_from(&mut self, store: Entity<crate::store::Store>, window: &mut Window, cx: &mut Context<Self>) {
+        let store = store.read(cx);
+        self.zh = store.zh();
+        self.sessions = store.sessions.clone();
+        self.projects = store
+            .projects
+            .iter()
+            .map(|p| Project { id: p.id.clone(), name: p.name.clone(), path: p.path.clone() })
+            .collect();
+        self.archived = store.visibility.keys().filter(|(kind, _)| kind == "session").map(|(_, id)| id.clone()).collect();
+        self.derive_items(window, cx);
     }
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -434,6 +471,10 @@ impl Island {
     fn present(&mut self, session_id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.open = false;
         self.place(window, cx);
+        if let Some(open) = self.open_session.clone() {
+            open(session_id, cx);
+            return;
+        }
         let Some(client) = self.client.clone() else {
             eprintln!("island: 查看 {session_id} (demo)");
             return;
@@ -599,6 +640,16 @@ impl Render for Island {
 }
 
 pub fn open(demo: bool, cx: &mut App) {
+    open_with(demo, None, None, cx);
+}
+
+/// Opens the island window; in the app with its store and a way to open a session in the main window.
+pub fn open_with(
+    demo: bool,
+    store: Option<Entity<crate::store::Store>>,
+    open_session: Option<std::rc::Rc<dyn Fn(String, &mut App)>>,
+    cx: &mut App,
+) -> Option<AnyWindowHandle> {
     let screen = cx.primary_display().map(|display| display.bounds()).unwrap_or(Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.))));
     let origin = point(screen.origin.x + (screen.size.width - px(WINDOW.0)) / 2., screen.origin.y + px(TOP));
     let options = WindowOptions {
@@ -613,7 +664,9 @@ pub fn open(demo: bool, cx: &mut App) {
         window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
-    gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Island::new(demo, window, cx))).expect("open the island window");
+    gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Island::new(demo, store, open_session, window, cx)))
+        .ok()
+        .map(|(handle, _)| handle)
 }
 
 #[cfg(windows)]

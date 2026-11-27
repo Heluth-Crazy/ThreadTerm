@@ -9,6 +9,7 @@
 
 mod assets;
 mod chat;
+mod desktop;
 mod island;
 mod new_session;
 mod palette;
@@ -160,6 +161,20 @@ fn main() {
     let palette = if theme == Some(false) { Palette::light() } else { Palette::dark() };
     let (island, island_demo) = (flag("--island") || flag("--island-demo"), flag("--island-demo"));
     let started = Instant::now();
+    // One ThreadTerm per runtime: a second launch only brings the first one forward.
+    #[cfg(windows)]
+    if !options.fixture && !island {
+        let key: String = threadterm_client::Endpoint::from_env()
+            .map(|endpoint| endpoint.pipe_base)
+            .unwrap_or_default()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        if !desktop::first_instance(&key) {
+            eprintln!("ThreadTerm is already running; brought it forward");
+            return;
+        }
+    }
 
     gpui_kit::application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);

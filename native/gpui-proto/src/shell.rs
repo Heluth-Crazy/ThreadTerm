@@ -10,6 +10,7 @@ use gpui_kit::*;
 use threadterm_client::protocol::{ChatItem, Session, Worktree};
 
 use crate::chat::ChatView;
+use crate::desktop::{self, DesktopEvent};
 use crate::new_session::NewSession;
 use crate::palette::Palette;
 use crate::sidebar::{self, ProjectRow, Row};
@@ -51,21 +52,27 @@ pub struct Shell {
     picker: Option<Entity<NewSession>>,
     /// A created session to open on the next render (opening needs the window).
     pending_open: Option<String>,
+    #[cfg(windows)]
+    desktop: Option<desktop::Desktop>,
+    /// The accelerators last registered, so a settings change re-registers only when they differ.
+    shortcuts: String,
+    island: Option<AnyWindowHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Shell {
     pub fn new(p: Palette, store: Entity<Store>, fixture_items: Vec<ChatItem>, options: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| match event {
-            StoreEvent::Changed | StoreEvent::Lease(_) => {
+            StoreEvent::Changed | StoreEvent::Ready => {
                 this.sync(cx);
                 this.open_first(window, cx);
+                if !this.fixture {
+                    this.apply_shortcuts(cx);
+                    this.apply_island(cx);
+                }
             }
-            StoreEvent::Ready => {
-                this.sync(cx);
-                this.open_first(window, cx);
-            }
-            StoreEvent::Runtime(_) => {}
+            StoreEvent::Lease(_) => this.sync(cx),
+            StoreEvent::Runtime(event) => this.notify(event, window, cx),
         })];
         let fixture = options.fixture;
         let mut this = Self {
@@ -92,13 +99,179 @@ impl Shell {
             opened_first: false,
             picker: None,
             pending_open: None,
+            #[cfg(windows)]
+            desktop: None,
+            shortcuts: String::new(),
+            island: None,
             _subscriptions: subscriptions,
         };
+        if !fixture {
+            this.start_desktop(window, cx);
+        }
         this.sync(cx);
         if fixture {
             this.open_session("chat-1".into(), window, cx);
         }
         this
+    }
+
+    /// Tray, shortcuts, notifications and close-to-tray, as the desktop's main process provides them.
+    fn start_desktop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (events_tx, mut events) = futures::channel::mpsc::unbounded();
+        #[cfg(windows)]
+        {
+            self.desktop = desktop::Desktop::start(events_tx);
+        }
+        // Closing the main window keeps ThreadTerm in the tray; 退出 in the tray menu quits.
+        window.on_window_should_close(cx, |window, _| {
+            #[cfg(windows)]
+            desktop::hide_window(window);
+            false
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            use futures::StreamExt as _;
+            while let Some(event) = events.next().await {
+                let alive = this.update_in(cx, |this, window, cx| this.on_desktop(event, window, cx));
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn on_desktop(&mut self, event: DesktopEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            DesktopEvent::Show | DesktopEvent::Shortcut(1) => {
+                #[cfg(windows)]
+                desktop::show_window(window);
+            }
+            // `floatLastSession`: the desktop floats the last session; here it brings it forward.
+            DesktopEvent::Shortcut(_) => {
+                #[cfg(windows)]
+                desktop::show_window(window);
+                if let Some(id) = self.active.clone() {
+                    self.open_session(id, window, cx);
+                }
+            }
+            DesktopEvent::NotificationClicked(session) => {
+                #[cfg(windows)]
+                desktop::show_window(window);
+                if let Some(id) = session.filter(|id| self.sessions.iter().any(|s| &s.id == id)) {
+                    self.open_session(id, window, cx);
+                }
+            }
+            DesktopEvent::Quit => cx.quit(),
+        }
+    }
+
+    /// Global shortcuts from `settings.shortcuts` with the desktop's defaults; re-registered when they change.
+    fn apply_shortcuts(&mut self, cx: &mut Context<Self>) {
+        let settings = self.store.read(cx).settings.shortcuts.clone().unwrap_or_default();
+        let pick = |key: &str, default: &str| match settings.get(key) {
+            Some(value) => value.as_str().unwrap_or_default().to_owned(),
+            None => default.to_owned(),
+        };
+        let wanted = [(1, pick("showMainWindow", "CommandOrControl+Shift+Space")), (2, pick("floatLastSession", "CommandOrControl+Shift+O"))];
+        let key = format!("{wanted:?}");
+        if key == self.shortcuts {
+            return;
+        }
+        self.shortcuts = key;
+        #[cfg(windows)]
+        if let Some(desktop) = self.desktop.as_mut() {
+            desktop.unregister_shortcuts();
+            for (id, accelerator) in wanted {
+                if !accelerator.is_empty() && !desktop.register_shortcut(id, &accelerator) {
+                    eprintln!("global shortcut {accelerator} is unavailable");
+                }
+            }
+        }
+    }
+
+    /// The task island, in its own window, while the settings want it (on unless turned off, never in lightweight
+    /// mode); it shares this window's store.
+    fn apply_island(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let notifications = store.settings.notifications.clone().unwrap_or_default();
+        let wanted = notifications.get("island").and_then(|v| v.as_bool()) != Some(false) && !store.settings.lightweight_mode;
+        match (wanted, self.island) {
+            (true, None) => {
+                let shell = cx.weak_entity();
+                let window = self.window;
+                let open: std::rc::Rc<dyn Fn(String, &mut App)> = std::rc::Rc::new(move |id, cx| {
+                    let shell = shell.clone();
+                    let _ = window.update(cx, |_, window, cx| {
+                        #[cfg(windows)]
+                        desktop::show_window(window);
+                        let _ = shell.update(cx, |shell, cx| shell.open_session(id, window, cx));
+                    });
+                });
+                self.island = crate::island::open_with(false, Some(self.store.clone()), Some(open), cx);
+            }
+            (false, Some(handle)) => {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                self.island = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// `notificationPreferences.ts::nativeDelivery` for a session event: opted in, this kind on, ThreadTerm not in
+    /// front, and the task island not carrying session events instead.
+    fn notify(&mut self, event: &threadterm_client::protocol::RuntimeEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.event != "inbox.created" {
+            return;
+        }
+        let data = &event.data;
+        let kind = data.get("kind").and_then(|v| v.as_str()).unwrap_or_default();
+        if !matches!(kind, "approval" | "reply" | "error" | "waiting" | "quiet") {
+            return;
+        }
+        let store = self.store.read(cx);
+        let prefs = store.settings.notifications.clone().unwrap_or_default();
+        let flag = |key: &str, default: bool| prefs.get(key).and_then(|v| v.as_bool()).unwrap_or(default);
+        let category = if kind == "reply" { "completed" } else { "attention" };
+        let island_carries = flag("island", true) && !store.settings.lightweight_mode && !flag("islandToasts", false);
+        #[cfg(windows)]
+        let in_front = desktop::window_in_front(window);
+        #[cfg(not(windows))]
+        let in_front = false;
+        if !flag("native", false) || !flag(category, true) || in_front || island_carries {
+            return;
+        }
+        let session_id = data.get("sessionId").and_then(|v| v.as_str()).map(str::to_owned);
+        let session = session_id.as_ref().and_then(|id| store.session(id));
+        let title = data.get("title").and_then(|v| v.as_str()).map(str::to_owned).or_else(|| session.map(|s| s.title.clone())).unwrap_or_default();
+        let provider = session.and_then(|s| store.providers.iter().find(|p| p.id == s.provider)).map(|p| p.name.clone()).unwrap_or_default();
+        // `inboxNotification.ts::inboxNotificationCopy`.
+        let zh = store.zh();
+        let who = [provider, title.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        let (heading, body) = if zh {
+            let heading = if title.is_empty() { if kind == "reply" { "ThreadTerm 有新回复".to_owned() } else { "ThreadTerm 需要你处理".to_owned() } } else { title.clone() };
+            let reason = match kind {
+                "quiet" => "已有一段时间没有活动。",
+                "approval" | "waiting" => "正在等待你的批准。",
+                "reply" => "有新的结构化回复。",
+                _ => "提供方请求失败。",
+            };
+            (heading, if who.is_empty() { reason.to_owned() } else { format!("{who}：{reason}") })
+        } else {
+            let heading = if title.is_empty() { if kind == "reply" { "ThreadTerm reply ready".to_owned() } else { "ThreadTerm needs attention".to_owned() } } else { title.clone() };
+            let reason = match kind {
+                "quiet" => "has had no activity for a while.",
+                "approval" | "waiting" => "is waiting for your approval.",
+                "reply" => "has a new structured reply.",
+                _ => "had a provider request fail.",
+            };
+            (heading, if who.is_empty() { reason.to_owned() } else { format!("{who} {reason}") })
+        };
+        let silent = !flag("sound", false);
+        let _ = cx;
+        #[cfg(windows)]
+        if let Some(desktop) = self.desktop.as_ref() {
+            desktop.notify(&heading, &body, silent, session_id);
+        }
     }
 
     /// Copies what the window draws from the store.
@@ -111,6 +284,7 @@ impl Shell {
         self.visibility = store.visibility.clone();
         self.inbox = store.inbox;
         let zh = store.zh();
+        desktop::ZH.store(zh, std::sync::atomic::Ordering::Relaxed);
         let theme = store.settings.theme.clone();
         let loaded = store.loaded;
         if loaded && !self.fixture {
