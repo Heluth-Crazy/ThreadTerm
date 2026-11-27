@@ -76,7 +76,13 @@ pub struct Options {
     pub page: Option<String>,
 }
 
+#[path = "group/shell_hooks.rs"]
+mod group_hooks;
+
 pub struct Shell {
+    groups: Vec<threadterm_client::protocol::group::GroupSummary>,
+    rooms: HashMap<String, Entity<crate::group::Room>>,
+    group_overlay: Option<AnyView>,
     pub p: Palette,
     zh: bool,
     theme_forced: bool,
@@ -188,6 +194,9 @@ impl Shell {
             closed_projects: HashSet::new(),
             closed_branches: HashSet::new(),
             open_folds: HashSet::new(),
+            groups: Vec::new(),
+            rooms: HashMap::new(),
+            group_overlay: None,
             tabs: Vec::new(),
             views: HashMap::new(),
             terminals: HashMap::new(),
@@ -401,6 +410,7 @@ impl Shell {
         self.link = store.link.clone();
         self.projects = store.projects.clone();
         self.sessions = store.sessions.clone();
+        self.groups = store.groups.clone();
         self.trees = store.trees.clone();
         self.visibility = store.visibility.clone();
         self.inbox = store.inbox;
@@ -418,7 +428,7 @@ impl Shell {
             }
         }
         // A session that is gone closes its tab.
-        let known: HashSet<String> = self.sessions.iter().map(|s| s.id.clone()).collect();
+        let known: HashSet<String> = self.sessions.iter().map(|s| s.id.clone()).chain(self.rooms.keys().cloned()).collect();
         if loaded && !self.fixture {
             self.tabs.retain(|id| known.contains(id));
             self.views.retain(|id, _| known.contains(id));
@@ -439,7 +449,7 @@ impl Shell {
         let latest = self
             .sessions
             .iter()
-            .filter(|s| s.mode == "chat" && !s.archived && s.code_review.is_none())
+            .filter(|s| s.mode == "chat" && !s.archived && s.code_review.is_none() && s.group.is_none())
             .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
             .map(|s| s.id.clone());
         if let Some(id) = wanted.or(latest) {
@@ -456,6 +466,12 @@ impl Shell {
     fn set_palette(&mut self, p: Palette, cx: &mut Context<Self>) {
         self.p = p;
         apply_theme(&p, cx);
+        for room in self.rooms.values() {
+            room.update(cx, |s, cx| {
+                s.p = p;
+                cx.notify();
+            });
+        }
         for view in self.views.values() {
             view.update(cx, |view, cx| view.set_palette(p, cx));
         }
@@ -498,6 +514,7 @@ impl Shell {
             Page::Terminals if self.terminals_page.is_none() => self.terminals_page = Some(cx.new(|cx| TerminalsPage::new(store, shell, p, cx))),
             _ => {}
         }
+        self.visible_room(None, cx);
         self.page = page;
         cx.notify();
     }
@@ -649,6 +666,13 @@ impl Shell {
     }
 
     pub fn open_session(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(group_id) = id.strip_prefix("group:")
+            && !self.rooms.contains_key(&id)
+        {
+            self.open_group(group_id, window, cx);
+            return;
+        }
+        self.visible_room(Some(&id), cx);
         self.page = Page::Session;
         if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
             self.closed_projects.remove(&session.project_id.clone().unwrap_or_default());
@@ -724,7 +748,10 @@ impl Shell {
     }
 
     /// The panel follows the open session's project and worktree (else the first project).
-    fn panel_scope(&self) -> Option<WbScope> {
+    fn panel_scope(&self, cx: &App) -> Option<WbScope> {
+        if self.active.as_deref().is_some_and(|key| key.starts_with("group:")) {
+            return self.group_scope(cx);
+        }
         let session = self.active.as_ref().and_then(|id| self.sessions.iter().find(|s| &s.id == id));
         match session.and_then(|s| s.project_id.clone().map(|project| (project, s.worktree_path.clone()))) {
             Some((project_id, worktree_path)) => Some(WbScope { project_id, worktree_path }),
@@ -735,7 +762,7 @@ impl Shell {
     /// Tells the panel its scope and the sessions in it (their turns refresh it; the open one is its 智能体改动).
     fn sync_panel(&mut self, cx: &mut Context<Self>) {
         let Some(workbench) = self.wb() else { return };
-        let Some(scope) = self.panel_scope() else { return };
+        let Some(scope) = self.panel_scope(cx) else { return };
         let same = |a: &Option<String>, b: &Option<String>| a.as_deref().map(crate::sidebar::canonical) == b.as_deref().map(crate::sidebar::canonical);
         let members: Vec<String> = self
             .sessions
@@ -766,7 +793,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        let (Some(client), Some(scope)) = (self.store.read(cx).client(), self.panel_scope()) else { return };
+        let (Some(client), Some(scope)) = (self.store.read(cx).client(), self.panel_scope(cx)) else { return };
         let (lang, theme) = (if self.zh { WbLanguage::Chinese } else { WbLanguage::English }, Self::panel_theme(&self.p));
         let workbench = cx.new(|cx| {
             let mut workbench = Workbench::new(client, scope, lang, theme, window, cx);
@@ -836,6 +863,7 @@ impl Shell {
         let Some(at) = self.tabs.iter().position(|tab| tab == id) else { return };
         self.tabs.remove(at);
         // Dropping the view releases its lease (ChatView's release hook); a terminal's is released here.
+        self.rooms.remove(id);
         self.views.remove(id);
         if self.terminals.remove(id).is_some() {
             self.store.update(cx, |store, cx| store.release(id, cx));
@@ -856,6 +884,7 @@ impl Shell {
     }
 
     pub fn close_picker(&mut self, cx: &mut Context<Self>) {
+        self.group_overlay = None;
         self.picker = None;
         cx.notify();
     }
@@ -919,7 +948,22 @@ impl Shell {
                     .when(ended, |this| this.opacity(0.55))
                     .child(tile(&provider, 16., &p)),
             )
-            .child(div().flex_1().min_w_0().truncate().text_color(if ended { p.muted } else { p.text }).child(SharedString::from(session.title.clone())))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if ended { p.muted } else { p.text })
+                    .child(SharedString::from(if depth > 0 {
+                        session
+                            .group
+                            .as_ref()
+                            .map(|g| format!("@{}", g.handle))
+                            .unwrap_or_else(|| session.title.clone())
+                    } else {
+                        session.title.clone()
+                    })),
+            )
             .when_some(dot, |this, color| this.child(div().flex_none().size(px(7.)).rounded_full().bg(color)))
             // The hover ✓ (`ProjectCatalog.tsx`): 收尾 — stop it and move it to 已收尾; not while it works.
             .when(!settle::working(session), |this| {
@@ -952,6 +996,7 @@ impl Shell {
         let p = self.p;
         let zh = self.zh;
         let tree = sidebar::Tree {
+            groups: &self.groups,
             projects: &self.projects,
             sessions: &self.sessions,
             trees: &self.trees,
@@ -1052,6 +1097,25 @@ impl Shell {
                         (false, false) => format!("{count} older sessions"),
                     })))
                     .into_any_element(),
+                Row::Group(g) => {
+                    let id = g.id.clone();
+                    let key = crate::group::tab_key(&id);
+                    row(SharedString::from(format!("group-row-{id}")), 34.)
+                        .accessibility_id(format!("group-row-{id}"))
+                        .role(Role::Button)
+                        .aria_label(g.title.clone())
+                        .when(self.active.as_ref() == Some(&key), |b| b.bg(p.fill_selected))
+                        .on_click(cx.listener(move |s, _, w, cx| s.open_group(&id, w, cx)))
+                        .child(icon("users", 16., p.muted))
+                        .child(div().flex_1().truncate().child(g.title.clone()))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.muted)
+                                .child(crate::group::model::catalog_label(g, &self.sessions, zh)),
+                        )
+                        .into_any_element()
+                }
                 Row::Session { session, depth } => self.session_row(session, depth, cx),
             });
         }
@@ -1066,6 +1130,9 @@ impl Shell {
             let page = if id == "inbox" { Page::Inbox } else { Page::Terminals };
             div()
                 .id(id)
+                .accessibility_id(id)
+                .role(Role::Button)
+                .aria_label(label.clone())
                 .h(px(28.))
                 .mx(px(10.))
                 .px(px(8.))
@@ -1082,6 +1149,7 @@ impl Shell {
                 .when_some(count, |this, count| this.child(div().text_size(px(12.)).text_color(p.muted).child(count)))
         };
         let tree = sidebar::Tree {
+            groups: &self.groups,
             projects: &self.projects,
             sessions: &self.sessions,
             trees: &self.trees,
@@ -1167,6 +1235,9 @@ impl Shell {
             .child(
                 div()
                     .id("search")
+                    .accessibility_id("command-search")
+                    .role(Role::Button)
+                    .aria_label(if zh { "搜索" } else { "Search" })
                     .mx(px(10.))
                     .h(px(28.))
                     .px(px(8.))
@@ -1253,7 +1324,7 @@ impl Shell {
                 .hover(move |s| if danger { s.bg(rgb(0xe81123)) } else { s.bg(p.fill_hover) })
                 .child(icon(glyph, 14., p.text))
         };
-        let title = session.map(|s| s.title.clone()).unwrap_or_default();
+        let title = session.map(|s| s.title.clone()).or_else(||self.rooms.get(self.active.as_ref()?).map(|r|r.read(cx).title.clone())).unwrap_or_default();
         let project = session.and_then(|s| s.project_id.as_ref()).and_then(|id| self.projects.iter().find(|p| &p.id == id));
         let place = session.and_then(|s| s.worktree_path.clone()).or_else(|| project.map(|p| p.path.clone())).unwrap_or_default();
         let leaf = place.rsplit(['/', '\\']).next().unwrap_or_default().to_owned();
@@ -1293,6 +1364,16 @@ impl Shell {
                         )
                     }),
             )
+            .when_some(session.filter(|s| s.mode == "chat" && s.group.is_none() && !s.archived), |b, s| {
+                let id = s.id.clone();
+                b.child(
+                    icon_button("start-group", "users", &p)
+                        .accessibility_id("start-group")
+                        .role(Role::Button)
+                        .aria_label(if self.zh { "开始群聊" } else { "Start group chat" })
+                        .on_click(cx.listener(move |s, _, w, cx| s.start_group(None, Some(id.clone()), w, cx))),
+                )
+            })
             .when(session.is_some(), |this| {
                 let zh = self.zh;
                 let open = self.run_menu.is_some();
@@ -1381,13 +1462,23 @@ impl Shell {
         let tabs: Vec<AnyElement> = self
             .tabs
             .iter()
-            .filter_map(|id| self.sessions.iter().find(|s| &s.id == id))
-            .map(|session| {
-                let active = self.active.as_deref() == Some(session.id.as_str());
-                let (open, close) = (session.id.clone(), session.id.clone());
-                let provider = if session.mode == "terminal" { session.terminal_agent.clone().unwrap_or_else(|| "shell".into()) } else { session.provider.clone() };
+            .filter_map(|id| {
+                if let Some(room) = self.rooms.get(id) {
+                    return Some((id, room.read(cx).title.clone(), None));
+                }
+                let session = self.sessions.iter().find(|s| &s.id == id)?;
+                let provider = if session.mode == "terminal" {
+                    session.terminal_agent.clone().unwrap_or_else(|| "shell".into())
+                } else {
+                    session.provider.clone()
+                };
+                Some((id, session.title.clone(), Some(provider)))
+            })
+            .map(|(id, title, provider)| {
+                let active = self.active.as_deref() == Some(id.as_str());
+                let (open, close) = (id.clone(), id.clone());
                 div()
-                    .id(SharedString::from(format!("tab-{}", session.id)))
+                    .id(SharedString::from(format!("tab-{}", id)))
                     .h(px(34.))
                     .w(px(176.))
                     .px(px(10.))
@@ -1401,11 +1492,21 @@ impl Shell {
                     .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| this.open_session(open.clone(), window, cx)))
-                    .child(tile(&provider, 14., &p))
-                    .child(div().flex_1().min_w_0().truncate().text_color(if active { p.text } else { p.muted }).child(SharedString::from(session.title.clone())))
+                    .child(provider.map_or_else(
+                        || icon("users", 14., p.muted).into_any_element(),
+                        |p_id| tile(&p_id, 14., &p).into_any_element(),
+                    ))
                     .child(
                         div()
-                            .id(SharedString::from(format!("close-{}", session.id)))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if active { p.text } else { p.muted })
+                            .child(SharedString::from(title)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("close-{}", id)))
                             .size(px(18.))
                             .rounded(px(4.))
                             .flex()
@@ -1434,6 +1535,9 @@ impl Shell {
             .child(
                 div()
                     .id("new-tab")
+                    .accessibility_id("new-tab")
+                    .role(Role::Button)
+                    .aria_label(if self.zh { "新建" } else { "New session" })
                     .h(px(34.))
                     .px(px(10.))
                     .flex()
@@ -1457,7 +1561,11 @@ impl Render for Shell {
         let p = self.p;
         let session = self.active.as_ref().and_then(|id| self.sessions.iter().find(|s| &s.id == id)).cloned();
         let page: Option<AnyElement> = match self.page {
-            Page::Session => None,
+            Page::Session => self
+                .active
+                .as_ref()
+                .and_then(|id| self.rooms.get(id))
+                .map(|room| room.clone().into_any_element()),
             Page::Settings => self.settings_page.clone().map(|v| v.into_any_element()),
             Page::Inbox => self.inbox_page.clone().map(|v| v.into_any_element()),
             Page::Terminals => self.terminals_page.clone().map(|v| v.into_any_element()),
@@ -1536,6 +1644,11 @@ impl Render for Shell {
         let dialog = self.render_dialog(cx);
         let issue = self.render_issue();
         div()
+            .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && (s.group_overlay.is_some() || s.picker.is_some()) {
+                    s.close_picker(cx);
+                }
+            }))
             .size_full()
             .flex()
             .bg(p.bg)
@@ -1589,7 +1702,7 @@ impl Render for Shell {
             .when_some(self.render_config(cx), |this, config| this.child(config))
             .when_some(issue, |this, issue| this.child(issue))
             .when_some(self.render_run_menu(cx), |this, menu| this.child(menu))
-            .when_some(self.picker.clone(), |this, picker| {
+            .when_some(self.group_overlay.clone().or_else(|| self.picker.clone().map(Into::into)), |this, picker| {
                 this.child(
                     div()
                         .id("picker-scrim")

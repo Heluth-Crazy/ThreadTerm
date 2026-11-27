@@ -64,7 +64,7 @@ fn segments(id: &str, options: &[(&str, &str)], current: &str, p: Palette, on_pi
         let pick = on_pick.clone();
         let value = (*value).to_owned();
         div()
-            .id(SharedString::from(format!("{id}-{value}")))
+            .id(SharedString::from(format!("{id}-{value}"))).accessibility_id(format!("{id}-{value}")).role(Role::Button).aria_label((*label).to_owned())
             .px(px(10.))
             .h(px(24.))
             .rounded(px(6.))
@@ -433,11 +433,12 @@ impl Render for InboxPage {
                     .children(items.into_iter().zip(sessions).map(|(item, session)| {
                         let (label, color) = inbox_label(&item.kind, zh);
                         let (id, session_id) = (item.id.clone(), item.session_id.clone());
+                        let group_id=session.as_ref().and_then(|s|s.group.as_ref()).map(|g|g.id.clone());
                         let (store, shell) = (self.store.clone(), self.shell.clone());
                         let title = if item.title.is_empty() { session.as_ref().map(|s| s.title.clone()).unwrap_or_default() } else { item.title.clone() };
                         let provider = session.as_ref().map(|s| s.provider.clone()).unwrap_or_default();
                         div()
-                            .id(SharedString::from(format!("inbox-{}", item.id)))
+                            .id(SharedString::from(format!("inbox-{}", item.id))).accessibility_id(format!("inbox-{}", item.id)).role(Role::Button).aria_label(title.clone())
                             .flex_none()
                             .h(px(52.))
                             .px(px(14.))
@@ -452,7 +453,7 @@ impl Render for InboxPage {
                             .hover(move |s| s.bg(p.fill_hover))
                             .on_click(move |_, window, cx| {
                                 store.update(cx, |store, cx| store.read_inbox(vec![id.clone()], cx));
-                                let _ = shell.update(cx, |shell, cx| shell.open_session(session_id.clone(), window, cx));
+                                let _ = shell.update(cx, |shell, cx| if let Some(g)=&group_id {shell.open_group(g,window,cx)}else{shell.open_session(session_id.clone(), window, cx)});
                             })
                             .child(tile(&provider, 22., &p))
                             .child(

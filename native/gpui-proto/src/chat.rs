@@ -541,7 +541,7 @@ impl ChatView {
             }
             return state.clone();
         }
-        let state = cx.new(|cx| TextViewState::markdown(text, cx).selectable(true));
+        let state = markdown_state(text, cx);
         self.answers.insert(key, (text.clone(), state.clone()));
         state
     }
@@ -1877,6 +1877,10 @@ impl ChatView {
                     }),
             )
     }
+}
+
+pub(crate) fn markdown_state(text: &str, cx: &mut App) -> Entity<TextViewState> {
+    cx.new(|cx| TextViewState::markdown(text, cx).selectable(true))
 }
 
 fn escape_html(text: &str) -> String {

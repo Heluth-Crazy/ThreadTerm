@@ -416,6 +416,13 @@ impl Shell {
                         this.menu = None;
                         this.open_session(open_id.clone(), window, cx);
                     })))
+                    .when(session.mode == "chat" && session.group.is_none() && !archived, |menu| {
+                        let source = id.clone();
+                        menu.child(item("start-group", "users", t("Start group chat…", "开始群聊…"), p, false, false).on_click(cx.listener(move |this, _, window, cx| {
+                            this.menu = None;
+                            this.start_group(None, Some(source.clone()), window, cx);
+                        })))
+                    })
                     .child(item("copy-path", "copy", t("Copy directory path", "复制目录路径"), p, false, false).on_click(cx.listener(move |this, _, _, cx| this.copy(display_path(&copy_path), cx))))
                     .child(item("open-folder", "folder", t("Open directory", "查看目录"), p, false, false).on_click(cx.listener(move |this, _, _, cx| this.open_folder(open_path.clone(), cx))))
                     .child(

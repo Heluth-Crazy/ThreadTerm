@@ -24,6 +24,8 @@ actions!(threadterm, [OpenCommand]);
 #[derive(Clone)]
 enum Action {
     NewSession,
+    NewGroup,
+    Group(String),
     Terminals,
     Inbox,
     Settings,
@@ -102,6 +104,7 @@ impl Shell {
         let unread = self.inbox;
         let mut out = vec![
             Entry { key: "new".into(), group: t("Actions", "动作"), label: t("New terminal", "新建终端").into(), detail: t("Create a session", "创建后直达会话").into(), glyph: "plus", provider: None, tone: None, action: Action::NewSession },
+            Entry { key: "new-group".into(), group: t("Actions", "动作"), label: t("New group chat…", "新建群聊…").into(), detail: t("Work with several agents", "与多个智能体协作").into(), glyph: "users", provider: None, tone: None, action: Action::NewGroup },
             Entry { key: "all".into(), group: t("Actions", "动作"), label: t("All terminals", "打开所有终端").into(), detail: t("Browse sessions", "查找会话与记录").into(), glyph: "square-terminal", provider: None, tone: None, action: Action::Terminals },
             Entry {
                 key: "inbox".into(),
@@ -135,6 +138,18 @@ impl Shell {
                 provider: None,
                 tone: None,
                 action: Action::Project(project.id.clone()),
+            });
+        }
+        for group in &self.store.read(cx).groups {
+            out.push(Entry {
+                key: format!("group:{}", group.id),
+                group: t("Group chats", "群聊"),
+                label: group.title.clone(),
+                detail: t("Group chat", "群聊").into(),
+                glyph: "users",
+                provider: None,
+                tone: None,
+                action: Action::Group(group.id.clone()),
             });
         }
         let Some(command) = self.command.as_ref() else { return out };
@@ -198,6 +213,8 @@ impl Shell {
         self.command = None;
         match action {
             Action::NewSession => self.new_chat(window, cx),
+            Action::NewGroup => self.start_group(None, None, window, cx),
+            Action::Group(id) => self.open_group(&id, window, cx),
             Action::Terminals => self.show_page(Page::Terminals, window, cx),
             Action::Inbox => self.show_page(Page::Inbox, window, cx),
             Action::Settings => self.show_page(Page::Settings, window, cx),

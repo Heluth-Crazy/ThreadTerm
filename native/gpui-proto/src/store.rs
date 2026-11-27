@@ -71,6 +71,7 @@ pub struct Store {
     pub sessions: Vec<Session>,
     pub settings: Settings,
     pub providers: Vec<ProviderCapability>,
+    pub groups: Vec<threadterm_client::protocol::group::GroupSummary>,
     /// Actionable inbox items (`inboxVisibility.ts`).
     pub inbox: usize,
     pub inbox_items: Vec<threadterm_client::protocol::InboxItem>,
@@ -147,6 +148,7 @@ impl Store {
             sessions: Vec::new(),
             settings: Settings::default(),
             providers: Vec::new(),
+            groups: Vec::new(),
             inbox: 0,
             inbox_items: Vec::new(),
             trees: HashMap::new(),
@@ -350,11 +352,12 @@ impl Store {
         let Some(client) = self.client() else { return };
         let generation = self.generation;
         let started = std::time::Instant::now();
+        let groups = client.call("group.list", json!({}));
         let snapshot = client.call::<Snapshot>("runtime.snapshot", json!({}));
         let catalog = client.call::<Vec<ProjectCatalogItem>>("project.catalog.list", json!({}));
         let visibility = client.call::<Vec<CatalogVisibility>>("catalog.visibility.list", json!({}));
         self.reload = Some(cx.spawn(async move |this, cx| {
-            let (snapshot, catalog, visibility) = futures::join!(snapshot, catalog, visibility);
+            let (snapshot, catalog, visibility, groups) = futures::join!(snapshot, catalog, visibility, groups);
             let git: Vec<String> = catalog
                 .as_ref()
                 .map(|items| items.iter().filter(|item| item.git.as_ref().is_some_and(|git| git.available)).map(|item| item.id.clone()).collect())
@@ -364,6 +367,9 @@ impl Store {
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
+                }
+                if let Ok(groups) = groups {
+                    this.groups = groups;
                 }
                 match snapshot {
                     Ok(snapshot) => this.apply(snapshot, catalog.ok(), visibility.ok(), trees),

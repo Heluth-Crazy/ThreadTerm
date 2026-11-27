@@ -1,6 +1,8 @@
 //! The runtime wire types a native ThreadTerm client reads. Names and shapes follow `protocol/index.ts`; only the
 //! fields the native UI uses are typed, and unknown fields are ignored, so a newer runtime still parses.
 
+pub mod group;
+
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -143,7 +145,7 @@ pub struct Session {
     pub sort_order: Option<f64>,
     pub activity: Option<SessionActivity>,
     pub delegation: Option<SessionDelegation>,
-    pub group: Option<Value>,
+    pub group: Option<group::SessionGroup>,
     pub run: Option<Value>,
     pub code_review: Option<Value>,
     pub terminal_agent: Option<String>,

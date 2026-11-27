@@ -163,6 +163,16 @@ impl Render for NewSession {
                     .child(div().flex_1().text_size(px(13.)).text_color(p.text).child(SharedString::from(name)))
                     .child(icon("chevron-right", 13., p.faint))
             })))
+            .child(
+                div().id("new-group").accessibility_id("new-group").role(Role::Button)
+                    .aria_label(if zh { "群聊" } else { "Group chat" })
+                    .h(px(34.)).px(px(10.)).rounded(px(8.)).flex().items_center().gap(px(10.))
+                    .cursor_pointer().hover(move |s| s.bg(p.fill_hover))
+                    .child(icon("users", 20., p.primary)).child(if zh { "群聊" } else { "Group chat" })
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        let _ = s.shell.update(cx, |shell, cx| shell.start_group(current.clone(), None, w, cx));
+                    })),
+            )
             .when_some(self.error.clone(), |this, error| this.child(div().text_size(px(12.)).text_color(rgb(0xff6961)).child(SharedString::from(error))))
     }
 }

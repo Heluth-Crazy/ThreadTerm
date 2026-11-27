@@ -3,7 +3,7 @@
 //! "其他 N 个分支"; past the three newest quiet sessions a branch folds the rest into "更早的 N 个会话"; settled
 //! (archived) sessions leave the tree for the 已收尾 shelf. Sessions sort waiting-for-approval first, then newest first.
 //!
-//! Not yet: groups (群聊), native subagents, delegate folds ("N 个已结束"), saved folds (the app keeps those in its
+//! Not yet: native subagents, delegate folds ("N 个已结束"), saved folds (the app keeps those in its
 //! own storage), the Recent view, the shelf's contents.
 
 use std::collections::{HashMap, HashSet};
@@ -96,6 +96,7 @@ mod tests {
 }
 
 pub enum Row<'a> {
+    Group(&'a threadterm_client::protocol::group::GroupSummary),
     Project { id: String, name: String, open: bool, count: usize },
     Branch { key: String, name: String, attention: &'static str },
     OtherBranches { project_id: String, count: usize, open: bool },
@@ -104,6 +105,7 @@ pub enum Row<'a> {
 }
 
 pub struct Tree<'a> {
+    pub groups: &'a [threadterm_client::protocol::group::GroupSummary],
     pub projects: &'a [ProjectRow],
     pub sessions: &'a [Session],
     pub trees: &'a HashMap<String, Vec<Worktree>>,
@@ -185,6 +187,20 @@ impl<'a> Tree<'a> {
         for project in self.projects.iter().filter(|p| self.visibility("project", &p.id) == "active") {
             let project_sessions: Vec<&'a Session> =
                 visible.iter().copied().filter(|s| s.project_id.as_deref() == Some(project.id.as_str())).collect();
+            let groups = crate::group::model::ordered_groups(self.groups, &project.id);
+            let member_ids: HashSet<_> = groups.iter().flat_map(|g| g.members.iter().map(|m| m.session_id.as_str())).collect();
+            let scope_rows = |rows: &mut Vec<Row<'a>>, key: String, sessions: Vec<&'a Session>, path: Option<&str>| {
+                let path = path.map(canonical);
+                for g in groups.iter().filter(|g| path.as_ref().is_none_or(|p| *p == canonical(g.worktree_path.as_deref().unwrap_or(&project.path)))) {
+                    rows.push(Row::Group(g));
+                    for m in &g.members {
+                        if let Some(session) = visible.iter().find(|s| s.id == m.session_id) {
+                            rows.push(Row::Session { session, depth: 1 });
+                        }
+                    }
+                }
+                push_sessions(rows, key, sessions.into_iter().filter(|s| !member_ids.contains(s.id.as_str())).collect());
+            };
             let open = !self.closed_projects.contains(&project.id);
             rows.push(Row::Project { id: project.id.clone(), name: project.name.clone(), open, count: project_sessions.len() });
             if !open {
@@ -200,7 +216,7 @@ impl<'a> Tree<'a> {
                 }
             }
             if !project.git || trees.is_empty() {
-                push_sessions(&mut rows, format!("older:{}", project.id), project_sessions);
+                scope_rows(&mut rows, format!("older:{}", project.id), project_sessions, None);
                 continue;
             }
             let sessions_of = |tree: &Worktree| -> Vec<&'a Session> {
@@ -234,7 +250,7 @@ impl<'a> Tree<'a> {
                 let attention = sessions.iter().map(|s| attention(s)).max_by_key(|state| rank(state)).unwrap_or("ended");
                 rows.push(Row::Branch { key: key.clone(), name: label(tree, self.zh), attention });
                 if !self.closed_branches.contains(&key) {
-                    push_sessions(rows, format!("older:{key}"), sessions);
+                    scope_rows(rows, format!("older:{key}"), sessions, Some(&tree.path));
                 }
             };
             for (tree, sessions) in listed {
