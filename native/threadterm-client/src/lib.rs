@@ -6,6 +6,7 @@
 //! JSON, an HMAC challenge/response keyed by `runtime.credential`, then `{v,id,method,params}` requests whose replies
 //! carry the same `id`, interleaved with `{v,event,epoch,seq,data}` events.
 
+pub mod output;
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::channel::{mpsc, oneshot};
 use hmac::{Hmac, Mac};
