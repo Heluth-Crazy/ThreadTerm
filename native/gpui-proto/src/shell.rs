@@ -678,6 +678,12 @@ impl Shell {
             let items = if self.fixture && id == "chat-1" { self.fixture_items.clone() } else { Vec::new() };
             let (p, zh, store, session) = (self.p, self.zh, self.store.clone(), id.clone());
             let view = cx.new(|cx| ChatView::new(session, store, items, p, zh, window, cx));
+            let shell = cx.entity().downgrade();
+            view.update(cx, |view, _| {
+                view.on_open = Some(std::rc::Rc::new(move |id: String, window: &mut Window, cx: &mut App| {
+                    let _ = shell.update(cx, |shell, cx| shell.open_session(id, window, cx));
+                }));
+            });
             if self.options.stream_test {
                 stress::stream_into(view.clone(), self.window, cx);
             } else if self.options.scroll_test {

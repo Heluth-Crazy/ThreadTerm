@@ -111,7 +111,7 @@ fn live_state(session: &Session) -> Option<Live> {
 }
 
 /// `2026-11-27T10:00:00.000Z` → a time; anything else → `None`.
-fn parse_utc(text: &str) -> Option<SystemTime> {
+pub(crate) fn parse_utc(text: &str) -> Option<SystemTime> {
     let (date, time) = text.split_once('T')?;
     let mut date = date.split('-').map(|part| part.parse::<i64>().ok());
     let (year, month, day) = (date.next()??, date.next()??, date.next()??);

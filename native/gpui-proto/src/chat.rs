@@ -12,7 +12,10 @@
 //! turn runs), the stop button cancels the running turn, and approval buttons answer (`chat.approve`). Without the
 //! lease (another window controls the session) everything reads, nothing writes.
 
+mod overview;
+
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,7 +26,7 @@ use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
-use threadterm_client::protocol::{ChatItem, ChatItemEvent, ChatSnapshot};
+use threadterm_client::protocol::{ChatItem, ChatItemEvent, ChatSnapshot, RuntimeEvent};
 
 use crate::palette::Palette;
 use crate::store::{LeaseState, Store, StoreEvent, operation_id};
@@ -163,6 +166,10 @@ pub struct ChatView {
     /// The session's project files for `@` (`filesystem.files`), read the first time `@` is typed.
     files: Option<Vec<String>>,
     files_loading: bool,
+    /// The overview card (delegates, changes, plan) and what it remembers.
+    overview: overview::State,
+    /// Opens another session in the shell (a delegate row of the overview).
+    pub on_open: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
     /// The `@` matches for the text as it is now (computed before drawing).
     mention_matches_cached: Vec<String>,
     /// Picks in open question forms: approval id → question id → chosen option labels.
@@ -244,6 +251,8 @@ impl ChatView {
             files: None,
             files_loading: false,
             mention_matches_cached: Vec::new(),
+            overview: overview::State::default(),
+            on_open: None,
             choosing: None,
             queue: Vec::new(),
             _subscriptions: subscriptions,
@@ -310,7 +319,35 @@ impl ChatView {
 
     fn on_store(&mut self, event: &StoreEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            StoreEvent::Runtime(event) => match event.event.as_str() {
+            StoreEvent::Runtime(event) => {
+                self.overview_event(event, cx);
+                self.on_runtime(event, cx);
+            }
+            StoreEvent::Lease(id) if *id == self.session_id => {
+                self.maybe_connect(cx);
+                if !self.draft_loaded {
+                    self.read_draft(window, cx);
+                }
+                cx.notify();
+            }
+            StoreEvent::Ready => {
+                // A new connection: re-read everything this view shows.
+                self.phase = Phase::Loading;
+                self.buffered = Some(Vec::new());
+                self.connection.clear();
+                self.connecting = false;
+                self.load(cx);
+                self.read_connection(cx);
+                self.read_ui(cx);
+                self.read_queue(cx);
+            }
+            StoreEvent::Changed => cx.notify(),
+            _ => {}
+        }
+    }
+
+    fn on_runtime(&mut self, event: &RuntimeEvent, cx: &mut Context<Self>) {
+        match event.event.as_str() {
                 "chat.item" => {
                     let Ok(data) = serde_json::from_value::<ChatItemEvent>(event.data.clone()) else { return };
                     if data.session_id == self.session_id {
@@ -341,27 +378,6 @@ impl ChatView {
                     }
                 }
                 _ => {}
-            },
-            StoreEvent::Lease(id) if *id == self.session_id => {
-                self.maybe_connect(cx);
-                if !self.draft_loaded {
-                    self.read_draft(window, cx);
-                }
-                cx.notify();
-            }
-            StoreEvent::Ready => {
-                // A new connection: re-read everything this view shows.
-                self.phase = Phase::Loading;
-                self.buffered = Some(Vec::new());
-                self.connection.clear();
-                self.connecting = false;
-                self.load(cx);
-                self.read_connection(cx);
-                self.read_ui(cx);
-                self.read_queue(cx);
-            }
-            StoreEvent::Changed => cx.notify(),
-            _ => {}
         }
     }
 
@@ -1905,10 +1921,31 @@ impl Render for ChatView {
                 .size_full()
                 .into_any_element(),
         };
+        let width = self.overview.width.clone();
+        let entity = cx.entity().downgrade();
+        let overview = self.render_overview(cx);
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
+            // The chat's width decides whether the overview docks; measured here, re-rendered when it changes.
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let w = f32::from(bounds.size.width);
+                        if (width.get() - w).abs() > 0.5 {
+                            width.set(w);
+                            cx.defer(move |cx| {
+                                let _ = entity.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(div().flex_1().min_h_0().child(transcript))
             .when_some(self.notice.clone(), |this, notice| {
                 this.child(
@@ -1920,5 +1957,6 @@ impl Render for ChatView {
             })
             .when_some(self.render_above_composer(window, cx), |this, above| this.child(div().flex().justify_center().child(above)))
             .child(div().flex().justify_center().child(self.render_composer(cx)))
+            .when_some(overview, |this, overview| this.child(overview))
     }
 }

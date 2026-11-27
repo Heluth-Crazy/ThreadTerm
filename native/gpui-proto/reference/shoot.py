@@ -1,6 +1,7 @@
 """Launch the GPUI prototype, wait for its window, screenshot the client area, report timing and memory, then close it.
 
-Usage: python -I shoot.py <exe> <out.png> [--wait <seconds>] [--type <text>] [prototype args...]
+Usage: python -I shoot.py <exe> <out.png> [--wait <seconds>] [--type <text>] [--click x,y]... [--size WxH]
+                          [--drag x1,y1,x2,y2] [prototype args...]
 
 The prototype's stderr (its timing lines) is printed after it closes.
 """
@@ -29,6 +30,21 @@ drag = None
 if "--drag" in args:  # --drag x1,y1,x2,y2: a posted left-button drag in client coordinates (selection checks)
     at = args.index("--drag")
     drag = [int(v) for v in args[at + 1].split(",")]
+    args = args[:at] + args[at + 2:]
+clicks = []
+while "--click" in args:  # --click x,y (repeatable): a posted left click in client coordinates, in order
+    at = args.index("--click")
+    clicks.append([int(v) for v in args[at + 1].split(",")])
+    args = args[:at] + args[at + 2:]
+hold = 0.0
+if "--hold" in args:  # --hold <seconds>: wait after the clicks and typing, before the capture (slow reads)
+    at = args.index("--hold")
+    hold = float(args[at + 1])
+    args = args[:at] + args[at + 2:]
+size = None
+if "--size" in args:  # --size WxH: resize the window before the capture (wide/narrow layouts)
+    at = args.index("--size")
+    size = [int(v) for v in args[at + 1].split("x")]
     args = args[:at] + args[at + 2:]
 wait = 2.5
 if "--wait" in args:  # --wait <seconds>: how long to let data load before the capture
@@ -83,7 +99,16 @@ if not hwnd:
 time.sleep(wait)  # let the data load and fonts, images and the scroll-to-end settle
 user32.ShowWindow(hwnd, 9)
 user32.SetForegroundWindow(hwnd)
+if size:
+    user32.SetWindowPos(hwnd, 0, 0, 0, size[0], size[1], 0x2 | 0x4)  # SWP_NOMOVE | SWP_NOZORDER
 time.sleep(0.8)
+for x, y in clicks:
+    at = (y << 16) | x
+    user32.PostMessageW(hwnd, 0x0200, 0, at)  # WM_MOUSEMOVE
+    time.sleep(0.05)
+    user32.PostMessageW(hwnd, 0x0201, 1, at)  # WM_LBUTTONDOWN
+    user32.PostMessageW(hwnd, 0x0202, 0, at)  # WM_LBUTTONUP
+    time.sleep(0.8)
 if drag:
     x1, y1, x2, y2 = drag
     at = lambda x, y: (y << 16) | x
@@ -106,6 +131,7 @@ if typed:
         user32.PostMessageW(hwnd, 0x0102, ord(ch), 1)  # WM_CHAR
         time.sleep(0.12)
     time.sleep(0.6)
+time.sleep(hold)
 rect = wt.RECT()
 user32.GetClientRect(hwnd, ctypes.byref(rect))
 origin = wt.POINT(0, 0)

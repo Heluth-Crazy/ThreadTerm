@@ -82,6 +82,27 @@ pub struct SessionActivity {
 pub struct SessionDelegation {
     pub id: String,
     pub parent_session_id: String,
+    /// `starting`, `running`, `awaiting_parent`, `awaiting_user`, `cancelling`, `cancel_failed`, `completed`,
+    /// `failed`, `cancelled` or `interrupted`.
+    #[serde(default)]
+    pub state: String,
+    pub branch: Option<String>,
+    /// `read_only`, `ask_before_writes`, `writes_in_workspace` or `full_access`.
+    pub authority: Option<String>,
+    /// Preview of the delegated turn's outcome, for finished delegates.
+    pub outcome: Option<String>,
+    /// Present only while the runtime reports the delegate quiet (the UI never infers quiet itself).
+    pub last_activity_at: Option<String>,
+}
+
+/// A turn's captured change: checkpoints before and after it and how many files differ.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTurnReview {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub file_count: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -230,6 +251,7 @@ pub struct ChatItem {
     pub turn_model: Option<String>,
     /// `ChatContextUsage`: input, output, cache and generation time of the turn.
     pub turn_usage: Option<Value>,
+    pub turn_review: Option<ChatTurnReview>,
 }
 
 /// `chat.snapshot`: the newest page, or the page before `before`. `revision` is the outbox sequence read in the same
