@@ -662,6 +662,31 @@ impl ChatView {
         cx.notify();
     }
 
+    /// The agent's latest plan (`ChatPlanPart`): entries and their status. An empty plan clears the one before it.
+    fn current_plan(&self) -> Option<Vec<(String, String)>> {
+        for item in self.items.iter().rev() {
+            for part in item.parts.iter().rev() {
+                if part.kind != "plan" {
+                    continue;
+                }
+                let entries: Vec<(String, String)> = part
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("entries"))
+                    .and_then(Value::as_array)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter_map(|e| Some((e.get("content")?.as_str()?.to_owned(), e.get("status").and_then(Value::as_str).unwrap_or("pending").to_owned())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return (!entries.is_empty()).then_some(entries);
+            }
+        }
+        None
+    }
+
     /// The `/` menu: commands matching what follows the slash, while the composer holds only that word.
     fn slash_matches(&self, cx: &App) -> Vec<(String, String)> {
         let text = self.composer.read(cx).value();
@@ -1393,7 +1418,30 @@ impl ChatView {
                             .child(SharedString::from(error.clone()))
                     }))
                     .when(!footer.is_empty() && !turn.live(), |this| {
-                        this.child(div().mt(px(18.)).text_size(px(11.)).text_color(p.muted).child(SharedString::from(footer)))
+                        let answer = turn.answer.clone();
+                        this.child(
+                            div()
+                                .mt(px(18.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().text_size(px(11.)).text_color(p.muted).child(SharedString::from(footer)))
+                                .when(!answer.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .id(SharedString::from(format!("copy-{}", turn.key)))
+                                            .size(px(22.))
+                                            .rounded(px(5.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(p.fill_hover))
+                                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(answer.clone())))
+                                            .child(icon("copy", 12., p.faint)),
+                                    )
+                                }),
+                        )
                     }),
             )
             .into_any_element()
@@ -1438,6 +1486,49 @@ impl ChatView {
                             .on_click(cx.listener(move |this, _, _, cx| this.set_option(option_id.clone(), value_set.clone(), cx)))
                             .child(div().flex_1().text_size(px(12.5)).text_color(p.text).child(SharedString::from(name.clone())))
                             .when(selected, |this| this.child(icon("circle-check", 13., p.primary)))
+                    }))
+                    .into_any_element(),
+            );
+        }
+        // The plan, while the agent works through it (`ChatOverview` shows it in the desktop).
+        if let Some(plan) = self.current_plan().filter(|plan| self.live_turn().is_some() || plan.iter().any(|(_, status)| status != "completed")) {
+            let done = plan.iter().filter(|(_, status)| status == "completed").count();
+            return Some(
+                panel()
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .py(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(11.5))
+                            .text_color(p.faint)
+                            .child(icon("list-checks", 12., p.faint))
+                            .child(SharedString::from(format!("{} {done}/{}", if zh { "计划" } else { "Plan" }, plan.len()))),
+                    )
+                    .children(plan.into_iter().take(8).map(|(content, status)| {
+                        let (glyph, color): (&str, Hsla) = match status.as_str() {
+                            "completed" => ("circle-check", p.running),
+                            "in_progress" => ("loader", p.primary),
+                            _ => ("circle", p.faint),
+                        };
+                        div()
+                            .min_h(px(24.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon(glyph, 12., color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .text_color(if status == "completed" { p.muted } else { p.text })
+                                    .child(SharedString::from(content)),
+                            )
                     }))
                     .into_any_element(),
             );
