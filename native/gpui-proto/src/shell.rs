@@ -12,8 +12,11 @@ use threadterm_client::protocol::{ChatItem, Session, Worktree};
 use crate::chat::ChatView;
 use menus::{Dialog, MenuTarget};
 
+mod command;
 mod menus;
 mod settle;
+
+pub use command::OpenCommand;
 use threadterm_workbench::{Language as WbLanguage, Scope as WbScope, View as WbView, Workbench, WorkbenchEvent, WorkbenchTheme};
 use threadterm_terminal::{TerminalHost, TerminalTheme, TerminalView};
 
@@ -120,6 +123,14 @@ pub struct Shell {
     settled_shown: usize,
     settle_notice: Option<(Vec<String>, String)>,
     settle_notice_task: Option<Task<()>>,
+    /// The command palette (Ctrl K / 搜索), while open.
+    command: Option<command::Command>,
+    /// The bell's notifications popover.
+    notifications_open: bool,
+    /// The sidebar is hidden (the header's panel button brings it back).
+    sidebar_collapsed: bool,
+    /// The window's root focus, so Ctrl K reaches the shell when nothing inside has focus.
+    focus: FocusHandle,
     /// 运行: the commands of the open session's project (saved, then detected), while the menu is open.
     run_menu: Option<Vec<RunEntry>>,
     /// The right-hand workbench (files, search, Source Control, agent changes), made on first use, with the language
@@ -194,6 +205,10 @@ impl Shell {
             settled_shown: 10,
             settle_notice: None,
             settle_notice_task: None,
+            command: None,
+            notifications_open: false,
+            sidebar_collapsed: false,
+            focus: cx.focus_handle(),
             run_menu: None,
             workbench: None,
             _subscriptions: subscriptions,
@@ -1100,14 +1115,44 @@ impl Shell {
                             .child(icon("square-terminal", 12., hsla(0., 0., 1., 1.))),
                     )
                     .child(div().flex_1())
-                    .child(icon_button("toggle-sidebar", "panel-left", &p).bg(p.fill_selected))
+                    .child(icon_button("toggle-sidebar", "panel-left", &p).bg(p.fill_selected).on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar_collapsed = true;
+                        cx.notify();
+                    })))
                     .child(div().w(px(4.)))
-                    .child(icon_button("bell", "bell", &p))
+                    .child(
+                        icon_button("bell", "bell", &p)
+                            .relative()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notifications_open = !this.notifications_open;
+                                cx.notify();
+                            }))
+                            .when(self.inbox > 0, |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(2.))
+                                        .right(px(1.))
+                                        .min_w(px(14.))
+                                        .h(px(14.))
+                                        .px(px(3.))
+                                        .rounded(px(7.))
+                                        .bg(rgb(0xff9f0a))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(0x1b1b1b))
+                                        .child(SharedString::from(if self.inbox > 99 { "99+".to_owned() } else { self.inbox.to_string() })),
+                                )
+                            }),
+                    )
                     .child(div().w(px(4.)))
-                    .child(icon_button("new-chat", "square-pen", &p)),
+                    .child(icon_button("new-chat", "square-pen", &p).on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx)))),
             )
             .child(
                 div()
+                    .id("search")
                     .mx(px(10.))
                     .h(px(28.))
                     .px(px(8.))
@@ -1116,6 +1161,8 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(6.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| this.open_command(window, cx)))
                     .child(icon("search", 14., p.faint))
                     .child(div().flex_1().text_color(p.faint).child(if zh { "搜索" } else { "Search" }))
                     .child(div().text_size(px(11.)).text_color(p.faint).child("Ctrl K")),
@@ -1204,6 +1251,12 @@ impl Shell {
             .items_center()
             .bg(p.bg)
             .window_control_area(WindowControlArea::Drag)
+            .when(self.sidebar_collapsed, |this| {
+                this.child(icon_button("show-sidebar", "panel-left", &p).on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_collapsed = false;
+                    cx.notify();
+                })))
+            })
             .child(icon_button("back", "chevron-left", &p))
             .child(
                 div()
@@ -1463,7 +1516,9 @@ impl Render for Shell {
             .bg(p.bg)
             .font_family(crate::UI_FONT)
             .text_color(p.text)
-            .child(self.sidebar(cx))
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &OpenCommand, window, cx| this.open_command(window, cx)))
+            .when(!self.sidebar_collapsed, |this| this.child(self.sidebar(cx)))
             .child(
                 div()
                     .flex_1()
@@ -1485,6 +1540,8 @@ impl Render for Shell {
             )
             .when_some(menu, |this, menu| this.child(menu))
             .when_some(dialog, |this, dialog| this.child(dialog))
+            .when_some(self.render_notifications(cx), |this, popover| this.child(popover))
+            .when_some(self.render_command(cx), |this, command| this.child(command))
             .when_some(issue, |this, issue| this.child(issue))
             .when_some(self.render_run_menu(cx), |this, menu| this.child(menu))
             .when_some(self.picker.clone(), |this, picker| {

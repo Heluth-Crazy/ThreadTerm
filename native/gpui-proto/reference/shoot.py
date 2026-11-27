@@ -38,6 +38,9 @@ while any(flag in args for flag in FLAGS):  # --click / --rclick / --hover x,y[,
     values = [float(v) for v in args[at + 1].split(",")]
     clicks.append((int(values[0]), int(values[1]), values[2] if len(values) > 2 else 0.8, args[at][2:]))
     args = args[:at] + args[at + 2:]
+type_here = "--type-here" in args
+if type_here:
+    args.remove("--type-here")
 hold = 0.0
 if "--hold" in args:  # --hold <seconds>: wait after the clicks and typing, before the capture (slow reads)
     at = args.index("--hold")
@@ -131,9 +134,10 @@ if drag:
     time.sleep(1.5)
 if typed:
     lparam = lambda x, y: (y << 16) | x
-    user32.PostMessageW(hwnd, 0x0201, 1, lparam(820, 795))  # WM_LBUTTONDOWN in the composer
-    user32.PostMessageW(hwnd, 0x0202, 0, lparam(820, 795))
-    time.sleep(0.4)
+    if not type_here:  # --type-here: type into whatever has focus (a palette, a dialog) instead of the composer
+        user32.PostMessageW(hwnd, 0x0201, 1, lparam(820, 795))  # WM_LBUTTONDOWN in the composer
+        user32.PostMessageW(hwnd, 0x0202, 0, lparam(820, 795))
+        time.sleep(0.4)
     for ch in typed:
         print(f"post {ch!r} qpc={time.perf_counter():.6f}")
         user32.PostMessageW(hwnd, 0x0102, ord(ch), 1)  # WM_CHAR
