@@ -14,6 +14,7 @@
 
 mod options;
 mod overview;
+mod page_comments;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -176,6 +177,9 @@ pub struct ChatView {
     /// The session's project files for `@` (`filesystem.files`), read the first time `@` is typed.
     files: Option<Vec<String>>,
     files_loading: bool,
+    /// Chrome page comments being taken into the composer, and whether another change arrived meanwhile.
+    page_comments_busy: bool,
+    page_comments_dirty: bool,
     /// The overview card (delegates, changes, plan) and what it remembers.
     overview: overview::State,
     /// Opens another session in the shell (a delegate row of the overview).
@@ -264,6 +268,8 @@ impl ChatView {
             files_loading: false,
             mention_matches_cached: Vec::new(),
             overview: overview::State::default(),
+            page_comments_busy: false,
+            page_comments_dirty: false,
             on_open: None,
             on_panel: None,
             choosing: None,
@@ -334,12 +340,15 @@ impl ChatView {
         match event {
             StoreEvent::Runtime(event) => {
                 self.overview_event(event, cx);
+                self.page_comment_event(event, window, cx);
                 self.on_runtime(event, cx);
             }
             StoreEvent::Lease(id) if *id == self.session_id => {
                 self.maybe_connect(cx);
                 if !self.draft_loaded {
                     self.read_draft(window, cx);
+                } else {
+                    self.take_page_comments(window, cx);
                 }
                 cx.notify();
             }
@@ -897,6 +906,8 @@ impl ChatView {
                     this.composer.update(cx, |composer, cx| composer.set_value(text, window, cx));
                 }
                 this.maybe_connect(cx);
+                // Page comments that arrived from Chrome while this chat was closed.
+                this.take_page_comments(window, cx);
             });
         })
         .detach();
