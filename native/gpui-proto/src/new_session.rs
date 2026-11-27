@@ -28,7 +28,9 @@ impl NewSession {
         Self { store, shell, p, zh, project, busy: false, error: None }
     }
 
+    /// `mode`: `chat` with an agent, or `terminal` with the `shell` provider (新建终端).
     fn create(&mut self, provider: String, cx: &mut Context<Self>) {
+        let mode = if provider == "shell" { "terminal" } else { "chat" };
         let store = self.store.read(cx);
         let project = self.project.as_ref().and_then(|id| store.projects.iter().find(|p| &p.id == id)).cloned();
         let Some(project) = project.or_else(|| store.projects.first().cloned()) else {
@@ -39,7 +41,7 @@ impl NewSession {
         self.busy = true;
         let request = store.request(
             "session.create",
-            json!({"projectId": project.id, "cwd": project.path, "provider": provider, "mode": "chat", "operationId": operation_id()}),
+            json!({"projectId": project.id, "cwd": project.path, "provider": provider, "mode": mode, "operationId": operation_id()}),
         );
         let (store, shell) = (self.store.clone(), self.shell.clone());
         cx.spawn(async move |this, cx| {
@@ -79,7 +81,8 @@ impl Render for NewSession {
         let p = self.p;
         let zh = self.zh;
         let store = self.store.read(cx);
-        let agents: Vec<(String, String)> = store.providers.iter().filter(|a| a.installed && a.chat).map(|a| (a.id.clone(), a.name.clone())).collect();
+        let mut agents: Vec<(String, String)> = vec![("shell".into(), if zh { "终端".into() } else { "Terminal".into() })];
+        agents.extend(store.providers.iter().filter(|a| a.installed && a.chat).map(|a| (a.id.clone(), a.name.clone())));
         let projects: Vec<(String, String)> = store.projects.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
         let current = self.project.clone().or_else(|| projects.first().map(|(id, _)| id.clone()));
         let shell = self.shell.clone();
@@ -98,7 +101,7 @@ impl Render for NewSession {
                 div()
                     .flex()
                     .items_center()
-                    .child(div().flex_1().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(if zh { "新建对话" } else { "New chat" }))
+                    .child(div().flex_1().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(if zh { "新建" } else { "New session" }))
                     .child(
                         div()
                             .id("close-new")

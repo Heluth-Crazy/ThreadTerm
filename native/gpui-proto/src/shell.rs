@@ -10,6 +10,26 @@ use gpui_kit::*;
 use threadterm_client::protocol::{ChatItem, Session, Worktree};
 
 use crate::chat::ChatView;
+use threadterm_terminal::{TerminalHost, TerminalTheme, TerminalView};
+
+/// What a terminal view asks of its session; the shell sends it with the session's lease, in order.
+enum TermAction {
+    Input(String),
+    Resize(u16, u16),
+}
+
+/// `TerminalHost` for the app: hands keystrokes and grid sizes to the shell's per-terminal task (the view may call
+/// from its parser thread, so only a channel crosses).
+struct TermHost(futures::channel::mpsc::UnboundedSender<TermAction>);
+
+impl TerminalHost for TermHost {
+    fn input(&self, data: String) {
+        let _ = self.0.unbounded_send(TermAction::Input(data));
+    }
+    fn resize(&self, cols: u16, rows: u16) {
+        let _ = self.0.unbounded_send(TermAction::Resize(cols, rows));
+    }
+}
 use crate::desktop::{self, DesktopEvent};
 use crate::new_session::NewSession;
 use crate::pages::{InboxPage, SettingsPage, TerminalsPage};
@@ -55,6 +75,7 @@ pub struct Shell {
     /// Open sessions, in tab order, and the views of those that were shown.
     tabs: Vec<String>,
     views: HashMap<String, Entity<ChatView>>,
+    terminals: HashMap<String, (Entity<TerminalView>, Task<()>)>,
     active: Option<String>,
     fixture_items: Vec<ChatItem>,
     options: Options,
@@ -109,6 +130,7 @@ impl Shell {
             open_folds: HashSet::new(),
             tabs: Vec::new(),
             views: HashMap::new(),
+            terminals: HashMap::new(),
             active: None,
             fixture_items,
             options,
@@ -360,6 +382,10 @@ impl Shell {
         for view in self.views.values() {
             view.update(cx, |view, cx| view.set_palette(p, cx));
         }
+        let theme = if p.dark { TerminalTheme::Dark } else { TerminalTheme::Light };
+        for (view, _) in self.terminals.values() {
+            view.update(cx, |view, cx| view.set_theme(theme, cx));
+        }
         if let Some(page) = &self.settings_page {
             page.update(cx, |page, cx| {
                 page.p = p;
@@ -486,6 +512,9 @@ impl Shell {
             self.tabs.push(id.clone());
         }
         let chat_mode = self.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.mode == "chat");
+        if self.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.mode == "terminal") {
+            self.open_terminal(&id, window, cx);
+        }
         if chat_mode && !self.views.contains_key(&id) {
             let items = if self.fixture && id == "chat-1" { self.fixture_items.clone() } else { Vec::new() };
             let (p, zh, store, session) = (self.p, self.zh, self.store.clone(), id.clone());
@@ -512,11 +541,56 @@ impl Shell {
         cx.notify();
     }
 
+    /// A terminal session's view: output from the runtime's output pipe, input and resizes sent with the lease the
+    /// shell holds for it while the tab is open.
+    fn open_terminal(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.terminals.contains_key(id) || self.fixture {
+            return;
+        }
+        let store = self.store.read(cx);
+        let (Some(client), Some(endpoint)) = (store.client(), store.endpoint()) else { return };
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let theme = if self.p.dark { TerminalTheme::Dark } else { TerminalTheme::Light };
+        let session = id.to_owned();
+        let view = cx.new(|cx| TerminalView::new(session.clone(), client, endpoint, std::sync::Arc::new(TermHost(tx)), theme, window, cx));
+        self.store.update(cx, |store, cx| store.acquire(id, cx));
+        let store = self.store.clone();
+        let task = cx.spawn(async move |_, cx| {
+            use futures::StreamExt as _;
+            while let Some(action) = rx.next().await {
+                // The first resize comes as soon as the view is laid out, usually before the claim has answered:
+                // wait for a claim in flight (not for a lease another window holds; then input is not ours to send).
+                let mut epoch = None;
+                for _ in 0..50 {
+                    let (held, claiming) = store.read_with(cx, |store, _| {
+                        (store.epoch(&session), matches!(store.lease(&session), None | Some(crate::store::LeaseState::Claiming)))
+                    });
+                    epoch = held;
+                    if epoch.is_some() || !claiming {
+                        break;
+                    }
+                    cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+                }
+                let Some(epoch) = epoch else { continue };
+                let (method, params) = match action {
+                    TermAction::Resize(cols, rows) => ("terminal.resize", serde_json::json!({"sessionId": session, "cols": cols, "rows": rows, "leaseEpoch": epoch})),
+                    TermAction::Input(data) => ("terminal.input", serde_json::json!({"sessionId": session, "data": data, "leaseEpoch": epoch})),
+                };
+                let pending = store.read_with(cx, |store, _| store.request(method, params));
+                let _ = pending.await;
+            }
+        });
+        self.terminals.insert(id.to_owned(), (view, task));
+    }
+
     fn close_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(at) = self.tabs.iter().position(|tab| tab == id) else { return };
         self.tabs.remove(at);
-        // Dropping the view releases its lease (ChatView's release hook).
+        // Dropping the view releases its lease (ChatView's release hook); a terminal's is released here.
         self.views.remove(id);
+        if self.terminals.remove(id).is_some() {
+            self.store.update(cx, |store, cx| store.release(id, cx));
+        }
         if self.active.as_deref() == Some(id) {
             self.active = None;
             if let Some(next) = self.tabs.get(at.min(self.tabs.len().saturating_sub(1))).cloned() {
@@ -1000,7 +1074,47 @@ impl Render for Shell {
             Page::Inbox => self.inbox_page.clone().map(|v| v.into_any_element()),
             Page::Terminals => self.terminals_page.clone().map(|v| v.into_any_element()),
         };
-        let body: AnyElement = if let Some(page) = page { page } else { match (self.active_chat(), &session) {
+        let terminal = self.active.as_ref().and_then(|id| self.terminals.get(id)).map(|(view, _)| view.clone());
+        let body: AnyElement = if let Some(page) = page { page } else if let Some(terminal) = terminal {
+            let id = self.active.clone().unwrap_or_default();
+            let busy = matches!(self.store.read(cx).lease(&id), Some(crate::store::LeaseState::Busy | crate::store::LeaseState::Lost(_)));
+            let zh = self.zh;
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(if p.dark { rgb(0x1e1e1e) } else { rgb(0xffffff) })
+                .when(busy, |this| {
+                    this.child(
+                        div()
+                            .h(px(32.))
+                            .px(px(14.))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .bg(p.soft)
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .child(if zh { "另一个窗口正在控制这个终端，这里只能看" } else { "Another window controls this terminal; this view is read-only" })
+                            .child(
+                                div()
+                                    .id("take-over")
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .bg(p.control)
+                                    .text_color(p.text)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let id = id.clone();
+                                        this.store.update(cx, |store, cx| store.take_over(&id, cx));
+                                    }))
+                                    .child(if zh { "接管" } else { "Take over" }),
+                            ),
+                    )
+                })
+                .child(div().flex_1().min_h_0().pl(px(12.)).pt(px(8.)).child(terminal))
+                .into_any_element()
+        } else { match (self.active_chat(), &session) {
             (Some(chat), _) => chat.into_any_element(),
             (None, Some(session)) => div()
                 .size_full()
@@ -1009,7 +1123,7 @@ impl Render for Shell {
                 .justify_center()
                 .text_color(p.muted)
                 .child(SharedString::from(if session.mode == "terminal" {
-                    if self.zh { "终端视图正在接入" } else { "The terminal view is being integrated" }
+                    if self.zh { "正在连接终端…" } else { "Connecting the terminal…" }
                 } else if self.zh {
                     "（无内容）"
                 } else {

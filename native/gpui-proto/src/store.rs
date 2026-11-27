@@ -166,6 +166,11 @@ impl Store {
         self.client.clone()
     }
 
+    /// Where the runtime listens (the output pipe of terminals connects there too).
+    pub fn endpoint(&self) -> Option<Endpoint> {
+        self.endpoint.clone()
+    }
+
     pub fn zh(&self) -> bool {
         self.settings.language.as_deref() != Some("en")
     }
