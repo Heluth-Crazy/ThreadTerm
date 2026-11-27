@@ -13,6 +13,7 @@ use crate::chat::ChatView;
 use menus::{Dialog, MenuTarget};
 
 mod command;
+mod details;
 mod menus;
 mod settle;
 
@@ -131,6 +132,14 @@ pub struct Shell {
     sidebar_collapsed: bool,
     /// The window's root focus, so Ctrl K reaches the shell when nothing inside has focus.
     focus: FocusHandle,
+    /// ⓘ: the session details panel on the right (instead of the workbench).
+    details_open: bool,
+    /// ⋯: the header's session menu, where it opened.
+    more_menu: Option<Point<Pixels>>,
+    /// 配置: the session configuration dialog.
+    config: Option<details::ConfigForm>,
+    /// 全屏: only the open session shows; Esc leaves.
+    fullscreen: bool,
     /// 运行: the commands of the open session's project (saved, then detected), while the menu is open.
     run_menu: Option<Vec<RunEntry>>,
     /// The right-hand workbench (files, search, Source Control, agent changes), made on first use, with the language
@@ -209,6 +218,10 @@ impl Shell {
             notifications_open: false,
             sidebar_collapsed: false,
             focus: cx.focus_handle(),
+            details_open: false,
+            more_menu: None,
+            config: None,
+            fullscreen: false,
             run_menu: None,
             workbench: None,
             _subscriptions: subscriptions,
@@ -739,6 +752,7 @@ impl Shell {
 
     /// A header tool button: opens the panel on that view, or closes it when that view is already open.
     pub fn toggle_panel(&mut self, view: WbView, window: &mut Window, cx: &mut Context<Self>) {
+        self.details_open = false;
         if self.workbench.as_ref().is_some_and(|(_, zh, _)| *zh != self.zh) {
             self.workbench = None;
         }
@@ -1341,8 +1355,15 @@ impl Shell {
                     ),
             )
             .child(div().w(px(8.)))
-            .child(icon_button("info", "info", &p))
-            .child(icon_button("more", "ellipsis", &p))
+            .child(
+                icon_button("info", "info", &p)
+                    .when(self.details_open, |this| this.bg(p.fill_selected))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx))),
+            )
+            .child(icon_button("more", "ellipsis", &p).on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                this.more_menu = if this.more_menu.is_some() { None } else { Some(event.position()) };
+                cx.notify();
+            })))
             .child(div().w(px(20.)))
             .child(
                 div()
@@ -1356,6 +1377,7 @@ impl Shell {
 
     fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
+        let overview = self.active_chat().filter(|_| self.page == Page::Session).and_then(|view| view.update(cx, |view, cx| view.header_overview(cx)));
         let tabs: Vec<AnyElement> = self
             .tabs
             .iter()
@@ -1421,6 +1443,8 @@ impl Shell {
                     .child(icon("plus", 15., p.muted)),
             )
             .child(div().flex_1())
+            // A narrow chat's overview chip (`ChatOverview.tsx` puts it in the header there).
+            .when_some(overview, |this, overview| this.child(div().pr(px(8.)).child(overview)))
             .child(div().h(px(34.)).flex().items_center().child(icon("ellipsis", 15., p.muted)))
     }
 }
@@ -1440,6 +1464,7 @@ impl Render for Shell {
         };
         let terminal = self.active.as_ref().and_then(|id| self.terminals.get(id)).map(|(view, _)| view.clone());
         let panel = self.workbench.as_ref().filter(|(workbench, _, _)| workbench.read(cx).open_view().is_some()).map(|(workbench, _, _)| workbench.clone());
+        let details = if session.is_some() && !self.fullscreen { self.render_details(cx) } else { None };
         let body: AnyElement = if let Some(page) = page { page } else if let Some(terminal) = terminal {
             let id = self.active.clone().unwrap_or_default();
             let busy = matches!(self.store.read(cx).lease(&id), Some(crate::store::LeaseState::Busy | crate::store::LeaseState::Lost(_)));
@@ -1518,7 +1543,13 @@ impl Render for Shell {
             .text_color(p.text)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &OpenCommand, window, cx| this.open_command(window, cx)))
-            .when(!self.sidebar_collapsed, |this| this.child(self.sidebar(cx)))
+            .when(!self.sidebar_collapsed && !self.fullscreen, |this| this.child(self.sidebar(cx)))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.fullscreen && event.keystroke.key == "escape" {
+                    this.fullscreen = false;
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .flex_1()
@@ -1526,15 +1557,27 @@ impl Render for Shell {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.header(session.as_ref(), cx))
+                    .when(!self.fullscreen, |this| this.child(self.header(session.as_ref(), cx)))
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
                             .flex()
-                            .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(self.tab_bar(cx)).child(div().flex_1().min_h_0().child(body)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .when(!self.fullscreen, |this| this.child(self.tab_bar(cx)))
+                                    .child(div().flex_1().min_h_0().child(body)),
+                            )
                             .when_some(panel, |this, panel| {
                                 this.child(div().w(px(440.)).flex_none().h_full().border_l_1().border_color(p.border).child(panel))
+                            })
+                            .when_some(details, |this, details| {
+                                this.child(div().w(px(320.)).flex_none().h_full().border_l_1().border_color(p.border).child(details))
                             }),
                     ),
             )
@@ -1542,6 +1585,8 @@ impl Render for Shell {
             .when_some(dialog, |this, dialog| this.child(dialog))
             .when_some(self.render_notifications(cx), |this, popover| this.child(popover))
             .when_some(self.render_command(cx), |this, command| this.child(command))
+            .when_some(self.render_more_menu(cx), |this, menu| this.child(menu))
+            .when_some(self.render_config(cx), |this, config| this.child(config))
             .when_some(issue, |this, issue| this.child(issue))
             .when_some(self.render_run_menu(cx), |this, menu| this.child(menu))
             .when_some(self.picker.clone(), |this, picker| {

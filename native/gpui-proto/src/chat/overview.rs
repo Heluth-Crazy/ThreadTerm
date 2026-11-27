@@ -330,8 +330,21 @@ impl ChatView {
         cx.notify();
     }
 
-    /// The card, the chip, or nothing; positioned over the chat's top-right corner.
+    /// A wide chat's card (or its chip when collapsed), docked in the chat's top-right corner.
     pub(super) fn render_overview(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.overview_element(false, cx)
+    }
+
+    /// A narrow chat's chip, for the shell's tab bar (as the desktop's header button): the card opens below it, so
+    /// nothing covers the transcript.
+    pub fn header_overview(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.overview_element(true, cx)
+    }
+
+    fn overview_element(&mut self, header: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if header == docked(self.overview.width.get()) {
+            return None;
+        }
         let p = self.p;
         let zh = self.zh;
         let now = SystemTime::now();
@@ -572,23 +585,28 @@ impl ChatView {
                 })
         };
 
-        let corner = div().absolute().top(px(12.)).right(px(16.)).flex().flex_col().items_end().gap(px(6.));
-        Some(if docked && !collapsed {
-            corner.child(card).into_any_element()
-        } else if docked {
-            corner.child(chip()).into_any_element()
-        } else {
-            let open = self.overview.open;
-            corner
+        if !header {
+            let corner = div().absolute().top(px(12.)).right(px(16.)).flex().flex_col().items_end().gap(px(6.));
+            return Some(if collapsed { corner.child(chip()) } else { corner.child(card) }.into_any_element());
+        }
+        let open = self.overview.open;
+        Some(
+            div()
+                .relative()
+                .flex()
+                .items_center()
                 .child(chip())
                 .when(open, |this| {
-                    this.child(card.on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.overview.open = false;
-                        cx.notify();
-                    })))
+                    // Deferred: the popover paints over the transcript, which comes later in the tree.
+                    this.child(deferred(
+                        div().absolute().top(px(34.)).right(px(0.)).child(card.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.overview.open = false;
+                            cx.notify();
+                        }))),
+                    ))
                 })
-                .into_any_element()
-        })
+                .into_any_element(),
+        )
     }
 
     /// A delegated chat's origin line (`DelegationPanel.tsx`): who delegated it, its state and branch.

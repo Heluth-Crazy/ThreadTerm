@@ -131,6 +131,8 @@ pub struct Session {
     pub organization_revision: i64,
     /// The agent's own conversation id; without it the session cannot be continued later (nor released).
     pub native_id: Option<String>,
+    /// `review`, `fix`, `research`, `test` or `docs` (整理 → 意图).
+    pub intent: Option<String>,
     #[serde(default)]
     pub read_only: bool,
     #[serde(default)]
