@@ -160,6 +160,11 @@ pub struct ChatView {
     /// Images to send with the next message (data URL, decoded).
     attachments: Vec<(String, Arc<Image>)>,
     ui: Ui,
+    /// The session's project files for `@` (`filesystem.files`), read the first time `@` is typed.
+    files: Option<Vec<String>>,
+    files_loading: bool,
+    /// The `@` matches for the text as it is now (computed before drawing).
+    mention_matches_cached: Vec<String>,
     /// Picks in open question forms: approval id → question id → chosen option labels.
     picks: HashMap<String, HashMap<String, Vec<String>>>,
     /// The option whose choices are listed above the composer.
@@ -186,7 +191,11 @@ impl ChatView {
                     // The `/` menu and the send button follow the text.
                     cx.notify();
                 }
-                InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+                // With the `@` list open, Enter takes its first file instead of sending.
+                InputEvent::PressEnter { shift: false, .. } => match this.mention_matches_cached.first().cloned() {
+                    Some(path) => this.accept_mention(path, window, cx),
+                    None => this.send(window, cx),
+                },
                 _ => {}
             }),
             cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| this.on_store(event, window, cx)),
@@ -232,6 +241,9 @@ impl ChatView {
             attachments: Vec::new(),
             ui: Ui::default(),
             picks: HashMap::new(),
+            files: None,
+            files_loading: false,
+            mention_matches_cached: Vec::new(),
             choosing: None,
             queue: Vec::new(),
             _subscriptions: subscriptions,
@@ -685,6 +697,71 @@ impl ChatView {
             }
         }
         None
+    }
+
+    /// `@query` at the end of the composer text: where it starts and what follows the `@`.
+    fn mention_query(&self, cx: &App) -> Option<(usize, String)> {
+        let text = self.composer.read(cx).value().to_string();
+        let at = text.rfind('@')?;
+        let query = &text[at + 1..];
+        let starts_word = at == 0 || text[..at].ends_with(char::is_whitespace);
+        (starts_word && !query.contains(char::is_whitespace)).then(|| (at, query.to_owned()))
+    }
+
+    fn mention_matches(&mut self, cx: &mut Context<Self>) -> Vec<String> {
+        let Some((_, query)) = self.mention_query(cx) else { return Vec::new() };
+        if self.files.is_none() && !self.files_loading {
+            self.load_files(cx);
+        }
+        let query = query.to_lowercase();
+        let Some(files) = self.files.as_ref() else { return Vec::new() };
+        // Paths whose file name starts with the query first, then any that contain it.
+        let mut ranked: Vec<(u8, &String)> = files
+            .iter()
+            .filter_map(|path| {
+                let lower = path.to_lowercase();
+                let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower).to_owned();
+                if name.starts_with(&query) {
+                    Some((0, path))
+                } else if lower.contains(&query) {
+                    Some((1, path))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.len().cmp(&b.1.len())));
+        ranked.into_iter().take(8).map(|(_, path)| path.clone()).collect()
+    }
+
+    /// Replaces the trailing `@query` with `@path ` (the agent reads the path relative to the session's folder).
+    fn accept_mention(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((at, _)) = self.mention_query(cx) else { return };
+        let text = self.composer.read(cx).value().to_string();
+        let next = format!("{}@{} ", &text[..at], path);
+        self.composer.update(cx, |composer, cx| composer.set_value(next, window, cx));
+        self.mention_matches_cached.clear();
+        cx.notify();
+    }
+
+    fn load_files(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.store.read(cx).session(&self.session_id).cloned() else { return };
+        let Some(project) = session.project_id.clone() else { return };
+        self.files_loading = true;
+        let mut scope = json!({"projectId": project});
+        if let Some(worktree) = session.worktree_path.clone() {
+            scope["worktreePath"] = json!(worktree);
+        }
+        let request = self.store.read(cx).request("filesystem.files", scope);
+        cx.spawn(async move |this, cx| {
+            let paths = request.await.ok().and_then(|v| v.get("paths").and_then(Value::as_array).cloned()).unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                this.files_loading = false;
+                this.files = Some(paths.iter().filter_map(|p| p.as_str().map(str::to_owned)).collect());
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The `/` menu: commands matching what follows the slash, while the composer holds only that word.
@@ -1455,6 +1532,22 @@ impl ChatView {
         let row = |id: SharedString| {
             div().id(id).min_h(px(30.)).px(px(10.)).py(px(4.)).rounded(px(7.)).flex().items_center().gap(px(10.)).cursor_pointer().hover(move |s| s.bg(p.fill_hover))
         };
+        let mentions = self.mention_matches_cached.clone();
+        if !mentions.is_empty() {
+            return Some(
+                panel()
+                    .children(mentions.into_iter().map(|path| {
+                        let insert = path.clone();
+                        let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
+                        row(SharedString::from(format!("mention-{path}")))
+                            .on_click(cx.listener(move |this, _, window, cx| this.accept_mention(insert.clone(), window, cx)))
+                            .child(icon("file-text", 12., p.muted))
+                            .child(div().text_size(px(12.5)).text_color(p.text).child(SharedString::from(name)))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(p.muted).child(SharedString::from(path)))
+                    }))
+                    .into_any_element(),
+            );
+        }
         let slash = self.slash_matches(cx);
         if !slash.is_empty() {
             let _ = window;
@@ -1793,6 +1886,7 @@ impl Render for ChatView {
                 }
             });
         }
+        self.mention_matches_cached = self.mention_matches(cx);
         // Near the top: fetch the page before. Checked here too, because a programmatic scroll fires no scroll event.
         if matches!(self.phase, Phase::Ready) && self.has_earlier && !self.loading_earlier && self.list.logical_scroll_top().item_ix <= 1 {
             self.load_earlier(cx);
