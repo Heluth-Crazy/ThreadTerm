@@ -267,9 +267,14 @@ impl Shell {
             }
             let action = entry.action.clone();
             let selected = at == active;
+            // `cmd-<key>` for UI Automation (the group probe and screen readers find rows by it).
+            let name = SharedString::from(format!("{} · {}", entry.label, entry.detail));
             list = list.child(
                 div()
                     .id(SharedString::from(format!("command-{}", entry.key)))
+                    .accessibility_id(SharedString::from(format!("cmd-{}", entry.key)))
+                    .role(Role::Button)
+                    .aria_label(name)
                     .h(px(34.))
                     .px(px(10.))
                     .rounded(px(7.))
@@ -344,7 +349,7 @@ impl Shell {
                             }
                             _ => {}
                         }))
-                        .child(div().p(px(10.)).border_b_1().border_color(p.border).child(Input::new(&command.input)))
+                        .child(div().p(px(10.)).border_b_1().border_color(p.border).child(Input::new(&command.input).accessibility_id("command-input")))
                         .child(list)
                         .child(
                             div()
