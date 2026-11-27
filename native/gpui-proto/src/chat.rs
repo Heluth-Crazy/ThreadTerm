@@ -12,6 +12,7 @@
 //! turn runs), the stop button cancels the running turn, and approval buttons answer (`chat.approve`). Without the
 //! lease (another window controls the session) everything reads, nothing writes.
 
+mod options;
 mod overview;
 
 use std::collections::{HashMap, HashSet};
@@ -31,6 +32,9 @@ use threadterm_client::protocol::{ChatItem, ChatItemEvent, ChatSnapshot, Runtime
 use crate::palette::Palette;
 use crate::store::{LeaseState, Store, StoreEvent, operation_id};
 use crate::turns::{self, ImageRef, Turn};
+
+/// The `choosing` key of the model chip's menu (models and thinking levels together).
+const MODEL_MENU: &str = "\u{0}model-menu";
 
 /// `chatImages.ts`: at most four images, 4 MiB of data URLs in all.
 const MAX_IMAGES: usize = 4;
@@ -70,6 +74,10 @@ struct UiOption {
     id: String,
     name: String,
     value: String,
+    /// `mode`, `model`, `thinking` or `other` from the runtime; empty on old rows (guessed from the id and name).
+    category: String,
+    /// `boolean` or `select`; empty on old rows.
+    kind: String,
     choices: Vec<(String, String)>,
 }
 
@@ -93,6 +101,8 @@ impl Ui {
                         id: text(o, "id"),
                         name: text(o, "name"),
                         value: text(o, "value"),
+                        category: text(o, "category"),
+                        kind: text(o, "kind"),
                         choices: o
                             .get("choices")
                             .and_then(Value::as_array)
@@ -1583,64 +1593,30 @@ impl ChatView {
                     .into_any_element(),
             );
         }
-        if let Some(option) = self.choosing.as_ref().and_then(|id| self.ui.options.iter().find(|o| &o.id == id)) {
-            let current = option.value.clone();
-            return Some(
-                panel()
-                    .child(div().px(px(10.)).py(px(4.)).text_size(px(11.5)).text_color(p.faint).child(SharedString::from(option.name.clone())))
-                    .children(option.choices.iter().map(|(value, name)| {
+        if let Some(choosing) = self.choosing.clone() {
+            let groups = options::partition(&self.ui.options);
+            // The model chip (`MODEL_MENU`) lists the models, then the thinking levels; any other chip its own choices.
+            let shown: Vec<&UiOption> = if choosing == MODEL_MENU {
+                [groups.model, groups.thinking].into_iter().flatten().map(|at| &self.ui.options[at]).collect()
+            } else {
+                self.ui.options.iter().filter(|o| o.id == choosing).collect()
+            };
+            if !shown.is_empty() {
+                let mut menu = panel().id("option-menu").max_h(px(360.)).overflow_y_scroll();
+                for option in shown {
+                    let current = option.value.clone();
+                    menu = menu.child(div().px(px(10.)).py(px(4.)).text_size(px(11.5)).text_color(p.faint).child(SharedString::from(options::title(option, zh))));
+                    menu = menu.children(option.choices.iter().map(|(value, name)| {
                         let (option_id, value_set) = (option.id.clone(), value.clone());
                         let selected = *value == current;
                         row(SharedString::from(format!("choice-{}-{value}", option.id)))
                             .on_click(cx.listener(move |this, _, _, cx| this.set_option(option_id.clone(), value_set.clone(), cx)))
-                            .child(div().flex_1().text_size(px(12.5)).text_color(p.text).child(SharedString::from(name.clone())))
+                            .child(div().flex_1().text_size(px(12.5)).text_color(p.text).child(SharedString::from(options::choice_text(option, value, name, zh))))
                             .when(selected, |this| this.child(icon("circle-check", 13., p.primary)))
-                    }))
-                    .into_any_element(),
-            );
-        }
-        // The plan, while the agent works through it (`ChatOverview` shows it in the desktop).
-        if let Some(plan) = self.current_plan().filter(|plan| self.live_turn().is_some() || plan.iter().any(|(_, status)| status != "completed")) {
-            let done = plan.iter().filter(|(_, status)| status == "completed").count();
-            return Some(
-                panel()
-                    .child(
-                        div()
-                            .px(px(10.))
-                            .py(px(4.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(11.5))
-                            .text_color(p.faint)
-                            .child(icon("list-checks", 12., p.faint))
-                            .child(SharedString::from(format!("{} {done}/{}", if zh { "计划" } else { "Plan" }, plan.len()))),
-                    )
-                    .children(plan.into_iter().take(8).map(|(content, status)| {
-                        let (glyph, color): (&str, Hsla) = match status.as_str() {
-                            "completed" => ("circle-check", p.running),
-                            "in_progress" => ("loader", p.primary),
-                            _ => ("circle", p.faint),
-                        };
-                        div()
-                            .min_h(px(24.))
-                            .px(px(10.))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(icon(glyph, 12., color))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .text_color(if status == "completed" { p.muted } else { p.text })
-                                    .child(SharedString::from(content)),
-                            )
-                    }))
-                    .into_any_element(),
-            );
+                    }));
+                }
+                return Some(menu.into_any_element());
+            }
         }
         if !self.queue.is_empty() {
             return Some(
@@ -1685,6 +1661,14 @@ impl ChatView {
         let busy_lease = matches!(self.lease(cx), Some(LeaseState::Busy | LeaseState::Lost(_)));
         let stopped = writable && self.stopped(cx);
         let empty = self.composer.read(cx).value().trim().is_empty() && self.attachments.is_empty();
+        let groups = options::partition(&self.ui.options);
+        let chip_order: Vec<usize> = groups.mode.into_iter().chain(groups.extras.iter().copied()).collect();
+        let model_chip = match (groups.model.map(|at| &self.ui.options[at]), groups.thinking.map(|at| &self.ui.options[at])) {
+            (Some(model), Some(thinking)) => Some(format!("{} · {}", options::chip_text(model, zh), options::thinking_text(thinking, zh))),
+            (Some(model), None) => Some(options::chip_text(model, zh)),
+            (None, Some(thinking)) => Some(format!("{} {}", options::title(thinking, zh), options::thinking_text(thinking, zh))),
+            (None, None) => None,
+        };
         div()
             .w(px(760.))
             .flex_none()
@@ -1797,10 +1781,15 @@ impl ChatView {
                             .when(writable, |this| this.cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(|this, _, _, cx| this.attach(cx))))
                             .child(icon("plus", 15., p.muted)),
                     )
-                    .children(self.ui.options.iter().map(|option| {
-                        let label = option.choices.iter().find(|(value, _)| *value == option.value).map(|(_, name)| name.clone()).unwrap_or_else(|| option.value.clone());
+                    .children(chip_order.into_iter().map(|at| {
+                        let option = &self.ui.options[at];
                         let id = option.id.clone();
                         let open = self.choosing.as_deref() == Some(option.id.as_str());
+                        let boolean = options::is_boolean(option);
+                        let on = boolean && options::is_on(option);
+                        let label = if boolean { format!("{}: {}", options::title(option, zh), options::chip_text(option, zh)) } else { options::chip_text(option, zh) };
+                        let next = option.choices.iter().find(|(value, _)| *value != option.value).map(|(value, _)| value.clone()).unwrap_or_default();
+                        let tip = if running && writable { if zh { "当前回合结束后可用".to_owned() } else { "Available after the current turn".to_owned() } } else { options::title(option, zh) };
                         div()
                             .id(SharedString::from(format!("option-{}", option.id)))
                             .h(px(24.))
@@ -1810,18 +1799,50 @@ impl ChatView {
                             .items_center()
                             .gap(px(4.))
                             .text_size(px(12.))
-                            .text_color(p.muted)
+                            .text_color(if on { p.primary } else { p.muted })
+                            .when(on, |this| this.bg(p.primary.opacity(0.1)))
                             .when(open, |this| this.bg(p.fill_selected))
-                            .when(writable, |this| {
+                            .when(!writable || running, |this| this.opacity(0.55))
+                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(SharedString::from(tip.clone())).build(window, cx))
+                            .when(writable && !running, |this| {
                                 this.cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(move |this, _, _, cx| {
-                                    this.choosing = if this.choosing.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) };
+                                    if boolean {
+                                        this.set_option(id.clone(), next.clone(), cx);
+                                    } else {
+                                        this.choosing = if this.choosing.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) };
+                                    }
                                     cx.notify();
                                 }))
                             })
                             .child(SharedString::from(label))
-                            .child(icon("chevron-down", 11., p.faint))
+                            .when(!boolean, |this| this.child(icon("chevron-down", 11., p.faint)))
                     }))
                     .child(div().flex_1())
+                    .when_some(model_chip, |this, label| {
+                        let open = self.choosing.as_deref() == Some(MODEL_MENU);
+                        this.child(
+                            div()
+                                .id("option-model")
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(12.))
+                                .text_color(p.muted)
+                                .when(open, |this| this.bg(p.fill_selected))
+                                .when(!writable || running, |this| this.opacity(0.55))
+                                .when(writable && !running, |this| {
+                                    this.cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(|this, _, _, cx| {
+                                        this.choosing = if this.choosing.as_deref() == Some(MODEL_MENU) { None } else { Some(MODEL_MENU.to_owned()) };
+                                        cx.notify();
+                                    }))
+                                })
+                                .child(SharedString::from(label))
+                                .child(icon("chevron-down", 11., p.faint)),
+                        )
+                    })
                     .when(running, |this| {
                         this.child(
                             div()
@@ -1924,6 +1945,7 @@ impl Render for ChatView {
         let width = self.overview.width.clone();
         let entity = cx.entity().downgrade();
         let overview = self.render_overview(cx);
+        let origin = self.render_origin(cx);
         div()
             .size_full()
             .relative()
@@ -1946,6 +1968,7 @@ impl Render for ChatView {
                 .absolute()
                 .size_full(),
             )
+            .when_some(origin, |this, origin| this.child(origin))
             .child(div().flex_1().min_h_0().child(transcript))
             .when_some(self.notice.clone(), |this, notice| {
                 this.child(

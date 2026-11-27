@@ -577,6 +577,61 @@ impl ChatView {
         })
     }
 
+    /// A delegated chat's origin line (`DelegationPanel.tsx`): who delegated it, its state and branch.
+    pub(super) fn render_origin(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = self.p;
+        let zh = self.zh;
+        let store = self.store.read(cx);
+        let delegation = store.session(&self.session_id)?.delegation.clone()?;
+        let parent = store.session(&delegation.parent_session_id).cloned();
+        let (state, tone) = state_text(store.session(&self.session_id)?, zh, SystemTime::now());
+        let parent_id = delegation.parent_session_id.clone();
+        Some(
+            div()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(760.))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .text_color(p.muted)
+                        .child(if zh { "委派自" } else { "Delegated by" })
+                        .map(|this| match parent {
+                            Some(parent) => this.child(
+                                div()
+                                    .id("delegation-parent")
+                                    .px(px(4.))
+                                    .rounded(px(5.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.fill_hover))
+                                    .text_color(p.text)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(on_open) = this.on_open.clone() {
+                                            on_open(parent_id.clone(), window, cx);
+                                        }
+                                    }))
+                                    .child(tile(&parent.provider, 12., &p))
+                                    .child(SharedString::from(parent.title)),
+                            ),
+                            None => this.child(if zh { "其他代理" } else { "another agent" }),
+                        })
+                        .child(div().px(px(6.)).rounded(px(5.)).bg(p.soft).text_color(tone_color(tone, &p)).child(SharedString::from(state)))
+                        .when_some(delegation.branch, |this, branch| {
+                            this.child(div().min_w_0().truncate().font_family(crate::MONO_FONT).text_size(px(11.)).text_color(p.faint).child(SharedString::from(branch)))
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn delegate_row(&self, delegate: &Session, now: SystemTime, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
