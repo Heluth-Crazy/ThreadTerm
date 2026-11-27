@@ -892,6 +892,30 @@ impl Shell {
             )
             .child(div().flex_1().min_w_0().truncate().text_color(if ended { p.muted } else { p.text }).child(SharedString::from(session.title.clone())))
             .when_some(dot, |this, color| this.child(div().flex_none().size(px(7.)).rounded_full().bg(color)))
+            // The hover ✓ (`ProjectCatalog.tsx`): 收尾 — stop it and move it to 已收尾; not while it works.
+            .when(!settle::working(session), |this| {
+                let id = session.id.clone();
+                let tip = if self.zh { "收尾：停止它，移到「已收尾」" } else { "Settle: stop it and move it to Settled" };
+                this.group("session-row").child(
+                    div()
+                        .id(SharedString::from(format!("settle-{}", session.id)))
+                        .flex_none()
+                        .size(px(20.))
+                        .rounded(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .invisible()
+                        .group_hover("session-row", |s| s.visible())
+                        .hover(move |s| s.bg(p.fill_hover))
+                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.settle(&id, cx);
+                        }))
+                        .child(icon("check", 12., p.muted)),
+                )
+            })
             .into_any_element()
     }
 
