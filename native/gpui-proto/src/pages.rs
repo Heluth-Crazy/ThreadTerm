@@ -141,6 +141,74 @@ impl SettingsPage {
     }
 }
 
+impl SettingsPage {
+    /// 智能体 (`AgentsSettings.tsx`, the reading part): each agent, whether it is installed and signed in, its version;
+    /// 检查 asks the runtime to detect them again (`provider.refresh`). Installing and signing in run in a terminal
+    /// in the desktop app; here the command can be copied.
+    fn render_agents(&self, zh: bool, cx: &mut Context<Self>) -> Div {
+        let p = self.p;
+        let say = |en: &'static str, cn: &'static str| if zh { cn } else { en };
+        let providers = self.store.read(cx).providers.clone();
+        let store = self.store.clone();
+        card(p)
+            .child(
+                row(p)
+                    .child(labels(
+                        say("Agent CLIs", "智能体命令行"),
+                        Some(&format!("{} {}", providers.iter().filter(|a| a.installed).count(), say("installed", "个已安装"))),
+                        p,
+                    ))
+                    .child(
+                        div()
+                            .id("agents-check")
+                            .px(px(12.))
+                            .h(px(26.))
+                            .rounded(px(7.))
+                            .bg(p.soft)
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.))
+                            .text_color(p.text)
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                store.update(cx, |store, cx| store.write("provider.refresh", json!({}), cx));
+                            })
+                            .child(say("Check", "检查")),
+                    ),
+            )
+            .children(providers.into_iter().enumerate().map(|(at, agent)| {
+                let (state, color): (&str, Hsla) = match (agent.installed, agent.auth.as_deref()) {
+                    (false, _) => (say("Not installed", "未安装"), p.muted),
+                    (true, Some("authenticated")) => (say("Signed in", "已登录"), p.running),
+                    (true, Some("unauthenticated")) => (say("Not signed in", "未登录"), rgb(0xff9f0a).into()),
+                    (true, _) => (say("Sign-in status unknown", "登录状态未知"), p.muted),
+                };
+                let detail = [agent.version.clone(), agent.reason.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                let command = if agent.installed { agent.sign_in.clone() } else { agent.install.clone() }
+                    .and_then(|c| c.get("display").and_then(Value::as_str).map(str::to_owned));
+                row(p)
+                    .child(tile(&agent.id, 22., &p))
+                    .child(labels(&agent.name, (!detail.is_empty()).then_some(detail.as_str()), p))
+                    .child(div().px(px(8.)).h(px(20.)).rounded_full().bg(color.opacity(0.14)).flex().items_center().text_size(px(11.)).text_color(color).child(state))
+                    .when_some(command, |this, command| {
+                        this.child(
+                            div()
+                                .id(SharedString::from(format!("copy-agent-{at}")))
+                                .size(px(26.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.fill_hover))
+                                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(command.clone())))
+                                .child(icon("copy", 13., p.muted)),
+                        )
+                    })
+            }))
+    }
+}
+
 impl Render for SettingsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
@@ -240,6 +308,8 @@ impl Render for SettingsPage {
                                     .child(div().w(px(240.)).child(Input::new(&self.float_shortcut))),
                             ),
                     )
+                    .child(section(say("Agents", "智能体"), p))
+                    .child(self.render_agents(zh, cx))
                     .child(section(say("Performance", "性能"), p))
                     .child(
                         card(p).child(

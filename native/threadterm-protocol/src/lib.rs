@@ -130,6 +130,15 @@ pub struct ProviderCapability {
     pub chat: bool,
     #[serde(default)]
     pub terminal: bool,
+    pub version: Option<String>,
+    /// `authenticated`, `unauthenticated` or `unknown`.
+    pub auth: Option<String>,
+    pub reason: Option<String>,
+    /// The command lines the runtime offers for installing and signing in (`ProviderCommand::display`).
+    pub install: Option<Value>,
+    #[serde(rename = "signIn")]
+    pub sign_in: Option<Value>,
+    pub homepage: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
