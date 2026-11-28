@@ -533,6 +533,8 @@ impl ChatView {
             return;
         };
         let Some(client) = self.store.read(cx).client() else {
+            self.earlier_failed = true;
+            cx.notify();
             return;
         };
         self.loading_earlier = true;
@@ -1447,13 +1449,10 @@ impl ChatView {
             .flex_col()
             .gap(px(if asks { 0. } else { 8. }))
             .when(asks, |s| {
-                s.shadow(vec![BoxShadow {
-                    color: hsla(0., 0., 0., 0.14),
-                    offset: point(px(0.), px(6.)),
-                    blur_radius: px(18.),
-                    spread_radius: px(-6.),
-                    inset: false,
-                }])
+                s.shadow(vec![
+                    BoxShadow { color: p.border, offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(0.5), inset: true },
+                    BoxShadow { color: hsla(0., 0., 0., 0.14), offset: point(px(0.), px(6.)), blur_radius: px(18.), spread_radius: px(-6.), inset: false },
+                ])
             })
             .child(
                 div()
@@ -1742,12 +1741,12 @@ impl ChatView {
         let fold_label = (!pending_question).then(|| turn.fold.as_ref()).flatten().map(|fold| {
             let tool_count = steps.iter().filter(|step| !matches!(step.kind, "thinking" | "commentary")).count();
             let counts = if !turn.live() && tool_count > 0 {
-                if zh { format!("使用 {tool_count} 项工具") } else { format!("Used {tool_count} tools") }
+                if zh { format!("使用 {tool_count} 项工具") } else if tool_count == 1 { "Used 1 tool".into() } else { format!("Used {tool_count} tools") }
             } else {
                 fold.label(zh)
             };
             let lead = if turn.live() { Some(if zh { "正在处理".to_owned() } else { "Working".to_owned() }) } else { elapsed.clone() };
-            [lead, (!counts.is_empty()).then_some(counts)].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+            (lead, counts)
         });
         // `turnFooter.ts`: the model and the token figures; the duration heads the fold when there is one.
         let footer = [turn.fold.is_none().then_some(()).and(elapsed.clone()), turn.model.clone()]
@@ -1858,7 +1857,10 @@ impl ChatView {
                                 .into_any_element(),
                         })))
                     })
-                    .when_some(fold_label, |this, label| {
+                    .when_some(fold_label, |this, (lead, counts)| {
+                        let has_lead = lead.is_some();
+                        let label = [lead.as_deref(), (!counts.is_empty()).then_some(counts.as_str())]
+                            .into_iter().flatten().collect::<Vec<_>>().join(" · ");
                         let live = turn.live();
                         let fold_key = key.clone();
                         this.child(
@@ -1889,8 +1891,11 @@ impl ChatView {
                                     cx.notify();
                                 }))
                                 .child(icon(if live { "loader" } else { "check" }, 12., if live { p.primary } else { p.muted }))
-                                .child(div().min_w_0().truncate().child(SharedString::from(label)))
-                                .when(open, |this| this.child(div().flex_none().child(if zh { "收起" } else { "Collapse" })))
+                                .when_some(lead, |s, lead| s.child(div().min_w_0().truncate().child(SharedString::from(lead))))
+                                .when(!counts.is_empty(), |s| s.child(div().min_w_0().truncate()
+                                    .text_color(if has_lead { p.faint } else { p.muted })
+                                    .child(SharedString::from(if has_lead { format!("· {counts}") } else { counts }))))
+                                .when(open, |this| this.child(div().flex_none().text_size(px(12.)).child(if zh { "收起" } else { "Collapse" })))
                                 .child(div().flex_1())
                                 .child(icon(if open { "chevron-down" } else { "chevron-right" }, 13., p.faint)),
                         )
@@ -2303,7 +2308,7 @@ impl ChatView {
                         Textarea::new(&self.composer)
                             .appearance(false)
                             .bordered(false)
-                            .px(px(5.))
+                            .px(px(4.))
                             .pt(px(4.))
                             .pb(px(2.))
                             .line_height(px(20.25))
@@ -2387,7 +2392,7 @@ impl ChatView {
                                     cx.notify();
                                 }))
                             })
-                            .when(groups.mode == Some(at), |s| s.child(icon("shield", 14., p.muted)))
+                            .when(groups.mode == Some(at), |s| s.child(icon("shield-check", 14., p.muted)))
                             .child(SharedString::from(label))
                     }))
                     .child(div().flex_1())

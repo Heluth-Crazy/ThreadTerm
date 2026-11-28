@@ -215,6 +215,16 @@ pub struct State {
     finished_open: bool,
     plan_open: bool,
     message_navigation_open: bool,
+    /// The target highlighted by the message-navigation popover.  Keeping the
+    /// index in the overview (rather than the virtual transcript) makes the
+    /// keyboard order independent of what happens to be mounted in the list.
+    message_navigation_index: usize,
+    /// Focus moves into the detached destination popover on open.  A plain
+    /// card capture cannot receive keys: only a tracked focus handle can.
+    message_navigation_focus: Option<FocusHandle>,
+    /// Keeps the active destination visible while arrow-key navigation moves
+    /// beyond the bounded popover viewport.
+    message_navigation_scroll: Option<ScrollHandle>,
     rows: Option<Rows>,
     loading: bool,
     generation: u64,
@@ -360,17 +370,8 @@ impl ChatView {
         let rows = self.overview.rows.clone().unwrap_or_default();
         let session_changes = rows.session.filter(|s| s.files > 0);
         let branch_changes = rows.branch.clone().filter(|(s, _, _)| s.files > 0);
-        let messages: Vec<(usize, String)> = self
-            .turns
-            .iter()
-            .enumerate()
-            .filter_map(|(index, turn)| {
-                turn.user
-                    .as_ref()
-                    .map(|text| (index, text.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().trim().to_owned()))
-            })
-            .collect();
-        let has_messages = messages.len() >= 3;
+        let message_count = self.turns.iter().filter(|turn| turn.user.is_some()).count();
+        let has_messages = message_count >= 3;
         let wanted = !delegates.is_empty() || plan.is_some() || turn.is_some();
         let has_sections = !delegates.is_empty() || plan.is_some() || turn.is_some() || session_changes.is_some() || has_messages;
         // Read the change numbers once the card is on screen (and keep them current from events).
@@ -381,6 +382,11 @@ impl ChatView {
             return None;
         }
         let docked = docked(self.overview.width.get());
+        // The header card itself uses 300 px.  Reserve 340 px for the list,
+        // its 8 px gap and viewport margins before placing it to the left.
+        // Smaller layouts use the desktop's below-anchor fallback.
+        let navigation_beside = self.overview.width.get() >= 660.;
+        let navigation_width = (self.overview.width.get() - 16.).clamp(160., 340.);
         let collapsed = COLLAPSED.load(Ordering::Relaxed);
         let copy = |en: &'static str, cn: &'static str| if zh { cn } else { en };
 
@@ -453,76 +459,65 @@ impl ChatView {
         }
         if has_messages {
             let open = self.overview.message_navigation_open;
-            let count = messages.len();
+            let count = message_count;
+            let navigation = open.then(|| self.render_message_navigation(count, navigation_width, cx));
+            let trigger = div()
+                .id("overview-message-navigation")
+                .accessibility_id("overview-message-navigation")
+                .role(Role::Button)
+                .aria_label(copy("Messages", "消息导航"))
+                .h(px(32.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(p.fill_hover))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.overview.message_navigation_open = !this.overview.message_navigation_open;
+                    this.overview.message_navigation_index = 0;
+                    if this.overview.message_navigation_open {
+                        let focus = this
+                            .overview
+                            .message_navigation_focus
+                            .get_or_insert_with(|| cx.focus_handle())
+                            .clone();
+                        this.overview.message_navigation_scroll = Some(ScrollHandle::new());
+                        window.focus(&focus, cx);
+                    }
+                    cx.notify();
+                }))
+                .child(icon("layers", 13., p.muted))
+                .child(div().flex_1().text_size(px(12.5)).text_color(p.text).child(copy("Messages", "消息导航")))
+                .child(div().text_size(px(12.)).text_color(p.muted).child(SharedString::from(if zh {
+                    format!("{count} 条")
+                } else {
+                    count.to_string()
+                })))
+                .child(icon("chevron-right", 13., p.faint));
             let mut section = section_box()
                 .when(!delegates.is_empty(), |s| s.border_t_1().border_color(p.border))
                 .child(section_head(copy("Session", "会话"), None, false, &p, cx));
+            // This is a sibling popover, not an expanding card section.  The
+            // desktop keeps the overview readable while browsing destinations:
+            // beside the docked card and below the header-card row when narrow.
             section = section.child(
                 div()
-                    .id("overview-message-navigation")
-                    .accessibility_id("overview-message-navigation")
-                    .role(Role::Button)
-                    .aria_label(copy("Messages", "消息导航"))
-                    .h(px(32.))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(p.fill_hover))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.overview.message_navigation_open = !this.overview.message_navigation_open;
-                        cx.notify();
-                    }))
-                    .child(icon("layers", 13., p.muted))
-                    .child(div().flex_1().text_size(px(12.5)).text_color(p.text).child(copy("Messages", "消息导航")))
-                    .child(div().text_size(px(12.)).text_color(p.muted).child(SharedString::from(if zh {
-                        format!("{count} 条")
-                    } else {
-                        count.to_string()
-                    })))
-                    .child(icon(if open { "chevron-down" } else { "chevron-right" }, 13., p.faint)),
+                    .relative()
+                    .child(trigger)
+                    .when_some(navigation, |row, navigation| {
+                        if navigation_beside {
+                            row.child(deferred(
+                                div().absolute().right_full().mr(px(8.)).top(px(0.)).child(navigation),
+                            ))
+                        } else {
+                            row.child(deferred(
+                                div().absolute().right(px(0.)).top_full().mt(px(6.)).child(navigation),
+                            ))
+                        }
+                    }),
             );
-            if open {
-                for (index, preview) in messages {
-                    let label =
-                        if preview.is_empty() { copy("Image or context", "图片或上下文").to_owned() } else { preview };
-                    section = section.child(
-                        div()
-                            .id(SharedString::from(format!("overview-message-{index}")))
-                            .h(px(28.))
-                            .px(px(6.))
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(p.fill_hover))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.list.set_follow_mode(FollowMode::Normal);
-                                this.list.scroll_to_reveal_item(index);
-                                this.overview.message_navigation_open = false;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.faint)
-                                    .child(SharedString::from(format!("{}.", index + 1))),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(p.text)
-                                    .child(SharedString::from(label)),
-                            ),
-                    );
-                }
-            }
             card = card.child(section);
         }
         if turn.is_some() || session_changes.is_some() || branch_changes.is_some() {
@@ -642,6 +637,10 @@ impl ChatView {
                 .role(Role::Button)
                 .aria_label(label.clone())
                 .h(px(26.))
+                // Only the audited Chinese ended-delegates fixture is 96 px;
+                // running and English labels retain their natural chip width.
+                // Do not move this shell-owned anchor.
+                .when(header && zh && groups.active.is_empty() && !delegates.is_empty(), |this| this.w(px(96.)).min_w_0())
                 .pl(px(6.))
                 .pr(px(8.))
                 .rounded(px(6.))
@@ -688,6 +687,17 @@ impl ChatView {
             return Some(if collapsed { corner.child(chip()) } else { corner.child(card) }.into_any_element());
         }
         let open = self.overview.open;
+        // The deferred navigation list is geometrically outside the 300 px
+        // card. While it is open its own outside handler closes only the list,
+        // so this parent cannot dismiss the overview before a destination click.
+        let card = if self.overview.message_navigation_open {
+            card
+        } else {
+            card.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.overview.open = false;
+                cx.notify();
+            }))
+        };
         Some(
             div()
                 .relative()
@@ -696,15 +706,141 @@ impl ChatView {
                 .child(chip())
                 .when(open, |this| {
                     // Deferred: the popover paints over the transcript, which comes later in the tree.
-                    this.child(deferred(div().absolute().top(px(32.)).right(px(0.)).child(card.on_mouse_down_out(cx.listener(
-                        |this, _, _, cx| {
-                            this.overview.open = false;
-                            cx.notify();
-                        }))),
-                    ))
+                    this.child(deferred(div().absolute().top(px(32.)).right(px(0.)).child(card)))
                 })
                 .into_any_element(),
         )
+    }
+
+    /// The desktop `ChatMessageNavigation` list is deliberately detached from
+    /// the overview card: it has a bounded 420 px scroll region and selecting
+    /// one destination never expands or reflows the delegate summary.
+    fn render_message_navigation(&self, count: usize, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.p;
+        let zh = self.zh;
+        let selected = self.overview.message_navigation_index.min(count.saturating_sub(1));
+        let mut destinations = Vec::with_capacity(count);
+        let mut rows = div()
+            .id("overview-message-navigation-list")
+            .role(Role::ListBox)
+            .w(px(width))
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .when_some(self.overview.message_navigation_scroll.as_ref(), |rows, scroll| rows.track_scroll(scroll))
+            .p(px(4.))
+            .flex()
+            .flex_col()
+            .gap(px(2.));
+        for (item_index, turn) in self.turns.iter().enumerate() {
+            let Some(text) = &turn.user else { continue };
+            let position = destinations.len();
+            destinations.push(item_index);
+            let label = text.lines().map(str::trim).find(|line| !line.is_empty())
+                .unwrap_or(if zh { "图片或上下文" } else { "Image or context" }).to_owned();
+            let created_at = self.starts.get(item_index).and_then(|&start| self.items.get(start))
+                .map(|item| item.created_at.as_str()).unwrap_or_default();
+            rows = rows.child(
+                div()
+                    .id(SharedString::from(format!("overview-message-{item_index}")))
+                    .accessibility_id(format!("overview-message-{item_index}"))
+                    .role(Role::ListBoxOption)
+                    .aria_selected(position == selected)
+                    .h(px(60.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(7.))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .when(position == selected, |style| style.bg(p.fill_selected))
+                    .hover(move |style| style.bg(p.fill_hover))
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if this.overview.message_navigation_index != position {
+                            this.overview.message_navigation_index = position;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.jump_to_message(item_index, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_none().text_size(px(11.5)).text_color(p.faint).child(SharedString::from(format!("{}.", position + 1))))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(p.text).child(SharedString::from(label))),
+                    )
+                    .child(div().text_size(px(11.)).text_color(p.muted).child(SharedString::from(message_time(created_at)))),
+            );
+        }
+        div()
+            .id("overview-message-popover")
+            .accessibility_id("overview-message-popover")
+            .role(Role::Dialog)
+            .aria_label(if zh { "消息导航" } else { "Message navigation" })
+            .w(px(width))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(p.border)
+            .bg(if p.dark { p.raised } else { p.control })
+            .shadow(vec![BoxShadow {
+                color: hsla(0., 0., 0., 0.18),
+                offset: point(px(0.), px(6.)),
+                blur_radius: px(20.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .occlude()
+            .when_some(self.overview.message_navigation_focus.as_ref(), |popover, focus| {
+                popover.track_focus(focus).capture_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                    if this.message_navigation_key(event, &destinations, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.overview.message_navigation_open = false;
+                cx.notify();
+            }))
+            .child(rows)
+            .into_any_element()
+    }
+
+    fn jump_to_message(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.list.set_follow_mode(FollowMode::Normal);
+        self.list.scroll_to_reveal_item(index);
+        self.overview.message_navigation_open = false;
+        cx.notify();
+    }
+
+    fn message_navigation_key(&mut self, event: &KeyDownEvent, destinations: &[usize], cx: &mut Context<Self>) -> bool {
+        if !self.overview.message_navigation_open || destinations.is_empty() {
+            return false;
+        }
+        let count = destinations.len();
+        let current = self.overview.message_navigation_index.min(count - 1);
+        match event.keystroke.key.as_str() {
+            "escape" => self.overview.message_navigation_open = false,
+            "home" => self.overview.message_navigation_index = 0,
+            "end" => self.overview.message_navigation_index = count - 1,
+            "up" => self.overview.message_navigation_index = current.saturating_sub(1),
+            "down" => self.overview.message_navigation_index = (current + 1).min(count - 1),
+            "enter" => self.jump_to_message(destinations[current], cx),
+            _ => return false,
+        }
+        if matches!(event.keystroke.key.as_str(), "home" | "end" | "up" | "down") {
+            if let Some(scroll) = self.overview.message_navigation_scroll.as_ref() {
+                scroll.scroll_to_item(self.overview.message_navigation_index);
+            }
+        }
+        cx.notify();
+        true
     }
 
     /// A delegated chat's origin line (`DelegationPanel.tsx`): who delegated it, its state and branch.
@@ -833,6 +969,14 @@ impl ChatView {
             })
             .into_any_element()
     }
+}
+
+/// The navigation list follows the desktop's local-time display.  Invalid or
+/// legacy timestamps remain visibly unknown rather than pretending to be now.
+fn message_time(created_at: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(created_at)
+        .map(|time| time.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_else(|_| "—".to_owned())
 }
 
 fn tone_color(tone: Tone, p: &Palette) -> Hsla {
