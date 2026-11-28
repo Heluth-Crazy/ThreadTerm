@@ -5,7 +5,6 @@
 //! review draft with its revision. A comment already in the text (`[shot:<id>]`) is not added twice. It runs when the
 //! draft has loaded and whenever a `reviewDrafts` change for a `chrome:` draft arrives.
 
-use base64::Engine as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
 
@@ -201,6 +200,10 @@ pub fn valid(row: &Value, session_id: &str) -> Option<String> {
     ok.then(|| id.to_owned())
 }
 
+fn comment_fits(count: usize, used: usize, url_len: usize) -> bool {
+    count < MAX_IMAGES && used.saturating_add(url_len) <= MAX_IMAGE_BYTES
+}
+
 impl ChatView {
     /// The composer can take a page comment: this window controls the chat and its draft has loaded.
     fn page_comments_ready(&self, cx: &App) -> bool {
@@ -254,31 +257,86 @@ impl ChatView {
                         failed = true;
                         continue;
                     };
-                    if base64::engine::general_purpose::STANDARD.decode(&chunk).is_err() {
+                    let url = format!("data:image/png;base64,{chunk}");
+                    let Some(image) = decode_data_url(&url) else {
                         failed = true;
                         continue;
-                    }
-                    let url = format!("data:image/png;base64,{chunk}");
+                    };
                     let note = format(&row["draft"], &session, zh);
                     let applied = this.update_in(cx, |this, window, cx| {
                         if !this.page_comments_ready(cx) {
-                            return false;
+                            return None;
                         }
+                        let epoch = this.epoch(cx)?;
+                        let revision = this.draft_revision?;
                         let before = this.composer.read(cx).value().to_string();
-                        if !before.contains(&format!("[shot:{id}]")) {
-                            let total: usize = this.attachments.iter().map(|(u, _)| u.len()).sum::<usize>() + url.len();
-                            if this.attachments.len() < MAX_IMAGES && total <= MAX_IMAGE_BYTES && let Some(image) = decode_data_url(&url) {
-                                this.attachments.push((url.clone(), image));
-                            }
-                            let next = if before.is_empty() { note.clone() } else { format!("{before}\n\n{note}") };
+                        let has_note = before.contains(&format!("[shot:{id}]"));
+                        let has_image = this.attachments.iter().any(|(data, _)| data == &url);
+                        let used: usize = this.attachments.iter().map(|(data, _)| data.len()).sum();
+                        if !has_image && !comment_fits(this.attachments.len(), used, url.len()) {
+                            this.notice = Some(
+                                if zh {
+                                    "页面评论的图片未添加，草稿已保留。移除图片后重试。"
+                                } else {
+                                    "Page comment image was not added. Its draft was kept. Remove an image to retry."
+                                }
+                                .into(),
+                            );
+                            cx.notify();
+                            return Some(Err(()));
+                        }
+                        if !has_image {
+                            this.attachments.push((url, image));
+                        }
+                        if !has_note {
+                            let next = super::attachments::join_drafts(&before, &note);
                             this.composer.update(cx, |composer, cx| composer.set_value(next, window, cx));
                         }
-                        this.save_draft(cx);
+                        let draft_text = super::mention_context::encode_draft(&this.composer.read(cx).value(), &this.mention_context);
+                        let saved = this.draft_saved == draft_text;
                         cx.notify();
-                        true
+                        Some(Ok((draft_text, epoch, revision, saved)))
                     });
-                    if !matches!(applied, Ok(true)) {
-                        break 'pages;
+                    let (draft_text, epoch, revision, saved) = match applied {
+                        Ok(Some(Ok(draft))) => draft,
+                        Ok(Some(Err(()))) => continue,
+                        _ => break 'pages,
+                    };
+                    if !saved {
+                        let write = store.read_with(cx, |s, _| {
+                            s.request(
+                                "chat.draft.save",
+                                json!({
+                                    "sessionId": session, "text": draft_text, "expectedRevision": revision,
+                                    "leaseEpoch": epoch, "operationId": operation_id()
+                                }),
+                            )
+                        });
+                        let receipt = match write.await {
+                            Ok(receipt) => Some(receipt),
+                            // A debounced autosave can win the revision race. Verify the saved marker
+                            // before removing the original review draft in either case.
+                            Err(_) => {
+                                store.read_with(cx, |s, _| s.request("chat.draft.read", json!({"sessionId": session}))).await.ok()
+                            }
+                        };
+                        let marker = format!("[shot:{id}]");
+                        let Some(receipt) = receipt.filter(|r| text(r, "text").contains(&marker)) else {
+                            failed = true;
+                            continue;
+                        };
+                        if this
+                            .update(cx, |this, cx| {
+                                if receipt["revision"].as_i64() >= this.draft_revision {
+                                    this.draft_revision = receipt["revision"].as_i64();
+                                    this.draft_saved = text(&receipt, "text").to_owned();
+                                }
+                                this.save_draft_soon(cx);
+                            })
+                            .is_err()
+                        {
+                            break 'pages;
+                        }
                     }
                     let revision = row.get("revision").cloned().unwrap_or(json!(0));
                     let delete = store.read_with(cx, |store, _| {
@@ -310,7 +368,14 @@ impl ChatView {
 
 #[cfg(test)]
 mod tests {
-    use super::{format, valid};
+    use super::{MAX_IMAGE_BYTES, comment_fits, format, valid};
+
+    #[test]
+    fn a_comment_requires_room_for_its_image_before_applying_text() {
+        assert!(comment_fits(3, MAX_IMAGE_BYTES - 100, 100));
+        assert!(!comment_fits(4, 0, 100));
+        assert!(!comment_fits(0, MAX_IMAGE_BYTES - 99, 100));
+    }
 
     fn row() -> serde_json::Value {
         serde_json::json!({

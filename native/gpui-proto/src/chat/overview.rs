@@ -8,7 +8,7 @@
 //!
 //! The change rows open the workbench panel (the turn and the session on 智能体改动, the branch on 源代码管理).
 //!
-//! Not here yet: Claude's native subagents (`useNativeSubagents`), the message-list section and the turn's own diff
+//! Not here yet: Claude's native subagents (`useNativeSubagents`) and the turn's own diff
 //! dialog (the panel's 智能体改动 lists the same checkpoints).
 
 use std::cell::Cell;
@@ -29,9 +29,9 @@ use crate::palette::Palette;
 use crate::store::operation_id;
 use crate::{icon, tile};
 
-/// The card is 280 px wide; the chat's message column is 760 px.
+/// Desktop docks a 280 px card beside its 920 px message column.
 const CARD_WIDTH: f32 = 280.;
-const COLUMN_WIDTH: f32 = 760.;
+const COLUMN_WIDTH: f32 = 920.;
 /// Room for the card's right margin and the gap to the message column.
 const GUTTER_MARGIN: f32 = 42.;
 
@@ -170,7 +170,9 @@ pub fn turn_changes(items: &[ChatItem], live_turn: Option<&str>) -> Option<(u64,
         if newest.is_none() && (item.turn_id.is_some() || item.turn_review.is_some() || item.role == "user") {
             newest = Some(item);
         }
-        let Some(review) = item.turn_review.as_ref() else { continue };
+        let Some(review) = item.turn_review.as_ref() else {
+            continue;
+        };
         if review.from.is_empty() || review.to.is_empty() || review.file_count == 0 {
             continue;
         }
@@ -212,6 +214,7 @@ pub struct State {
     open: bool,
     finished_open: bool,
     plan_open: bool,
+    message_navigation_open: bool,
     rows: Option<Rows>,
     loading: bool,
     generation: u64,
@@ -263,7 +266,9 @@ impl ChatView {
         if !self.live {
             return;
         }
-        let Some(session) = self.store.read(cx).session(&self.session_id).cloned() else { return };
+        let Some(session) = self.store.read(cx).session(&self.session_id).cloned() else {
+            return;
+        };
         self.overview.generation += 1;
         self.overview.loading = true;
         let ticket = self.overview.generation;
@@ -355,8 +360,19 @@ impl ChatView {
         let rows = self.overview.rows.clone().unwrap_or_default();
         let session_changes = rows.session.filter(|s| s.files > 0);
         let branch_changes = rows.branch.clone().filter(|(s, _, _)| s.files > 0);
+        let messages: Vec<(usize, String)> = self
+            .turns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, turn)| {
+                turn.user
+                    .as_ref()
+                    .map(|text| (index, text.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().trim().to_owned()))
+            })
+            .collect();
+        let has_messages = messages.len() >= 3;
         let wanted = !delegates.is_empty() || plan.is_some() || turn.is_some();
-        let has_sections = !delegates.is_empty() || plan.is_some() || turn.is_some() || session_changes.is_some();
+        let has_sections = !delegates.is_empty() || plan.is_some() || turn.is_some() || session_changes.is_some() || has_messages;
         // Read the change numbers once the card is on screen (and keep them current from events).
         if self.overview_shown(wanted || self.overview.rows.is_some()) && self.overview.rows.is_none() && !self.overview.loading {
             self.load_rows(cx);
@@ -371,19 +387,20 @@ impl ChatView {
         // The card.
         let mut card = div()
             .id("overview-card")
-            .w(px(CARD_WIDTH))
+            .accessibility_id("overview-card")
+            .role(Role::Group)
+            .w(px(if docked { CARD_WIDTH } else { 300. }))
             .max_h(px(560.))
             .overflow_y_scroll()
-            .p(px(10.))
-            .rounded(px(12.))
-            .bg(p.raised)
+            .rounded(px(16.))
+            .bg(if p.dark { p.raised } else { p.control })
             .border_1()
             .border_color(p.border)
             .shadow(vec![BoxShadow { color: hsla(0., 0., 0., 0.18), offset: point(px(0.), px(6.)), blur_radius: px(20.), spread_radius: px(0.), inset: false }])
             .flex()
             .flex_col()
-            .gap(px(10.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let section_box = || div().px(px(8.)).pt(px(8.)).pb(px(10.)).flex_none().flex().flex_col().gap(px(2.));
         if !delegates.is_empty() {
             let finished_count = groups.finished.len();
             let count = if groups.active.is_empty() {
@@ -393,7 +410,8 @@ impl ChatView {
             } else {
                 format!("{} active", groups.active.len())
             };
-            let mut section = div().flex().flex_col().gap(px(2.)).child(section_head(copy("Delegated agents", "委派的代理"), Some(count), docked, &p, cx));
+            let mut section =
+                section_box().child(section_head(copy("Delegated agents", "委派的代理"), Some(count), docked, &p, cx));
             for delegate in &groups.active {
                 section = section.child(self.delegate_row(delegate, now, cx));
             }
@@ -404,8 +422,11 @@ impl ChatView {
                 section = section.child(
                     div()
                         .id("overview-finished")
-                        .h(px(26.))
-                        .px(px(4.))
+                        .accessibility_id("overview-finished")
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .h(px(32.))
+                        .px(px(10.))
                         .rounded(px(6.))
                         .flex()
                         .items_center()
@@ -430,12 +451,87 @@ impl ChatView {
             }
             card = card.child(section);
         }
+        if has_messages {
+            let open = self.overview.message_navigation_open;
+            let count = messages.len();
+            let mut section = section_box()
+                .when(!delegates.is_empty(), |s| s.border_t_1().border_color(p.border))
+                .child(section_head(copy("Session", "会话"), None, false, &p, cx));
+            section = section.child(
+                div()
+                    .id("overview-message-navigation")
+                    .accessibility_id("overview-message-navigation")
+                    .role(Role::Button)
+                    .aria_label(copy("Messages", "消息导航"))
+                    .h(px(32.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(p.fill_hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.overview.message_navigation_open = !this.overview.message_navigation_open;
+                        cx.notify();
+                    }))
+                    .child(icon("layers", 13., p.muted))
+                    .child(div().flex_1().text_size(px(12.5)).text_color(p.text).child(copy("Messages", "消息导航")))
+                    .child(div().text_size(px(12.)).text_color(p.muted).child(SharedString::from(if zh {
+                        format!("{count} 条")
+                    } else {
+                        count.to_string()
+                    })))
+                    .child(icon(if open { "chevron-down" } else { "chevron-right" }, 13., p.faint)),
+            );
+            if open {
+                for (index, preview) in messages {
+                    let label =
+                        if preview.is_empty() { copy("Image or context", "图片或上下文").to_owned() } else { preview };
+                    section = section.child(
+                        div()
+                            .id(SharedString::from(format!("overview-message-{index}")))
+                            .h(px(28.))
+                            .px(px(6.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(p.fill_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.list.set_follow_mode(FollowMode::Normal);
+                                this.list.scroll_to_reveal_item(index);
+                                this.overview.message_navigation_open = false;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.faint)
+                                    .child(SharedString::from(format!("{}.", index + 1))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(p.text)
+                                    .child(SharedString::from(label)),
+                            ),
+                    );
+                }
+            }
+            card = card.child(section);
+        }
         if turn.is_some() || session_changes.is_some() || branch_changes.is_some() {
             let head = branch_changes.as_ref().and_then(|(_, name, base)| {
                 let name = name.clone()?;
                 Some(if base.as_deref() == Some(name.as_str()) { format!("{name} · {}", copy("uncommitted", "未提交")) } else { name })
             });
-            let mut section = div().flex().flex_col().gap(px(2.)).child(section_head(copy("Changes", "变更"), head, docked && delegates.is_empty(), &p, cx));
+            let mut section =
+                section_box().child(section_head(copy("Changes", "变更"), head, docked && delegates.is_empty(), &p, cx));
             // A row opens the workbench: the turn and the session on 智能体改动, the branch on 源代码管理.
             let link = |row: Div, id: &'static str, view: WbView, cx: &mut Context<Self>| {
                 row.id(id).rounded(px(6.)).cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(move |this, _, window, cx| {
@@ -542,9 +638,13 @@ impl ChatView {
             let open = self.overview.open;
             div()
                 .id("overview-chip")
-                .h(px(28.))
-                .px(px(10.))
-                .rounded(px(7.))
+                .accessibility_id("overview-chip")
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .h(px(26.))
+                .pl(px(6.))
+                .pr(px(8.))
+                .rounded(px(6.))
                 .when(open, |this| this.bg(p.fill_selected))
                 .text_color(p.muted)
                 .flex()
@@ -561,7 +661,7 @@ impl ChatView {
                     }
                     cx.notify();
                 }))
-                .when(groups.active.is_empty(), |this| this.child(icon("bot", 14., p.muted)))
+                .when(groups.active.is_empty(), |this| this.child(icon("users", 14., p.muted)))
                 .children(groups.active.iter().take(4).map(|d| tile(&d.provider, 16., &p)))
                 .child(div().text_size(px(12.)).text_color(p.text).child(SharedString::from(label)))
                 .when_some(preview.filter(|_| !docked), |this, preview| this.child(div().text_size(px(11.5)).text_color(p.muted).child(SharedString::from(preview))))
@@ -596,8 +696,8 @@ impl ChatView {
                 .child(chip())
                 .when(open, |this| {
                     // Deferred: the popover paints over the transcript, which comes later in the tree.
-                    this.child(deferred(
-                        div().absolute().top(px(34.)).right(px(0.)).child(card.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.child(deferred(div().absolute().top(px(32.)).right(px(0.)).child(card.on_mouse_down_out(cx.listener(
+                        |this, _, _, cx| {
                             this.overview.open = false;
                             cx.notify();
                         }))),
@@ -748,12 +848,12 @@ fn tone_color(tone: Tone, p: &Palette) -> Hsla {
 fn section_head(label: &'static str, count: Option<String>, collapse: bool, p: &Palette, cx: &mut Context<ChatView>) -> Div {
     let p = *p;
     div()
-        .h(px(22.))
-        .px(px(4.))
+        .h(px(28.))
+        .px(px(10.))
         .flex()
         .items_center()
-        .gap(px(6.))
-        .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(p.muted).child(label))
+        .gap(px(8.))
+        .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(p.muted).child(label))
         .child(div().flex_1())
         .when_some(count, |this, count| this.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(p.faint).child(SharedString::from(count))))
         .when(collapse, |this| {
@@ -862,7 +962,8 @@ mod tests {
     #[test]
     fn docks_only_when_the_gutter_fits_the_card() {
         assert!(!docked(1176.));
-        assert!(docked(1404.));
+        assert!(!docked(1563.));
+        assert!(docked(1564.));
         assert!(!docked(0.));
     }
 }

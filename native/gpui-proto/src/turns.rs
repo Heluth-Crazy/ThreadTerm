@@ -56,6 +56,10 @@ pub struct Step {
     pub detail: Option<String>,
     /// `running`, `completed`, `failed`, `cancelled` or none.
     pub status: Option<String>,
+    /// Provider protocol name, shown in the collapsible tool row.
+    pub tool_name: Option<String>,
+    /// Resolve the full saved arguments and result only while a disclosure is open.
+    pub tool_source: Option<(String, usize)>,
 }
 
 /// A request for the user (`ChatApprovalCard.tsx`): a permission with choices, or a question this client cannot answer.
@@ -151,6 +155,9 @@ pub struct Turn {
     pub user_images: Vec<ImageRef>,
     pub fold: Option<Fold>,
     pub answer: String,
+    pub fork_item_id: Option<String>,
+    /// A provider status payload, such as the response to Codex `/status`.
+    pub status_card: Option<serde_json::Value>,
     pub errors: Vec<String>,
     pub elapsed_ms: Option<f64>,
     pub model: Option<String>,
@@ -257,8 +264,38 @@ fn approval(item: &ChatItem, part: &ChatPart, zh: bool) -> Option<Approval> {
     })
 }
 
+/// The two blocks behind a tool disclosure, read from the original persisted part.
+pub fn tool_blocks(part: &ChatPart, zh: bool) -> Vec<(&'static str, String)> {
+    let null = serde_json::Value::Null;
+    let data = part.data.as_ref().unwrap_or(&null);
+    if data["resultRedacted"].as_bool() == Some(true)
+        || part.tool_name.as_deref().is_some_and(|name| name.starts_with("mcp__threadterm__browser_"))
+        || (data["server"] == "threadterm" && data["tool"].as_str().is_some_and(|tool| tool.starts_with("browser_")))
+    {
+        return vec![(if zh { "页面数据" } else { "Page data" },
+            data["browserActivity"]["outcome"].as_str().unwrap_or(if zh { "不可用" } else { "Unavailable" }).to_owned())];
+    }
+    let first = |keys: &[&str]| keys.iter().find_map(|key| data.get(*key).filter(|v| !v.is_null()));
+    let output_keys = ["result", "aggregatedOutput", "output", "rawOutput", "content"];
+    let args = first(&["input", "arguments", "rawInput", "args"]).cloned().or_else(|| {
+        let mut map = data.as_object()?.clone();
+        for key in output_keys.iter().chain(["status", "partialResult", "exitCode", "resultRedacted"].iter()) {
+            map.remove(*key);
+        }
+        (!map.is_empty()).then(|| serde_json::Value::Object(map))
+    });
+    let display = |v: &serde_json::Value| v.as_str().map(str::to_owned)
+        .unwrap_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default());
+    let mut blocks = Vec::new();
+    if let Some(args) = args { blocks.push((if zh { "参数" } else { "Arguments" }, display(&args))); }
+    let result = first(&output_keys).or_else(|| data.get("partialResult")).map(display)
+        .or_else(|| part.text.clone().filter(|v| !v.trim().is_empty()));
+    if let Some(result) = result { blocks.push((if zh { "结果" } else { "Result" }, result)); }
+    blocks
+}
+
 /// The fold row for a tool call: what it did and on what, as `toolActivity.ts::toolEntry` words it (a subset).
-fn tool_step(part: &ChatPart, zh: bool) -> Step {
+fn tool_step(part: &ChatPart, item_id: &str, part_index: usize, zh: bool) -> Step {
     let name = part.tool_name.clone().unwrap_or_default();
     let lower = name.to_ascii_lowercase();
     let data = part.data.as_ref();
@@ -325,7 +362,7 @@ fn tool_step(part: &ChatPart, zh: bool) -> Step {
     } else {
         ("tool", name.clone(), find(&["title", "description"]).map(short))
     };
-    Step { kind, title, detail, status }
+    Step { kind, title, detail, status, tool_name: Some(name), tool_source: Some((item_id.to_owned(), part_index)) }
 }
 
 /// `chatPresentation.ts::formatChatDuration`: `用时 31s`, `用时 1m 10s`.
@@ -466,20 +503,20 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
     let mut prose: Vec<(usize, &str, Option<&str>)> = Vec::new();
     let mut last_process: Option<usize> = None;
     for (index, item) in body.iter().enumerate() {
-        for part in &item.parts {
+        for (part_index, part) in item.parts.iter().enumerate() {
             match part.kind.as_str() {
                 "tool" => {
                     process = true;
                     last_process = Some(index);
                     count_tool(part, &mut fold, &mut read, &mut edited);
-                    steps.push(tool_step(part, zh));
+                    steps.push(tool_step(part, &item.id, part_index, zh));
                 }
                 "thinking" => {
                     process = true;
                     fold.thinking += 1;
                     last_process = Some(index);
                     if let Some(text) = part.text.as_deref().filter(|t| !t.trim().is_empty()) {
-                        steps.push(Step { kind: "thinking", title: if zh { "思考".into() } else { "Thinking".into() }, detail: Some(text.trim().to_owned()), status: None });
+                        steps.push(Step { kind: "thinking", title: if zh { "思考".into() } else { "Thinking".into() }, detail: Some(text.trim().to_owned()), status: None, tool_name: None, tool_source: None });
                     }
                 }
                 "approval" => {
@@ -508,7 +545,7 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
         prose
             .iter()
             .filter(|(_, text, _)| !answer.contains(text))
-            .map(|(_, text, _)| Step { kind: "commentary", title: if zh { "说明".into() } else { "Note".into() }, detail: Some(text.trim().to_owned()), status: None })
+            .map(|(_, text, _)| Step { kind: "commentary", title: if zh { "说明".into() } else { "Note".into() }, detail: Some(text.trim().to_owned()), status: None, tool_name: None, tool_source: None })
             .collect()
     };
     let answer_parts: Vec<&str> = if phased {
@@ -530,6 +567,12 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
         }
     };
 
+    let status_card = body
+        .iter()
+        .flat_map(|item| item.parts.iter())
+        .rev()
+        .find(|part| part.kind == "status")
+        .and_then(|part| part.data.clone());
     let settled = body.iter().rev().find(|item| item.turn_status.is_some());
     let status = settled.and_then(|item| item.turn_status.clone());
     fold.running = status.as_deref() == Some("inProgress");
@@ -540,7 +583,15 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
         user_images: if is_user(first) { images_of(first) } else { Vec::new() },
         user,
         fold: (process || fold.commentary > 0).then_some(fold),
+        fork_item_id: body.iter().rev().find(|item| {
+            item.role == "assistant"
+                && (status.as_deref() == Some("completed") || (status.is_none() && item.turn_origin.as_deref() == Some("history")))
+                && !item.parts.iter().any(|p| matches!(p.status.as_deref(), Some("streaming" | "running" | "pending")))
+                && item.parts.iter().any(|p| p.kind == "text" && p.phase.as_deref() != Some("commentary")
+                    && p.text.as_deref().is_some_and(|text| answer_parts.contains(&text)))
+        }).map(|item| item.id.clone()),
         answer: answer_parts.join("\n\n"),
+        status_card,
         errors,
         elapsed_ms: body.iter().rev().find_map(|item| item.elapsed_ms),
         model: body.iter().find_map(|item| item.turn_model.clone()),
@@ -748,6 +799,18 @@ mod tests {
     }
 
     #[test]
+    fn tool_disclosures_keep_arguments_and_results_and_respect_redaction() {
+        let saved = item(json!({"id":"a","role":"assistant","parts":[{"type":"tool","toolName":"read_file","data":{"arguments":{"path":"README.md"},"result":"contents"}}]}));
+        let mut part = saved.parts[0].clone();
+        let blocks = super::tool_blocks(&part, false);
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0].1.contains("README.md"));
+        assert_eq!(blocks[1], ("Result", "contents".to_owned()));
+        part.data.as_mut().unwrap()["resultRedacted"] = json!(true);
+        assert_eq!(super::tool_blocks(&part, false)[0], ("Page data", "Unavailable".to_owned()));
+    }
+
+    #[test]
     fn question_forms_and_plans_are_answerable_here() {
         let items = vec![
             item(json!({"id":"u1","role":"user","turnId":"t","parts":[{"type":"text","text":"ask me"}]})),
@@ -763,5 +826,29 @@ mod tests {
         assert_eq!(question.questions[0].options, ["Red", "Blue"]);
         assert_eq!(turn.approvals[1].plan.as_deref(), Some("1. Do it"));
         assert!(turn.approvals[2].unsupported);
+    }
+
+    #[test]
+    fn status_parts_are_retained_for_the_transcript_card() {
+        let turns = segment(
+            &[item(json!({
+                "id":"status",
+                "role":"assistant",
+                "parts":[{"type":"status","data":{"model":"gpt-6.1-sol","rateLimits":[{"limitName":"Pro","primary":{"usedPercent":40}}]}}]
+            }))],
+            true,
+        );
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].status_card.as_ref().unwrap()["model"], "gpt-6.1-sol");
+    }
+
+    #[test]
+    fn fork_uses_the_final_completed_assistant_item() {
+        let turns = segment(&[
+            item(json!({"id":"user","role":"user","parts":[{"type":"text","text":"go"}]})),
+            item(json!({"id":"draft","role":"assistant","turnId":"t","parts":[{"type":"text","text":"working","phase":"commentary"}]})),
+            item(json!({"id":"final","role":"assistant","turnId":"t","turnStatus":"completed","parts":[{"type":"text","text":"done","phase":"final_answer"}]})),
+        ], true);
+        assert_eq!(turns[0].fork_item_id.as_deref(), Some("final"));
     }
 }
