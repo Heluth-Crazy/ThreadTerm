@@ -267,6 +267,17 @@ impl Browser {
         }
     }
 
+    // ux-stub (W2): opening an existing browser returns the keyboard to that page.
+    pub fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if self.url.is_some() && let Some(page) = self.page.borrow().as_ref() {
+            window.blur(cx);
+            let _ = page.focus();
+            return;
+        }
+        self.address.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
     fn hide_page(&self) {
         #[cfg(windows)]
         {

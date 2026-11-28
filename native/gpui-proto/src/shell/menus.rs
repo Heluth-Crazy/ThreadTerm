@@ -433,29 +433,31 @@ fn note(text: &str, p: Palette) -> Div {
 enum SessionAction {
     Open,
     Rename,
+    Details,
     Pin,
     Follow,
     Run,
+    Browser,
     Group,
     Device,
-    Details,
     Archive,
     Stop,
     StopArchive,
     Delete,
 }
 
-const SESSION_ACTIONS: [SessionAction; 12] = {
+const SESSION_ACTIONS: [SessionAction; 13] = {
     use SessionAction::*;
     [
         Open,
         Rename,
+        Details,
         Pin,
         Follow,
         Run,
+        Browser,
         Group,
         Device,
-        Details,
         Archive,
         Stop,
         StopArchive,
@@ -476,6 +478,13 @@ pub fn session_menu(shell: &Shell, session_id: &str, cx: &mut Context<Shell>) ->
         let (key, glyph, cn, en, shortcut) = match action {
             Open => ("open", "message-square", "打开", "Open", "Enter"),
             Rename => ("rename", "square-pen", "重命名", "Rename", "F2"),
+            Details => (
+                "details",
+                "info",
+                "会话详情",
+                "Session details",
+                "Alt Enter",
+            ),
             Pin if session.pinned => ("pin", "pin", "取消固定到侧栏", "Unpin from sidebar", ""),
             Pin => ("pin", "pin", "固定到侧栏", "Pin to sidebar", ""),
             Follow if session.followed => (
@@ -487,6 +496,13 @@ pub fn session_menu(shell: &Shell, session_id: &str, cx: &mut Context<Shell>) ->
             ),
             Follow => ("follow", "bell", "关注关键进展", "Follow key updates", ""),
             Run => ("run", "play", "在此运行…", "Run here…", ""),
+            Browser => (
+                "browser",
+                "globe",
+                "打开浏览器…",
+                "Open browser…",
+                "Ctrl Alt /",
+            ),
             Group => ("group", "users", "开始群聊…", "Start group chat…", ""),
             Device => (
                 "other-device",
@@ -495,7 +511,6 @@ pub fn session_menu(shell: &Shell, session_id: &str, cx: &mut Context<Shell>) ->
                 "Open on another device…",
                 "",
             ),
-            Details => ("details", "info", "会话详情", "Session details", ""),
             Archive if archived => ("unsettle", "undo-2", "移出归档", "Restore from archive", ""),
             Archive => ("archive", "archive", "归档", "Archive", "Ctrl Shift A"),
             Stop => ("release", "circle-stop", "停止进程", "Stop process", ""),
@@ -550,6 +565,18 @@ impl Shell {
         self.open_catalogue_menu(MenuTarget::Session(id.to_owned()), at, cx);
     }
 
+    /// Reuse the menu's session selection before opening its details. Title,
+    /// tree and tab keyboard entry points must all retain the same content
+    /// state as the menu action.
+    pub(super) fn open_session_details(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_session_menu_action(id, SessionAction::Details, window, cx);
+    }
+
     fn apply_session_menu_action(
         &mut self,
         id: &str,
@@ -584,6 +611,10 @@ impl Shell {
             Run => {
                 self.open_session(s.id, window, cx);
                 self.open_run_menu(window, cx);
+            }
+            Browser => {
+                self.open_session(s.id, window, cx);
+                self.open_content(Content::Browser, window, cx);
             }
             Group => self.start_group(s.project_id, Some(s.id), window, cx),
             Device => {
@@ -653,6 +684,14 @@ impl Shell {
             }
             let action = match key.key.as_str() {
                 "f2" => SessionAction::Rename,
+                "enter" if key.modifiers.alt && !key.modifiers.control && !key.modifiers.shift => {
+                    SessionAction::Details
+                }
+                "/" | "slash"
+                    if key.modifiers.control && key.modifiers.alt && !key.modifiers.shift =>
+                {
+                    SessionAction::Browser
+                }
                 "a" if key.modifiers.control && key.modifiers.shift && !key.modifiers.alt => {
                     SessionAction::Archive
                 }
@@ -684,7 +723,7 @@ impl Shell {
                         });
                     self.menu_index = Some(index);
                     self.menu_scroll.scroll_to_item(
-                        index + [4, 8, 11].iter().filter(|&&at| at <= index).count(),
+                        index + [5, 9, 12].iter().filter(|&&at| at <= index).count(),
                     );
                 }
                 "enter" | "space" => self.apply_session_menu_action(

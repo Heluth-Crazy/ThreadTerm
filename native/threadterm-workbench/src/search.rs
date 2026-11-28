@@ -377,8 +377,12 @@ impl Workbench {
                     ),
                 )
         };
-        let field =
-            frame(&self.query, self.t("Search in files", "在文件中搜索"), 32.).child(toggles);
+        let field = frame(
+            &self.query,
+            self.t("Search current worktree", "搜索当前工作树的文件内容"),
+            32.,
+        )
+        .child(toggles);
         let mut controls = column()
             .flex_none()
             .px(px(10.))
@@ -456,12 +460,12 @@ impl Workbench {
         let mut summary = if total == 0 {
             self.t("No results.", "没有结果。").to_owned()
         } else if self.lang == Language::Chinese {
-            format!("{files} 个文件中 {total} 个结果")
+            format!("{total} 处 · {files} 个文件")
         } else {
             format!(
-                "{total} {} in {files} {}",
-                if total == 1 { "result" } else { "results" },
-                if files == 1 { "file" } else { "files" }
+                "{total} {} · {files} {}",
+                if total == 1 { "match" } else { "matches" },
+                if files == 1 { "file" } else { "files" },
             )
         };
         if result.truncated {

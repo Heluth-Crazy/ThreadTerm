@@ -193,6 +193,7 @@ pub struct Workbench {
     filters: bool,
     options: [bool; 3],
     search: search::SearchState,
+    file_finder: files::FileFinderState,
     search_menu: Option<search::ResultMenu>,
     project_root: Option<std::path::PathBuf>,
     file_workspace: files::FileWorkspaceState,
@@ -230,11 +231,12 @@ impl Workbench {
         let tr = |en, zh| if lang == Language::Chinese { zh } else { en };
         let mut input =
             |label: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(label));
-        let query = input(tr("Search in files", "在文件中搜索"));
+        let query = input(tr("Search current worktree", "搜索当前工作树的文件内容"));
         let include = input(tr("e.g. src, *.ts", "例如 src, *.ts"));
         let exclude = input(tr("e.g. dist, *.min.js", "例如 dist, *.min.js"));
         let page_percent = input("0–100");
         let stash_message = input(tr("Message (optional)", "说明（可选）"));
+        let file_finder = files::FileFinderState::new(window, lang, cx);
         let message = cx.new(|cx| {
             TextareaState::new(window, cx).rows(2).placeholder(tr(
                 "Message (Ctrl+Enter to commit)",
@@ -255,6 +257,13 @@ impl Workbench {
             cx.subscribe(&page_percent, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.jump_to_percent(cx);
+                }
+            }),
+        );
+        subs.push(
+            cx.subscribe(&file_finder.input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.queue_file_finder(cx)
                 }
             }),
         );
@@ -302,6 +311,7 @@ impl Workbench {
             filters: false,
             options: [false; 3],
             search: Default::default(),
+            file_finder,
             search_menu: None,
             project_root: None,
             file_workspace: Default::default(),
@@ -358,6 +368,7 @@ impl Workbench {
         self.review_files = None;
         self.checkpoint = None;
         self.tree = Tree::default();
+        self.file_finder.reset();
         self.status = None;
         self.branches = None;
         self.search.clear();

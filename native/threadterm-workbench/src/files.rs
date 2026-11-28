@@ -11,6 +11,80 @@ use gpui_kit::{
     },
     prelude::FluentBuilder,
 };
+use serde::Deserialize;
+
+pub(super) struct FileFinderState {
+    pub(super) input: Entity<InputState>,
+    phase: FileFinderPhase,
+    revision: u64,
+    selected: usize,
+    open: bool,
+    scroll: ScrollHandle,
+    debounce: Option<Task<()>>,
+}
+
+#[derive(Clone, Default)]
+enum FileFinderPhase {
+    #[default]
+    Idle,
+    Pending,
+    Results {
+        paths: Vec<String>,
+        truncated: bool,
+    },
+    Error(String),
+}
+
+#[derive(Deserialize)]
+struct FileList {
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+impl FileFinderState {
+    pub(super) fn new(window: &mut Window, lang: Language, cx: &mut App) -> Self {
+        Self {
+            input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(if lang == Language::Chinese {
+                    "按文件名查找"
+                } else {
+                    "Find file by name"
+                })
+            }),
+            phase: FileFinderPhase::Idle,
+            revision: 0,
+            selected: 0,
+            open: false,
+            scroll: ScrollHandle::new(),
+            debounce: None,
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.revision += 1;
+        self.phase = FileFinderPhase::Idle;
+        self.selected = 0;
+        self.open = false;
+        self.debounce = None;
+    }
+}
+
+fn filename_matches(mut paths: Vec<String>, query: &str) -> Vec<String> {
+    let needle = query.to_lowercase();
+    paths.retain(|path| path.to_lowercase().contains(&needle));
+    paths.sort_by_cached_key(|path| {
+        let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+        (
+            !name.starts_with(&needle),
+            !name.contains(&needle),
+            path.to_lowercase(),
+        )
+    });
+    paths.truncate(200);
+    paths
+}
 
 pub(crate) struct FileWorkspaceState {
     pub preview_mode: bool,
@@ -140,6 +214,91 @@ pub(crate) fn new_workspace_path(parent: &str, name: &str) -> Option<String> {
 }
 
 impl Workbench {
+    /// Opens the retained filename finder without changing the explorer's
+    /// folders, selection, or scroll position. Shell maps Ctrl+P here only
+    /// when the Files sidebar owns the shortcut.
+    pub fn focus_file_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_finder.open = true;
+        self.file_finder
+            .input
+            .update(cx, |input, cx| input.focus(window, cx));
+        self.queue_file_finder(cx);
+        cx.notify();
+    }
+
+    fn close_file_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_finder.open = false;
+        self.file_finder.debounce = None;
+        self.sidebar_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn queue_file_finder(&mut self, cx: &mut Context<Self>) {
+        self.file_finder.debounce = None;
+        self.file_finder.revision += 1;
+        let revision = self.file_finder.revision;
+        let query = self.file_finder.input.read(cx).value().trim().to_owned();
+        self.file_finder.selected = 0;
+        if query.is_empty() {
+            self.file_finder.phase = FileFinderPhase::Idle;
+            cx.notify();
+            return;
+        }
+        self.file_finder.phase = FileFinderPhase::Pending;
+        let client = self.client.clone();
+        let params = self.scope.params(serde_json::json!({}));
+        self.file_finder.debounce = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let result = client
+                .call::<FileList>("filesystem.files", params)
+                .await
+                .map_err(|error| error.to_string());
+            let _ = weak.update(cx, |this, cx| {
+                if revision != this.file_finder.revision || !this.file_finder.open {
+                    return;
+                }
+                this.file_finder.phase = match result {
+                    Ok(list) => FileFinderPhase::Results {
+                        paths: filename_matches(list.paths, &query),
+                        truncated: list.truncated,
+                    },
+                    Err(error) => FileFinderPhase::Error(error),
+                };
+                this.file_finder.selected = 0;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn move_file_finder_selection(
+        &mut self,
+        direction: i32,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let FileFinderPhase::Results { paths, .. } = &self.file_finder.phase else {
+            return;
+        };
+        let Some(last) = paths.len().checked_sub(1) else {
+            return;
+        };
+        self.file_finder.selected =
+            (self.file_finder.selected as i32 + direction).clamp(0, last as i32) as usize;
+        self.file_finder
+            .scroll
+            .scroll_to_item(self.file_finder.selected);
+        if activate {
+            if let Some(path) = paths.get(self.file_finder.selected).cloned() {
+                self.open_file(path, None, cx);
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
     fn move_tree_selection(&mut self, direction: i32, activate: bool, cx: &mut Context<Self>) {
         let rows = self.tree.rows();
         let Some(index) = (!rows.is_empty()).then(|| {
@@ -226,7 +385,97 @@ impl Workbench {
             )
     }
 
+    fn file_finder_ui(&self, cx: &mut Context<Self>) -> AnyElement {
+        let phase = self.file_finder.phase.clone();
+        let paths = match &phase {
+            FileFinderPhase::Results { paths, .. } => paths.clone(),
+            _ => Vec::new(),
+        };
+        let mut finder = column()
+            .id("file-finder")
+            .size_full()
+            .p(px(8.))
+            .gap(px(6.))
+            .bg(self.theme.panel)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => this.close_file_finder(window, cx),
+                    "up" => this.move_file_finder_selection(-1, false, cx),
+                    "down" => this.move_file_finder_selection(1, false, cx),
+                    "enter" => this.move_file_finder_selection(0, true, cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .child(
+                line()
+                    .gap(px(6.))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.file_finder.input)
+                                .appearance(false)
+                                .bordered(true)
+                                .aria_label(self.t("Find file by name", "按文件名查找")),
+                        ),
+                    )
+                    .child(
+                        self.text_button("close-file-finder", self.t("Esc", "Esc"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_file_finder(window, cx)
+                            })),
+                    ),
+            );
+        let message = match phase {
+            FileFinderPhase::Idle => self.t("Type a file name.", "输入文件名。").into(),
+            FileFinderPhase::Pending => self.t("Finding files…", "正在查找文件…").into(),
+            FileFinderPhase::Error(error) => error,
+            FileFinderPhase::Results {
+                paths,
+                truncated: _,
+            } if paths.is_empty() => self.t("No matching files.", "没有匹配的文件。").into(),
+            FileFinderPhase::Results { paths, truncated } => {
+                let base = if self.lang == Language::Chinese {
+                    format!("{} 个文件", paths.len())
+                } else {
+                    format!("{} files", paths.len())
+                };
+                if truncated {
+                    format!("{}{}", base, self.t(" · List truncated", " · 列表已截断"))
+                } else {
+                    base
+                }
+            }
+        };
+        finder = finder.child(self.note(message).my(px(0.)).mx(px(2.)));
+        if !paths.is_empty() {
+            let selected = self.file_finder.selected;
+            finder = finder.child(
+                column()
+                    .id("file-finder-results")
+                    .track_scroll(&self.file_finder.scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(paths.into_iter().enumerate().map(|(index, path)| {
+                        let shown = path.clone();
+                        self.row(format!("file-finder-result-{index}"))
+                            .aria_label(path.clone())
+                            .when(index == selected, |row| row.bg(self.theme.selected))
+                            .child(div().min_w_0().truncate().child(shown))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.file_finder.selected = index;
+                                this.open_file(path.clone(), None, cx);
+                            }))
+                    })),
+            );
+        }
+        finder.into_any_element()
+    }
+
     pub(super) fn files_tree_ui(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.file_finder.open {
+            return self.file_finder_ui(cx);
+        }
         let rows = self.tree.rows();
         let create = self.file_workspace.create.as_ref();
         if rows.is_empty() && create.is_none() {
@@ -243,6 +492,11 @@ impl Workbench {
         // `uniform_list` owns the scrolling viewport. Giving its parent a
         // competing scrollbar prevents it from receiving a usable height.
         let mut tree = column().flex_1().min_h_0().p(px(6.));
+        tree = tree.child(
+            self.text_button("open-file-finder", self.t("Find file", "查找文件"))
+                .accessibility_label(self.t("Find file by name", "按文件名查找"))
+                .on_click(cx.listener(|this, _, window, cx| this.focus_file_finder(window, cx))),
+        );
         if let Some(draft) = create {
             tree = tree.child(self.create_row(draft, cx));
         }
@@ -283,6 +537,8 @@ impl Workbench {
                             };
                             let owner = entity.clone();
                             let key_owner = owner.clone();
+                            let double_click_owner = owner.clone();
+                            let double_click_path = path.clone();
                             this.row(format!("entry/{path}"))
                                 .role(Role::TreeItem)
                                 .aria_label(if dir {
@@ -317,6 +573,21 @@ impl Workbench {
                                     this.drafts
                                         .contains_key(&(this.scope.clone(), path.clone())),
                                     |row| row.child("●"),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    move |event: &MouseDownEvent, _, cx| {
+                                        if !dir && event.click_count == 2 {
+                                            double_click_owner.update(cx, |this, cx| {
+                                                this.select_sidebar_file(
+                                                    double_click_path.clone(),
+                                                    None,
+                                                    true,
+                                                    cx,
+                                                )
+                                            });
+                                        }
+                                    },
                                 )
                                 .on_click(move |_, _, cx| {
                                     key_owner.update(cx, |this, cx| {
@@ -1258,7 +1529,21 @@ impl Workbench {
         );
     }
 
+    /// Keep a document in the session details list. This is add-only so a
+    /// second click from a file preview can never turn into an unpin action.
+    pub fn pin_document_if_unpinned(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.file_workspace.pinned.contains(&path) {
+            return;
+        }
+        self.set_document_pin(path, false, cx);
+    }
+
     fn toggle_document_pin(&mut self, path: String, cx: &mut Context<Self>) {
+        let pinned = self.file_workspace.pinned.contains(&path);
+        self.set_document_pin(path, pinned, cx);
+    }
+
+    fn set_document_pin(&mut self, path: String, pinned: bool, cx: &mut Context<Self>) {
         let Some(session_id) = self.active_session.clone() else {
             self.issue = Some(
                 self.t(
@@ -1273,7 +1558,6 @@ impl Workbench {
         if self.busy {
             return;
         }
-        let pinned = self.file_workspace.pinned.contains(&path);
         let expected_session_id = session_id.clone();
         let args = json!({
             "sessionId": session_id,
@@ -1803,6 +2087,23 @@ impl Workbench {
         self.issue = None;
         cx.notify()
     }
+
+    fn select_sidebar_file(
+        &mut self,
+        path: String,
+        location: Option<(u32, u32)>,
+        pin: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree.selected = Some(path.clone());
+        cx.emit(crate::sidebar::FileSelection {
+            path,
+            location,
+            pin,
+        });
+        cx.notify();
+    }
+
     pub fn open_file(
         &mut self,
         path: String,
@@ -1810,10 +2111,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if self.sidebar_list {
-            // ux-w1
-            self.tree.selected = Some(path.clone());
-            cx.emit(crate::sidebar::FileSelection { path, location });
-            cx.notify();
+            self.select_sidebar_file(path, location, false, cx);
             return;
         }
         let changed = self.target.as_ref().map(Target::path) != Some(path.as_str());
@@ -2056,5 +2354,37 @@ impl Workbench {
             },
             cx,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filename_matches;
+
+    #[test]
+    fn filename_finder_prefers_name_prefixes_and_caps_results() {
+        let matches = filename_matches(
+            vec![
+                "docs/feature-notes.md".into(),
+                "src/feature.rs".into(),
+                "src/another-feature.rs".into(),
+                "src/ignored.rs".into(),
+            ],
+            "feature",
+        );
+        assert_eq!(
+            matches,
+            [
+                "docs/feature-notes.md",
+                "src/feature.rs",
+                "src/another-feature.rs",
+            ]
+        );
+
+        let capped = filename_matches(
+            (0..201).map(|index| format!("src/a{index}.rs")).collect(),
+            "a",
+        );
+        assert_eq!(capped.len(), 200);
     }
 }

@@ -51,8 +51,8 @@ impl Shell {
             let active = open == Some(tool);
             let name = if self.zh { cn } else { en };
             let details = tool == Tool::Details;
-            let badge = self.header_git.as_ref().and_then(|(_, _, count)| {
-                (id == "git" && *count > 0).then(|| if *count > 99 { "99+".into() } else { count.to_string() })
+            let badge = self.header_git.as_ref().and_then(|(_, _, paths)| {
+                (id == "git" && !paths.is_empty()).then(|| if paths.len() > 99 { "99+".into() } else { paths.len().to_string() })
             });
             let glyph = icon(glyph, if details { 17. } else { 16. }, if active { p.text } else { p.muted });
             let button = threadterm_workbench::switcher::button(
@@ -97,6 +97,7 @@ impl Shell {
         let on_session = self.page == Page::Session && self.catalogue_scope.is_none();
         let can_configure = on_session && session.is_some();
         let session = session.or_else(|| self.group_header_session(cx)).filter(|_| on_session);
+        let session_id = session.map(|session| session.id.clone());
         let title = session.map(|s| s.title.clone()).or_else(|| {
             self.active
                 .as_ref()
@@ -111,9 +112,9 @@ impl Shell {
             let name = if project.is_some() {
                 branch.clone()
             } else if zh {
-                "所有终端".into()
+                "全部会话".into()
             } else {
-                "all terminals".into()
+                "all sessions".into()
             };
             if zh { format!("返回 {name}") } else { format!("Back to {name}") }
         } else if zh {
@@ -140,18 +141,6 @@ impl Shell {
             .border_b_1()
             .border_color(p.border)
             .window_control_area(WindowControlArea::Drag)
-            .when(self.sidebar_collapsed, |bar| {
-                bar.child(
-                    tip(
-                        icon_button("show-sidebar", "panel-left", &p),
-                        if zh { "显示侧栏" } else { "Show sidebar" },
-                    )
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.show_sidebar_by_user();
-                        cx.notify();
-                    })),
-                )
-            })
             .child(
                 div()
                     .id("back")
@@ -172,6 +161,7 @@ impl Shell {
                     .child(icon("chevron-left", 17., p.muted)),
             )
             .when_some(title, |el, title| {
+                let detail_id = session_id.clone();
                 el.child(
                     div()
                         .ml(px(10.))
@@ -185,12 +175,34 @@ impl Shell {
                         .child(
                             crumb("session-title")
                                 .aria_label(title.clone())
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(move |title| title.border_2().border_color(p.primary))
                                 .h(px(17.))
                                 .line_height(px(17.))
                                 .truncate()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .when(can_configure, |el| el.on_click(cx.listener(|s, _, w, cx| s.open_config(w, cx))))
+                                .when_some(detail_id, |title, id| {
+                                    let menu_id = id.clone();
+                                    title.on_mouse_down(MouseButton::Right, cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
+                                        shell.open_session_menu(&menu_id, event.position, cx);
+                                        cx.stop_propagation();
+                                    })).on_key_down(cx.listener(
+                                        move |shell, event: &KeyDownEvent, window, cx| {
+                                            let key = &event.keystroke;
+                                            if key.key == "enter"
+                                                && key.modifiers.alt
+                                                && !key.modifiers.control
+                                                && !key.modifiers.shift
+                                            {
+                                                shell.open_session_details(&id, window, cx);
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                })
                                 .child(title),
                         )
                         .when_some(project.zip(scope.as_ref()), |col, (project, scope)| {
@@ -248,9 +260,9 @@ impl Shell {
                         .focusable().tab_stop(true).active(move |b| b.bg(p.fill_selected)) // ux-w1
                         .focus_visible(move |b| b.border_2().border_color(p.primary))
                         .role(Role::Button)
-                        .aria_label(if zh { "会话更多操作" } else { "More session actions" })
+                        .aria_label(if zh { "会话操作" } else { "Session actions" })
                         .when(self.more_menu.is_none() && self.menu.is_none(), |b| {
-                            tip(b, if zh { "会话更多操作" } else { "More session actions" })
+                            tip(b, if zh { "会话操作" } else { "Session actions" })
                         })
                         .relative()
                         .child({

@@ -3,8 +3,11 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Local};
 use serde::Deserialize;
-use serde_json::json;
-use threadterm_client::Client;
+use serde_json::{Value, json};
+use threadterm_client::{
+    Client,
+    protocol::{Project, Session},
+};
 
 use super::Verification;
 use crate::{Language, Scope};
@@ -23,6 +26,83 @@ struct Run {
 #[derive(Deserialize)]
 struct Recent {
     runs: Vec<Run>,
+}
+
+#[derive(Deserialize)]
+struct Snapshot {
+    projects: Vec<Project>,
+    sessions: Vec<Session>,
+}
+
+fn directory_key(path: &str) -> String {
+    let path = path.trim_end_matches(['/', '\\']);
+    if path.contains('\\') || path.as_bytes().get(1) == Some(&b':') {
+        let path = path.replace('/', "\\");
+        if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}").to_lowercase();
+        }
+        return path.trim_start_matches(r"\\?\").to_lowercase();
+    }
+    path.to_owned()
+}
+
+fn historical_command(config: &Value) -> Option<String> {
+    let args = config["args"].as_array()?;
+    let last = args.last()?.as_str()?;
+    // Quick Launch writes the exact script as the final shell argument.
+    let shell_arg = args.iter().rev().nth(1)?.as_str()?.to_ascii_lowercase();
+    matches!(shell_arg.as_str(), "/c" | "-c" | "-lc" | "-command").then(|| last.to_owned())
+}
+
+/// The recent feed has a seven-day retention window. The launch configuration
+/// of an older run still records the command that actually ran on this machine.
+async fn older_run(
+    client: &Client,
+    snapshot: Snapshot,
+    project: &str,
+    cwd: &str,
+) -> anyhow::Result<Option<Run>> {
+    let key = directory_key(cwd);
+    let Some(session) = snapshot
+        .sessions
+        .into_iter()
+        .filter(|s| {
+            s.project_id.as_deref() == Some(project)
+                && s.run.is_some()
+                && s.worktree_path
+                    .as_deref()
+                    .is_some_and(|p| directory_key(p) == key)
+        })
+        .max_by_key(|s| DateTime::parse_from_rfc3339(&s.created_at).ok())
+    else {
+        return Ok(None);
+    };
+    let Some(entry) = session.run.as_ref().and_then(|r| r["commandId"].as_str()) else {
+        return Ok(None);
+    };
+    let config: Value = client
+        .call("session.config.read", json!({"sessionId": session.id}))
+        .await?;
+    let Some(command) = historical_command(&config) else {
+        return Ok(None);
+    };
+    let active = matches!(
+        session.status.as_str(),
+        "starting" | "running" | "waiting" | "idle"
+    );
+    let state = match (session.status.as_str(), session.exit_code) {
+        ("exited", Some(0)) => "completed",
+        ("exited", Some(_)) => "failed",
+        (status, _) => status,
+    };
+    Ok(Some(Run {
+        entry_id: entry.to_owned(),
+        command,
+        state: state.to_owned(),
+        started_at: session.created_at,
+        ended_at: (!active).then_some(session.updated_at),
+        exit_code: session.exit_code,
+    }))
 }
 
 fn result_label(run: &Run, zh: bool) -> String {
@@ -79,22 +159,17 @@ pub(super) async fn read(
     paths: Vec<String>,
     lang: Language,
 ) -> anyhow::Result<(Verification, Option<String>)> {
+    let mut snapshot = None;
     let cwd = match scope.worktree_path {
         Some(path) => path,
         None => {
-            #[derive(Deserialize)]
-            struct Projects {
-                projects: Vec<threadterm_client::protocol::Project>,
-            }
-            let snapshot: Projects = client.call("runtime.snapshot", json!({})).await?;
-            let Some(project) = snapshot
-                .projects
-                .into_iter()
-                .find(|p| p.id == scope.project_id)
-            else {
+            let value: Snapshot = client.call("runtime.snapshot", json!({})).await?;
+            let Some(project) = value.projects.iter().find(|p| p.id == scope.project_id) else {
                 return Ok((Verification::default(), None));
             };
-            project.path
+            let path = project.path.clone();
+            snapshot = Some(value);
+            path
         }
     };
     let recent: Recent = client
@@ -103,8 +178,18 @@ pub(super) async fn read(
             json!({"projectId": scope.project_id, "cwd": cwd}),
         )
         .await?;
-    let Some(run) = recent.runs.into_iter().next() else {
-        return Ok((Verification::default(), None));
+    let run = match recent.runs.into_iter().next() {
+        Some(run) => run,
+        None => {
+            let value = match snapshot {
+                Some(snapshot) => snapshot,
+                None => client.call("runtime.snapshot", json!({})).await?,
+            };
+            let Some(run) = older_run(&client, value, &scope.project_id, &cwd).await? else {
+                return Ok((Verification::default(), None));
+            };
+            run
+        }
     };
     let zh = matches!(lang, Language::Chinese);
     let stamp = run.ended_at.as_ref().unwrap_or(&run.started_at);
@@ -164,5 +249,23 @@ mod tests {
             "state":"failed", "startedAt":"2026-11-28T10:00:00Z", "exitCode":2}))
             .unwrap();
         assert_eq!(result_label(&run, true), "失败 (2)");
+    }
+
+    #[test]
+    fn older_runs_match_the_exact_folder_and_show_the_recorded_script() {
+        use super::{directory_key, historical_command};
+        assert_eq!(
+            directory_key(r"\\?\D:\Repo\App"),
+            directory_key("d:/repo/app/")
+        );
+        assert_ne!(directory_key("/repo/App"), directory_key("/repo/app"));
+        assert_eq!(
+            historical_command(&serde_json::json!({"args":["/D","/S","/C","npm test"]})).as_deref(),
+            Some("npm test")
+        );
+        assert_eq!(
+            historical_command(&serde_json::json!({"args":["-l"]})),
+            None
+        );
     }
 }

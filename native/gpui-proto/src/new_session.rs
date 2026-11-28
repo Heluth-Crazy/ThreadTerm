@@ -598,6 +598,7 @@ impl Render for NewSession {
         let locked = self.busy || self.pending_created.is_some();
         div()
             .id("new-session-form")
+            .accessibility_id("new-session-form") // ux-w1: scoped draft opened from a branch.
             .role(Role::Dialog)
             .w(px(448.))
             .max_w(px((f32::from(window.viewport_size().width) - 32.).max(260.)))

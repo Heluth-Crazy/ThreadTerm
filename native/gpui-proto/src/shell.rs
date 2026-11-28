@@ -202,7 +202,7 @@ pub struct Shell {
     overlay_visible: bool,
     chosen_folders: HashMap<String, WbScope>,
     unscoped_panel: Option<WbView>,
-    header_git: Option<(WbScope, Option<String>, usize)>,
+    header_git: Option<(WbScope, Option<String>, Vec<String>)>,
     choosing_folder: bool,
     browser_key: Option<scope::BrowserScope>,
     parked_browsers: HashMap<scope::BrowserScope, (Entity<Browser>, Subscription)>,
@@ -1117,7 +1117,15 @@ impl Shell {
         self.content_file = false; // ux-stub (W2)
         self.runs.panel_open = false;
         match tool {
-            Tool::View(view) => self.toggle_panel(view, window, cx),
+            // ux-stub (W2): use the same sidebar routes until the amended header lands.
+            Tool::View(WbView::Files) => self.show_sidebar_view(SidebarView::Files, window, cx),
+            Tool::View(WbView::Search) => self.show_sidebar_view(SidebarView::Search, window, cx),
+            Tool::View(WbView::SourceControl | WbView::AgentChanges) => {
+                self.show_sidebar_view(SidebarView::Git, window, cx);
+                if let Some(path) = self.header_git.as_ref().and_then(|(_, _, paths)| paths.first()).cloned() {
+                    self.open_content(content::Content::Diff { path, scope: "working-tree".into() }, window, cx);
+                }
+            }
             Tool::Browser => self.toggle_browser(window, cx),
             Tool::Details => self.toggle_details(cx),
         }
@@ -1429,7 +1437,7 @@ impl Render for Shell {
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.remember_focus(window, cx);
                 if this.catalogue_menu_key(event, window, cx) { return; } // ux-w1
-                if this.sidebar_shortcut(event, window, cx) { return; } // ux-w1
+                if !this.covered() && this.entry_shortcut(event, window, cx) { return; } // ux-w1
                 let key = event.keystroke.key.as_str();
                 if this.handle_machine_switcher_key(key, window, cx) {
                     cx.stop_propagation();
@@ -1454,7 +1462,8 @@ impl Render for Shell {
                     cx.notify();
                     return;
                 }
-                if event.keystroke.key == "tab" && event.keystroke.modifiers.control && !this.covered() {
+                if event.keystroke.key == "tab" && event.keystroke.modifiers.control && !this.covered()
+                    && !this.input_owns_shortcuts(window) {
                     this.cycle_tab(event.keystroke.modifiers.shift, window, cx);
                     cx.stop_propagation();
                 }
@@ -1488,7 +1497,7 @@ impl Render for Shell {
             .child(div().size_full().when(framed, |el| el.p(px(10.)))
                 .child(div().relative().size_full().flex().bg(p.bg)
                     .when(framed, |el| el.border_1().border_color(p.border).rounded(px(10.)).overflow_hidden())
-            .when(!self.sidebar_collapsed && !self.fullscreen, |this| {
+            .when(!self.fullscreen, |this| {
                 if self.sidebar_is_rail() {
                     this.child(self.render_sidebar_rail(cx))
                 } else {
@@ -1518,7 +1527,6 @@ impl Render for Shell {
                     ),
             )
             .when(catalog_page && !self.fullscreen, |root| root.child(div().absolute().right_0().top_0().child(self.header(None, compact, cx))))
-            .when(catalog_page && self.sidebar_collapsed && !self.fullscreen, |root| root.child(workbench_landing::show_sidebar(self.p, cx)))
                 ))
             .when_some(self.project_form.clone(), |this, form| this.child(crate::machines::project_overlay(form, cx)))
             .when_some(menu, |this, menu| this.child(menu))

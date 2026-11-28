@@ -5,6 +5,9 @@ use crate::ui::column;
 pub struct FileSelection {
     pub path: String,
     pub location: Option<(u32, u32)>,
+    /// A double-click keeps the preview open and asks the content host to pin
+    /// the document in session details. It is deliberately an add-only action.
+    pub pin: bool,
 }
 impl EventEmitter<FileSelection> for Workbench {}
 
@@ -78,8 +81,8 @@ impl Workbench {
         self.open_diff(Target::Git(path, staged), cx);
     }
 
-    /// Stable scope decoding shared with the sidebar ReviewView. Branch combines
-    /// index and working tree, staged selects the index, and checkpoints use
+    /// Stable scope decoding shared with the sidebar ReviewView. The working-tree
+    /// scope combines index and worktree, staged selects the index, and checkpoints use
     /// review snapshots. Untracked files are handled by the aggregate branch
     /// reader when the runtime provides their working-tree side.
     pub fn open_review_diff(&mut self, path: &str, scope: &str, cx: &mut Context<Self>) {

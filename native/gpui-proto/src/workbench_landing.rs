@@ -1038,7 +1038,7 @@ impl Shell {
     }
 
     pub(crate) fn catalog_sidebar_width(&self) -> f32 {
-        if self.sidebar_collapsed || self.fullscreen {
+        if self.fullscreen {
             0.
         } else if self.sidebar_is_rail() {
             52.
@@ -1048,7 +1048,7 @@ impl Shell {
     }
 
     pub(crate) fn sidebar_hidden(&self) -> bool {
-        self.sidebar_collapsed
+        self.fullscreen
     }
 
     pub(super) fn new_session_in_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1070,7 +1070,7 @@ impl Shell {
         }
     }
 
-    pub(super) fn landing_header(&self, caption: Div, cx: &mut Context<Self>) -> Div {
+    pub(super) fn landing_header(&self, caption: Div, _: &mut Context<Self>) -> Div {
         let p = self.p;
         div()
             .h(px(46.))
@@ -1082,16 +1082,6 @@ impl Shell {
             .border_b_1()
             .border_color(p.border)
             .window_control_area(WindowControlArea::Drag)
-            .when(self.sidebar_collapsed, |bar| {
-                bar.child(
-                    crate::icon_button("show-sidebar", "panel-left", &p).on_click(cx.listener(
-                        |s, _, _, cx| {
-                            s.show_sidebar_by_user();
-                            cx.notify();
-                        },
-                    )),
-                )
-            })
             .child(
                 div()
                     .flex_1()
@@ -1149,17 +1139,6 @@ impl Shell {
         }));
         cx.notify();
     }
-}
-
-pub(super) fn show_sidebar(p: Palette, cx: &mut Context<Shell>) -> impl IntoElement {
-    div().absolute().left(px(8.)).top(px(8.)).child(
-        crate::icon_button("show-sidebar", "panel-left", &p).on_click(cx.listener(
-            |s, _, _, cx| {
-                s.show_sidebar_by_user();
-                cx.notify();
-            },
-        )),
-    )
 }
 
 #[cfg(test)]

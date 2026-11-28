@@ -36,7 +36,10 @@ impl Shell {
         match content {
             Content::Browser => {
                 if !self.browser_open {
-                    self.toggle_browser(window, cx)
+                    self.toggle_browser(window, cx);
+                }
+                if let Some((browser, _)) = &self.browser {
+                    browser.update(cx, |browser, cx| browser.focus_content(window, cx));
                 }
             }
             Content::Details => {

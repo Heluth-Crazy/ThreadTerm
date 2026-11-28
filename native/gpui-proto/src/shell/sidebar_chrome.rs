@@ -1,9 +1,9 @@
 //! Sidebar chrome shared by the full catalogue and its compact rail.
 //!
-//! The rail is intentionally a separate state from a user-hidden sidebar. A
-//! content pane may make the session pane too narrow, but closing that pane
-//! restores only a collapse that the layout made itself.
+//! A compact rail represents either an automatic width response or a manual
+//! sidebar collapse. A content pane closing restores only the former.
 
+use super::sidebar_views::pending_badge_label;
 use super::*;
 
 #[derive(Default)]
@@ -126,11 +126,11 @@ impl Shell {
             )
             .child(
                 crate::tip(
-                    icon_button("toggle-sidebar", "panel-left", &p),
+                    icon_button("toggle-sidebar", "panel-left-close", &p),
                     if zh {
-                        "收起侧栏"
+                        "收起侧栏 · Ctrl+Alt+B"
                     } else {
-                        "Collapse sidebar"
+                        "Collapse sidebar · Ctrl+Alt+B"
                     },
                 )
                 .accessibility_id("toggle-sidebar")
@@ -346,8 +346,8 @@ impl Shell {
             })
     }
 
-    /// D16. The full sidebar is 244 px, the compact rail 52 px, and a manual
-    /// hide remains fully hidden. `content_open` is the workbench/browser pane.
+    /// D16. The full sidebar is 244 px and either kind of collapse is a 52 px
+    /// rail. `content_open` is the workbench/browser pane.
     pub(super) fn update_sidebar_rail(
         &mut self,
         content_open: bool,
@@ -361,7 +361,7 @@ impl Shell {
     }
 
     pub(super) fn sidebar_is_rail(&self) -> bool {
-        !self.sidebar_collapsed && self.sidebar_rail.collapsed_automatically()
+        self.sidebar_collapsed || self.sidebar_rail.collapsed_automatically()
     }
 
     pub(super) fn hide_sidebar_by_user(&mut self) {
@@ -371,6 +371,16 @@ impl Shell {
     pub(super) fn show_sidebar_by_user(&mut self) {
         self.sidebar_collapsed = false;
         self.sidebar_rail.expand_by_user();
+    }
+
+    /// The explicit handle and Ctrl+Alt+B share one user-owned toggle. A rail
+    /// always expands here, whether it came from a manual or automatic rule.
+    pub(super) fn toggle_sidebar_by_user(&mut self) {
+        if self.sidebar_is_rail() {
+            self.show_sidebar_by_user();
+        } else {
+            self.hide_sidebar_by_user();
+        }
     }
 
     pub(super) fn render_sidebar_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -414,7 +424,7 @@ impl Shell {
                 .active(move |button| button.bg(p.fill_selected))
                 .focus_visible(move |button| button.border_2().border_color(p.primary))
                 .tooltip(move |window, cx| crate::tooltip(label.clone(), window, cx))
-                .child(icon(glyph, 15., p.muted))
+                .child(icon(glyph, 18., p.muted))
         };
 
         div()
@@ -430,21 +440,39 @@ impl Shell {
             .items_center()
             .pt(px(8.))
             .gap(px(6.))
-            .child(
-                rail_button(
-                    "rail-collapse".into(),
-                    if zh {
-                        "收起侧栏"
-                    } else {
-                        "Collapse sidebar"
-                    }
-                    .into(),
-                    "panel-left",
-                )
-                .on_click(cx.listener(|shell, _, _, cx| {
-                    shell.hide_sidebar_by_user();
-                    cx.notify();
-                })),
+            .children(
+                [
+                    (SidebarView::Sessions, "rail-view-sessions", "messages-square"),
+                    (SidebarView::Files, "rail-view-files", "folder-tree"),
+                    (SidebarView::Search, "rail-view-search", "search"),
+                    (SidebarView::Git, "rail-view-git", "git-branch"),
+                ]
+                .into_iter()
+                .map(|(view, id, glyph)| {
+                    rail_button(id.into(), self.sidebar_entry_description(view, pending, cx).into(), glyph)
+                        .relative()
+                        .when(view == SidebarView::Sessions && self.sidebar_views.selected != SidebarView::Sessions && pending > 0, |button| {
+                            button.child(
+                                div()
+                                    .absolute()
+                                    .right(px(-3.))
+                                    .top(px(-3.))
+                                    .min_w(px(14.))
+                                    .h(px(14.))
+                                    .rounded_full()
+                                    .bg(rgb(0xff9f0a))
+                                    .text_size(px(9.))
+                                    .text_color(p.bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(pending_badge_label(pending)),
+                            )
+                        })
+                        .on_click(cx.listener(move |shell, _, window, cx| {
+                            shell.show_sidebar_view(view, window, cx);
+                        }))
+                }),
             )
             .child(
                 rail_button(
@@ -471,7 +499,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(pending.to_string()),
+                            .child(pending_badge_label(pending)),
                     )
                 }),
             )
@@ -479,7 +507,7 @@ impl Shell {
                 rail_button(
                     "rail-all-sessions".into(),
                     if zh { "全部会话" } else { "All sessions" }.into(),
-                    "messages-square",
+                    "layers",
                 )
                 .on_click(
                     cx.listener(|shell, _, window, cx| {
@@ -566,8 +594,13 @@ impl Shell {
             .child(
                 rail_button(
                     "expand-sidebar-rail".into(),
-                    if zh { "展开侧栏" } else { "Expand sidebar" }.into(),
-                    "panel-left",
+                    if zh {
+                        "展开侧栏 · Ctrl+Alt+B"
+                    } else {
+                        "Expand sidebar · Ctrl+Alt+B"
+                    }
+                    .into(),
+                    "panel-left-open",
                 )
                 .on_click(cx.listener(|shell, _, _, cx| {
                     shell.show_sidebar_by_user();
@@ -611,5 +644,14 @@ mod tests {
         rail.update(false, false, 600.);
         rail.update(false, true, 300.);
         assert!(rail.collapsed_automatically());
+    }
+
+    #[test]
+    fn manual_collapse_keeps_the_rail_when_the_content_closes() {
+        let mut rail = SidebarRailState::default();
+        rail.update(true, true, 300.);
+        assert!(!rail.collapsed_automatically());
+        rail.update(true, false, 700.);
+        assert!(!rail.collapsed_automatically());
     }
 }

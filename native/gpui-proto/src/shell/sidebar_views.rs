@@ -5,7 +5,7 @@ use super::*;
 use crate::new_session::DraftScope;
 use threadterm_client::protocol::RuntimeEvent;
 use threadterm_workbench::{
-    review::{ReviewEvent, ReviewView, Verification},
+    review::{ReviewEvent, ReviewView},
     sidebar::{FileSelection, RevealInFiles},
 };
 
@@ -117,11 +117,45 @@ impl Shell {
             }
             SidebarView::Git => {
                 if let Some(review) = &self.sidebar_views.review {
-                    review.update(cx, |review, cx| review.focus_sidebar(window, cx));
+                    review.update(cx, |review, cx| {
+                        // The Git entry and header review shortcut always begin
+                        // at the worktree scope. Refreshes and renders preserve
+                        // a scope the person chose inside the review surface.
+                        review.select_working_tree(cx);
+                        review.focus_sidebar(window, cx);
+                    });
                 }
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn sidebar_entry_description(&self, view: SidebarView, pending: usize, cx: &App) -> String {
+        use SidebarView::*;
+        let description = match (view, self.zh) {
+            (Sessions, true) => return format!("会话：聊天、终端、群聊 · {pending} 项需要我"),
+            (Sessions, false) => return format!("Sessions: chats, terminals and groups · {pending} need attention"),
+            (Files, true) => "浏览当前工作树的文件 · Ctrl+Shift+E",
+            (Files, false) => "Browse current worktree files · Ctrl+Shift+E",
+            (Search, true) => "搜索当前工作树的文件内容 · Ctrl+Shift+F",
+            (Search, false) => "Search current worktree contents · Ctrl+Shift+F",
+            (Git, true) => "审查工作区改动 · Ctrl+Shift+G",
+            (Git, false) => "Review working tree changes · Ctrl+Shift+G",
+        };
+        if let Some(scope) = self.panel_scope(cx)
+            && let Some(project) = self.projects.iter().find(|p| p.id == scope.project_id)
+        {
+            format!("{description} · {} › {}", project.name, self.branch_name(&scope))
+        } else {
+            description.into()
+        }
+    }
+
+    pub(super) fn show_file_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_sidebar_view(SidebarView::Files, window, cx);
+        if let Some(list) = &self.sidebar_views.files {
+            list.update(cx, |list, cx| list.focus_file_finder(window, cx));
+        }
     }
 
     pub(super) fn sidebar_shortcut(
@@ -193,7 +227,6 @@ impl Shell {
         if view == SidebarView::Git {
             let Some(session_id) = session else { return };
             if self.sidebar_views.review.is_none() {
-                let verification = self.active_run_verification();
                 let review = cx.new(|cx| {
                     ReviewView::new(
                         client,
@@ -205,7 +238,6 @@ impl Shell {
                         cx,
                     )
                 });
-                review.update(cx, |review, cx| review.set_verification(verification, cx));
                 cx.subscribe_in(
                     &review,
                     window,
@@ -295,6 +327,9 @@ impl Shell {
                     shell.open_session(id, window, cx);
                 }
                 shell.open_document_at(file.path.clone(), file.location, window, cx);
+                if file.pin && let Some(panel) = shell.workspace_workbench(cx) {
+                    panel.update(cx, |panel, cx| panel.pin_document_if_unpinned(file.path.clone(), cx));
+                }
             },
         )
         .detach();
@@ -322,35 +357,6 @@ impl Shell {
     /// Session snapshots retain the command that produced current work. This
     /// appears immediately, then the review entity refreshes it from the
     /// authoritative run history for the selected worktree.
-    fn active_run_verification(&self) -> Verification {
-        let Some(session) = self
-            .active
-            .as_ref()
-            .and_then(|id| self.sessions.iter().find(|session| &session.id == id))
-        else {
-            return Verification::default();
-        };
-        let Some(run) = &session.run else {
-            return Verification::default();
-        };
-        let command = run
-            .get("command")
-            .and_then(|value| value.as_str())
-            .or_else(|| run.get("name").and_then(|value| value.as_str()));
-        let result = match session.status.as_str() {
-            "error" => Some(if self.zh { "失败" } else { "Failed" }),
-            "running" | "starting" => Some(if self.zh { "运行中" } else { "Running" }),
-            _ if session.exit_code == Some(0) => Some(if self.zh { "通过" } else { "Passed" }),
-            _ => None,
-        };
-        Verification {
-            command: command.map(str::to_owned),
-            result: result.map(str::to_owned),
-            time: Some(session.updated_at.clone()),
-            changed_after_run: 0,
-        }
-    }
-
     fn sidebar_target_is_current(&self, cx: &App) -> bool {
         self.sidebar_views.owner.as_ref().is_some_and(|o| {
             o.session == self.active
@@ -440,6 +446,7 @@ impl Shell {
                 .map(|(view, id, cn, en)| {
                     let selected = view == self.sidebar_views.selected;
                     let label = if zh { cn } else { en };
+                    let tooltip = self.sidebar_entry_description(view, pending, cx);
                     div()
                         .id(id)
                         .accessibility_id(id)
@@ -454,9 +461,9 @@ impl Shell {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .gap(px(2.))
+                        .gap(px(3.))
                         .rounded(px(6.))
-                        .text_size(px(12.))
+                        .text_size(px(13.))
                         .text_color(p.muted)
                         .cursor_pointer()
                         .when(selected, |b| {
@@ -467,13 +474,15 @@ impl Shell {
                         .hover(move |s| s.bg(p.fill_hover))
                         .active(move |s| s.bg(p.fill_selected))
                         .focus_visible(move |s| s.border_2().border_color(p.primary))
+                        .tooltip(move |window, cx| crate::tooltip(tooltip.clone(), window, cx))
                         .on_click(cx.listener(move |shell, _, window, cx| {
                             shell.show_sidebar_view(view, window, cx)
                         }))
                         .child(label)
-                        .when(view == SidebarView::Sessions && pending > 0, |b| {
-                            b.child(pending_badge(pending, p))
-                        })
+                        .when(
+                            view == SidebarView::Sessions && pending > 0 && !selected,
+                            |b| b.child(pending_badge(pending, p)),
+                        )
                 }),
             )
     }
@@ -550,12 +559,20 @@ pub(super) fn pending_badge(n: usize, p: Palette) -> Div {
         .text_color(rgb(if p.dark { 0xffcb7d } else { 0x8a5300 }))
         .text_size(px(10.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(n.to_string())
+        .child(pending_badge_label(n))
+}
+
+pub(super) fn pending_badge_label(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        100.. => "99+".into(),
+        _ => n.to_string(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SidebarView;
+    use super::{SidebarView, pending_badge_label};
     #[test]
     fn shortcuts_select_the_four_sidebar_views() {
         for (key, view) in [
@@ -568,5 +585,13 @@ mod tests {
             assert_eq!(SidebarView::shortcut(key), Some(view));
         }
         assert_eq!(SidebarView::shortcut("k"), None);
+    }
+
+    #[test]
+    fn attention_badges_hide_zero_and_cap_large_counts() {
+        assert_eq!(pending_badge_label(0), "");
+        assert_eq!(pending_badge_label(7), "7");
+        assert_eq!(pending_badge_label(99), "99");
+        assert_eq!(pending_badge_label(100), "99+");
     }
 }
