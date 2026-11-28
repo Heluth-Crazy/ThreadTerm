@@ -186,6 +186,8 @@ pub struct ChatView {
     pub on_open: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
     /// Opens the workbench panel on a view (the overview's change rows).
     pub on_panel: Option<Rc<dyn Fn(threadterm_workbench::View, &mut Window, &mut App)>>,
+    /// Opens a web link of the transcript (the shell shows it in the panel's browser).
+    pub on_link: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
     /// The `@` matches for the text as it is now (computed before drawing).
     mention_matches_cached: Vec<String>,
     /// Picks in open question forms: approval id → question id → chosen option labels.
@@ -271,6 +273,7 @@ impl ChatView {
             page_comments_busy: false,
             page_comments_dirty: false,
             on_open: None,
+            on_link: None,
             on_panel: None,
             choosing: None,
             queue: Vec::new(),
@@ -1429,13 +1432,17 @@ impl ChatView {
             .join(" · ");
         let key = turn.key.clone();
         let approvals: Vec<AnyElement> = turn.approvals.iter().map(|request| self.render_approval(request, cx)).collect();
+        // The column narrows with the chat (a panel open beside it), keeping 20 px each side.
         div()
             .w_full()
+            .px(px(20.))
             .flex()
             .justify_center()
             .child(
                 div()
-                    .w(px(676.))
+                    .w_full()
+                    .max_w(px(676.))
+                    .min_w_0()
                     .pt(px(if index == 0 { 26. } else { 0. }))
                     .pb(px(28.))
                     .flex()
@@ -1520,7 +1527,25 @@ impl ChatView {
                                 .text_size(px(13.5))
                                 .line_height(px(22.3))
                                 .text_color(p.text)
-                                .child(TextView::new(&state).selectable(true).style(style).code_block_actions(|_, _, _| div())),
+                                .child(TextView::new(&state).selectable(true).style(style).code_block_actions(|_, _, _| div()).on_link_click({
+                                    let chat = cx.entity().downgrade();
+                                    move |href, event, window, cx| {
+                                        // As TextView does without a handler: left or middle click, keyboard, tap.
+                                        let open = match event {
+                                            ClickEvent::Mouse(click) => matches!(click.up.button, MouseButton::Left | MouseButton::Middle),
+                                            ClickEvent::Keyboard(_) => true,
+                                            ClickEvent::Touch(click) => !click.long_press,
+                                        };
+                                        if !open {
+                                            return;
+                                        }
+                                        let web = href.starts_with("http://") || href.starts_with("https://");
+                                        match chat.upgrade().and_then(|chat| chat.read(cx).on_link.clone()).filter(|_| web) {
+                                            Some(open) => open(href.to_string(), window, cx),
+                                            None => cx.open_url(href),
+                                        }
+                                    }
+                                })),
                         )
                     })
                     .children(turn.errors.iter().map(|error| {
@@ -1568,7 +1593,7 @@ impl ChatView {
     fn render_above_composer(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.p;
         let zh = self.zh;
-        let panel = || div().w(px(760.)).mb(px(6.)).p(px(4.)).rounded(px(10.)).border_1().border_color(p.border).bg(p.raised).flex().flex_col();
+        let panel = || div().w_full().max_w(px(760.)).mb(px(6.)).p(px(4.)).rounded(px(10.)).border_1().border_color(p.border).bg(p.raised).flex().flex_col();
         let row = |id: SharedString| {
             div().id(id).min_h(px(30.)).px(px(10.)).py(px(4.)).rounded(px(7.)).flex().items_center().gap(px(10.)).cursor_pointer().hover(move |s| s.bg(p.fill_hover))
         };
@@ -1684,8 +1709,9 @@ impl ChatView {
             (None, None) => None,
         };
         div()
-            .w(px(760.))
-            .flex_none()
+            .w_full()
+            .max_w(px(760.))
+            .min_w_0()
             .mb(px(16.))
             .rounded(px(14.))
             .border_1()
@@ -1993,11 +2019,12 @@ impl Render for ChatView {
                     div()
                         .flex()
                         .justify_center()
-                        .child(div().w(px(760.)).px(px(12.)).py(px(4.)).text_size(px(12.)).text_color(rgb(0xff6961)).child(SharedString::from(notice))),
+                        .px(px(12.))
+                        .child(div().w_full().max_w(px(760.)).px(px(12.)).py(px(4.)).text_size(px(12.)).text_color(rgb(0xff6961)).child(SharedString::from(notice))),
                 )
             })
-            .when_some(self.render_above_composer(window, cx), |this, above| this.child(div().flex().justify_center().child(above)))
-            .child(div().flex().justify_center().child(self.render_composer(cx)))
+            .when_some(self.render_above_composer(window, cx), |this, above| this.child(div().px(px(12.)).flex().justify_center().child(above)))
+            .child(div().px(px(12.)).flex().justify_center().child(self.render_composer(cx)))
             .when_some(overview, |this, overview| this.child(overview))
     }
 }

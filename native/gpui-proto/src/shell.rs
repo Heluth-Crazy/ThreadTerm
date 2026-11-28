@@ -9,6 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use threadterm_client::protocol::{ChatItem, Session, Worktree};
 
+use crate::browser::{Browser, BrowserEvent};
 use crate::chat::ChatView;
 use menus::{Dialog, MenuTarget};
 
@@ -157,7 +158,23 @@ pub struct Shell {
     /// The right-hand workbench (files, search, Source Control, agent changes), made on first use, with the language
     /// it was made in (a language change makes it again).
     workbench: Option<(Entity<Workbench>, bool, Subscription)>,
+    /// 浏览器 (`browser.rs`): made on first use, and whether the panel shows it.
+    browser: Option<(Entity<Browser>, Subscription)>,
+    browser_open: bool,
+    /// The panel's width for the workbench and for the browser, and whether its edge is being dragged.
+    panel_width: (f32, f32),
+    resizing: bool,
+    /// The window was closed to the tray (the browser's page counts as closed meanwhile).
+    window_hidden: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What the header's tool group opens on the right.
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    View(WbView),
+    Browser,
+    Details,
 }
 
 impl Shell {
@@ -257,6 +274,11 @@ impl Shell {
             fullscreen: false,
             run_menu: None,
             workbench: None,
+            browser: None,
+            browser_open: false,
+            panel_width: (440., 600.),
+            resizing: false,
+            window_hidden: false,
             _subscriptions: subscriptions,
         };
         if local {
@@ -277,9 +299,17 @@ impl Shell {
             self.desktop = desktop::Desktop::start(events_tx);
         }
         // Closing the main window keeps ThreadTerm in the tray; 退出 in the tray menu quits.
-        window.on_window_should_close(cx, |window, _| {
+        let shell = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
             #[cfg(windows)]
             desktop::hide_window(window);
+            // A hidden window may not draw, so the browser hears it here (its page is released after a while).
+            let _ = shell.update(cx, |shell, cx| {
+                shell.window_hidden = true;
+                if let Some((browser, _)) = &shell.browser {
+                    browser.update(cx, |browser, cx| browser.show(false, false, cx));
+                }
+            });
             false
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -295,6 +325,10 @@ impl Shell {
     }
 
     fn on_desktop(&mut self, event: DesktopEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(event, DesktopEvent::Quit) {
+            self.window_hidden = false;
+            cx.notify();
+        }
         match event {
             DesktopEvent::Show | DesktopEvent::Shortcut(1) => {
                 #[cfg(windows)]
@@ -358,7 +392,10 @@ impl Shell {
                     let _ = window.update(cx, |_, window, cx| {
                         #[cfg(windows)]
                         desktop::show_window(window);
-                        let _ = shell.update(cx, |shell, cx| shell.open_session(id, window, cx));
+                        let _ = shell.update(cx, |shell, cx| {
+                            shell.window_hidden = false;
+                            shell.open_session(id, window, cx);
+                        });
                     });
                 });
                 self.island = crate::island::open_with(false, Some(self.store.clone()), Some(open), cx);
@@ -444,6 +481,9 @@ impl Shell {
         let loaded = store.loaded;
         if loaded && !self.fixture {
             self.zh = zh;
+            if let Some((browser, _)) = &self.browser {
+                browser.update(cx, |browser, cx| browser.set_language(zh, cx));
+            }
             if !self.theme_forced {
                 let dark = theme.as_deref() != Some("light");
                 if dark != self.p.dark {
@@ -507,6 +547,9 @@ impl Shell {
         }
         if let Some(workbench) = self.wb() {
             workbench.update(cx, |workbench, cx| workbench.set_theme(Self::panel_theme(&p), cx));
+        }
+        if let Some((browser, _)) = &self.browser {
+            browser.update(cx, |browser, cx| browser.set_theme(p, cx));
         }
         if let Some(page) = &self.settings_page {
             page.update(cx, |page, cx| {
@@ -721,7 +764,11 @@ impl Shell {
             let view = cx.new(|cx| ChatView::new(session, store, items, p, zh, window, cx));
             let shell = cx.entity().downgrade();
             let panel_shell = shell.clone();
+            let link_shell = shell.clone();
             view.update(cx, |view, _| {
+                view.on_link = Some(std::rc::Rc::new(move |url: String, window: &mut Window, cx: &mut App| {
+                    let _ = link_shell.update(cx, |shell, cx| shell.open_link(url, window, cx));
+                }));
                 view.on_open = Some(std::rc::Rc::new(move |id: String, window: &mut Window, cx: &mut App| {
                     let _ = shell.update(cx, |shell, cx| shell.open_session(id, window, cx));
                 }));
@@ -811,6 +858,7 @@ impl Shell {
     /// A header tool button: opens the panel on that view, or closes it when that view is already open.
     pub fn toggle_panel(&mut self, view: WbView, window: &mut Window, cx: &mut Context<Self>) {
         self.details_open = false;
+        self.browser_open = false;
         if self.workbench.as_ref().is_some_and(|(_, zh, _)| *zh != self.zh) {
             self.workbench = None;
         }
@@ -846,6 +894,130 @@ impl Shell {
         self.workbench = Some((workbench, self.zh, subscription));
         self.sync_panel(cx);
         cx.notify();
+    }
+
+    /// 浏览器 in the header: opens the panel on the browser, or closes it.
+    fn toggle_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.browser_open {
+            self.browser_open = false;
+        } else {
+            self.ensure_browser(window, cx);
+            self.details_open = false;
+            if let Some(workbench) = self.wb() {
+                workbench.update(cx, |workbench, cx| workbench.hide(cx));
+            }
+            self.browser_open = true;
+        }
+        cx.notify();
+    }
+
+    fn ensure_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Browser> {
+        if let Some((browser, _)) = &self.browser {
+            return browser.clone();
+        }
+        let (p, zh) = (self.p, self.zh);
+        let browser = cx.new(|cx| Browser::new(p, zh, window, cx));
+        let subscription = cx.subscribe(&browser, |this, _, event: &BrowserEvent, cx| match event {
+            BrowserEvent::Close => {
+                this.browser_open = false;
+                cx.notify();
+            }
+        });
+        self.browser = Some((browser.clone(), subscription));
+        browser
+    }
+
+    /// A web link clicked in a chat: shown in the panel's browser.
+    pub fn open_link(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        let browser = self.ensure_browser(window, cx);
+        if !self.browser_open {
+            self.toggle_browser(window, cx);
+        }
+        browser.update(cx, |browser, cx| browser.navigate(url, window, cx));
+    }
+
+    fn toggle_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
+        match tool {
+            Tool::View(view) => self.toggle_panel(view, window, cx),
+            Tool::Browser => self.toggle_browser(window, cx),
+            Tool::Details => self.toggle_details(cx),
+        }
+    }
+
+    fn open_tool(&self, cx: &App) -> Option<Tool> {
+        if self.details_open {
+            Some(Tool::Details)
+        } else if self.browser_open {
+            Some(Tool::Browser)
+        } else {
+            self.panel_view(cx).map(Tool::View)
+        }
+    }
+
+    /// One of the shell's popovers, menus or dialogs is open. The browser's page (a child window, drawn above GPUI)
+    /// hides meanwhile, or it would cover them.
+    fn covered(&self) -> bool {
+        self.menu.is_some()
+            || self.dialog.is_some()
+            || self.notifications_open
+            || self.command.is_some()
+            || self.more_menu.is_some()
+            || self.config.is_some()
+            || self.run_menu.is_some()
+            || self.group_overlay.is_some()
+            || self.picker.is_some()
+            || self.project_form.is_some()
+    }
+
+    /// The header's tool group: the panel's views and the browser, then (after a rule) the session details. The open
+    /// one is tinted and shows its name; the others are icons with a tip.
+    fn tool_group(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.p;
+        let open = self.open_tool(cx);
+        let tint = p.primary.opacity(if p.dark { 0.2 } else { 0.1 });
+        let tools = [
+            ("files", "folder", Tool::View(WbView::Files), "文件", "Files"),
+            ("find", "search", Tool::View(WbView::Search), "搜索", "Search"),
+            ("git", "git-branch", Tool::View(WbView::SourceControl), "源代码管理", "Source Control"),
+            ("diff", "file-diff", Tool::View(WbView::AgentChanges), "智能体改动", "Agent changes"),
+            ("browser", "globe", Tool::Browser, "浏览器", "Browser"),
+            ("info", "info", Tool::Details, "会话详情", "Session details"),
+        ];
+        let buttons: Vec<AnyElement> = tools
+            .into_iter()
+            .flat_map(|(id, glyph, tool, zh_name, en_name)| {
+                let active = open == Some(tool);
+                let name = if self.zh { zh_name } else { en_name };
+                let rule = (tool == Tool::Details).then(|| div().w(px(1.)).h(px(16.)).mx(px(6.)).bg(p.border).into_any_element());
+                let button = div()
+                    .id(id)
+                    .accessibility_id(format!("tool-{id}"))
+                    .role(Role::Button)
+                    .aria_label(name)
+                    .h(px(30.))
+                    .min_w(px(30.))
+                    .px(px(if active { 9. } else { 7. }))
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .when(active, |this| this.bg(tint))
+                    .when(!active, |this| {
+                        this.hover(move |s| s.bg(p.fill_hover))
+                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name).build(window, cx))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| this.toggle_tool(tool, window, cx)))
+                    .child(icon(glyph, 16., if active { p.primary } else { p.muted }))
+                    .when(active, |this| {
+                        this.child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(p.primary).child(name))
+                    })
+                    .into_any_element();
+                rule.into_iter().chain(std::iter::once(button))
+            })
+            .collect();
+        div().flex().items_center().gap(px(2.)).children(buttons)
     }
 
     fn wb(&self) -> Option<Entity<Workbench>> {
@@ -1358,7 +1530,6 @@ impl Shell {
 
     fn header(&self, session: Option<&Session>, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
-        let panel = self.panel_view(cx);
         let control = |id: &'static str, glyph: &'static str, area: WindowControlArea, danger: bool| {
             div()
                 .id(id)
@@ -1446,48 +1617,8 @@ impl Shell {
                 )
             })
             .child(div().flex_1())
-            .child(
-                div()
-                    .h(px(30.))
-                    .px(px(2.))
-                    .rounded(px(8.))
-                    .bg(p.soft)
-                    .flex()
-                    .items_center()
-                    .children(
-                        [
-                            ("files", "file", WbView::Files, "文件", "Files"),
-                            ("find", "search", WbView::Search, "搜索", "Search"),
-                            ("git", "git-branch", WbView::SourceControl, "源代码管理", "Source Control"),
-                            ("diff", "diff", WbView::AgentChanges, "智能体改动", "Agent changes"),
-                        ]
-                        .into_iter()
-                        .map(|(id, name, view, zh_tip, en_tip)| {
-                            let open = panel == Some(view);
-                            let tip = if self.zh { zh_tip } else { en_tip };
-                            div()
-                                .id(id)
-                                .flex_none()
-                                .size(px(28.))
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .when(open, |this| this.bg(p.fill_selected))
-                                .hover(move |s| s.bg(p.fill_hover))
-                                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
-                                .on_click(cx.listener(move |this, _, window, cx| this.toggle_panel(view, window, cx)))
-                                .child(icon(name, 15., if open { p.primary } else { p.muted }))
-                        }),
-                    ),
-            )
-            .child(div().w(px(8.)))
-            .child(
-                icon_button("info", "info", &p)
-                    .when(self.details_open, |this| this.bg(p.fill_selected))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx))),
-            )
+            .child(self.tool_group(cx))
+            .child(div().w(px(2.)))
             .child(icon_button("more", "ellipsis", &p).on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                 this.more_menu = if this.more_menu.is_some() { None } else { Some(event.position()) };
                 cx.notify();
@@ -1635,6 +1766,30 @@ impl Render for Shell {
         };
         let terminal = self.active.as_ref().and_then(|id| self.terminals.get(id)).map(|(view, _)| view.clone());
         let panel = self.workbench.as_ref().filter(|(workbench, _, _)| workbench.read(cx).open_view().is_some()).map(|(workbench, _, _)| workbench.clone());
+        let covered = self.covered();
+        let browser = self.browser.as_ref().map(|(browser, _)| browser.clone());
+        if let Some(browser) = &browser {
+            let open = self.browser_open && !self.window_hidden;
+            browser.update(cx, |browser, cx| browser.show(open, covered, cx));
+        }
+        let side: Option<(AnyElement, f32)> = match browser.filter(|_| self.browser_open) {
+            Some(browser) => Some((browser.into_any_element(), self.panel_width.1)),
+            None => panel.map(|panel| (panel.into_any_element(), self.panel_width.0)),
+        };
+        // The panel's left edge: dragged to resize (the root follows the mouse while `resizing`).
+        let edge = div()
+            .id("panel-edge")
+            .absolute()
+            .left(px(-5.))
+            .top_0()
+            .bottom_0()
+            .w(px(6.))
+            .cursor(CursorStyle::ResizeLeftRight)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.resizing = true;
+                cx.stop_propagation();
+                cx.notify();
+            }));
         let details = if session.is_some() && !self.fullscreen { self.render_details(cx) } else { None };
         let body: AnyElement = if let Some(page) = page { page } else if let Some(terminal) = terminal {
             let id = self.active.clone().unwrap_or_default();
@@ -1719,6 +1874,36 @@ impl Render for Shell {
             .text_color(p.text)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &OpenCommand, window, cx| this.open_command(window, cx)))
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                if let Some((browser, _)) = &this.browser {
+                    browser.read(cx).take_keyboard();
+                }
+            }))
+            .when(self.resizing, |this| this.cursor(CursorStyle::ResizeLeftRight))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if !this.resizing {
+                    return;
+                }
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.resizing = false;
+                    cx.notify();
+                    return;
+                }
+                let total = f32::from(window.viewport_size().width);
+                let width = (total - f32::from(event.position.x)).clamp(320., (total - 640.).max(320.));
+                if this.browser_open {
+                    this.panel_width.1 = width;
+                } else {
+                    this.panel_width.0 = width;
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.resizing {
+                    this.resizing = false;
+                    cx.notify();
+                }
+            }))
             .when(!self.sidebar_collapsed && !self.fullscreen, |this| this.child(self.sidebar(cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if this.fullscreen && event.keystroke.key == "escape" {
@@ -1749,8 +1934,8 @@ impl Render for Shell {
                                     .when(!self.fullscreen, |this| this.child(self.tab_bar(cx)))
                                     .child(div().flex_1().min_h_0().child(body)),
                             )
-                            .when_some(panel, |this, panel| {
-                                this.child(div().w(px(440.)).flex_none().h_full().border_l_1().border_color(p.border).child(panel))
+                            .when_some(side, |this, (side, width)| {
+                                this.child(div().relative().w(px(width)).flex_none().h_full().border_l_1().border_color(p.border).child(side).child(edge))
                             })
                             .when_some(details, |this, details| {
                                 this.child(div().w(px(320.)).flex_none().h_full().border_l_1().border_color(p.border).child(details))

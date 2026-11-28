@@ -43,6 +43,9 @@ impl Shell {
     /// ⓘ: the details panel takes the right side (the workbench closes), or closes.
     pub(super) fn toggle_details(&mut self, cx: &mut Context<Self>) {
         self.details_open = !self.details_open;
+        if self.details_open {
+            self.browser_open = false;
+        }
         if self.details_open && let Some(workbench) = self.wb() {
             workbench.update(cx, |workbench, cx| workbench.hide(cx));
         }

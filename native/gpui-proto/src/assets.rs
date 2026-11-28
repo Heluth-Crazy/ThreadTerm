@@ -1,4 +1,5 @@
-//! Assets: the AgentTile marks exported from `PrototypeIcon.tsx`, then the whole Lucide catalog.
+//! Assets: the AgentTile mark layers exported from `PrototypeIcon.tsx` (`reference/export_tiles.py`), then the whole
+//! Lucide catalog.
 
 use std::borrow::Cow;
 
@@ -7,11 +8,17 @@ use gpui_kit::{AssetSource, Result, SharedString};
 pub struct Assets;
 
 const TILES: &[(&str, &[u8])] = &[
-    ("tiles/claude.svg", include_bytes!("../assets/tiles/claude.svg")),
-    ("tiles/codex.svg", include_bytes!("../assets/tiles/codex.svg")),
-    ("tiles/kimi.svg", include_bytes!("../assets/tiles/kimi.svg")),
-    ("tiles/pi.svg", include_bytes!("../assets/tiles/pi.svg")),
-    ("tiles/shell.svg", include_bytes!("../assets/tiles/shell.svg")),
+    ("tiles/claude-0.svg", include_bytes!("../assets/tiles/claude-0.svg")),
+    ("tiles/codex-0.svg", include_bytes!("../assets/tiles/codex-0.svg")),
+    ("tiles/gemini.svg", include_bytes!("../assets/tiles/gemini.svg")),
+    ("tiles/grok-0.svg", include_bytes!("../assets/tiles/grok-0.svg")),
+    ("tiles/kimi-0.svg", include_bytes!("../assets/tiles/kimi-0.svg")),
+    ("tiles/kimi-1.svg", include_bytes!("../assets/tiles/kimi-1.svg")),
+    ("tiles/opencode-0.svg", include_bytes!("../assets/tiles/opencode-0.svg")),
+    ("tiles/pi-0.svg", include_bytes!("../assets/tiles/pi-0.svg")),
+    ("tiles/pi-1.svg", include_bytes!("../assets/tiles/pi-1.svg")),
+    ("tiles/pi-2.svg", include_bytes!("../assets/tiles/pi-2.svg")),
+    ("tiles/shell-0.svg", include_bytes!("../assets/tiles/shell-0.svg")),
 ];
 
 impl AssetSource for Assets {

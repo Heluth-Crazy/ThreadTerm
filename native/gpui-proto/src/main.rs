@@ -8,6 +8,7 @@
 //! defaults; it is started from `THREADTERM_V3_RUNTIME` or `runtime/threadterm-v3-runtime.exe` beside this program.
 
 mod assets;
+mod browser;
 mod chat;
 mod desktop;
 mod island;
@@ -20,6 +21,7 @@ mod shell;
 mod sidebar;
 mod store;
 mod stress;
+mod tiles;
 mod turns;
 
 use std::sync::Arc;
@@ -50,43 +52,7 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
         .text_color(color)
 }
 
-/// The session list's AgentTile: brand gradient, inset edge, top highlight, 72% mark.
-fn tile(provider: &str, size: f32, p: &Palette) -> Div {
-    let (top, bottom) = match provider {
-        "claude" => (rgb(0xE8947A), rgb(0xD3694A)),
-        "codex" => (rgb(0xA99CFF), rgb(0x3D46F2)),
-        "kimi" | "pi" => (rgb(0x34343A), rgb(0x111114)),
-        "shell" | "custom" | "" => (p.shell_a.to_rgb(), p.shell_b.to_rgb()),
-        _ => (rgb(0x34343A), rgb(0x111114)),
-    };
-    let brand = matches!(provider, "claude" | "codex" | "kimi" | "pi");
-    let lettered = !brand && provider != "shell";
-    let mark_scale = if provider == "codex" { 0.84 } else { 0.72 };
-    div()
-        .flex_none()
-        .size(px(size))
-        .rounded(px(size * 0.27))
-        .bg(linear_gradient(180., linear_color_stop(top, 0.), linear_color_stop(bottom, 1.)))
-        .shadow(vec![
-            BoxShadow { color: hsla(0., 0., 0., 0.45), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: true },
-            BoxShadow { color: hsla(0., 0., 1., 0.30), offset: point(px(0.), px(1.)), blur_radius: px(0.), spread_radius: px(0.), inset: true },
-        ])
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(if brand {
-            img(SharedString::from(format!("tiles/{provider}.svg"))).size(px(size * mark_scale)).into_any_element()
-        } else if lettered {
-            div()
-                .text_size(px(size * 0.62))
-                .font_weight(FontWeight::BOLD)
-                .text_color(hsla(0., 0., 1., 0.92))
-                .child(SharedString::from(provider.chars().next().unwrap_or('?').to_ascii_uppercase().to_string()))
-                .into_any_element()
-        } else {
-            svg().path("tiles/shell.svg").size(px(size * 0.72)).text_color(p.shell_ink).into_any_element()
-        })
-}
+use tiles::tile;
 
 fn icon_button(id: impl Into<ElementId>, name: &str, p: &Palette) -> Stateful<Div> {
     let hover = p.fill_hover;
@@ -188,6 +154,17 @@ fn main() {
         if island {
             island::open(island_demo, cx);
             eprintln!("island opened after {} ms", started.elapsed().as_millis());
+            return;
+        }
+        // `--tiles`: every provider tile at 14 / 16 / 20 / 22 px in both themes, to compare with the desktop app's
+        // (`reference/export_tiles.py`).
+        if std::env::args().any(|arg| arg == "--tiles") {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(760.), px(190.)), cx))),
+                titlebar: Some(TitlebarOptions { title: Some("Tiles".into()), appears_transparent: false, traffic_light_position: None }),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| tiles::Sheet)).expect("open window");
             return;
         }
         let window_options = WindowOptions {

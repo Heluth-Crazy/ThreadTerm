@@ -622,9 +622,11 @@ impl ChatView {
             div()
                 .flex()
                 .justify_center()
+                .px(px(12.))
                 .child(
                     div()
-                        .w(px(760.))
+                        .w_full()
+                        .max_w(px(760.))
                         .px(px(12.))
                         .py(px(6.))
                         .flex()

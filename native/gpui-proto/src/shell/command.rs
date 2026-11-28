@@ -30,6 +30,7 @@ enum Action {
     Inbox,
     Settings,
     Panel(WbView),
+    Browser,
     Project(String),
     Session(String),
 }
@@ -120,14 +121,24 @@ impl Shell {
         ];
         if self.active.is_some() {
             for (key, label, detail, glyph, view) in [
-                ("files", t("Files", "文件"), t("Browse the workspace", "浏览工作区文件"), "file", WbView::Files),
+                ("files", t("Files", "文件"), t("Browse the workspace", "浏览工作区文件"), "folder", WbView::Files),
                 ("search", t("Search in files", "在文件中搜索"), "", "search", WbView::Search),
                 ("scm", t("Source Control", "源代码管理"), "", "git-branch", WbView::SourceControl),
-                ("changes", t("Agent changes", "Agent 改动"), t("Review changes since checkpoints", "审查检查点以来的改动"), "diff", WbView::AgentChanges),
+                ("changes", t("Agent changes", "Agent 改动"), t("Review changes since checkpoints", "审查检查点以来的改动"), "file-diff", WbView::AgentChanges),
             ] {
                 out.push(Entry { key: format!("workbench:{key}"), group: t("Workspace", "工作区"), label: label.into(), detail: detail.into(), glyph, provider: None, tone: None, action: Action::Panel(view) });
             }
         }
+        out.push(Entry {
+            key: "browser".into(),
+            group: t("Workspace", "工作区"),
+            label: t("Browser", "浏览器").into(),
+            detail: t("Open web pages in the side panel", "在侧栏打开网页").into(),
+            glyph: "globe",
+            provider: None,
+            tone: None,
+            action: Action::Browser,
+        });
         for project in &self.projects {
             out.push(Entry {
                 key: format!("project:{}", project.id),
@@ -221,6 +232,11 @@ impl Shell {
             Action::Panel(view) => {
                 if self.panel_view(cx) != Some(view) {
                     self.toggle_panel(view, window, cx);
+                }
+            }
+            Action::Browser => {
+                if !self.browser_open {
+                    self.toggle_browser(window, cx);
                 }
             }
             // A project: show it in the sidebar and open its most recent session.
