@@ -259,7 +259,7 @@ impl Shell {
             .and_then(|view| view.update(cx, |view, cx| view.header_overview(cx)));
         // The width each tab would get: the bar less its padding, ＋ and the overview chip.
         let workbench = self.workspace_workbench(cx);
-        let file_active = workbench.as_ref().is_some_and(|wb| wb.read(cx).file_is_active());
+        let file_active = !self.content_file && workbench.as_ref().is_some_and(|wb| wb.read(cx).file_is_active()); // ux-stub (W2)
         let count = self.tabs.len().max(1) as f32;
         let narrow = (room - 24. - 36. - if overview.is_some() { 120. } else { 0. }) / count < 110.;
         let tabs: Vec<AnyElement> = self
@@ -328,8 +328,13 @@ impl Shell {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            this.panes.tab_menu = Some((context.clone(), event.position));
-                            cx.notify();
+                            if this.sessions.iter().any(|session| session.id == context) { // ux-w1
+                                this.open_session_menu(&context, event.position, cx);
+                            } else {
+                                this.panes.tab_menu = Some((context.clone(), event.position));
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
                         }),
                     )
                     .child(provider.map_or_else(

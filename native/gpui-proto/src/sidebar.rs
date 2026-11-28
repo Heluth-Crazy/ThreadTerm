@@ -1,7 +1,7 @@
 //! The project tree's rows, following the renderer's `ProjectCatalog.tsx`, `catalogTidy.ts`, `sessionActivity.ts` and
 //! `sessionSettle.ts`: project → branch (Git worktree) → session → delegate. Branches nobody works on fold into
 //! "其他 N 个分支"; past the five newest quiet sessions a branch folds the rest into "更早的 N 个会话"; settled
-//! (archived) sessions leave the tree for the 已收尾 shelf. Sessions sort waiting-for-approval first, then newest first.
+//! (archived) sessions leave the tree for the 已归档 shelf. Sessions sort waiting-for-approval first, then newest first.
 //!
 //! Fold membership is projected here, while the shell persists the native installation's open/closed choices like
 //! the desktop `useCatalogFolds` hook. Recent and the settled shelf are rendered and restored by the shell around
@@ -63,7 +63,14 @@ pub fn attention(session: &Session) -> &'static str {
 }
 
 fn needs_you(session: &Session) -> bool {
-    activity_state(session) == "awaiting_approval"
+    matches!(
+        activity_state(session),
+        "awaiting_approval" | "awaiting_input"
+    ) || matches!(session.status.as_str(), "error" | "interrupted")
+        || session
+            .delegation
+            .as_ref()
+            .is_some_and(|delegation| delegation.state == "completed")
 }
 
 /// `catalogTidy.ts::isTidyLive`.
@@ -74,11 +81,29 @@ fn live(session: &Session) -> bool {
     )
 }
 
+fn pending_with_descendants(
+    session: &Session,
+    pending: &HashMap<String, usize>,
+    children: &HashMap<&str, Vec<&Session>>,
+) -> usize {
+    pending
+        .get(&session.id)
+        .copied()
+        .unwrap_or_else(|| usize::from(needs_you(session)))
+        + children
+            .get(session.id.as_str())
+            .into_iter()
+            .flatten()
+            .map(|child| pending_with_descendants(child, pending, children))
+            .sum::<usize>()
+}
+
 /// `orderBranchSessions`: waiting for approval first, then newest first.
 pub fn order_sessions(sessions: &mut [&Session]) {
     sessions.sort_by(|a, b| {
-        needs_you(b)
-            .cmp(&needs_you(a))
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| needs_you(b).cmp(&needs_you(a)))
             .then_with(|| b.created_at.cmp(&a.created_at))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -155,6 +180,7 @@ mod tests {
             closed_projects,
             closed_branches,
             open_folds,
+            pending_requests: Box::leak(Box::new(HashMap::new())),
             active: None,
             zh: false,
         }
@@ -228,10 +254,23 @@ mod tests {
     fn terminal_badge_excludes_archived_and_hidden_sessions() {
         let mut archived = session("archived", "terminal", None);
         archived.archived = true;
-        let sessions = vec![session("visible", "terminal", None), session("hidden", "chat", None), archived];
+        let sessions = vec![
+            session("visible", "terminal", None),
+            session("hidden", "chat", None),
+            archived,
+        ];
         let mut store = crate::store::Store::fixture(Vec::new(), sessions);
-        store.visibility.insert(("session".into(), "hidden".into()), "removed".into());
-        assert_eq!(store.sessions.iter().filter(|s| store.current_terminal(s)).count(), 1);
+        store
+            .visibility
+            .insert(("session".into(), "hidden".into()), "removed".into());
+        assert_eq!(
+            store
+                .sessions
+                .iter()
+                .filter(|s| store.current_terminal(s))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -259,6 +298,139 @@ mod tests {
             })
         ));
     }
+
+    #[test]
+    fn older_fold_counts_only_hidden_requests_and_their_descendants() {
+        let mut sessions = (1..=5)
+            .map(|n| session(&format!("s{n}"), "chat", None))
+            .collect::<Vec<_>>();
+        sessions.push(session("child", "chat", Some(("s5", "completed"))));
+        let requests = HashMap::from([
+            ("s1".into(), 3),
+            ("s4".into(), 1),
+            ("s5".into(), 2),
+            ("child".into(), 1),
+        ]);
+        let folds = HashSet::new();
+        let mut projection = tree(&sessions, &folds);
+        projection.pending_requests = &requests;
+        let rows = projection.rows();
+        assert!(matches!(
+            rows.last(),
+            Some(Row::OlderSessions {
+                count: 2,
+                needs: 4,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn pinned_sessions_stay_first_within_their_branch() {
+        let mut pinned = session("pinned", "chat", None);
+        pinned.pinned = true;
+        pinned.created_at = "2026-01-01T00:00:00Z".into();
+        let mut recent = session("recent", "chat", None);
+        recent.created_at = "2026-02-01T00:00:00Z".into();
+        let sessions = [recent, pinned];
+        let folds = HashSet::new();
+        let rows = tree(&sessions, &folds).rows();
+        assert!(matches!(rows[1], Row::Session { session, .. } if session.id == "pinned"));
+    }
+
+    #[test]
+    fn collapsed_project_aggregates_distinct_pending_sessions() {
+        let mut approval = session("approval", "chat", None);
+        approval.activity = Some(SessionActivity {
+            state: "awaiting_approval".into(),
+            revision: 1,
+            turn_id: None,
+        });
+        let mut answer = session("answer", "chat", None);
+        answer.activity = Some(SessionActivity {
+            state: "awaiting_input".into(),
+            revision: 1,
+            turn_id: None,
+        });
+        let closed = HashSet::from(["p".to_owned()]);
+        let sessions = vec![approval, answer];
+        let folds = HashSet::new();
+        let mut projection = tree(&sessions, &folds);
+        projection.closed_projects = &closed;
+        let rows = projection.rows();
+        assert!(matches!(
+            rows.first(),
+            Some(Row::Project {
+                open: false,
+                needs: 2,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn collapsed_project_counts_each_pending_request_once() {
+        let session = session("same-session", "chat", None);
+        let sessions = vec![session];
+        let folds = HashSet::new();
+        let closed = HashSet::from(["p".to_owned()]);
+        let requests = HashMap::from([("same-session".to_owned(), 2)]);
+        let mut projection = tree(&sessions, &folds);
+        projection.closed_projects = &closed;
+        projection.pending_requests = &requests;
+        assert!(matches!(
+            projection.rows().first(),
+            Some(Row::Project {
+                open: false,
+                needs: 2,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn resolved_delegate_acceptance_does_not_fall_back_to_session_state() {
+        let parent = session("parent", "chat", None);
+        let child = session("child", "chat", Some(("parent", "completed")));
+        let sessions = vec![parent, child];
+        let folds = HashSet::new();
+        let closed = HashSet::from(["p".to_owned()]);
+        // The catalogue supplies a zero for every known session. A missing map
+        // entry remains the fixture-only state fallback.
+        let requests = HashMap::from([("parent".to_owned(), 0), ("child".to_owned(), 0)]);
+        let mut projection = tree(&sessions, &folds);
+        projection.closed_projects = &closed;
+        projection.pending_requests = &requests;
+        assert!(matches!(
+            projection.rows().first(),
+            Some(Row::Project {
+                open: false,
+                needs: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn parent_and_child_keep_their_own_pending_states() {
+        let mut parent = session("parent", "chat", None);
+        parent.activity = Some(SessionActivity {
+            state: "awaiting_approval".into(),
+            revision: 1,
+            turn_id: None,
+        });
+        let mut child = session("child", "chat", Some(("parent", "running")));
+        child.activity = Some(SessionActivity {
+            state: "awaiting_input".into(),
+            revision: 1,
+            turn_id: None,
+        });
+        let sessions = [parent, child];
+        let folds = HashSet::new();
+        let rows = tree(&sessions, &folds).rows();
+        assert!(matches!(rows[1], Row::Session { session, depth: 0 } if session.id == "parent"));
+        assert!(matches!(rows[2], Row::Session { session, depth: 1 } if session.id == "child"));
+    }
 }
 
 pub enum Row<'a> {
@@ -268,6 +440,7 @@ pub enum Row<'a> {
         name: String,
         open: bool,
         count: usize,
+        needs: usize,
     },
     Branch {
         project_id: String,
@@ -282,16 +455,19 @@ pub enum Row<'a> {
         project_id: String,
         count: usize,
         open: bool,
+        needs: usize,
     },
     OlderSessions {
         key: String,
         count: usize,
         open: bool,
+        needs: usize,
     },
     DelegateFold {
         key: String,
         count: usize,
         open: bool,
+        needs: usize,
     },
     Session {
         session: &'a Session,
@@ -310,11 +486,20 @@ pub struct Tree<'a> {
     pub closed_branches: &'a HashSet<String>,
     /// Open "other branches" and "older sessions" folds, by project id or branch key.
     pub open_folds: &'a HashSet<String>,
+    /// Unresolved inbox requests, grouped by session. One session can have
+    /// several distinct actionable requests, so this is intentionally a count.
+    pub pending_requests: &'a HashMap<String, usize>,
     pub active: Option<&'a str>,
     pub zh: bool,
 }
 
 impl<'a> Tree<'a> {
+    fn pending_requests(&self, session: &Session) -> usize {
+        self.pending_requests
+            .get(&session.id)
+            .copied()
+            .unwrap_or_else(|| usize::from(needs_you(session)))
+    }
     fn visibility(&self, kind: &str, id: &str) -> &str {
         self.visibility
             .get(&(kind.to_owned(), id.to_owned()))
@@ -379,9 +564,9 @@ impl<'a> Tree<'a> {
             selected = Some(parent);
         }
         let pinned = |s: &Session| {
-            live(s)
+            s.pinned
+                || live(s)
                 || Some(s.id.as_str()) == self.active
-                || s.followed
                 || working_parents.contains(s.id.as_str())
         };
 
@@ -395,6 +580,7 @@ impl<'a> Tree<'a> {
             let open = self.open_folds.contains(&key);
             let mut others = 0;
             let mut older = 0;
+            let mut folded_needs = 0;
             for session in sessions {
                 let shown = pinned(session) || others < 3;
                 if !pinned(session) && others < 3 {
@@ -402,6 +588,8 @@ impl<'a> Tree<'a> {
                 }
                 if !shown {
                     older += 1;
+                    folded_needs +=
+                        pending_with_descendants(session, self.pending_requests, &children);
                     if !open {
                         continue;
                     }
@@ -433,6 +621,10 @@ impl<'a> Tree<'a> {
                     );
                     if !finished.is_empty() {
                         let count = finished.len();
+                        let needs = finished
+                            .iter()
+                            .map(|session| self.pending_requests(session))
+                            .sum();
                         if open {
                             rows.extend(
                                 finished
@@ -440,7 +632,12 @@ impl<'a> Tree<'a> {
                                     .map(|session| Row::Session { session, depth: 1 }),
                             );
                         }
-                        rows.push(Row::DelegateFold { key, count, open });
+                        rows.push(Row::DelegateFold {
+                            key,
+                            count,
+                            open,
+                            needs,
+                        });
                     }
                 }
             }
@@ -449,6 +646,7 @@ impl<'a> Tree<'a> {
                     key,
                     count: older,
                     open,
+                    needs: folded_needs,
                 });
             }
         };
@@ -500,6 +698,10 @@ impl<'a> Tree<'a> {
                 name: project.name.clone(),
                 open,
                 count: project_sessions.len(),
+                needs: project_sessions
+                    .iter()
+                    .map(|session| self.pending_requests(session))
+                    .sum(),
             });
             if !open {
                 continue;
@@ -602,6 +804,11 @@ impl<'a> Tree<'a> {
                     project_id: key,
                     count: other.len(),
                     open,
+                    needs: other
+                        .iter()
+                        .flat_map(|(_, sessions)| sessions.iter())
+                        .map(|session| self.pending_requests(session))
+                        .sum(),
                 });
                 if open {
                     for (tree, sessions) in other {

@@ -147,7 +147,7 @@ impl Shell {
                         if zh { "显示侧栏" } else { "Show sidebar" },
                     )
                     .on_click(cx.listener(|s, _, _, cx| {
-                        s.sidebar_collapsed = false;
+                        s.show_sidebar_by_user();
                         cx.notify();
                     })),
                 )
@@ -245,9 +245,11 @@ impl Shell {
                     icon_button("more", "ellipsis", &p)
                         .w(px(30.))
                         .accessibility_id("session-more")
+                        .focusable().tab_stop(true).active(move |b| b.bg(p.fill_selected)) // ux-w1
+                        .focus_visible(move |b| b.border_2().border_color(p.primary))
                         .role(Role::Button)
                         .aria_label(if zh { "会话更多操作" } else { "More session actions" })
-                        .when(self.more_menu.is_none(), |b| {
+                        .when(self.more_menu.is_none() && self.menu.is_none(), |b| {
                             tip(b, if zh { "会话更多操作" } else { "More session actions" })
                         })
                         .relative()
@@ -256,6 +258,11 @@ impl Shell {
                             canvas(move |at, _, _| anchor.set(Some(at)), |_, _, _, _| {}).absolute().inset_0()
                         })
                         .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
+                            if let Some(id) = s.active.as_ref().filter(|id| s.sessions.iter().any(|row| &row.id == *id)).cloned() { // ux-w1
+                                let at = s.more_anchor.get().map_or(e.position(), |b| point(b.left(), b.bottom()));
+                                s.open_session_menu(&id, at, cx);
+                                return;
+                            }
                             s.more_selection = 0;
                             s.more_menu = s
                                 .more_menu

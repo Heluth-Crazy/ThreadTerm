@@ -1,52 +1,117 @@
 use super::catalogue_preferences::FoldKind;
 use super::*;
+use crate::new_session::DraftScope;
+use crate::widgets_status::{StatusWord, quiet_spinner, status_word};
 
 pub struct CatalogueState {
     pub(super) recent: bool,
     selected_row: Option<String>,
+    visible_rows: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     /// `ProjectCatalog` keeps this view-local: changing it must never change the
     /// session/workbench scope.
     pub(super) scope_project: Option<String>,
     pub(super) scope_open: bool,
     pub(super) scope_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     pub(super) tree_scroll: ScrollHandle,
+    pub(super) tree_focus: FocusHandle,
     /// Stable row id requested by a disclosure click.  `ScrollHandle` resolves
     /// the child bounds in prepaint, after the newly-expanded rows exist.
     scroll_target: std::cell::Cell<Option<String>>,
 }
 
-impl Default for CatalogueState {
-    fn default() -> Self {
+impl CatalogueState {
+    pub(super) fn focused_session(&self) -> Option<&str> {
+        self.selected_row.as_deref()?.strip_prefix("session-")
+    }
+
+    pub(super) fn with_recent(recent: bool, cx: &mut Context<Shell>) -> Self {
         Self {
-            recent: false,
+            recent,
             selected_row: None,
+            visible_rows: Default::default(),
             scope_project: None,
             scope_open: false,
             scope_anchor: Default::default(),
             tree_scroll: ScrollHandle::new(),
+            tree_focus: cx.focus_handle(),
             scroll_target: Default::default(),
         }
     }
 }
 
-impl CatalogueState {
-    pub(super) fn with_recent(recent: bool) -> Self {
-        Self {
-            recent,
-            ..Self::default()
-        }
-    }
-}
-
 impl Shell {
+    fn move_tree_selection(&mut self, direction: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.catalogue_state.visible_rows.borrow().clone();
+        if rows.is_empty() {
+            return;
+        }
+        let current = self
+            .catalogue_state
+            .selected_row
+            .as_deref()
+            .and_then(|id| rows.iter().position(|row| row == id))
+            .map(|index| index as i32);
+        let next = current.map_or(0, |index| {
+            (index + direction).clamp(0, rows.len() as i32 - 1)
+        }) as usize;
+        self.catalogue_state.selected_row = Some(rows[next].clone());
+        self.catalogue_state.tree_scroll.scroll_to_item(3 + next);
+        let _ = window;
+        cx.notify();
+    }
+    fn activate_tree_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.catalogue_state.selected_row.clone() else {
+            return;
+        };
+        if let Some(id) = row.strip_prefix("session-") {
+            self.open_session(id.to_owned(), window, cx);
+            return;
+        }
+        if let Some(id) = row.strip_prefix("project-") {
+            let open = if self.closed_projects.remove(id) {
+                true
+            } else {
+                self.closed_projects.insert(id.to_owned());
+                false
+            };
+            self.persist_catalogue_fold(FoldKind::Project, id, open);
+        } else if let Some(key) = row.strip_prefix("branch-") {
+            let open = if self.closed_branches.remove(key) {
+                true
+            } else {
+                self.closed_branches.insert(key.to_owned());
+                false
+            };
+            self.persist_catalogue_fold(FoldKind::Branch, key, open);
+        } else if let Some(key) = row
+            .strip_prefix("older-")
+            .or_else(|| row.strip_prefix("delegate-"))
+            .or_else(|| row.strip_prefix("other-"))
+        {
+            let open = if self.open_folds.remove(key) {
+                false
+            } else {
+                self.open_folds.insert(key.to_owned());
+                true
+            };
+            self.persist_catalogue_fold(FoldKind::Disclosure, key, open);
+        } else if let Some(id) = row.strip_prefix("group-row-") {
+            self.open_group(id, window, cx);
+        }
+        cx.notify();
+    }
+    fn session_status_word(&self, session: &Session, cx: &App) -> Option<StatusWord> {
+        StatusWord::for_session(session, self.store.read(cx))
+    }
     fn session_row(&self, session: &Session, depth: usize, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let active = self.active.as_deref() == Some(session.id.as_str());
-        let show_actions =
-            active && self.catalogue_state.selected_row.as_deref() == Some(session.id.as_str());
+        let show_actions = self.catalogue_state.selected_row.as_deref()
+            == Some(&format!("session-{}", session.id));
         let id = session.id.clone();
         let attention = sidebar::attention(session);
         let ended = sidebar::ended(session);
+        let status = self.session_status_word(session, cx);
         let provider = if session.mode == "terminal" {
             session
                 .terminal_agent
@@ -55,12 +120,6 @@ impl Shell {
         } else {
             session.provider.clone()
         };
-        let dot = match attention {
-            "needs" => Some(Hsla::from(rgb(if p.dark { 0xff9f0a } else { 0xff9500 }))),
-            "failed" => Some(Hsla::from(rgb(if p.dark { 0xff453a } else { 0xff3b30 }))),
-            _ => None,
-        };
-        let settleable = !settle::working(session);
         // Desktop puts a parent's delegated-agent affordance at the row end,
         // rather than overloading the provider tile.  Count only direct,
         // visible children; nested delegates render below their own parent.
@@ -82,12 +141,21 @@ impl Shell {
         let delegate_count = delegates.len();
         let delegate_key = format!("delegate:{}", session.id);
         let delegate_open = self.open_folds.contains(&delegate_key);
-        let delegate_needs = delegates.iter().any(|child| {
-            matches!(
-                sidebar::activity_state(child),
-                "awaiting_approval" | "awaiting_input"
-            )
-        });
+        let delegate_statuses: Vec<_> = delegates
+            .iter()
+            .filter_map(|child| self.session_status_word(child, cx))
+            .collect();
+        let delegate_needs = delegate_statuses.len();
+        let delegate_summary = delegate_statuses
+            .iter()
+            .map(|status| status.label(self.zh))
+            .fold(Vec::<&str>::new(), |mut labels, label| {
+                if !labels.contains(&label) {
+                    labels.push(label);
+                }
+                labels
+            })
+            .join(if self.zh { "、" } else { ", " });
         let delegate_running = delegates
             .iter()
             .any(|child| sidebar::activity_state(child) == "running");
@@ -110,23 +178,26 @@ impl Shell {
             .items_center()
             .gap(px(6.))
             .cursor_pointer()
-            .when(active, |this| this.bg(p.fill_selected))
+            .active(move |b| b.bg(p.fill_selected))
+            .when(active || show_actions, |this| this.bg(p.fill_selected))
             .when(!active, |this| this.hover(move |s| s.bg(p.fill_hover)))
             // Decide where typing goes on activation. The focusable shell would
             // otherwise take focus on the press, hiding the previous editor.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.catalogue_state.selected_row = Some(id.clone());
+                this.catalogue_state.selected_row = Some(format!("session-{id}"));
                 this.open_session(id.clone(), window, cx);
             }))
             .on_mouse_down(MouseButton::Right, {
                 let id = session.id.clone();
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.open_catalogue_menu(MenuTarget::Session(id.clone()), event.position, cx);
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.catalogue_state.selected_row = Some(format!("session-{id}"));
+                    this.catalogue_state.tree_focus.focus(window, cx);
+                    this.previous_focus = Some(this.catalogue_state.tree_focus.downgrade());
+                    this.open_session_menu(&id, event.position, cx);
                 })
             })
             .child(
-                // A running session keeps a green ring around its agent icon.
                 div()
                     .flex_none()
                     .size(px(20.))
@@ -134,9 +205,6 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(attention == "running", |this| {
-                        this.border_1().border_color(p.running)
-                    })
                     .when(ended, |this| this.opacity(0.55))
                     .child(crate::settings::terminal_icons::mark(
                         &provider,
@@ -161,6 +229,12 @@ impl Shell {
                         session.title.clone()
                     })),
             )
+            .when_some(status, |row, status| {
+                row.child(status_word(status, self.zh, p))
+            })
+            .when(status.is_none() && attention == "running", |row| {
+                row.child(quiet_spinner(format!("running-{}", session.id), p))
+            })
             .when(delegate_count > 0, |row| {
                 let key = delegate_key.clone();
                 row.child(
@@ -192,11 +266,7 @@ impl Shell {
                             p.soft
                         })
                         .text_size(px(10.))
-                        .text_color(if delegate_needs {
-                            rgb(0xff9f0a).into()
-                        } else {
-                            p.muted
-                        })
+                        .text_color(p.muted)
                         .hover(move |pill| pill.bg(p.fill_hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -221,44 +291,40 @@ impl Shell {
                             11.,
                             if delegate_running { p.running } else { p.faint },
                         ))
-                        .child(SharedString::from(delegate_count.to_string())),
+                        .child(SharedString::from(if delegate_needs > 0 {
+                            if self.zh {
+                                format!("子任务 · {delegate_needs} {delegate_summary}")
+                            } else {
+                                format!("Child · {delegate_needs} {delegate_summary}")
+                            }
+                        } else {
+                            delegate_count.to_string()
+                        })),
                 )
             })
             // Selected and hovered rows retain both desktop actions.
             .child({
                 let id = session.id.clone();
+                let archive_id = id.clone();
                 let tip = if self.zh {
-                    "收尾：停止它，移到「已收尾」"
+                    "归档：移到「已归档」，进程继续运行"
                 } else {
-                    "Settle: stop it and move it to Settled"
+                    "Archive: move it to Archived and keep its process running"
                 };
                 div()
                     .flex_none()
                     .absolute()
                     .right(px(15.))
                     .size(px(22.))
-                    .when_some(dot, |this, color| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .right(px(-16.))
-                                .top(px(7.5))
-                                .size(px(5.))
-                                .rounded_full()
-                                .bg(color)
-                                // The resting attention marker remains visible;
-                                // a hovered/selected row draws its action tile over
-                                // this end of the row instead of permanently
-                                // suppressing the state.
-                                .when(show_actions, |dot| dot.invisible()),
-                        )
-                    })
-                    .when(settleable, |this| {
+                    .when(true, |this| {
                         this.child(
                             div()
                                 .id(SharedString::from(format!("settle-{}", session.id)))
                                 .absolute()
                                 .inset_0()
+                                .role(Role::Button)
+                                .focusable()
+                                .tab_stop(true)
                                 .rounded(px(6.))
                                 .flex()
                                 .items_center()
@@ -277,7 +343,16 @@ impl Shell {
                                     cx.stop_propagation();
                                     this.settle(&id, cx);
                                 }))
-                                .child(icon("check", 12., p.muted)),
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, _, cx| {
+                                        if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                        {
+                                            this.settle(&archive_id, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
+                                .child(icon("archive", 12., p.muted)),
                         )
                     })
             })
@@ -325,23 +400,28 @@ impl Shell {
     ) -> Stateful<Div> {
         let bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
         let measured = bounds.clone();
+        let p = self.p;
         button
+            .focusable()
+            .tab_stop(true)
+            .active(move |s| s.bg(p.fill_selected))
+            .focus_visible(move |s| s.border_2().border_color(p.primary))
             .child(
                 canvas(move |at, _, _| measured.set(Some(at)), |_, _, _, _| {})
                     .absolute()
                     .inset_0(),
             )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    let at = bounds
-                        .get()
-                        .map_or(event.position, |b| point(b.right() + px(6.), b.top()));
-                    shell.open_catalogue_menu(target.clone(), at, cx);
-                }),
-            )
-            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(bounds) = bounds.get() {
+                    shell.open_catalogue_menu(
+                        target.clone(),
+                        point(bounds.right() + px(6.), bounds.top()),
+                        cx,
+                    );
+                }
+            }))
     }
 
     fn catalogue_row_actions(&self, target: MenuTarget, cx: &Context<Self>) -> AnyElement {
@@ -358,6 +438,7 @@ impl Shell {
             ),
             MenuTarget::Session(_) => unreachable!("sessions have settle and manage actions"),
         };
+        let focused = self.catalogue_state.selected_row.as_deref() == Some(key.as_str());
         let button = |action: &str, title: &'static str| {
             let id = SharedString::from(format!("{key}-{action}"));
             div()
@@ -365,6 +446,8 @@ impl Shell {
                 .accessibility_id(id)
                 .role(Role::Button)
                 .aria_label(title)
+                .focusable()
+                .tab_stop(true)
                 .size(px(22.))
                 .rounded(px(6.))
                 .flex()
@@ -372,19 +455,35 @@ impl Shell {
                 .justify_center()
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.raised))
+                .active(move |b| b.bg(p.fill_selected))
+                .focus_visible(move |b| b.border_2().border_color(p.primary))
         };
         div()
             .absolute()
             .right(px(-8.))
             .flex()
             .gap(px(1.))
-            .invisible()
-            .group_hover("catalog-row", |s| s.visible())
+            .when(!focused, |actions| {
+                actions
+                    .invisible()
+                    .group_hover("catalog-row", |s| s.visible())
+            })
             .child(
-                button("terminal", if zh { "新建终端" } else { "New terminal" })
-                    .on_click(cx.listener(move |s, _, _, cx| {
+                button("new-draft", if zh { "新会话" } else { "New session" })
+                    .on_click(cx.listener(move |s, _, window, cx| {
                         cx.stop_propagation();
-                        s.new_terminal(project.clone(), path.clone(), cx);
+                        s.open_new_draft(
+                            DraftScope {
+                                machine: Some(
+                                    s.machine.as_ref().map_or("local", |m| &m.id).to_owned(),
+                                ),
+                                project_id: Some(project.clone()),
+                                worktree_path: path.clone(),
+                                agent: None,
+                            },
+                            window,
+                            cx,
+                        );
                     }))
                     .child(icon("plus", 13., p.muted)),
             )
@@ -411,6 +510,39 @@ impl Shell {
             })
             .cloned()
             .collect();
+        let mut pending_requests = HashMap::new();
+        let mut seen_requests = HashSet::new();
+        let store = self.store.read(cx);
+        for session in &self.sessions {
+            pending_requests.entry(session.id.clone()).or_insert(0);
+        }
+        for item in store
+            .inbox_items
+            .iter()
+            .filter(|item| store.needs_attention(item))
+        {
+            if seen_requests.insert(item.id.clone()) {
+                *pending_requests.entry(item.session_id.clone()).or_insert(0) += 1;
+            }
+        }
+        let parent_ids: HashSet<_> = self
+            .sessions
+            .iter()
+            .filter(|session| session.mode == "chat" && session.delegation.is_none())
+            .map(|session| session.id.as_str())
+            .collect();
+        for session in &self.sessions {
+            if session.delegation.as_ref().is_some_and(|delegate| {
+                delegate.state == "completed"
+                    && parent_ids.contains(delegate.parent_session_id.as_str())
+                    && !store
+                        .inbox_receipts
+                        .accepted_delegations
+                        .contains(&delegate.id)
+            }) {
+                *pending_requests.entry(session.id.clone()).or_insert(0) += 1;
+            }
+        }
         let tree = sidebar::Tree {
             groups: &self.groups,
             projects: &projects,
@@ -420,10 +552,12 @@ impl Shell {
             closed_projects: &self.closed_projects,
             closed_branches: &self.closed_branches,
             open_folds: &self.open_folds,
+            pending_requests: &pending_requests,
             active: self.active.as_deref(),
             zh,
         };
         let row = move |id: SharedString, pad: f32| {
+            let selected = self.catalogue_state.selected_row.as_deref() == Some(id.as_ref());
             div()
                 .id(id)
                 .flex_none()
@@ -440,13 +574,15 @@ impl Shell {
                 .items_center()
                 .gap(px(8.))
                 .cursor_pointer()
+                .when(selected, |row| row.bg(p.fill_selected))
                 .hover(move |s| s.bg(p.fill_hover))
         };
         let mut out = Vec::new();
+        self.catalogue_state.visible_rows.borrow_mut().clear();
         let scroll_target = self.catalogue_state.scroll_target.take();
         for entry in tree.rows() {
-            // The spacer, two navigation links and catalogue heading precede the tree.
-            let row_index = 4 + out.len();
+            // Two navigation links and the catalogue heading precede these rows.
+            let row_index = 3 + out.len();
             let row_id = match &entry {
                 Row::Project { id, .. } => format!("project-{id}"),
                 Row::Branch { key, .. } => format!("branch-{key}"),
@@ -456,12 +592,17 @@ impl Shell {
                 Row::Group(group) => format!("group-row-{}", group.id),
                 Row::Session { session, .. } => format!("session-{}", session.id),
             };
+            self.catalogue_state
+                .visible_rows
+                .borrow_mut()
+                .push(row_id.clone());
             out.push(match entry {
                 Row::Project {
                     id,
                     name,
                     open,
                     count,
+                    needs,
                 } => {
                     let fold_id = id.clone();
                     row(SharedString::from(format!("project-{id}")), 8.)
@@ -505,12 +646,17 @@ impl Shell {
                         )
                         .child(self.catalogue_row_actions(MenuTarget::Project(id.clone()), cx))
                         .when(!open && count > 0, |this| {
-                            this.child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(p.faint)
-                                    .child(SharedString::from(count.to_string())),
-                            )
+                            this.child(div().text_size(px(11.)).text_color(p.faint).child(
+                                SharedString::from(if needs > 0 {
+                                    if zh {
+                                        format!("{needs} 待你")
+                                    } else {
+                                        format!("{needs} for you")
+                                    }
+                                } else {
+                                    count.to_string()
+                                }),
+                            ))
                         })
                         .into_any_element()
                 }
@@ -608,6 +754,7 @@ impl Shell {
                     project_id,
                     count,
                     open,
+                    needs,
                 } => row(SharedString::from(format!("other-{project_id}")), 45.)
                     .mt(px(0.))
                     .accessibility_id(format!("other-{project_id}"))
@@ -643,85 +790,118 @@ impl Shell {
                             (false, false) => format!("{count} other branches"),
                         }),
                     ))
-                    .into_any_element(),
-                Row::OlderSessions { key, count, open } => {
-                    row(SharedString::from(format!("older-{key}")), 63.)
-                        .accessibility_id(format!("older-{key}"))
-                        .role(Role::Button)
-                        .aria_label(if open {
-                            "Hide older sessions"
-                        } else {
-                            "Show older sessions"
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let open = if this.open_folds.remove(&key) {
-                                false
-                            } else {
-                                this.open_folds.insert(key.clone());
-                                true
-                            };
-                            this.persist_catalogue_fold(FoldKind::Disclosure, &key, open);
-                            this.catalogue_state
-                                .scroll_target
-                                .set(Some(format!("older-{key}")));
-                            cx.notify();
-                        }))
-                        .child(div().flex_1().text_size(px(12.)).text_color(p.muted).child(
-                            SharedString::from(match (open, zh) {
-                                (true, true) => "收起较早的会话".to_owned(),
-                                (true, false) => "Hide older sessions".to_owned(),
-                                (false, true) => format!("更早的 {count} 个会话"),
-                                (false, false) => format!("{count} older sessions"),
-                            }),
-                        ))
-                        .into_any_element()
-                }
-                Row::DelegateFold { key, count, open } => {
-                    row(SharedString::from(format!("delegate-{key}")), 52.)
-                        .accessibility_id(format!("delegate-{key}"))
-                        .role(Role::Button)
-                        .aria_label(if open {
-                            "Hide finished agents"
-                        } else {
-                            "Show finished agents"
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let open = if this.open_folds.remove(&key) {
-                                false
-                            } else {
-                                this.open_folds.insert(key.clone());
-                                true
-                            };
-                            this.persist_catalogue_fold(FoldKind::Disclosure, &key, open);
-                            this.catalogue_state
-                                .scroll_target
-                                .set(Some(format!("delegate-{key}")));
-                            cx.notify();
-                        }))
-                        .child(icon(
-                            if open {
-                                "chevron-down"
-                            } else {
-                                "chevron-right"
-                            },
-                            12.,
-                            p.faint,
-                        ))
-                        .child(div().flex_1().text_size(px(12.)).text_color(p.muted).child(
+                    .when(needs > 0, |row| {
+                        row.child(div().text_size(px(11.)).text_color(p.warning).child(
                             SharedString::from(if zh {
-                                if open {
-                                    "收起已结束的代理".to_owned()
-                                } else {
-                                    format!("{count} 个已结束")
-                                }
-                            } else if open {
-                                "Hide finished agents".to_owned()
+                                format!("{needs} 待你")
                             } else {
-                                format!("{count} finished")
+                                format!("{needs} for you")
                             }),
                         ))
-                        .into_any_element()
-                }
+                    })
+                    .into_any_element(),
+                Row::OlderSessions {
+                    key,
+                    count,
+                    open,
+                    needs,
+                } => row(SharedString::from(format!("older-{key}")), 63.)
+                    .accessibility_id(format!("older-{key}"))
+                    .role(Role::Button)
+                    .aria_label(if open {
+                        "Hide older sessions"
+                    } else {
+                        "Show older sessions"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let open = if this.open_folds.remove(&key) {
+                            false
+                        } else {
+                            this.open_folds.insert(key.clone());
+                            true
+                        };
+                        this.persist_catalogue_fold(FoldKind::Disclosure, &key, open);
+                        this.catalogue_state
+                            .scroll_target
+                            .set(Some(format!("older-{key}")));
+                        cx.notify();
+                    }))
+                    .child(div().flex_1().text_size(px(12.)).text_color(p.muted).child(
+                        SharedString::from(match (open, zh) {
+                            (true, true) => "收起较早的会话".to_owned(),
+                            (true, false) => "Hide older sessions".to_owned(),
+                            (false, true) => format!("更早的 {count} 个会话"),
+                            (false, false) => format!("{count} older sessions"),
+                        }),
+                    ))
+                    .when(needs > 0, |row| {
+                        row.child(div().text_size(px(11.)).text_color(p.warning).child(
+                            SharedString::from(if zh {
+                                format!("{needs} 待你")
+                            } else {
+                                format!("{needs} for you")
+                            }),
+                        ))
+                    })
+                    .into_any_element(),
+                Row::DelegateFold {
+                    key,
+                    count,
+                    open,
+                    needs,
+                } => row(SharedString::from(format!("delegate-{key}")), 52.)
+                    .accessibility_id(format!("delegate-{key}"))
+                    .role(Role::Button)
+                    .aria_label(if open {
+                        "Hide finished agents"
+                    } else {
+                        "Show finished agents"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let open = if this.open_folds.remove(&key) {
+                            false
+                        } else {
+                            this.open_folds.insert(key.clone());
+                            true
+                        };
+                        this.persist_catalogue_fold(FoldKind::Disclosure, &key, open);
+                        this.catalogue_state
+                            .scroll_target
+                            .set(Some(format!("delegate-{key}")));
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        12.,
+                        p.faint,
+                    ))
+                    .child(div().flex_1().text_size(px(12.)).text_color(p.muted).child(
+                        SharedString::from(if zh {
+                            if open {
+                                "收起已结束的代理".to_owned()
+                            } else {
+                                format!("{count} 个已结束")
+                            }
+                        } else if open {
+                            "Hide finished agents".to_owned()
+                        } else {
+                            format!("{count} finished")
+                        }),
+                    ))
+                    .when(needs > 0, |row| {
+                        row.child(div().text_size(px(11.)).text_color(p.warning).child(
+                            SharedString::from(if zh {
+                                format!("{needs} 待你")
+                            } else {
+                                format!("{needs} for you")
+                            }),
+                        ))
+                    })
+                    .into_any_element(),
                 Row::Group(g) => {
                     let id = g.id.clone();
                     let key = crate::group::tab_key(&id);
@@ -754,258 +934,121 @@ impl Shell {
     pub(super) fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let zh = self.zh;
+        let store = self.store.read(cx);
+        let pending = store.pending_count();
+        let sessions = store.catalogue_count();
         let current = self.page;
         let nav_row = |id: &'static str,
                        glyph: &'static str,
-                       label: String,
-                       count: Option<String>| {
-            let page = if id == "inbox" {
-                Page::Inbox
-            } else {
-                Page::Terminals
-            };
+                       label: &'static str,
+                       count: usize,
+                       page: Page| {
             div()
                 .id(id)
                 .accessibility_id(id)
                 .role(Role::Button)
-                .aria_label(label.clone())
+                .aria_label(format!("{label} {count}"))
+                .focusable()
+                .tab_stop(true)
                 .h(px(28.))
                 .flex_none()
-                .ml(px(10.))
-                .mr(px(22.))
+                .mx(px(10.))
                 .px(px(8.))
                 .rounded(px(6.))
                 .flex()
                 .items_center()
                 .gap(px(8.))
                 .cursor_pointer()
-                .when(current == page, |this| this.bg(p.fill_selected))
+                .when(current == page, |b| b.bg(p.fill_selected))
                 .hover(move |s| s.bg(p.fill_hover))
-                .on_click(cx.listener(move |this, _, window, cx| this.show_page(page, window, cx)))
-                .child(icon(glyph, 15., p.primary))
+                .active(move |s| s.bg(p.fill_selected))
+                .focus_visible(move |s| s.border_2().border_color(p.primary))
+                .on_click(
+                    cx.listener(move |shell, _, window, cx| shell.show_page(page, window, cx)),
+                )
+                .child(icon(glyph, 15., p.muted))
                 .child(div().flex_1().text_color(p.text).child(label))
-                .when_some(count, |this, count| {
-                    this.child(div().text_size(px(12.)).text_color(p.muted).child(count))
+                .child(if page == Page::Inbox {
+                    sidebar_views::pending_badge(count, p)
+                } else {
+                    div()
+                        .text_size(px(12.))
+                        .text_color(p.muted)
+                        .child(count.to_string())
                 })
         };
-        let store = self.store.read(cx);
-        let terminals = store.sessions.iter().filter(|s| store.current_terminal(s)).count();
-        let unread = store
-            .inbox_items
-            .iter()
-            // The desktop badge counts decisions/acceptance, not provider errors or
-            // informational replies. In the audit fixture this is six failed exits
-            // plus one completed exit (7), while the raw unread feed contains 10.
-            .filter(|item| {
-                !item.read && !matches!(item.kind.as_str(), "error" | "reply" | "quiet" | "stalled")
-            })
-            .count();
-        let (link_label, _) = match &self.link {
-            _ if self.fixture => (
-                if zh { "示例数据" } else { "Sample data" }.to_owned(),
-                p.muted,
-            ),
-            Link::Connecting => (
-                if zh {
-                    "正在连接运行时…"
-                } else {
-                    "Connecting…"
-                }
-                .to_owned(),
-                p.muted,
-            ),
-            Link::Starting => (
-                if zh {
-                    "正在启动运行时…"
-                } else {
-                    "Starting the runtime…"
-                }
-                .to_owned(),
-                p.muted,
-            ),
-            Link::Connected => (
-                if zh {
-                    "已连接运行时"
-                } else {
-                    "Connected"
-                }
-                .to_owned(),
-                p.running,
-            ),
-            Link::Failed { reason, retrying } => (
-                format!(
-                    "{}{reason}{}",
-                    if zh {
-                        "未连接："
-                    } else {
-                        "Not connected: "
-                    },
-                    if *retrying {
-                        if zh {
-                            "（正在重试）"
-                        } else {
-                            " (retrying)"
-                        }
-                    } else {
-                        ""
-                    }
-                ),
-                rgb(0xff6961).into(),
-            ),
-        };
+        let needs_me_row = nav_row(
+            "inbox",
+            "inbox",
+            if zh { "需要我" } else { "Needs me" },
+            pending,
+            Page::Inbox,
+        );
+        let all_sessions_row = nav_row(
+            "terminals",
+            "layers",
+            if zh { "全部会话" } else { "All sessions" },
+            sessions,
+            Page::Terminals,
+        );
         div()
             .w(px(244.))
             .h_full()
             .flex_none()
             .bg(p.sidebar)
+            .border_r_1()
+            .border_color(p.border)
             .flex()
             .flex_col()
             .text_size(px(13.))
-            .child(
-                div()
-                    .h(px(46.))
-                    .px(px(14.))
-                    .flex()
-                    .items_center()
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(
-                        div()
-                            .id("brand-home")
-                            .accessibility_id("brand-home")
-                            .role(Role::Button)
-                            .aria_label("ThreadTerm")
-                            .flex_1()
-                            .h(px(18.))
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .tooltip(move |window, cx| crate::tooltip("ThreadTerm", window, cx))
-                            .on_click(cx.listener(|this, _, window, cx| this.go_home(window, cx)))
-                            .child({
-                                static MARK: std::sync::OnceLock<std::sync::Arc<Image>> =
-                                    std::sync::OnceLock::new();
-                                let mark = MARK.get_or_init(|| {
-                                    std::sync::Arc::new(Image::from_bytes(
-                                        ImageFormat::Png,
-                                        include_bytes!(
-                                            "../../../../renderer/public/brand-mark.png"
-                                        )
-                                        .to_vec(),
-                                    ))
-                                });
-                                img(mark.clone()).size(px(18.))
-                            }),
-                    )
-                    .when_some(self.machine.as_ref(), |bar, m| {
-                        bar.child(
-                            div()
-                                .max_w(px(110.))
-                                .mr(px(8.))
-                                .text_color(m.tint())
-                                .truncate()
-                                .child(m.name.clone()),
-                        )
-                    })
-                    .child(
-                        tip(
-                            icon_button("toggle-sidebar", "panel-left", &p),
-                            if self.zh {
-                                "隐藏侧栏"
-                            } else {
-                                "Hide sidebar"
-                            },
-                        )
-                        .accessibility_id("toggle-sidebar")
-                        .role(Role::Button)
-                        .bg(p.fill_selected)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar_collapsed = true;
-                            cx.notify();
-                        })),
-                    )
-                    .child(div().w(px(4.)))
-                    .child(
-                        {
-                            // No tip over its own popover.
-                            let bell = icon_button("bell", "bell", &p);
-                            if self.notifications_open {
-                                bell
-                            } else {
-                                tip(bell, if self.zh { "通知" } else { "Notifications" })
-                            }
-                        }
-                        .relative()
-                        .accessibility_id("bell")
-                        .role(Role::Button)
-                        .aria_label(if zh { "通知" } else { "Notifications" })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.notifications_open = !this.notifications_open;
-                            cx.notify();
-                        }))
-                        .when(unread > 0, |this| {
-                            this.child(
-                                div()
-                                    .absolute()
-                                    .top(px(2.))
-                                    .right(px(1.))
-                                    .min_w(px(14.))
-                                    .h(px(14.))
-                                    .px(px(3.))
-                                    .rounded(px(7.))
-                                    .bg(rgb(0xff9f0a))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(0x1b1b1b))
-                                    .child(SharedString::from(if unread > 99 {
-                                        "99+".to_owned()
-                                    } else {
-                                        unread.to_string()
-                                    })),
-                            )
-                        }),
-                    )
-                    .child(div().w(px(4.)))
-                    .child(
-                        tip(
-                            icon_button("new-chat", "square-pen", &p),
-                            if self.zh { "新建" } else { "New session" },
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .id("search")
-                    .accessibility_id("command-search")
-                    .role(Role::Button)
-                    .aria_label(if zh { "搜索" } else { "Search" })
-                    .mx(px(10.))
-                    .h(px(28.))
-                    .px(px(8.))
-                    .rounded(px(7.))
-                    .bg(p.fill_selected)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.settings_dialog.is_none() && this.picker.is_none() && this.session_picker.is_none() {
-                            this.open_command(window, cx);
-                        }
-                    }))
-                    .child(icon("search", 14., p.faint))
-                    .child(div().flex_1().text_color(p.faint).child(if zh {
-                        "搜索"
-                    } else {
-                        "Search"
-                    }))
-                    .child(div().text_size(px(11.)).text_color(p.faint).child("Ctrl K")),
-            )
-            .child(
+            .child(self.render_sidebar_top(cx))
+            .child(self.sidebar_jump(cx))
+            .child(self.sidebar_segments(pending, cx))
+            .child(if self.sidebar_views.selected == SidebarView::Sessions {
                 div()
                     .id("tree")
+                    .track_focus(&self.catalogue_state.tree_focus)
+                    .focusable()
+                    .tab_stop(true)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if !this.catalogue_state.tree_focus.is_focused(window) {
+                            return;
+                        }
+                        let key = &event.keystroke;
+                        if (key.key == "contextmenu"
+                            || (key.key.eq_ignore_ascii_case("f10") && key.modifiers.shift))
+                            && let Some(id) =
+                                this.catalogue_state.focused_session().map(str::to_owned)
+                        {
+                            let scroll = &this.catalogue_state.tree_scroll;
+                            let index = this
+                                .catalogue_state
+                                .visible_rows
+                                .borrow()
+                                .iter()
+                                .position(|r| r == &format!("session-{id}"));
+                            let at = index
+                                .and_then(|i| scroll.bounds_for_item(3 + i))
+                                .map_or(point(px(200.), px(140.)), |bounds| {
+                                    point(bounds.right(), bounds.top())
+                                });
+                            this.open_session_menu(&id, at, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        let direction = match event.keystroke.key.as_str() {
+                            "up" => -1,
+                            "down" => 1,
+                            "enter" | "space" => {
+                                this.activate_tree_selection(window, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
+                            _ => return,
+                        };
+                        this.move_tree_selection(direction, window, cx);
+                        cx.stop_propagation();
+                    }))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -1013,19 +1056,8 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .pb(px(23.))
-                    .child(div().h(px(9.)).flex_none())
-                    .child(nav_row(
-                        "inbox",
-                        "inbox",
-                        if zh { "待处理" } else { "Inbox" }.into(),
-                        (self.inbox > 0).then(|| self.inbox.to_string()),
-                    ))
-                    .child(nav_row(
-                        "terminals",
-                        "square-terminal",
-                        if zh { "所有终端" } else { "Terminals" }.into(),
-                        (terminals > 0).then(|| terminals.to_string()),
-                    ))
+                    .child(needs_me_row)
+                    .child(all_sessions_row)
                     .child(
                         div()
                             .mt(px(14.))
@@ -1174,7 +1206,7 @@ impl Shell {
                                 .sessions
                                 .iter()
                                 .filter(|session| {
-                                    !session.archived
+                                    self.store.read(cx).page_visibility(session) == "active"
                                         && session.code_review.is_none()
                                         && self.catalogue_state.scope_project.as_deref().is_none_or(
                                             |id| session.project_id.as_deref() == Some(id),
@@ -1182,6 +1214,11 @@ impl Shell {
                                 })
                                 .collect();
                             sessions.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+                            *self.catalogue_state.visible_rows.borrow_mut() = sessions
+                                .iter()
+                                .take(12)
+                                .map(|session| format!("session-{}", session.id))
+                                .collect();
                             sessions
                                 .into_iter()
                                 .take(12)
@@ -1202,73 +1239,11 @@ impl Shell {
                     })
                     // Desktop keeps the settled shelf in the catalogue's scroll
                     // flow; a long expanded shelf must not pin over tree rows.
-                    .child(self.render_settled(cx)),
-            )
-            .child(
-                div()
-                    .h(px(46.))
-                    .flex_none()
-                    .px(px(16.))
-                    .py(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(11.5))
-                    .child(
-                        div()
-                            .flex_none()
-                            .id("footer-avatar")
-                            .size(px(22.))
-                            .rounded_full()
-                            .bg(p.soft)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .tooltip(move |window, cx| {
-                                crate::tooltip(link_label.clone(), window, cx)
-                            })
-                            .child(icon("user", 13., p.muted)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .text_color(p.muted)
-                            .child(if zh { "本地用户" } else { "Local user" })
-                            .child(div().text_size(px(10.)).text_color(p.faint).child(if zh {
-                                "本地配置"
-                            } else {
-                                "Local configuration"
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("open-settings")
-                            .accessibility_id("open-settings")
-                            .role(Role::Button)
-                            .aria_label(if self.zh { "设置" } else { "Settings" })
-                            .tooltip({
-                                let text = if self.zh { "设置" } else { "Settings" };
-                                move |window, cx| crate::tooltip(text, window, cx)
-                            })
-                            .size(px(26.))
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .when(self.settings_dialog.is_some(), |this| {
-                                this.bg(p.fill_selected)
-                            })
-                            .hover(move |s| s.bg(p.fill_hover))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_settings("appearance", window, cx)
-                            }))
-                            .child(icon("settings", 15., p.muted)),
-                    ),
-            )
+                    .child(self.render_settled(cx))
+                    .into_any_element()
+            } else {
+                self.sidebar_list(cx)
+            })
+            .child(self.render_sidebar_footer(cx))
     }
 }

@@ -19,16 +19,22 @@ mod session_picker;
 mod workbench_landing;
 
 mod catalogue;
+mod catalogue_progress; // ux-w1
+mod catalogue_archive; // ux-w1
 mod catalogue_preferences;
 mod catalogue_visibility;
 mod catalogue_scope_menu;
+mod sidebar_chrome;
 mod scope;
 mod navigation;
+pub mod sidebar_views; // ux-w1
+pub mod content; // ux-stub (W2)
+pub use sidebar_views::SidebarView;
 mod header;
 mod overview;
 mod command;
 mod details;
-mod menus;
+pub mod menus; // ux-w1
 mod settle;
 mod workspace;
 mod run;
@@ -138,26 +144,36 @@ pub struct Shell {
     terminals_page: Option<Entity<TerminalsPage>>,
     /// A right-click menu (`shell/menus.rs`): a session's, project's or branch's, and where it opened.
     menu: Option<(MenuTarget, Point<Pixels>)>,
+    menu_index: Option<usize>, // ux-w1
+    menu_scroll: ScrollHandle,
+    menu_focus: FocusHandle,
+    menu_needs_focus: bool,
     menu_request: u64,
     menu_height: std::rc::Rc<std::cell::Cell<Pixels>>,
     menu_idle: Option<String>,
-    menu_repair_offered: bool,
     /// The rename or delete dialog a menu opened.
     dialog: Option<Dialog>,
     /// A refused menu action, shown for a few seconds.
     menu_issue: Option<String>,
     menu_issue_task: Option<Task<()>>,
-    /// The 已收尾 shelf: open or not, how many rows it shows, and the 撤销 notice after a settle.
+    /// The 已归档 shelf: open or not, how many rows it shows, and the 撤销 notice after a settle.
     settled_open: bool,
     settled_shown: usize,
     settle_notice: Option<(Vec<String>, String)>,
     settle_notice_task: Option<Task<()>>,
+    progress_notice: Option<(String, String, Task<()>)>, // ux-w1
     /// The command palette (Ctrl K / 搜索), while open.
     command: Option<command::Command>,
     /// The bell's notifications popover.
     notifications_open: bool,
     /// The sidebar is hidden (the header's panel button brings it back).
     sidebar_collapsed: bool,
+    /// D16 tracks a layout-only compact rail independently of the user's hide choice.
+    sidebar_rail: sidebar_chrome::SidebarRailState,
+    /// D19 bottom-row computer chooser.
+    machine_switcher_open: bool,
+    machine_switcher_selection: usize,
+    machine_switcher_focus: FocusHandle,
     /// The window's root focus, so Ctrl K reaches the shell when nothing inside has focus.
     focus: FocusHandle,
     /// ⓘ: the session details panel on the right (instead of the workbench).
@@ -174,6 +190,8 @@ pub struct Shell {
     runs: run::RunState,
     panes: workspace::Panes,
     detail_state: details::DetailState,
+    content_file: bool, // ux-stub (W2)
+    sidebar_views: sidebar_views::SidebarViews, // ux-w1
     catalogue_state: catalogue::CatalogueState,
     /// Native-profile directory for durable catalogue presentation choices.
     /// Fixtures deliberately leave this unset and never read or write user state.
@@ -237,6 +255,7 @@ impl Shell {
             StoreEvent::Lease(_) => this.sync(cx),
             StoreEvent::Runtime(event) => {
                 this.notify(event, window, cx);
+                this.sidebar_views.runtime_event(event, cx); // ux-w1
                 if event.event == "state.changed" && event.data["kind"] == "git" {
                     this.invalidate_header_git(event.data["projectId"].as_str(), event.data["worktreePath"].as_str(), cx);
                 }
@@ -253,12 +272,14 @@ impl Shell {
         }));
         let fixture = options.fixture;
         let local = !options.detached && !fixture && !store.read(cx).is_peer();
-        if store.read(cx).is_peer() {
-            subscriptions.push(cx.observe(&store, |s,store,cx| {
-                s.link = store.read(cx).link.clone();
+        // ux-w1: connection failures can arrive without a snapshot or lease event.
+        subscriptions.push(cx.observe(&store, |shell, store, cx| {
+            let link = &store.read(cx).link;
+            if shell.link != *link {
+                shell.link = link.clone();
                 cx.notify();
-            }));
-        }
+            }
+        }));
         let owner = cx.weak_entity();
         let computers = local.then(|| cx.new(|cx| crate::machines::Computers::new(store.clone(), owner, p, window, cx)));
         if let Some(hub) = &computers {
@@ -318,10 +339,13 @@ impl Shell {
             inbox_page: None,
             terminals_page: None,
             menu: None,
+            menu_index: None, // ux-w1
+            menu_scroll: ScrollHandle::new(),
+            menu_focus: cx.focus_handle(),
+            menu_needs_focus: false,
             menu_request: 0,
             menu_height: Default::default(),
             menu_idle: None,
-            menu_repair_offered: false,
             dialog: None,
             menu_issue: None,
             menu_issue_task: None,
@@ -331,9 +355,14 @@ impl Shell {
             settled_shown: 10,
             settle_notice: None,
             settle_notice_task: None,
+            progress_notice: None,
             command: None,
             notifications_open: false,
             sidebar_collapsed: false,
+            sidebar_rail: Default::default(),
+            machine_switcher_open: false,
+            machine_switcher_selection: 0,
+            machine_switcher_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
             details_open: false,
             more_menu: None,
@@ -344,7 +373,9 @@ impl Shell {
             runs: Default::default(),
             panes: Default::default(),
             detail_state: Default::default(),
-            catalogue_state: catalogue::CatalogueState::with_recent(catalogue_preferences.recent),
+            content_file: false, // ux-stub (W2)
+            sidebar_views: Default::default(), // ux-w1
+            catalogue_state: catalogue::CatalogueState::with_recent(catalogue_preferences.recent, cx),
             catalogue_preferences_root,
             mru: Default::default(),
             previous_focus: None,
@@ -513,28 +544,37 @@ impl Shell {
     /// `notificationPreferences.ts::nativeDelivery` for a session event: opted in, this kind on, ThreadTerm not in
     /// front, and the task island not carrying session events instead.
     fn notify(&mut self, event: &threadterm_client::protocol::RuntimeEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.event != "inbox.created" {
-            return;
-        }
         let data = &event.data;
-        let kind = data.get("kind").and_then(|v| v.as_str()).unwrap_or_default();
-        if !matches!(kind, "approval" | "reply" | "error" | "waiting" | "quiet") {
+        let store = self.store.read(cx);
+        let session_id = data["sessionId"].as_str().map(str::to_owned);
+        let session = session_id.as_deref().and_then(|id| store.session(id));
+        let progress = session.and_then(|session| catalogue_progress::followed_progress(&event.event, data, session, &store.sessions));
+        let kind = match event.event.as_str() {
+            "inbox.created" => data["kind"].as_str().unwrap_or_default(),
+            "session.status" if progress == Some(catalogue_progress::Progress::Delivery) => "reply",
+            "session.status" if progress == Some(catalogue_progress::Progress::Failure) => "error",
+            _ => return,
+        };
+        if !matches!(kind, "approval" | "reply" | "error" | "waiting" | "quiet")
+            || (kind == "quiet" && session.is_some_and(|s| s.followed)) {
             return;
         }
-        let store = self.store.read(cx);
         let prefs = store.settings.notifications.clone().unwrap_or_default();
         let flag = |key: &str, default: bool| prefs.get(key).and_then(|v| v.as_bool()).unwrap_or(default);
         let category = if kind == "reply" { "completed" } else { "attention" };
+        if !flag(category, true) { return; }
         let island_carries = flag("island", true) && !store.settings.lightweight_mode && !flag("islandToasts", false);
         #[cfg(windows)]
         let in_front = desktop::window_in_front(window);
         #[cfg(not(windows))]
         let in_front = false;
-        if !flag("native", false) || !flag(category, true) || in_front || island_carries {
+        if in_front {
+            if let Some((progress, session)) = progress.zip(session) {
+                self.announce_progress(session.id.clone(), session.title.clone(), progress, cx);
+            }
             return;
         }
-        let session_id = data.get("sessionId").and_then(|v| v.as_str()).map(str::to_owned);
-        let session = session_id.as_ref().and_then(|id| store.session(id));
+        if !flag("native", false) || (island_carries && event.event == "inbox.created") { return; }
         let title = data.get("title").and_then(|v| v.as_str()).map(str::to_owned).or_else(|| session.map(|s| s.title.clone())).unwrap_or_default();
         let provider = session.and_then(|s| store.providers.iter().find(|p| p.id == s.provider)).map(|p| p.name.clone()).unwrap_or_default();
         // `inboxNotification.ts::inboxNotificationCopy`.
@@ -563,7 +603,7 @@ impl Shell {
         let _ = cx;
         #[cfg(windows)]
         if let Some(desktop) = self.desktop.as_ref() {
-            desktop.notify(&heading, &body, silent, session_id);
+            desktop.notify(&heading, progress.map(|p| p.message(zh)).unwrap_or(&body), silent, session_id);
         }
     }
 
@@ -641,6 +681,7 @@ impl Shell {
 
     fn set_palette(&mut self, p: Palette, cx: &mut Context<Self>) {
         self.p = p;
+        self.sidebar_views.set_palette(p, cx); // ux-w1
         if let Some(view) = &self.landing { view.update(cx, |v,cx| { v.p = p; cx.notify(); }); } // parity-p4
         if self.machine.is_none() && let Some(hub) = &self.computers { hub.update(cx, |hub, cx| { hub.p = p; cx.notify() }); }
         apply_theme(&p, cx);
@@ -753,7 +794,11 @@ impl Shell {
 
     /// Where 运行 runs: the open session's project and worktree (or project folder).
     fn run_scope(&self) -> Option<(String, String)> {
-        if self.page!=Page::Session || self.catalogue_scope.is_some() {return None;}
+        if self.page != Page::Session { return None; }
+        if let Some(scope) = &self.catalogue_scope { // ux-w1: branch and project run menus retain their own target.
+            let project = self.projects.iter().find(|p| p.id == scope.project_id)?;
+            return Some((project.id.clone(), scope.worktree_path.clone().unwrap_or_else(|| project.path.clone())));
+        }
         if let Some(scope) = self.group_run_scope() {
             return Some(scope);
         }
@@ -779,6 +824,7 @@ impl Shell {
         }
         let focus_session = self.should_focus_session(window, cx);
         let old_run = self.run_scope();
+        self.content_file = false; // ux-stub (W2)
         if let Some(wb) = self.wb() {
             wb.update(cx, |wb, cx| wb.show_session(cx));
         }
@@ -1068,6 +1114,7 @@ impl Shell {
     }
 
     fn toggle_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
+        self.content_file = false; // ux-stub (W2)
         self.runs.panel_open = false;
         match tool {
             Tool::View(view) => self.toggle_panel(view, window, cx),
@@ -1089,7 +1136,7 @@ impl Shell {
     /// One of the shell's popovers, menus or dialogs is open. The browser's page (a child window, drawn above GPUI)
     /// hides meanwhile, or it would cover them.
     fn covered(&self) -> bool {
-        self.settings_dialog.is_some() || self.menu.is_some()
+        self.settings_dialog.is_some() || self.menu.is_some() || self.machine_switcher_open
             || self.dialog.is_some()
             || self.notifications_open || self.catalogue_state.scope_open
             || self.command.is_some()
@@ -1225,9 +1272,8 @@ impl Render for Shell {
                 crate::machines::Action::Open => (),
                 crate::machines::Action::Session(id) => self.open_session(id, window, cx),
                 crate::machines::Action::New(project, path) => {
-                    let mut form = NewSession::new(self.store.clone(), cx.weak_entity(), self.p, self.zh, project);
-                    form.cwd = path;
-                    self.picker = Some(cx.new(|_| form));
+                    let machine = Some(self.machine.as_ref().map_or("local", |m| &m.id).to_owned()); // ux-w1
+                    self.open_new_draft(crate::new_session::DraftScope { machine, project_id: project, worktree_path: path, agent: None }, window, cx);
                 }
                 crate::machines::Action::AddProject => {
                     let shell = cx.weak_entity();
@@ -1239,9 +1285,11 @@ impl Render for Shell {
             self.open_session(id, window, cx);
         }
         self.sync_panel_if_needed(window, cx);
+        self.prepare_sidebar_view(window, cx); // ux-w1
         self.sync_header_git(cx);
         self.sync_browser_scope(window, cx);
         self.update_overlay_focus(window, cx);
+        if std::mem::take(&mut self.menu_needs_focus) { self.menu_focus.focus(window, cx); } // ux-w1
         let p = self.p;
         let session = self.active.as_ref().and_then(|id| self.sessions.iter().find(|s| &s.id == id)).cloned();
         let page: Option<AnyElement> = self.render_catalogue_scope(cx).or_else(|| match self.page {
@@ -1257,7 +1305,7 @@ impl Render for Shell {
         let terminal = self.active.as_ref().and_then(|id| self.terminals.get(id)).map(|(view, _)| view.clone());
         // 待处理, 所有终端, 设置 and 电脑 replace the session area (`App.tsx` routes): no tabs, tools or side panel.
         let on_session = self.page == Page::Session && self.catalogue_scope.is_none();
-        let page = if on_session {
+        let page = if on_session && !self.content_file { // ux-stub (W2)
             self.workspace_workbench(cx).and_then(|wb| wb.update(cx, |wb, cx| wb.workspace_body(window, cx))).or(page)
         } else {
             page
@@ -1278,15 +1326,25 @@ impl Render for Shell {
         }
         // The restored window frame supplies the 11 px workbench inset on each edge.
         let framed = !window.is_maximized() && !window.is_fullscreen();
-        let workspace_width = viewport - if framed { 22. } else { 0. } - self.catalog_sidebar_width();
         let panel_view = if self.browser_open || self.runs.panel_open { None } else { self.panel_view(cx) };
-        let width = self.panel_width.width(panel_view, workspace_width);
         let side = match browser.filter(|_| self.browser_open && on_session) {
             Some(browser) => Some(browser.into_any_element()),
             None if on_session && self.runs.panel_open => self.render_run_view(cx),
             None if on_session && !self.details_open && self.unscoped_panel.is_some() => Some(self.folder_prompt(cx)),
+            None if self.content_file && on_session => self.content_file_pane(window, cx), // ux-stub (W2)
             None => panel.map(|panel| self.scoped_workbench(panel, cx)),
         };
+        // D16 measures against the expanded 244 px sidebar. A content pane
+        // that would leave the session under 420 px uses the 52 px rail.
+        let frame_width = if framed { 22. } else { 0. };
+        let expanded_workspace_width = viewport - frame_width - 244.;
+        let expanded_content_width = self.panel_width.width(panel_view, expanded_workspace_width);
+        let prospective_session_width = expanded_workspace_width
+            - if side.is_some() { expanded_content_width } else { 0. }
+            - if self.details_open && session.is_some() { 304. } else { 0. };
+        self.update_sidebar_rail(side.is_some(), prospective_session_width);
+        let workspace_width = viewport - frame_width - self.catalog_sidebar_width();
+        let width = self.panel_width.width(panel_view, workspace_width);
         let tab_room = workspace_width - if side.is_some() { width } else { 0. }
             - if self.details_open && session.is_some() { 304. } else { 0. };
         let edge = self.panel_width.divider(panel_view, workspace_width, p.primary, window, self.zh, |s: &mut Shell| &mut s.panel_width, cx);
@@ -1360,7 +1418,7 @@ impl Render for Shell {
                 .into_any_element(),
         } };
         let menu = self.render_menu(window, cx);
-        let dialog = self.render_dialog(cx);
+        let dialog = self.render_dialog(window, cx);
         let issue = self.render_issue();
         let primary = div().flex_1().min_w_0().h_full().flex().flex_col()
             .when(!self.fullscreen && on_session, |el| el.child(self.tab_bar(tab_room, cx)))
@@ -1370,7 +1428,13 @@ impl Render for Shell {
             .relative()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.remember_focus(window, cx);
+                if this.catalogue_menu_key(event, window, cx) { return; } // ux-w1
+                if this.sidebar_shortcut(event, window, cx) { return; } // ux-w1
                 let key = event.keystroke.key.as_str();
+                if this.handle_machine_switcher_key(key, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.more_menu.is_some() {
                     let count = if this.panel_scope(cx).is_some() { 3 } else { 2 };
                     match key {
@@ -1424,7 +1488,13 @@ impl Render for Shell {
             .child(div().size_full().when(framed, |el| el.p(px(10.)))
                 .child(div().relative().size_full().flex().bg(p.bg)
                     .when(framed, |el| el.border_1().border_color(p.border).rounded(px(10.)).overflow_hidden())
-            .when(!self.sidebar_collapsed && !self.fullscreen, |this| this.child(self.sidebar(window, cx)))
+            .when(!self.sidebar_collapsed && !self.fullscreen, |this| {
+                if self.sidebar_is_rail() {
+                    this.child(self.render_sidebar_rail(cx))
+                } else {
+                    this.child(self.sidebar(window, cx))
+                }
+            })
             .child(
                 div()
                     .flex_1()
@@ -1457,6 +1527,8 @@ impl Render for Shell {
             .when_some(self.render_command(window, cx), |this, command| this.child(command))
             .when_some(self.render_more_menu(window, cx), |this, menu| this.child(menu))
             .when_some(self.render_config(cx), |this, config| this.child(config))
+            .when_some(self.render_progress(cx), |el, notice| el.child(notice)) // ux-w1
+            .when_some(self.archive_notice(cx), |el, notice| el.child(notice)) // ux-w1
             .when_some(issue, |this, issue| this.child(issue))
             .when_some(self.render_tab_menu(window, cx), |this, menu| this.child(menu))
             .when_some(self.render_workspace_menu(window, cx), |this, menu| this.child(menu))

@@ -8,6 +8,14 @@ pub use project::{ProjectForm, project_overlay};
 pub use registry::Machine;
 pub use tree::rows;
 
+/// Small, presentation-safe projection for the sidebar's computer switcher.
+#[derive(Clone)]
+pub(crate) struct SidebarMachine {
+    pub id: String,
+    pub name: String,
+    pub online: bool,
+}
+
 use crate::{
     palette::Palette,
     shell::{Options, Shell},
@@ -92,6 +100,30 @@ pub struct Computers {
     window: AnyWindowHandle,
 }
 impl Computers {
+    pub(crate) fn sidebar_machines(&self, cx: &App) -> Vec<SidebarMachine> {
+        let mut machines = vec![SidebarMachine {
+            id: "local".into(),
+            name: if self.store.read(cx).zh() { "本机" } else { "This computer" }.into(),
+            online: self.store.read(cx).link == Link::Connected,
+        }];
+        for entry in self.entries() {
+            let online = self
+                .watches
+                .get(&entry.id)
+                .is_some_and(|watch| watch.store.read(cx).link == Link::Connected);
+            machines.push(SidebarMachine {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                online,
+            });
+        }
+        machines
+    }
+
+    pub(crate) fn open_from_sidebar(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.show(id, Action::Open, cx);
+    }
+
     pub fn new(
         store: Entity<Store>,
         owner: WeakEntity<Shell>,
@@ -503,11 +535,11 @@ impl Computers {
         });
     }
     fn open(&mut self, id: &str, action: Action, cx: &mut Context<Self>) -> Result<()> {
-        ensure!(self.enabled, "Computer connections disabled");
         if id == "local" {
             self.navigate(self.window, self.owner.clone(), action, cx);
             return Ok(());
         }
+        ensure!(self.enabled, "Computer connections disabled");
         let machine = self
             .entries()
             .iter()

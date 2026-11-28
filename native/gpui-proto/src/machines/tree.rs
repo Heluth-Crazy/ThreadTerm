@@ -3,6 +3,7 @@ use crate::{
     icon,
     sidebar::{self, ProjectRow},
     tile,
+    widgets_status::{StatusWord, quiet_spinner, status_word},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use settings::{button, state};
@@ -165,15 +166,29 @@ impl RemoteRows<'_> {
             })
     }
     fn needs(&self, s: &Session) -> usize {
-        self.store
+        let inbox = self.store
             .inbox_items
             .iter()
-            .filter(|i| !i.read && i.session_id == s.id)
-            .count()
-            .max(usize::from(matches!(
-                sidebar::activity_state(s),
-                "awaiting_input" | "awaiting_approval"
-            )))
+            .filter(|item| item.session_id == s.id && self.store.needs_attention(item))
+            .map(|item| item.id.as_str())
+            .collect::<HashSet<_>>()
+            .len();
+        let acceptance = s.delegation.as_ref().is_some_and(|delegate| {
+            delegate.state == "completed"
+                && self.store.sessions.iter().any(|parent| {
+                    parent.id == delegate.parent_session_id
+                        && parent.mode == "chat"
+                        && parent.delegation.is_none()
+                })
+                && !self.store.inbox_receipts.accepted_delegations.contains(&delegate.id)
+        });
+        (inbox + usize::from(acceptance)).max(usize::from(matches!(
+            sidebar::activity_state(s),
+            "awaiting_input" | "awaiting_approval"
+        )))
+    }
+    fn status(&self, session: &Session) -> Option<StatusWord> {
+        StatusWord::for_session(session, self.store)
     }
     fn sessions(&mut self, scope: String, mut members: Vec<&Session>) {
         sidebar::order_sessions(&mut members);
@@ -282,21 +297,17 @@ impl RemoteRows<'_> {
         let hub = self.hub.clone();
         let id = self.id.to_owned();
         let sid = s.id.clone();
-        let count = self.needs(s);
-        let dot = match sidebar::attention(s) {
-            "failed" => rgb(0xf06565).into(),
-            _ if count > 0 => rgb(0xffad32).into(),
-            "running" => self.p.running,
-            _ => self.p.faint,
-        };
+        let status = self.status(s);
         self.out.push(
             tap(format!("{id}-session-{sid}"), self.p)
                 .pl(px(if nested { 52. } else { 36. }))
                 .pr(px(10.))
                 .child(tile(&s.provider, 16., &self.p))
-                .child(div().size(px(5.)).rounded_full().bg(dot))
                 .child(div().flex_1().truncate().child(s.title.clone()))
-                .when(count > 0, |r| r.child(badge(count)))
+                .when_some(status, |row, status| row.child(status_word(status, self.zh, self.p)))
+                .when(status.is_none() && sidebar::attention(s) == "running", |row| {
+                    row.child(quiet_spinner(format!("{id}-running-{sid}"), self.p))
+                })
                 .on_click(move |_, _, cx| {
                     hub.update(cx, |h, cx| h.show(&id, Action::Session(sid.clone()), cx))
                 })

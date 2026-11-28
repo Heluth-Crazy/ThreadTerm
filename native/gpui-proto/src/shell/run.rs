@@ -738,6 +738,28 @@ impl Shell {
         }
     }
 
+    /// Re-run exactly the verification entry selected by the Git review sidebar.
+    pub(super) fn rerun_review(&mut self, entry_id: &str, cx: &mut Context<Self>) {
+        let Some(scope) = RunScope::current(self) else {
+            return;
+        };
+        self.run(
+            scope,
+            RunEntry {
+                command_id: entry_id.to_owned(),
+                name: if self.zh {
+                    "重跑验证"
+                } else {
+                    "Rerun verification"
+                }
+                .to_owned(),
+                command: String::new(),
+                group: String::new(),
+            },
+            cx,
+        );
+    }
+
     /// Runtime snapshots retain run metadata, allowing the split button to keep
     /// the user's last command after the native window is reopened.
     fn last_run_from_sessions(&self, scope: &RunScope) -> Option<RunEntry> {
@@ -1596,7 +1618,10 @@ mod tests {
             code: Some("command_not_found".into()),
             message: "command_not_found".into(),
         };
-        assert_eq!(super::run_failure_reason(&error, true), "此保存的命令已不存在。");
+        assert_eq!(
+            super::run_failure_reason(&error, true),
+            "此保存的命令已不存在。"
+        );
         error.code = None;
         error.message = "Cannot open build manifest".into();
         assert_eq!(super::run_failure_reason(&error, false), error.message);

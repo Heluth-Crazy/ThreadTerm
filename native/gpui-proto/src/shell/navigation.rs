@@ -46,6 +46,25 @@ impl TabHistory {
 }
 
 impl Shell {
+    /// Open the same run picker as the header using the branch that was clicked.
+    pub(super) fn run_here(
+        &mut self,
+        project: String,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        self.open_catalogue(
+            WbScope {
+                project_id: project,
+                worktree_path: Some(path),
+            },
+            cx,
+        );
+        self.open_run_menu(window, cx);
+    }
+
     pub(super) fn cycle_tab(&mut self, reverse: bool, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self
             .active
@@ -85,6 +104,8 @@ impl Shell {
     pub(super) fn remember_focus(&mut self, w: &Window, cx: &App) {
         if !self.covered()
             && !self.overlay_visible
+            && self.menu.is_none()
+            && self.dialog.is_none()
             && let Some(handle) = w.focused(cx)
             && handle != self.focus
         {

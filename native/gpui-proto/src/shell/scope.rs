@@ -293,6 +293,8 @@ impl Shell {
                 .id(id.clone())
                 .accessibility_id(id)
                 .role(Role::Button)
+                .focusable().tab_stop(true) // ux-w1
+                .active(move |b| b.bg(p.fill_selected)).focus_visible(move |b| b.border_2().border_color(p.primary))
                 .flex()
                 .items_center()
                 .min_h(px(28.))
@@ -351,8 +353,14 @@ impl Shell {
                                 .w_full()
                                 .gap(px(6.))
                                 .aria_label(accessible)
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    if let Some(id) = &session
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    if session.is_none() && s.active.is_none() { // ux-w1: no session to attach a folder to yet
+                                        s.choosing_folder = false;
+                                        let mut draft = s.active_draft_scope(cx);
+                                        draft.project_id = Some(scope.project_id.clone());
+                                        draft.worktree_path = scope.worktree_path.clone();
+                                        s.open_new_draft(draft, w, cx);
+                                    } else if let Some(id) = &session
                                         && s.active.as_ref() == Some(id)
                                     {
                                         s.chosen_folders.insert(id.clone(), scope.clone());

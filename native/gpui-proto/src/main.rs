@@ -20,6 +20,7 @@ mod palette;
 mod group;
 mod shell;
 mod sidebar;
+mod widgets_status; // ux-w1
 mod store;
 mod stress;
 mod tiles;

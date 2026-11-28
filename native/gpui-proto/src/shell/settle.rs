@@ -1,7 +1,6 @@
-//! 收尾 (`sessionSettle.ts`, owner 11-24): a finished session leaves the project tree for the 已收尾 shelf with the
-//! delegates it started, and what still runs is stopped. Release keeps a conversation resumable; a terminal ThreadTerm
-//! cannot continue later is ended instead. A session that is working, or waiting for someone, is never settled. The
-//! shelf lists settled sessions ten at a time, newest first, each with 回到列表; settling shows a 撤销 notice for 6 s.
+//! Archiving moves a session and its delegates from the project tree to the 已归档 shelf.
+//! It never stops a process. The shelf lists archived sessions ten at a time, newest first,
+//! each with 回到列表. Archiving shows a 撤销 notice for 6 s.
 
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
@@ -80,14 +79,6 @@ pub fn group(id: &str, sessions: &[Session]) -> Vec<Session> {
     out
 }
 
-fn live(session: &Session) -> bool {
-    !session.read_only
-        && matches!(
-            session.status.as_str(),
-            "starting" | "running" | "idle" | "waiting"
-        )
-}
-
 /// "刚刚", "5 分钟前", "3 小时前", "2 天前".
 fn when(updated_at: &str, zh: bool) -> String {
     let Some(at) = crate::island::parse_utc(updated_at) else {
@@ -128,27 +119,40 @@ fn when(updated_at: &str, zh: bool) -> String {
 
 impl Shell {
     /// Settled sessions whose project is shown, newest first; delegates stay with their parent.
-    fn settled(&self) -> Vec<Session> {
-        let state = |kind: &str, id: &str| {
-            self.visibility
-                .get(&(kind.to_owned(), id.to_owned()))
-                .map(String::as_str)
-                .unwrap_or("active")
-                .to_owned()
-        };
+    fn settled(&self, cx: &App) -> Vec<Session> {
+        let store = self.store.read(cx);
         let settled: Vec<&Session> = self
             .sessions
             .iter()
             .filter(|s| {
-                state("session", &s.id) == "archived"
-                    && s.project_id.as_deref().is_some_and(|p| {
-                        state("project", p) == "active"
-                            && self
-                                .catalogue_state
-                                .scope_project
-                                .as_deref()
-                                .is_none_or(|scope| scope == p)
-                    })
+                let own_archive = s.archived
+                    || self
+                        .visibility
+                        .get(&("session".into(), s.id.clone()))
+                        .is_some_and(|v| v == "archived");
+                let active_project = s.project_id.as_ref().is_none_or(|id| {
+                    !self
+                        .visibility
+                        .contains_key(&("project".into(), id.clone()))
+                });
+                let active_branch = s
+                    .project_id
+                    .as_ref()
+                    .zip(s.worktree_path.as_ref())
+                    .is_none_or(|(id, path)| {
+                        !store
+                            .worktree_visibility
+                            .contains_key(&(id.clone(), crate::sidebar::canonical(path)))
+                    });
+                own_archive
+                    && active_project
+                    && active_branch
+                    && store.page_visibility(s) == "archived"
+                    && self
+                        .catalogue_state
+                        .scope_project
+                        .as_ref()
+                        .is_none_or(|id| s.project_id.as_ref() == Some(id))
             })
             .collect();
         let ids: HashSet<&str> = settled.iter().map(|s| s.id.as_str()).collect();
@@ -165,153 +169,154 @@ impl Shell {
         out
     }
 
-    /// `settleSessions`: refuse while anyone in the group works; release the live ones (ending those that cannot be
-    /// continued later), then archive each with its current revision.
+    /// Archive the session and its delegated group without touching their processes.
+    /// A running process stays available after its catalogue row moves to 已归档.
     pub(super) fn settle(&mut self, id: &str, cx: &mut Context<Self>) {
-        let members = group(id, &self.sessions);
+        self.archive(group(id, &self.sessions), None, cx);
+    }
+
+    pub(super) fn archive_after_stopping(
+        &mut self,
+        root: &str,
+        confirmed: &[String],
+        stopped_any: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let members = confirmed
+            .iter()
+            .filter_map(|id| self.sessions.iter().find(|s| &s.id == id).cloned())
+            .collect::<Vec<_>>();
+        if members.first().is_some_and(|s| s.id == root) {
+            self.archive(members, Some(stopped_any), cx);
+        }
+    }
+
+    fn archive(
+        &mut self,
+        members: Vec<Session>,
+        stop_confirmation: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(root) = members.first().cloned() else {
             return;
         };
-        let zh = self.zh;
-        let busy: Vec<&str> = members
+        let has_live_process = members.iter().any(super::menus::live);
+        let members: Vec<(String, bool)> = members
             .iter()
-            .filter(|s| working(s))
-            .map(|s| s.title.as_str())
-            .collect();
-        if !busy.is_empty() {
-            let names = busy.join(if zh { "、" } else { ", " });
-            let text = if zh {
-                format!("{names} 正在工作或在等待处理，完成后再收尾。")
-            } else {
-                format!(
-                    "{names} {} working or waiting for an answer. Settle once done.",
-                    if busy.len() == 1 { "is" } else { "are" }
-                )
-            };
-            self.show_issue(text, cx);
-            return;
-        }
-        let ids: Vec<String> = members.iter().map(|s| s.id.clone()).collect();
-        let mut alive: Vec<String> = members
-            .iter()
-            .filter(|s| live(s))
-            .map(|s| s.id.clone())
-            .collect();
-        let titles: Vec<(String, String)> = members
-            .iter()
-            .map(|s| (s.id.clone(), s.title.clone()))
+            .map(|session| (session.id.clone(), session.archived))
             .collect();
         let store = self.store.clone();
+        let zh = self.zh;
+        let list = store.read(cx).request("catalog.visibility.list", json!({}));
         cx.spawn(async move |this, cx| {
-            for attempt in 0..2 {
-                if alive.is_empty() {
-                    break;
-                }
-                let request = store.read_with(cx, |store, _| {
-                    store.request(
-                        "session.releaseResources.bulk",
-                        json!({"sessionIds": alive, "operationId": operation_id()}),
-                    )
-                });
-                let refused = match request.await {
-                    Ok(result) => result
-                        .get("refused")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default(),
-                    Err(error) => {
-                        let _ = this.update(cx, |this, cx| this.show_issue(error.message, cx));
-                        return;
-                    }
-                };
-                if refused.is_empty() {
-                    break;
-                }
-                let text = |entry: &Value, key: &str| {
-                    entry
-                        .get(key)
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned()
-                };
-                let endable: Vec<String> = refused
-                    .iter()
-                    .filter(|e| {
-                        let message = text(e, "message").to_lowercase();
-                        message.contains("no native session id")
-                            || message.contains("cannot resume a terminal")
-                    })
-                    .map(|e| text(e, "sessionId"))
-                    .collect();
-                if attempt == 1 || endable.len() != refused.len() {
-                    let names = refused
-                        .iter()
-                        .map(|e| {
-                            let id = text(e, "sessionId");
-                            titles
-                                .iter()
-                                .find(|(i, _)| *i == id)
-                                .map(|(_, t)| t.clone())
-                                .unwrap_or(id)
-                        })
-                        .collect::<Vec<_>>()
-                        .join(if zh { "、" } else { ", " });
-                    let message = if zh {
-                        format!("{names} 现在无法停止，稍后再收尾。")
-                    } else {
-                        format!("{names} cannot be stopped right now. Settle again later.")
-                    };
-                    let _ = this.update(cx, |this, cx| this.show_issue(message, cx));
+            let rows = match list.await {
+                Ok(value) if value.is_array() => value.as_array().unwrap().clone(),
+                result => {
+                    let message = result.err().map(|e| e.message).unwrap_or_else(|| "Invalid catalogue response".into());
+                    let _ = this.update(cx, |shell, cx| shell.show_issue(message, cx));
                     return;
                 }
-                for id in &endable {
-                    let stop = store.read_with(cx, |store, _| {
-                        store.request(
-                            "session.stop",
-                            json!({"sessionId": id, "force": true, "operationId": operation_id()}),
-                        )
-                    });
-                    let _ = stop.await;
+            };
+            let mut archived = Vec::new();
+            let mut failures = Vec::new();
+            for (id, legacy_archived) in members {
+                let row = rows.iter().find(|row| {
+                    row.get("kind").and_then(Value::as_str) == Some("session")
+                        && row.get("id").and_then(Value::as_str) == Some(id.as_str())
+                });
+                if legacy_archived || row.is_some_and(|r| matches!(r["visibility"].as_str(), Some("archived" | "removed")))
+                    || store.read_with(cx, |store, _| store.has_live_archive(&id)) {
+                    continue;
                 }
-                alive.retain(|id| !endable.contains(id));
+                let revision = row
+                    .and_then(|row| row.get("revision").and_then(Value::as_i64))
+                    .or_else(|| store.read_with(cx, |store, _| store.session(&id).map(|session| session.organization_revision)))
+                    .unwrap_or(0);
+                let request = store.read_with(cx, |store, _| store.request(
+                    "catalog.visibility.update",
+                    json!({"kind":"session","id":id,"visibility":"archived","expectedRevision":revision,"operationId":operation_id()}),
+                ));
+                match request.await {
+                    Ok(_) => archived.push(id),
+                    Err(error) if stop_confirmation.is_none() && error.message.contains("end_active_sessions_before_changing_catalog_visibility") => {
+                        match store.update(cx, |store, cx| store.change_live_archive(&id, true, cx)) {
+                            Ok(()) => archived.push(id),
+                            Err(reason) => failures.push(reason),
+                        }
+                    }
+                    Err(error) => failures.push(error.message),
+                }
             }
+            store.update(cx, |store, cx| store.reload_soon(cx));
             let _ = this.update(cx, |this, cx| {
-                this.set_visibility("session", ids.clone(), "archived", cx);
-                let text = if zh {
-                    format!("已收尾「{}」", root.title)
-                } else {
-                    format!("Settled “{}”", root.title)
-                };
-                this.settle_notice = Some((ids, text));
-                this.settle_notice_task = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(Duration::from_secs(6)).await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.settle_notice = None;
-                        cx.notify();
-                    });
-                }));
+                if !archived.is_empty() {
+                    let text = if zh {
+                        if stop_confirmation == Some(true) { format!("已停止进程并归档「{}」", root.title) } else if has_live_process && stop_confirmation.is_none() { format!("已归档「{}」· 进程仍在运行", root.title) } else { format!("已归档「{}」", root.title) }
+                    } else if stop_confirmation == Some(true) {
+                        format!("Stopped processes and archived “{}”", root.title)
+                    } else if has_live_process && stop_confirmation.is_none() {
+                        format!("Archived “{}” · process is still running", root.title)
+                    } else { format!("Archived “{}”", root.title) };
+                    this.settle_notice = Some((archived, text));
+                    this.settle_notice_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(6)).await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.settle_notice = None;
+                            cx.notify();
+                        });
+                    }));
+                }
+                if !failures.is_empty() {
+                    let message = if zh { "部分会话未能归档，未归档的会话仍保留在列表中。" } else { "Some sessions could not be archived and remain in the list." };
+                    this.show_issue(message.to_owned(), cx);
+                }
                 cx.notify();
             });
-        })
-        .detach();
-    }
-
-    /// `unsettleSessions`: back to the tree (their processes stay stopped until opened).
-    pub(super) fn unsettle(&mut self, id: &str, cx: &mut Context<Self>) {
-        let ids: Vec<String> = group(id, &self.sessions)
-            .into_iter()
-            .map(|s| s.id)
-            .collect();
-        self.settle_notice = None;
-        self.set_visibility("session", ids, "active", cx);
+        }).detach();
         cx.notify();
     }
 
-    /// The 已收尾 shelf at the bottom of the sidebar, and the 撤销 notice after a settle.
+    /// Restore an archived group to the tree without changing its processes.
+    pub(super) fn unsettle(&mut self, id: &str, cx: &mut Context<Self>) {
+        let ids = self
+            .settle_notice
+            .as_ref()
+            .filter(|(ids, _)| ids.iter().any(|saved| saved == id))
+            .map(|(ids, _)| ids.clone())
+            .unwrap_or_else(|| {
+                group(id, &self.sessions)
+                    .into_iter()
+                    .map(|session| session.id)
+                    .collect()
+            });
+        self.settle_notice = None;
+        let mut canonical = Vec::new();
+        for id in ids {
+            if self.store.read(cx).has_live_archive(&id) {
+                if let Err(reason) = self
+                    .store
+                    .update(cx, |store, cx| store.change_live_archive(&id, false, cx))
+                {
+                    self.show_issue(reason, cx);
+                    continue;
+                }
+                if !self.store.read(cx).session(&id).is_some_and(|s| s.archived) {
+                    continue;
+                }
+            }
+            canonical.push(id);
+        }
+        if !canonical.is_empty() {
+            self.set_visibility("session", canonical, "active", cx);
+        }
+        cx.notify();
+    }
+
+    /// The 已归档 shelf at the bottom of the sidebar, and the 撤销 notice after archiving.
     pub(super) fn render_settled(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
-        let settled = self.settled();
+        let settled = self.settled(cx);
         let open = self.settled_open;
         let shown = self.settled_shown;
         let more = settled.len().saturating_sub(shown);
@@ -326,9 +331,9 @@ impl Shell {
                         .accessibility_id("settled-head")
                         .role(Role::Button)
                         .aria_label(if zh {
-                            "已收尾的会话"
+                            "已归档的会话"
                         } else {
-                            "Settled sessions"
+                            "Archived sessions"
                         })
                         .aria_expanded(open)
                         .h(px(28.))
@@ -343,6 +348,10 @@ impl Shell {
                         .text_color(p.muted)
                         .cursor_pointer()
                         .hover(move |s| s.bg(p.fill_hover))
+                        .active(move |s| s.bg(p.fill_selected))
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |s| s.border_2().border_color(p.primary))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.settled_open = !this.settled_open;
                             this.settled_shown = PAGE;
@@ -361,7 +370,7 @@ impl Shell {
                             12.,
                             p.faint,
                         ))
-                        .child(if zh { "已收尾" } else { "Settled" })
+                        .child(if zh { "已归档" } else { "Archived" })
                         .child(
                             div()
                                 .text_color(p.faint)
@@ -398,6 +407,10 @@ impl Shell {
                                     .cursor_pointer()
                                     .when(active, |this| this.bg(p.fill_selected))
                                     .when(!active, |this| this.hover(move |s| s.bg(p.fill_hover)))
+                                    .active(move |s| s.bg(p.fill_selected))
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .focus_visible(move |s| s.border_2().border_color(p.primary))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_session(open_id.clone(), window, cx)
                                     }))
@@ -477,6 +490,12 @@ impl Shell {
                                         .text_color(p.muted)
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(p.fill_hover))
+                                        .active(move |s| s.bg(p.fill_selected))
+                                        .focusable()
+                                        .tab_stop(true)
+                                        .focus_visible(move |s| {
+                                            s.border_2().border_color(p.primary)
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.settled_shown += PAGE;
                                             cx.notify();
@@ -492,46 +511,55 @@ impl Shell {
                     )
                 })
             })
-            .when_some(self.settle_notice.clone(), |this, (ids, text)| {
-                let first = ids.first().cloned().unwrap_or_default();
-                this.child(
-                    div()
-                        .mx(px(10.))
-                        .my(px(4.))
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(8.))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.border)
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .text_size(px(12.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(p.text)
-                                .child(SharedString::from(text)),
-                        )
-                        .child(
-                            div()
-                                .id("settle-undo")
-                                .px(px(6.))
-                                .rounded(px(5.))
-                                .text_color(p.primary)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.fill_hover))
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.unsettle(&first, cx)),
-                                )
-                                .child(if zh { "撤销" } else { "Undo" }),
-                        ),
-                )
-            })
             .into_any_element()
+    }
+
+    pub(super) fn archive_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let (ids, text) = self.settle_notice.as_ref()?;
+        let first = ids.first()?.clone();
+        let p = self.p;
+        Some(
+            div()
+                .id("archive-notice")
+                .accessibility_id("archive-notice")
+                .role(Role::Status)
+                .absolute()
+                .left(px(18.))
+                .bottom(px(50.))
+                .max_w(px(540.))
+                .px(px(12.))
+                .py(px(7.))
+                .rounded(px(8.))
+                .bg(p.raised)
+                .border_1()
+                .border_color(p.border)
+                .shadow_md()
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .text_size(px(12.5))
+                .text_color(p.text)
+                .child(div().min_w_0().truncate().child(text.clone()))
+                .child(div().text_color(p.muted).child("·"))
+                .child(
+                    div()
+                        .id("settle-undo")
+                        .accessibility_id("settle-undo")
+                        .role(Role::Button)
+                        .focusable()
+                        .tab_stop(true)
+                        .rounded(px(5.))
+                        .px(px(6.))
+                        .text_color(p.primary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.fill_hover))
+                        .active(move |s| s.bg(p.fill_selected))
+                        .focus_visible(move |s| s.border_2().border_color(p.primary))
+                        .on_click(cx.listener(move |shell, _, _, cx| shell.unsettle(&first, cx)))
+                        .child(if self.zh { "撤销" } else { "Undo" }),
+                )
+                .into_any_element(),
+        )
     }
 }
 
@@ -549,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_settles_with_its_delegates_and_never_while_working() {
+    fn archive_groups_include_running_descendants_and_track_their_activity() {
         let sessions = vec![
             session("root", serde_json::json!({})),
             session(

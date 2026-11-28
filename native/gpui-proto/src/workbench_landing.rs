@@ -1040,6 +1040,8 @@ impl Shell {
     pub(crate) fn catalog_sidebar_width(&self) -> f32 {
         if self.sidebar_collapsed || self.fullscreen {
             0.
+        } else if self.sidebar_is_rail() {
+            52.
         } else {
             244.
         }
@@ -1084,7 +1086,7 @@ impl Shell {
                 bar.child(
                     crate::icon_button("show-sidebar", "panel-left", &p).on_click(cx.listener(
                         |s, _, _, cx| {
-                            s.sidebar_collapsed = false;
+                            s.show_sidebar_by_user();
                             cx.notify();
                         },
                     )),
@@ -1101,7 +1103,7 @@ impl Shell {
     }
 
     // parity-p4: creation defaults from the Workbench, with an unsent draft.
-    pub(super) fn landing_new_session(
+    pub(crate) fn landing_new_session( // ux-stub (W3)
         &mut self,
         project: Option<String>,
         cwd: Option<String>,
@@ -1153,7 +1155,7 @@ pub(super) fn show_sidebar(p: Palette, cx: &mut Context<Shell>) -> impl IntoElem
     div().absolute().left(px(8.)).top(px(8.)).child(
         crate::icon_button("show-sidebar", "panel-left", &p).on_click(cx.listener(
             |s, _, _, cx| {
-                s.sidebar_collapsed = false;
+                s.show_sidebar_by_user();
                 cx.notify();
             },
         )),
