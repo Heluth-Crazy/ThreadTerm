@@ -434,9 +434,9 @@ impl Store {
         self.projects = match catalog {
             Some(catalog) => catalog
                 .into_iter()
-                .map(|item| ProjectRow { git: item.git.as_ref().is_some_and(|git| git.available), id: item.id, name: item.name, path: item.path })
+                .map(|item| ProjectRow { git: item.git.as_ref().is_some_and(|git| git.available), pinned: item.pinned, id: item.id, name: item.name, path: item.path })
                 .collect(),
-            None => snapshot.projects.into_iter().map(|p| ProjectRow { id: p.id, name: p.name, path: p.path, git: false }).collect(),
+            None => snapshot.projects.into_iter().map(|p| ProjectRow { id: p.id, name: p.name, path: p.path, git: false, pinned: false }).collect(),
         };
         self.trees = trees;
         self.settings = snapshot.settings;

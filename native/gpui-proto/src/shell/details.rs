@@ -134,7 +134,8 @@ impl Shell {
                 .text_color(p.text)
                 .child(
                     div()
-                        .h(px(38.))
+                        .flex_none()
+                        .h(px(44.))
                         .px(px(14.))
                         .border_b_1()
                         .border_color(p.border)

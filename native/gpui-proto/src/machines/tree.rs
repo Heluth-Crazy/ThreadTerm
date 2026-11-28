@@ -570,6 +570,7 @@ mod tests {
             name: "p".into(),
             path: "D:/repo".into(),
             git: true,
+            pinned: false,
         };
         let fx: Value = serde_json::from_str(include_str!("../../reference/fixture.json")).unwrap();
         let mut s: Session = serde_json::from_value(fx["sessions"][0].clone()).unwrap();

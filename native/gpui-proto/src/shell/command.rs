@@ -279,7 +279,7 @@ impl Shell {
         for (at, entry) in rows.into_iter().enumerate() {
             if entry.group != last_group {
                 last_group = entry.group;
-                list = list.child(div().px(px(10.)).pt(px(8.)).pb(px(4.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(p.faint).child(entry.group));
+                list = list.child(div().flex_none().px(px(10.)).pt(px(8.)).pb(px(4.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(p.faint).child(entry.group));
             }
             let action = entry.action.clone();
             let selected = at == active;
@@ -291,6 +291,7 @@ impl Shell {
                     .accessibility_id(SharedString::from(format!("cmd-{}", entry.key)))
                     .role(Role::Button)
                     .aria_label(name)
+                    .flex_none()
                     .h(px(34.))
                     .px(px(10.))
                     .rounded(px(7.))
@@ -365,7 +366,18 @@ impl Shell {
                             }
                             _ => {}
                         }))
-                        .child(div().p(px(10.)).border_b_1().border_color(p.border).child(Input::new(&command.input).accessibility_id("command-input")))
+                        .child(
+                            div()
+                                .h(px(46.))
+                                .px(px(14.))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .border_b_1()
+                                .border_color(p.border)
+                                .child(icon("search", 15., p.muted))
+                                .child(div().flex_1().min_w_0().child(Input::new(&command.input).appearance(false).accessibility_id("command-input"))),
+                        )
                         .child(list)
                         .child(
                             div()
@@ -406,7 +418,7 @@ impl Shell {
                 ("waiting", false) => "Waiting".into(),
                 ("reply", true) => "回复".into(),
                 ("reply", false) => "Reply".into(),
-                (other, _) => other.to_owned(),
+                (other, _) => crate::pages::inbox_label(other, zh).0.to_owned(),
             }
         };
         let foot = |id: &'static str, text: &'static str| {

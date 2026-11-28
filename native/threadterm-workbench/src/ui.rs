@@ -418,16 +418,12 @@ impl Workbench {
                     .overflow_hidden()
                     .text_color(color)
                     .child(glyph(Glyph::File))
-                    .child(path.clone())
+                    .child(div().flex_1().min_w_0().truncate().child(path.clone()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_diff(Target::Git(open.clone(), staged), cx)
                     }));
-                let mut row = line().pl(px(16.)).child(name).child(
-                    div()
-                        .text_color(color)
-                        .child(change.letter(group).to_owned()),
-                );
-                row = row.child(
+                let mut actions = line().invisible().group_hover("scm-row", |s| s.visible());
+                actions = actions.child(
                     self.icon(
                         SharedString::from(format!("stage/{group:?}/{path}")),
                         if staged { Glyph::Minus } else { Glyph::Plus },
@@ -443,7 +439,7 @@ impl Workbench {
                     ),
                 );
                 if !staged && group != Group::Conflicts {
-                    row = row.child(
+                    actions = actions.child(
                         self.icon(
                             SharedString::from(format!("discard/{discard}")),
                             Glyph::Undo2,
@@ -455,6 +451,12 @@ impl Workbench {
                         })),
                     )
                 }
+                let row = line()
+                    .group("scm-row")
+                    .pl(px(16.))
+                    .child(name)
+                    .child(actions)
+                    .child(div().w(px(14.)).flex_none().text_color(color).child(change.letter(group).to_owned()));
                 body = body.child(row)
             }
         }
@@ -764,7 +766,7 @@ impl Render for Workbench {
             .when(self.strip, |this| this.child(strip));
         if self.visible {
             let mut header = line()
-                .h(px(38.))
+                .h(px(44.))
                 .flex_shrink_0()
                 .pl(px(14.))
                 .pr(px(6.))

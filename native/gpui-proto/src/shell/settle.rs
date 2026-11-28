@@ -220,6 +220,7 @@ impl Shell {
                                 let active = self.active.as_deref() == Some(session.id.as_str());
                                 div()
                                     .id(SharedString::from(format!("settled-{}", session.id)))
+                                    .flex_none()
                                     .h(px(30.))
                                     .mx(px(10.))
                                     .pl(px(16.))

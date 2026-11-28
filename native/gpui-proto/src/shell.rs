@@ -65,7 +65,7 @@ pub enum Page {
 use crate::palette::Palette;
 use crate::sidebar::{self, ProjectRow, Row};
 use crate::store::{Link, Store, StoreEvent};
-use crate::{apply_theme, icon, icon_button, stress, tile};
+use crate::{apply_theme, icon, icon_button, stress, tile, tip};
 
 #[derive(Default)]
 pub struct Options {
@@ -166,6 +166,11 @@ pub struct Shell {
     resizing: bool,
     /// The window was closed to the tray (the browser's page counts as closed meanwhile).
     window_hidden: bool,
+    /// Sessions opened before the current one, for the header's back button.
+    back: Vec<String>,
+    going_back: bool,
+    /// Where 运行 was last drawn (window coordinates): its menu opens under it.
+    run_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -279,6 +284,9 @@ impl Shell {
             panel_width: (440., 600.),
             resizing: false,
             window_hidden: false,
+            back: Vec::new(),
+            going_back: false,
+            run_anchor: Default::default(),
             _subscriptions: subscriptions,
         };
         if local {
@@ -694,8 +702,8 @@ impl Shell {
                     div()
                         .id("run-menu")
                         .absolute()
-                        .left(px(560.))
-                        .top(px(42.))
+                        .left(self.run_anchor.get().map_or(px(560.), |at| at.left()))
+                        .top(self.run_anchor.get().map_or(px(42.), |at| at.bottom() + px(4.)))
                         .w(px(420.))
                         .max_h(px(420.))
                         .overflow_y_scroll()
@@ -794,6 +802,13 @@ impl Shell {
         }
         // The lease of a hidden tab is renewed as not visible, so the runtime may release its idle agent.
         let previous = self.active.replace(id.clone());
+        if !self.going_back && let Some(previous) = previous.clone().filter(|previous| previous != &id) {
+            self.back.retain(|seen| seen != &previous);
+            self.back.push(previous);
+            if self.back.len() > 50 {
+                self.back.remove(0);
+            }
+        }
         self.store.update(cx, |store, _| {
             if let Some(previous) = previous {
                 store.set_visible(&previous, false);
@@ -971,7 +986,7 @@ impl Shell {
 
     /// The header's tool group: the panel's views and the browser, then (after a rule) the session details. The open
     /// one is tinted and shows its name; the others are icons with a tip.
-    fn tool_group(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tool_group(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let open = self.open_tool(cx);
         let tint = p.primary.opacity(if p.dark { 0.2 } else { 0.1 });
@@ -979,7 +994,7 @@ impl Shell {
             ("files", "folder", Tool::View(WbView::Files), "文件", "Files"),
             ("find", "search", Tool::View(WbView::Search), "搜索", "Search"),
             ("git", "git-branch", Tool::View(WbView::SourceControl), "源代码管理", "Source Control"),
-            ("diff", "file-diff", Tool::View(WbView::AgentChanges), "智能体改动", "Agent changes"),
+            ("diff", "file-diff", Tool::View(WbView::AgentChanges), "Agent 改动", "Agent changes"),
             ("browser", "globe", Tool::Browser, "浏览器", "Browser"),
             ("info", "info", Tool::Details, "会话详情", "Session details"),
         ];
@@ -996,7 +1011,7 @@ impl Shell {
                     .aria_label(name)
                     .h(px(30.))
                     .min_w(px(30.))
-                    .px(px(if active { 9. } else { 7. }))
+                    .px(px(if active && !compact { 9. } else { 7. }))
                     .rounded(px(8.))
                     .flex()
                     .items_center()
@@ -1010,14 +1025,14 @@ impl Shell {
                     })
                     .on_click(cx.listener(move |this, _, window, cx| this.toggle_tool(tool, window, cx)))
                     .child(icon(glyph, 16., if active { p.primary } else { p.muted }))
-                    .when(active, |this| {
+                    .when(active && !compact, |this| {
                         this.child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(p.primary).child(name))
                     })
                     .into_any_element();
                 rule.into_iter().chain(std::iter::once(button))
             })
             .collect();
-        div().flex().items_center().gap(px(2.)).children(buttons)
+        div().flex_none().flex().items_center().gap(px(2.)).children(buttons)
     }
 
     fn wb(&self) -> Option<Entity<Workbench>> {
@@ -1109,6 +1124,30 @@ impl Shell {
         cx.notify();
     }
 
+    /// Whether ‹ has somewhere to go: the session area from a page, else an earlier session that still exists.
+    fn can_go_back(&self) -> bool {
+        self.page != Page::Session
+            || self.back.iter().any(|id| self.active.as_ref() != Some(id) && (self.sessions.iter().any(|s| &s.id == id) || self.rooms.contains_key(id)))
+    }
+
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Session {
+            self.page = Page::Session;
+            self.visible_room(self.active.as_deref(), cx);
+            cx.notify();
+            return;
+        }
+        while let Some(id) = self.back.pop() {
+            let known = self.sessions.iter().any(|s| s.id == id) || self.rooms.contains_key(&id);
+            if known && self.active.as_ref() != Some(&id) {
+                self.going_back = true;
+                self.open_session(id, window, cx);
+                self.going_back = false;
+                return;
+            }
+        }
+    }
+
     fn active_project(&self) -> Option<String> {
         self.active.as_ref().and_then(|id| self.sessions.iter().find(|s| &s.id == id)).and_then(|s| s.project_id.clone())
     }
@@ -1125,8 +1164,11 @@ impl Shell {
             "failed" => Some(Hsla::from(rgb(if p.dark { 0xff453a } else { 0xff3b30 }))),
             _ => None,
         };
+        let settleable = !settle::working(session);
         div()
             .id(SharedString::from(format!("session-{}", session.id)))
+            .group("session-row")
+            .flex_none()
             .h(px(28.))
             .mt(px(1.))
             .mx(px(10.))
@@ -1176,30 +1218,48 @@ impl Shell {
                         session.title.clone()
                     })),
             )
-            .when_some(dot, |this, color| this.child(div().flex_none().size(px(7.)).rounded_full().bg(color)))
-            // The hover ✓ (`ProjectCatalog.tsx`): 收尾 — stop it and move it to 已收尾; not while it works.
-            .when(!settle::working(session), |this| {
+            // One 20 px slot at the row's end (`ProjectCatalog.tsx`): the status dot, and on hover the ✓ (收尾 — stop it
+            // and move it to 已收尾; not while it works) in its place, so the dot sits at the same x on every row.
+            .child({
                 let id = session.id.clone();
                 let tip = if self.zh { "收尾：停止它，移到「已收尾」" } else { "Settle: stop it and move it to Settled" };
-                this.group("session-row").child(
-                    div()
-                        .id(SharedString::from(format!("settle-{}", session.id)))
-                        .flex_none()
-                        .size(px(20.))
-                        .rounded(px(5.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .invisible()
-                        .group_hover("session-row", |s| s.visible())
-                        .hover(move |s| s.bg(p.fill_hover))
-                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.settle(&id, cx);
-                        }))
-                        .child(icon("check", 12., p.muted)),
-                )
+                div()
+                    .flex_none()
+                    .relative()
+                    .size(px(20.))
+                    .when_some(dot, |this, color| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .top(px(6.5))
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(color)
+                                .when(settleable, |dot| dot.group_hover("session-row", |s| s.invisible())),
+                        )
+                    })
+                    .when(settleable, |this| {
+                        this.child(
+                            div()
+                                .id(SharedString::from(format!("settle-{}", session.id)))
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(5.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .invisible()
+                                .group_hover("session-row", |s| s.visible())
+                                .hover(move |s| s.bg(p.fill_hover))
+                                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.settle(&id, cx);
+                                }))
+                                .child(icon("check", 12., p.muted)),
+                        )
+                    })
             })
             .into_any_element()
     }
@@ -1222,6 +1282,7 @@ impl Shell {
         let row = move |id: SharedString, pad: f32| {
             div()
                 .id(id)
+                .flex_none()
                 .h(px(28.))
                 .mt(px(1.))
                 .mx(px(10.))
@@ -1281,7 +1342,7 @@ impl Shell {
                     .when(attention == "needs", |this| this.child(div().size(px(7.)).rounded_full().bg(rgb(0xff9f0a))))
                     .when(attention == "running", |this| this.child(div().size(px(7.)).rounded_full().bg(p.running)))
                     .into_any_element(),
-                Row::OtherBranches { project_id, count, open } => row(SharedString::from(format!("other-{project_id}")), 22.)
+                Row::OtherBranches { project_id, count, open } => row(SharedString::from(format!("other-{project_id}")), 44.)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.open_folds.remove(&project_id) {
                             this.open_folds.insert(project_id.clone());
@@ -1295,7 +1356,7 @@ impl Shell {
                         (false, false) => format!("{count} other branches"),
                     })))
                     .into_any_element(),
-                Row::OlderSessions { key, count, open } => row(SharedString::from(format!("older-{key}")), 36.)
+                Row::OlderSessions { key, count, open } => row(SharedString::from(format!("older-{key}")), 60.)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.open_folds.remove(&key) {
                             this.open_folds.insert(key.clone());
@@ -1410,13 +1471,17 @@ impl Shell {
                     )
                     .child(div().flex_1())
                     .when_some(self.machine.as_ref(), |bar, m| bar.child(div().max_w(px(110.)).mr(px(8.)).text_color(m.tint()).truncate().child(m.name.clone())))
-                    .child(icon_button("toggle-sidebar", "panel-left", &p).bg(p.fill_selected).on_click(cx.listener(|this, _, _, cx| {
+                    .child(tip(icon_button("toggle-sidebar", "panel-left", &p), if self.zh { "隐藏侧栏" } else { "Hide sidebar" }).bg(p.fill_selected).on_click(cx.listener(|this, _, _, cx| {
                         this.sidebar_collapsed = true;
                         cx.notify();
                     })))
                     .child(div().w(px(4.)))
                     .child(
-                        icon_button("bell", "bell", &p)
+                        {
+                            // No tip over its own popover.
+                            let bell = icon_button("bell", "bell", &p);
+                            if self.notifications_open { bell } else { tip(bell, if self.zh { "通知" } else { "Notifications" }) }
+                        }
                             .relative()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.notifications_open = !this.notifications_open;
@@ -1443,7 +1508,7 @@ impl Shell {
                             }),
                     )
                     .child(div().w(px(4.)))
-                    .child(icon_button("new-chat", "square-pen", &p).on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx)))),
+                    .child(tip(icon_button("new-chat", "square-pen", &p), if self.zh { "新建" } else { "New session" }).on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx)))),
             )
             .child(
                 div()
@@ -1514,6 +1579,10 @@ impl Shell {
                     .child(
                         div()
                             .id("open-settings")
+                            .tooltip({
+                                let text = if self.zh { "设置" } else { "Settings" };
+                                move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+                            })
                             .size(px(26.))
                             .rounded(px(6.))
                             .flex()
@@ -1528,7 +1597,7 @@ impl Shell {
             )
     }
 
-    fn header(&self, session: Option<&Session>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn header(&self, session: Option<&Session>, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let control = |id: &'static str, glyph: &'static str, area: WindowControlArea, danger: bool| {
             div()
@@ -1542,10 +1611,17 @@ impl Shell {
                 .hover(move |s| if danger { s.bg(rgb(0xe81123)) } else { s.bg(p.fill_hover) })
                 .child(icon(glyph, 14., p.text))
         };
-        let title = session.map(|s| s.title.clone()).or_else(||self.rooms.get(self.active.as_ref()?).map(|r|r.read(cx).title.clone())).unwrap_or_default();
+        let on_session = self.page == Page::Session;
+        let room = self.active.as_ref().and_then(|id| self.rooms.get(id)).filter(|_| on_session);
+        let session = session.filter(|_| on_session);
+        let title = session.map(|s| s.title.clone()).or_else(|| room.map(|r| r.read(cx).title.clone()));
         let project = session.and_then(|s| s.project_id.as_ref()).and_then(|id| self.projects.iter().find(|p| &p.id == id));
         let place = session.and_then(|s| s.worktree_path.clone()).or_else(|| project.map(|p| p.path.clone())).unwrap_or_default();
         let leaf = place.rsplit(['/', '\\']).next().unwrap_or_default().to_owned();
+        let zh = self.zh;
+        let can_back = self.can_go_back();
+        // 运行 needs the session's project; without one it would be a box that does nothing.
+        let runnable = session.is_some() && self.run_scope().is_some();
         div()
             .h(px(46.))
             .flex_none()
@@ -1555,51 +1631,64 @@ impl Shell {
             .bg(p.bg)
             .window_control_area(WindowControlArea::Drag)
             .when(self.sidebar_collapsed, |this| {
-                this.child(icon_button("show-sidebar", "panel-left", &p).on_click(cx.listener(|this, _, _, cx| {
+                this.child(tip(icon_button("show-sidebar", "panel-left", &p), if zh { "显示侧栏" } else { "Show sidebar" }).on_click(cx.listener(|this, _, _, cx| {
                     this.sidebar_collapsed = false;
                     cx.notify();
                 })))
             })
-            .child(icon_button("back", "chevron-left", &p))
             .child(
-                div()
-                    .ml(px(10.))
-                    .w(px(286.))
-                    .flex()
-                    .flex_col()
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(SharedString::from(title)))
-                    .when_some(project, |this, project| {
-                        this.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .text_size(px(11.))
-                                .text_color(p.muted)
-                                .child(SharedString::from(format!("{} ·", project.name)))
-                                .child(icon("git-branch", 10., p.muted))
-                                .child(SharedString::from(leaf)),
-                        )
-                    }),
+                tip(icon_button("back", "chevron-left", &p), if zh { "返回" } else { "Back" })
+                    .when(!can_back, |this| this.opacity(0.35))
+                    .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx))),
             )
-            .when_some(session.filter(|s| s.mode == "chat" && s.group.is_none() && !s.archived), |b, s| {
-                let id = s.id.clone();
-                b.child(
-                    icon_button("start-group", "users", &p)
-                        .accessibility_id("start-group")
-                        .role(Role::Button)
-                        .aria_label(if self.zh { "开始群聊" } else { "Start group chat" })
-                        .on_click(cx.listener(move |s, _, w, cx| s.start_group(None, Some(id.clone()), w, cx))),
+            .when_some(title, |this, title| {
+                this.child(
+                    div()
+                        .ml(px(10.))
+                        .w(px(286.))
+                        .flex_shrink(1.)
+                        .min_w(px(90.))
+                        .flex()
+                        .flex_col()
+                        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(SharedString::from(title)))
+                        .when_some(project, |this, project| {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(px(11.))
+                                    .text_color(p.muted)
+                                    .overflow_hidden()
+                                    .child(div().flex_none().child(SharedString::from(format!("{} ·", project.name))))
+                                    .child(icon("git-branch", 10., p.muted))
+                                    .child(div().min_w_0().truncate().child(SharedString::from(leaf))),
+                            )
+                        }),
                 )
             })
+            // 开始群聊's slot is kept on every session, so 运行 does not jump between a chat and a terminal.
             .when(session.is_some(), |this| {
-                let zh = self.zh;
+                let group = session.filter(|s| s.mode == "chat" && s.group.is_none() && !s.archived).map(|s| s.id.clone());
+                this.child(div().flex_none().size(px(28.)).when_some(group, |slot, id| {
+                    slot.child(
+                        tip(icon_button("start-group", "users", &p), if zh { "开始群聊" } else { "Start group chat" })
+                            .accessibility_id("start-group")
+                            .role(Role::Button)
+                            .aria_label(if zh { "开始群聊" } else { "Start group chat" })
+                            .on_click(cx.listener(move |s, _, w, cx| s.start_group(None, Some(id.clone()), w, cx))),
+                    )
+                }))
+            })
+            .when(runnable, |this| {
                 let open = self.run_menu.is_some();
                 this.child(
                     div()
                         .id("run-box")
-                        .ml(px(16.))
+                        .ml(px(12.))
                         .w(px(300.))
+                        .flex_shrink(1.)
+                        .min_w(px(92.))
                         .h(px(28.))
                         .px(px(10.))
                         .rounded(px(7.))
@@ -1610,22 +1699,34 @@ impl Shell {
                         .text_size(px(12.))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| this.open_run_menu(cx)))
+                        .relative()
+                        .child({
+                            let anchor = self.run_anchor.clone();
+                            canvas(move |bounds, _, _| anchor.set(Some(bounds)), |_, _, _, _| {}).absolute().size_full()
+                        })
                         .child(icon("play", 12., p.muted))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(if zh { "运行" } else { "Run" }))
-                        .child(div().flex_1().text_color(p.muted).child(if zh { "选择命令" } else { "Pick a command" }))
+                        .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(if zh { "运行" } else { "Run" }))
+                        .child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(if zh { "选择命令" } else { "Pick a command" }))
                         .child(icon("chevron-down", 12., p.faint)),
                 )
             })
-            .child(div().flex_1())
-            .child(self.tool_group(cx))
-            .child(div().w(px(2.)))
-            .child(icon_button("more", "ellipsis", &p).on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                this.more_menu = if this.more_menu.is_some() { None } else { Some(event.position()) };
-                cx.notify();
-            })))
-            .child(div().w(px(20.)))
+            .child(div().flex_1().min_w(px(8.)))
+            .when(on_session, |this| {
+                this.child(self.tool_group(compact, cx)).child(div().flex_none().w(px(2.))).child(
+                    {
+                        let more = icon_button("more", "ellipsis", &p);
+                        if self.more_menu.is_some() { more } else { tip(more, if zh { "更多" } else { "More" }) }
+                    }
+                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                        this.more_menu = if this.more_menu.is_some() { None } else { Some(event.position()) };
+                        cx.notify();
+                    })),
+                )
+            })
+            .child(div().flex_none().w(px(20.)))
             .child(
                 div()
+                    .flex_none()
                     .h_full()
                     .flex()
                     .child(control("min", "minus", WindowControlArea::Min, false))
@@ -1634,9 +1735,12 @@ impl Shell {
             )
     }
 
-    fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tab_bar(&self, room: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let overview = self.active_chat().filter(|_| self.page == Page::Session).and_then(|view| view.update(cx, |view, cx| view.header_overview(cx)));
+        // The width each tab would get: the bar less its padding, ＋ and the overview chip.
+        let count = self.tabs.len().max(1) as f32;
+        let narrow = (room - 24. - 36. - if overview.is_some() { 120. } else { 0. }) / count < 110.;
         let tabs: Vec<AnyElement> = self
             .tabs
             .iter()
@@ -1654,11 +1758,15 @@ impl Shell {
             })
             .map(|(id, title, provider)| {
                 let active = self.active.as_deref() == Some(id.as_str());
+                let quiet_close = narrow && !active;
                 let (open, close) = (id.clone(), id.clone());
                 div()
                     .id(SharedString::from(format!("tab-{}", id)))
+                    .group("tab")
                     .h(px(34.))
                     .w(px(176.))
+                    .flex_shrink(1.)
+                    .min_w(px(64.))
                     .px(px(10.))
                     .rounded_t(px(8.))
                     .when(active, |this| this.bg(p.bg))
@@ -1685,6 +1793,8 @@ impl Shell {
                     .child(
                         div()
                             .id(SharedString::from(format!("close-{}", id)))
+                            .flex_none()
+                            .when(quiet_close, |this| this.invisible().group_hover("tab", |s| s.visible()))
                             .size(px(18.))
                             .rounded(px(4.))
                             .flex()
@@ -1703,6 +1813,7 @@ impl Shell {
         div()
             .h(px(44.))
             .flex_none()
+            .overflow_hidden()
             .bg(p.tabbar)
             .pl(px(12.))
             .pr(px(12.))
@@ -1716,6 +1827,11 @@ impl Shell {
                     .accessibility_id("new-tab")
                     .role(Role::Button)
                     .aria_label(if self.zh { "新建" } else { "New session" })
+                    .tooltip({
+                        let text = if self.zh { "新建" } else { "New session" };
+                        move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+                    })
+                    .flex_none()
                     .h(px(34.))
                     .px(px(10.))
                     .flex()
@@ -1726,8 +1842,7 @@ impl Shell {
             )
             .child(div().flex_1())
             // A narrow chat's overview chip (`ChatOverview.tsx` puts it in the header there).
-            .when_some(overview, |this, overview| this.child(div().pr(px(8.)).child(overview)))
-            .child(div().h(px(34.)).flex().items_center().child(icon("ellipsis", 15., p.muted)))
+            .when_some(overview, |this, overview| this.child(div().flex_none().h(px(34.)).flex().items_center().child(overview)))
     }
 }
 
@@ -1765,17 +1880,29 @@ impl Render for Shell {
             Page::Terminals => self.terminals_page.clone().map(|v| v.into_any_element()),
         };
         let terminal = self.active.as_ref().and_then(|id| self.terminals.get(id)).map(|(view, _)| view.clone());
-        let panel = self.workbench.as_ref().filter(|(workbench, _, _)| workbench.read(cx).open_view().is_some()).map(|(workbench, _, _)| workbench.clone());
+        // 待处理, 所有终端, 设置 and 电脑 replace the session area (`App.tsx` routes): no tabs, tools or side panel.
+        let on_session = self.page == Page::Session;
+        let viewport = f32::from(window.viewport_size().width);
+        let compact = viewport < 1180.;
+        let panel = self
+            .workbench
+            .as_ref()
+            .filter(|(workbench, _, _)| on_session && workbench.read(cx).open_view().is_some())
+            .map(|(workbench, _, _)| workbench.clone());
         let covered = self.covered();
         let browser = self.browser.as_ref().map(|(browser, _)| browser.clone());
         if let Some(browser) = &browser {
-            let open = self.browser_open && !self.window_hidden;
+            let open = self.browser_open && !self.window_hidden && on_session;
             browser.update(cx, |browser, cx| browser.show(open, covered, cx));
         }
-        let side: Option<(AnyElement, f32)> = match browser.filter(|_| self.browser_open) {
+        let side: Option<(AnyElement, f32)> = match browser.filter(|_| self.browser_open && on_session) {
             Some(browser) => Some((browser.into_any_element(), self.panel_width.1)),
             None => panel.map(|panel| (panel.into_any_element(), self.panel_width.0)),
         };
+        // A narrow window keeps the chat usable: the panel gives way down to 320 px before the chat goes under 420.
+        let main_width = viewport - if self.sidebar_collapsed || self.fullscreen { 0. } else { 244. };
+        let side = side.map(|(side, width)| (side, width.min((main_width - 420.).max(320.))));
+        let tab_room = main_width - side.as_ref().map_or(0., |(_, width)| *width) - if self.details_open && session.is_some() { 320. } else { 0. };
         // The panel's left edge: dragged to resize (the root follows the mouse while `resizing`).
         let edge = div()
             .id("panel-edge")
@@ -1790,7 +1917,7 @@ impl Render for Shell {
                 cx.stop_propagation();
                 cx.notify();
             }));
-        let details = if session.is_some() && !self.fullscreen { self.render_details(cx) } else { None };
+        let details = if on_session && session.is_some() && !self.fullscreen { self.render_details(cx) } else { None };
         let body: AnyElement = if let Some(page) = page { page } else if let Some(terminal) = terminal {
             let id = self.active.clone().unwrap_or_default();
             let busy = matches!(self.store.read(cx).lease(&id), Some(crate::store::LeaseState::Busy | crate::store::LeaseState::Lost(_)));
@@ -1918,7 +2045,7 @@ impl Render for Shell {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .when(!self.fullscreen, |this| this.child(self.header(session.as_ref(), cx)))
+                    .when(!self.fullscreen, |this| this.child(self.header(session.as_ref(), compact, cx)))
                     .child(
                         div()
                             .flex_1()
@@ -1931,7 +2058,7 @@ impl Render for Shell {
                                     .h_full()
                                     .flex()
                                     .flex_col()
-                                    .when(!self.fullscreen, |this| this.child(self.tab_bar(cx)))
+                                    .when(!self.fullscreen && on_session, |this| this.child(self.tab_bar(tab_room, cx)))
                                     .child(div().flex_1().min_h_0().child(body)),
                             )
                             .when_some(side, |this, (side, width)| {

@@ -243,9 +243,9 @@ impl Render for SettingsPage {
                     .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).text_color(p.text).child(say("Settings", "设置")))
                     .when(!self.store.read(cx).is_peer() && self.store.read(cx).endpoint().is_some(), |page| {
                         let shell = self.shell.clone();
-                        page.child(row(p).id("settings-computers").cursor_pointer().on_click(move |_, window, cx| {
+                        page.child(card(p).mt(px(16.)).child(row(p).id("settings-computers").cursor_pointer().on_click(move |_, window, cx| {
                             let _ = shell.update(cx, |shell, cx| shell.show_page(crate::shell::Page::Computers, window, cx));
-                        }).child(icon("monitor", 16., p.primary)).child(labels(say("Computers", "电脑"), None, p)).child(icon("chevron-right", 14., p.faint)))
+                        }).child(icon("monitor", 16., p.primary)).child(labels(say("Computers", "电脑"), None, p)).child(icon("chevron-right", 14., p.faint))))
                     })
                     .child(section(say("Appearance", "外观"), p))
                     .child(
@@ -353,7 +353,7 @@ impl InboxPage {
 }
 
 /// `inboxVisibility.ts::inboxEventGroup` words.
-fn inbox_label(kind: &str, zh: bool) -> (&'static str, Hsla) {
+pub(crate) fn inbox_label(kind: &str, zh: bool) -> (&'static str, Hsla) {
     let orange: Hsla = rgb(0xff9f0a).into();
     let red: Hsla = rgb(0xff453a).into();
     let green: Hsla = rgb(0x30d158).into();

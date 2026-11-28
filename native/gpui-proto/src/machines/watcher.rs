@@ -19,6 +19,7 @@ fn project(p: Project) -> ProjectRow {
         name: p.name,
         path: p.path,
         git: false,
+        pinned: false,
     }
 }
 fn apply_tree(store: &mut Store, tree: &Value) -> Result<()> {

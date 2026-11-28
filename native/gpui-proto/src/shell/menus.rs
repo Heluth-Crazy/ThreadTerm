@@ -493,7 +493,7 @@ impl Shell {
                     .child(item("rename", "pencil", t("Rename project", "重命名项目"), p, false, false).on_click(cx.listener(move |this, _, window, cx| {
                         this.begin_rename(None, Some(rename_id.clone()), name.clone(), window, cx)
                     })))
-                    .child(item("pin", "pin", t("Pin / unpin project", "置顶 / 取消置顶"), p, false, false).on_click(cx.listener(move |this, _, _, cx| this.pin_project(pin_id.clone(), cx))))
+                    .child(item("pin", if project.pinned { "pin-off" } else { "pin" }, if project.pinned { t("Unpin project", "取消置顶") } else { t("Pin project to the top", "置顶项目") }, p, false, false).on_click(cx.listener(move |this, _, _, cx| this.pin_project(pin_id.clone(), cx))))
                     .child(separator(p))
                     .child(item("new-terminal", "plus", t("New terminal", "新建终端"), p, false, false).on_click(cx.listener(move |this, _, _, cx| {
                         this.menu = None;

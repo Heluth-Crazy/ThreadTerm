@@ -16,6 +16,7 @@ pub struct ProjectRow {
     pub name: String,
     pub path: String,
     pub git: bool,
+    pub pinned: bool,
 }
 
 /// `sessionActivity.ts::isTerminalAttentionSession`: the row reads as ended (muted).

@@ -1195,12 +1195,40 @@ impl ChatView {
         let pending = request.status == "pending";
         let writable = self.writable(cx);
         let busy = self.busy.as_deref() == Some(request.approval_id.as_str());
-        let outcome = match request.status.as_str() {
-            "resolved" | "answered" => Some(if zh { "决定已发送" } else { "Decision sent" }),
-            "dismissed" => Some(if zh { "已忽略" } else { "Dismissed" }),
-            "expired" | "failed" | "outcomeUnknown" => Some(if zh { "已失效" } else { "No longer active" }),
-            _ => None,
+        let asks = matches!(request.interaction.as_str(), "question" | "userInput" | "elicitation");
+        // A question is titled by what it asks (`ChatQuestionCard.tsx`), not by its tool (`AskUserQuestion`).
+        let title = match request.interaction.as_str() {
+            _ if asks => request
+                .questions
+                .first()
+                .map(|q| if q.question.trim().is_empty() { q.header.clone() } else { q.question.clone() })
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| if zh { "智能体在提问".into() } else { "The agent asks".into() }),
+            "plan" => if zh { "计划".into() } else { "Plan".into() },
+            _ => request.title.clone(),
         };
+        // `ToolActivity.tsx::approvalStepLabel`: a decided request is one quiet line, not a card.
+        if !pending {
+            let outcome = match request.status.as_str() {
+                "dismissed" => if zh { "已忽略" } else { "Dismissed" },
+                "expired" | "failed" | "outcomeUnknown" => if zh { "已失效" } else { "No longer active" },
+                _ if asks => if zh { "已回答" } else { "Answered" },
+                _ => if zh { "已作出决定" } else { "Decided" },
+            };
+            return div()
+                .mt(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(12.5))
+                .text_color(p.muted)
+                .child(icon("shield-check", 13., p.faint))
+                .child(div().flex_none().child(if zh { "批准" } else { "Approval" }))
+                .child(div().min_w_0().truncate().text_color(p.text).child(SharedString::from(title)))
+                .child(div().flex_none().child(SharedString::from(format!("· {outcome}"))))
+                .into_any_element();
+        }
+        let outcome: Option<&str> = None;
         div()
             .mt(px(14.))
             .p(px(12.))
@@ -1217,7 +1245,7 @@ impl ChatView {
                     .items_center()
                     .gap(px(8.))
                     .child(icon("shield-check", 14., if pending { rgb(0xff9f0a).into() } else { p.muted }))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).text_color(p.text).child(SharedString::from(request.title.clone())))
+                    .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).text_color(p.text).child(SharedString::from(title)))
                     .child(div().flex_1())
                     .when_some(outcome, |this, outcome| this.child(div().text_size(px(11.5)).text_color(p.muted).child(outcome))),
             )

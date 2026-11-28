@@ -396,6 +396,7 @@ impl Browser {
             .id(id.clone())
             .accessibility_id(format!("browser-{id}"))
             .role(Role::Button)
+            .flex_none()
             .h(px(30.))
             .px(px(8.))
             .rounded(px(6.))
@@ -495,7 +496,7 @@ impl Render for Browser {
         let secure = self.url.as_deref().is_some_and(|u| u.starts_with("https://"));
         let has_page = self.url.is_some();
         let toolbar = div()
-            .h(px(38.))
+            .h(px(42.))
             .flex_none()
             .px(px(6.))
             .flex()

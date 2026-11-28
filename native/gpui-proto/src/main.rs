@@ -54,6 +54,11 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
 
 use tiles::tile;
 
+/// A hover tip on an icon-only button (the desktop app's `HoverTip`: no icon-only button without one).
+fn tip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
+    button.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx))
+}
+
 fn icon_button(id: impl Into<ElementId>, name: &str, p: &Palette) -> Stateful<Div> {
     let hover = p.fill_hover;
     div()
@@ -75,7 +80,7 @@ fn load_fixture() -> (Vec<ProjectRow>, Vec<Session>, Vec<ChatItem>) {
         .as_array()
         .unwrap()
         .iter()
-        .map(|p| ProjectRow { id: p["id"].as_str().unwrap().into(), name: p["name"].as_str().unwrap().into(), path: p["path"].as_str().unwrap_or_default().into(), git: false })
+        .map(|p| ProjectRow { id: p["id"].as_str().unwrap().into(), name: p["name"].as_str().unwrap().into(), path: p["path"].as_str().unwrap_or_default().into(), git: false, pinned: false })
         .collect();
     let sessions = serde_json::from_value(fx["sessions"].clone()).expect("fixture sessions");
     let items = serde_json::from_value(fx["items"].clone()).expect("fixture items");
@@ -105,7 +110,8 @@ pub fn apply_theme(p: &Palette, cx: &mut App) {
     theme.colors.caret = p.primary;
     theme.colors.selection = p.primary.opacity(0.28);
     theme.colors.input = p.border;
-    theme.colors.ring = p.primary;
+    // A focused field draws a soft edge, not a solid blue frame with a halo.
+    theme.colors.ring = p.primary.opacity(0.5);
     theme.colors.table_hover = hsla(0., 0., 0., 0.);
     match serde_json::from_value::<HighlightTheme>(p.highlight_json()) {
         Ok(highlight) => theme.highlight_theme = Arc::new(highlight),
