@@ -54,7 +54,11 @@ pub struct DetailState {
 }
 
 fn active(session: &Session) -> bool {
-    !session.read_only && matches!(session.status.as_str(), "starting" | "running" | "idle" | "waiting")
+    !session.read_only
+        && matches!(
+            session.status.as_str(),
+            "starting" | "running" | "idle" | "waiting"
+        )
 }
 
 impl Shell {
@@ -70,7 +74,9 @@ impl Shell {
         self.details_open = !self.details_open;
         self.detail_state.intent_menu_open = false;
         if self.details_open {
-            self.detail_state.intent_focus.get_or_insert_with(|| cx.focus_handle());
+            self.detail_state
+                .intent_focus
+                .get_or_insert_with(|| cx.focus_handle());
         }
         if self.details_open {
             self.browser_open = false;
@@ -89,17 +95,23 @@ impl Shell {
     }
 
     pub(super) fn load_documents(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if !self.detail_state.loading_documents.insert(session_id.to_owned()) {
+        if !self
+            .detail_state
+            .loading_documents
+            .insert(session_id.to_owned())
+        {
             return;
         }
         self.detail_state.document_issues.remove(session_id);
         let id = session_id.to_owned();
-        let request = self.store.read(cx).request("session.documents.list", json!({"sessionId": id}));
+        let request = self
+            .store
+            .read(cx)
+            .request("session.documents.list", json!({"sessionId": id}));
         cx.spawn(async move |this, cx| {
-            let result = request
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|v| serde_json::from_value::<Vec<SessionDocument>>(v).map_err(|e| e.to_string()));
+            let result = request.await.map_err(|e| e.to_string()).and_then(|v| {
+                serde_json::from_value::<Vec<SessionDocument>>(v).map_err(|e| e.to_string())
+            });
             let _ = this.update(cx, |this, cx| {
                 this.detail_state.loading_documents.remove(&id);
                 match result {
@@ -125,7 +137,9 @@ impl Shell {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
                 if let Err(error) = result {
-                    this.detail_state.document_issues.insert(session_id, error.message);
+                    this.detail_state
+                        .document_issues
+                        .insert(session_id, error.message);
                 } else {
                     this.detail_state.documents.remove(&session_id);
                     this.load_documents(&session_id, cx);
@@ -154,7 +168,10 @@ impl Shell {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let relative = path.strip_prefix(&root).ok().map(|path| path.to_string_lossy().replace('\\', "/"));
+            let relative = path
+                .strip_prefix(&root)
+                .ok()
+                .map(|path| path.to_string_lossy().replace('\\', "/"));
             let _ = this.update(cx, |this, cx| {
                 let Some(path) = relative else {
                     this.detail_state.document_issues.insert(
@@ -177,7 +194,9 @@ impl Shell {
                     let result = request.await;
                     let _ = this.update(cx, |this, cx| {
                         if let Err(error) = result {
-                            this.detail_state.document_issues.insert(session_id, error.message);
+                            this.detail_state
+                                .document_issues
+                                .insert(session_id, error.message);
                         } else {
                             this.detail_state.documents.remove(&session_id);
                             this.load_documents(&session_id, cx);
@@ -207,7 +226,12 @@ impl Shell {
             store.update(cx, |store, cx| store.reload_soon(cx));
             if let Err(error) = outcome {
                 let text = if error.message.is_empty() {
-                    (if zh { "会话更新失败。" } else { "Session update failed." }).to_owned()
+                    (if zh {
+                        "会话更新失败。"
+                    } else {
+                        "Session update failed."
+                    })
+                    .to_owned()
                 } else {
                     error.message
                 };
@@ -217,7 +241,11 @@ impl Shell {
         .detach();
     }
 
-    pub(super) fn render_details(&self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_details(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if !self.details_open {
             return None;
         }
@@ -267,7 +295,11 @@ impl Shell {
                 .rounded(px(6.))
                 .border_1()
                 .border_color(if on { p.primary } else { p.border })
-                .bg(if on { p.primary.opacity(0.10) } else { p.control })
+                .bg(if on {
+                    p.primary.opacity(0.10)
+                } else {
+                    p.control
+                })
                 .text_color(if on { p.primary } else { p.text })
                 .flex()
                 .justify_center()
@@ -327,7 +359,12 @@ impl Shell {
                     .mt(px(8.))
                     .on_click(cx.listener(|s, _, w, cx| s.open_config(w, cx))),
             );
-        let documents = self.detail_state.documents.get(&session.id).cloned().unwrap_or_default();
+        let documents = self
+            .detail_state
+            .documents
+            .get(&session.id)
+            .cloned()
+            .unwrap_or_default();
         let loading = self.detail_state.loading_documents.contains(&session.id);
         let plans = block()
             .child(
@@ -345,13 +382,20 @@ impl Shell {
                             .child(documents.len().to_string()),
                     )
                     .child(
-                        button("details-add-document", "", t("Add file…", "添加文件…"), false)
-                            .h(px(22.))
-                            .text_size(px(11.5))
-                            .on_click({
-                                let id = session.id.clone();
-                                cx.listener(move |s, _, _, cx| s.pick_document(id.clone(), root.clone(), cx))
-                            }),
+                        button(
+                            "details-add-document",
+                            "",
+                            t("Add file…", "添加文件…"),
+                            false,
+                        )
+                        .h(px(22.))
+                        .text_size(px(11.5))
+                        .on_click({
+                            let id = session.id.clone();
+                            cx.listener(move |s, _, _, cx| {
+                                s.pick_document(id.clone(), root.clone(), cx)
+                            })
+                        }),
                     ),
             )
             .when(documents.is_empty(), |el| {
@@ -364,7 +408,10 @@ impl Shell {
                         .child(if loading {
                             t("Loading documents…", "正在读取文档…")
                         } else {
-                            t("Add plans or notes to keep them one click away.", "添加计划或笔记，随时一键打开。")
+                            t(
+                                "Add plans or notes to keep them one click away.",
+                                "添加计划或笔记，随时一键打开。",
+                            )
                         }),
                 )
             })
@@ -379,15 +426,19 @@ impl Shell {
                     .items_center()
                     .gap(px(6.))
                     .when(!doc.missing, |row| {
-                        row.cursor_pointer().hover(move |r| r.bg(p.fill_hover)).on_click({
-                            let open = doc.path.clone();
-                            cx.listener(move |s, _, w, cx| {
-                                s.toggle_panel(WbView::Files, w, cx);
-                                if let Some(panel) = s.wb() {
-                                    panel.update(cx, |v, cx| v.open_file(open.clone(), None, cx));
-                                }
+                        row.cursor_pointer()
+                            .hover(move |r| r.bg(p.fill_hover))
+                            .on_click({
+                                let open = doc.path.clone();
+                                cx.listener(move |s, _, w, cx| {
+                                    s.toggle_panel(WbView::Files, w, cx);
+                                    if let Some(panel) = s.wb() {
+                                        panel.update(cx, |v, cx| {
+                                            v.open_file(open.clone(), None, cx)
+                                        });
+                                    }
+                                })
                             })
-                        })
                     })
                     .child(icon("file", 13., p.muted))
                     .child(
@@ -416,9 +467,10 @@ impl Shell {
                             .child(icon("x", 12., p.muted)),
                     )
             }))
-            .when_some(self.detail_state.document_issues.get(&session.id).cloned(), |el, issue| {
-                el.child(div().text_size(px(11.5)).text_color(p.danger).child(issue))
-            });
+            .when_some(
+                self.detail_state.document_issues.get(&session.id).cloned(),
+                |el, issue| el.child(div().text_size(px(11.5)).text_color(p.danger).child(issue)),
+            );
         let following = block().child(heading(t("Following", "重点关注"))).child(
             button(
                 "details-follow",
@@ -452,13 +504,33 @@ impl Shell {
             }),
         );
         let live = active(&session);
-        let toggle = |id, glyph, label, on| {
-            button(id, glyph, label, on)
+        let toggle = |id: &'static str, glyph: &'static str, label: &'static str, on: bool| {
+            gpui_kit::base::Button::new(id)
+                .accessibility_id(id)
+                .accessibility_label(label)
+                .selected(on)
                 .flex_1()
                 .min_w_0()
                 .h(px(52.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if on { p.primary } else { p.border })
+                .bg(if on {
+                    p.primary.opacity(0.10)
+                } else {
+                    p.control
+                })
+                .text_color(if on { p.primary } else { p.text })
+                .flex()
                 .flex_col()
+                .justify_center()
+                .items_center()
+                .gap(px(4.))
                 .text_size(px(11.))
+                .cursor_pointer()
+                .child(icon(glyph, 14., if on { p.primary } else { p.text }))
+                .child(label)
         };
         let choices = [
             ("none", t("No intent", "无")),
@@ -469,7 +541,10 @@ impl Shell {
             ("docs", t("Documentation", "文档")),
         ];
         let selected = session.intent.as_deref().unwrap_or("none");
-        let index = choices.iter().position(|(v, _)| *v == selected).unwrap_or(0);
+        let index = choices
+            .iter()
+            .position(|(v, _)| *v == selected)
+            .unwrap_or(0);
         let open = self.detail_state.intent_menu_open;
         let organize = block()
             .child(heading(t("Organize", "整理")))
@@ -480,26 +555,53 @@ impl Shell {
                     .gap(px(6.))
                     .child(
                         toggle("details-pin", "pin", t("Pin", "固定"), session.pinned)
+                            .disabled(session.archived)
                             .when(session.archived, |b| b.opacity(0.5).cursor_default())
                             .when(!session.archived, |b| {
-                                b.on_click(cx.listener(move |s, _, _, cx| s.organize_active(json!({"pinned":!session.pinned}), cx)))
+                                b.on_click(cx.listener(move |s, _, _, cx| {
+                                    s.organize_active(json!({"pinned":!session.pinned}), cx)
+                                }))
                             }),
                     )
                     .child(
-                        toggle("details-bookmark", "bookmark", t("Bookmark", "书签"), session.bookmarked)
-                            .on_click(cx.listener(move |s, _, _, cx| s.organize_active(json!({"bookmarked":!session.bookmarked}), cx))),
+                        toggle(
+                            "details-bookmark",
+                            "bookmark",
+                            t("Bookmark", "书签"),
+                            session.bookmarked,
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.organize_active(json!({"bookmarked":!session.bookmarked}), cx)
+                        })),
                     )
                     .child(
-                        toggle("details-archive", "archive", t("Archive", "归档"), session.archived)
-                            .when(live, |b| {
-                                b.opacity(0.5)
-                                    .cursor_default()
-                                    .aria_description(t("End the session before archiving", "结束会话后可归档"))
-                                    .tooltip(move |w, cx| crate::tooltip(t("End the session before archiving", "结束会话后可归档"), w, cx))
-                            })
-                            .when(!live, |b| {
-                                b.on_click(cx.listener(move |s, _, _, cx| s.organize_active(json!({"archived":!session.archived}), cx)))
-                            }),
+                        toggle(
+                            "details-archive",
+                            "archive",
+                            t("Archive", "归档"),
+                            session.archived,
+                        )
+                        .disabled(live)
+                        .when(live, |b| {
+                            b.opacity(0.5)
+                                .cursor_default()
+                                .aria_description(t(
+                                    "End the session before archiving",
+                                    "结束会话后可归档",
+                                ))
+                                .tooltip(move |w, cx| {
+                                    crate::tooltip(
+                                        t("End the session before archiving", "结束会话后可归档"),
+                                        w,
+                                        cx,
+                                    )
+                                })
+                        })
+                        .when(!live, |b| {
+                            b.on_click(cx.listener(move |s, _, _, cx| {
+                                s.organize_active(json!({"archived":!session.archived}), cx)
+                            }))
+                        }),
                     ),
             )
             .child(
@@ -536,26 +638,38 @@ impl Shell {
                         }
                         cx.notify();
                     }))
-                    .when_some(self.detail_state.intent_focus.as_ref(), |b, h| b.track_focus(h))
+                    .when_some(self.detail_state.intent_focus.as_ref(), |b, h| {
+                        b.track_focus(h)
+                    })
                     .on_key_down(cx.listener(move |s, e: &KeyDownEvent, _, cx| {
                         match e.keystroke.key.as_str() {
                             "down" | "up" => {
                                 if !s.detail_state.intent_menu_open {
                                     s.detail_state.intent_index = index;
                                 }
-                                let step = if e.keystroke.key == "down" { 1 } else { choices.len() - 1 };
-                                s.detail_state.intent_index = (s.detail_state.intent_index + step) % choices.len();
+                                let step = if e.keystroke.key == "down" {
+                                    1
+                                } else {
+                                    choices.len() - 1
+                                };
+                                s.detail_state.intent_index =
+                                    (s.detail_state.intent_index + step) % choices.len();
                                 s.detail_state.intent_menu_open = true;
                             }
                             "enter" | "space" => {
                                 if s.detail_state.intent_menu_open {
-                                    s.organize_active(json!({"intent":choices[s.detail_state.intent_index].0}), cx);
+                                    s.organize_active(
+                                        json!({"intent":choices[s.detail_state.intent_index].0}),
+                                        cx,
+                                    );
                                 } else {
                                     s.detail_state.intent_index = index;
                                 }
                                 s.detail_state.intent_menu_open = !s.detail_state.intent_menu_open;
                             }
-                            "escape" if s.detail_state.intent_menu_open => s.detail_state.intent_menu_open = false,
+                            "escape" if s.detail_state.intent_menu_open => {
+                                s.detail_state.intent_menu_open = false
+                            }
                             _ => return,
                         }
                         cx.stop_propagation();
@@ -589,7 +703,9 @@ impl Shell {
                                 .flex()
                                 .items_center()
                                 .text_size(px(12.))
-                                .when(i == self.detail_state.intent_index, |r| r.bg(p.fill_selected))
+                                .when(i == self.detail_state.intent_index, |r| {
+                                    r.bg(p.fill_selected)
+                                })
                                 .cursor_pointer()
                                 .hover(move |r| r.bg(p.fill_hover))
                                 .on_click(cx.listener(move |s, _, _, cx| {
@@ -639,7 +755,11 @@ impl Shell {
                 .size_full()
                 .flex()
                 .flex_col()
-                .bg(if p.dark { p.raised } else { rgb(0xf6f6f8).into() })
+                .bg(if p.dark {
+                    p.raised
+                } else {
+                    rgb(0xf6f6f8).into()
+                })
                 .text_color(p.text)
                 .child(
                     div()
@@ -703,7 +823,12 @@ impl Shell {
 
     // ── ⋯ menu ──────────────────────────────────────────────────────────────────────────────────
 
-    pub(super) fn activate_more(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn activate_more(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.more_menu = None;
         match index {
             0 => self.open_config(window, cx),
@@ -711,7 +836,11 @@ impl Shell {
             _ => {
                 if let Some(mut scope) = self.panel_scope(cx) {
                     if scope.worktree_path.is_none() {
-                        scope.worktree_path = self.projects.iter().find(|p| p.id == scope.project_id).map(|p| p.path.clone());
+                        scope.worktree_path = self
+                            .projects
+                            .iter()
+                            .find(|p| p.id == scope.project_id)
+                            .map(|p| p.path.clone());
                     }
                     self.open_catalogue(scope, cx);
                 }
@@ -720,7 +849,11 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn render_more_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_more_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let at = self.more_menu?;
         let p = self.p;
         let rows = if self.zh {
@@ -736,12 +869,10 @@ impl Shell {
             .accessibility_id("session-more-menu")
             .role(Role::Menu)
             .w(px(208.))
-            .p(px(4.))
+            .p(px(5.))
             .rounded(px(9.))
-            .bg(if p.dark { rgba(0x303032eb) } else { rgba(0xf4f4f6eb) })
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
+            .bg(super::menus::menu_fill(p))
+            .shadow(super::menus::menu_shadow(p, false))
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -778,7 +909,11 @@ impl Shell {
                     .child(icon(icons[i], 13., ink))
                     .child(label)
             }));
-        let origin = point(at.x.min(window.viewport_size().width - px(208.)).max(px(0.)), at.y);
+        let origin = point(
+            at.x.min(window.viewport_size().width - px(208.))
+                .max(px(0.)),
+            at.y,
+        );
         Some(
             div()
                 .id("more-scrim")
@@ -792,7 +927,9 @@ impl Shell {
                         cx.notify();
                     }),
                 )
-                .child(deferred(anchored().position(origin).snap_to_window().child(card)))
+                .child(deferred(
+                    anchored().position(origin).snap_to_window().child(card),
+                ))
                 .into_any_element(),
         )
     }
@@ -815,10 +952,22 @@ impl Shell {
             mode: session.mode.clone(),
             project_id: session.project_id.clone(),
             cwd: input("", window, cx),
-            executable: input(if zh { "使用提供方默认值" } else { "Provider default" }, window, cx),
+            executable: input(
+                if zh {
+                    "使用提供方默认值"
+                } else {
+                    "Provider default"
+                },
+                window,
+                cx,
+            ),
             args: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .placeholder(if zh { "每行一个参数" } else { "One argument per line" })
+                    .placeholder(if zh {
+                        "每行一个参数"
+                    } else {
+                        "One argument per line"
+                    })
                     .auto_grow(3, 6)
             }),
             title: input("", window, cx),
@@ -827,7 +976,10 @@ impl Shell {
             issue: None,
         };
         self.config = Some(form);
-        let request = self.store.read(cx).request("session.config.read", json!({"sessionId": session.id}));
+        let request = self
+            .store
+            .read(cx)
+            .request("session.config.read", json!({"sessionId": session.id}));
         cx.spawn_in(window, async move |this, cx| {
             let outcome = request.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -908,7 +1060,12 @@ impl Shell {
                 Ok(saved) => saved,
                 Err(error) => {
                     let message = if error.message.is_empty() {
-                        (if zh { "配置未保存。" } else { "Configuration was not saved." }).to_owned()
+                        (if zh {
+                            "配置未保存。"
+                        } else {
+                            "Configuration was not saved."
+                        })
+                        .to_owned()
                     } else {
                         error.message
                     };
@@ -918,7 +1075,10 @@ impl Shell {
             };
             let _ = this.update(cx, |this, cx| {
                 if let Some(form) = this.config.as_mut() {
-                    form.revision = saved.get("revision").and_then(Value::as_i64).unwrap_or(form.revision);
+                    form.revision = saved
+                        .get("revision")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(form.revision);
                 }
                 cx.notify();
             });
@@ -932,12 +1092,18 @@ impl Shell {
             };
             if stop_first {
                 let stop = store.read_with(cx, |store, _| {
-                    store.request("session.stop", json!({"sessionId": id, "operationId": operation_id()}))
+                    store.request(
+                        "session.stop",
+                        json!({"sessionId": id, "operationId": operation_id()}),
+                    )
                 });
                 let _ = stop.await;
             }
             let request = store.read_with(cx, |store, _| {
-                store.request("session.rerun", json!({"sessionId": id, "operationId": operation_id()}))
+                store.request(
+                    "session.rerun",
+                    json!({"sessionId": id, "operationId": operation_id()}),
+                )
             });
             match request.await {
                 Ok(created) => {
@@ -986,7 +1152,11 @@ impl Shell {
 
     pub(super) fn render_config(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let form = self.config.as_ref()?;
-        let session = self.sessions.iter().find(|s| s.id == form.session_id).cloned();
+        let session = self
+            .sessions
+            .iter()
+            .find(|s| s.id == form.session_id)
+            .cloned();
         let p = self.p;
         let zh = self.zh;
         let t = move |en: &'static str, cn: &'static str| if zh { cn } else { en };
@@ -997,7 +1167,10 @@ impl Shell {
             .iter()
             .map(|p| (p.id.clone(), p.name.clone(), p.installed))
             .collect();
-        for (id, name) in [("shell", t("Terminal", "终端")), ("custom", t("Custom", "自定义"))] {
+        for (id, name) in [
+            ("shell", t("Terminal", "终端")),
+            ("custom", t("Custom", "自定义")),
+        ] {
             if !providers.iter().any(|(p, _, _)| p == id) {
                 providers.push((id.into(), name.into(), true));
             }
@@ -1011,13 +1184,16 @@ impl Shell {
                 .flex()
                 .items_center()
                 .text_size(px(12.))
-                .when(on, |this| this.bg(p.primary.opacity(0.16)).text_color(p.primary))
+                .when(on, |this| {
+                    this.bg(p.primary.opacity(0.16)).text_color(p.primary)
+                })
                 .when(!on, |this| this.bg(p.soft).text_color(p.text))
                 .when(!enabled, |this| this.opacity(0.4))
                 .when(enabled, |this| this.cursor_pointer())
                 .child(SharedString::from(label))
         };
-        let field = |label: &'static str| div().text_size(px(11.5)).text_color(p.muted).child(label);
+        let field =
+            |label: &'static str| div().text_size(px(11.5)).text_color(p.muted).child(label);
         let button = |id: &'static str, text: String, kind: u8| {
             div()
                 .id(id)
@@ -1144,19 +1320,27 @@ impl Shell {
                                         .text_color(p.text)
                                         .child(t("Session configuration", "会话配置")),
                                 )
-                                .when_some(session.as_ref().map(|s| s.title.clone()), |this, title| {
-                                    this.child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(12.))
-                                            .text_color(p.muted)
-                                            .child(SharedString::from(title)),
-                                    )
-                                }),
+                                .when_some(
+                                    session.as_ref().map(|s| s.title.clone()),
+                                    |this, title| {
+                                        this.child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(12.))
+                                                .text_color(p.muted)
+                                                .child(SharedString::from(title)),
+                                        )
+                                    },
+                                ),
                         )
                         .child(body)
                         .when_some(form.issue.clone(), |this, issue| {
-                            this.child(div().text_size(px(12.)).text_color(rgb(0xff453a)).child(SharedString::from(issue)))
+                            this.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0xff453a))
+                                    .child(SharedString::from(issue)),
+                            )
                         })
                         .child(
                             div()
@@ -1164,21 +1348,40 @@ impl Shell {
                                 .justify_end()
                                 .gap(px(8.))
                                 .child(
-                                    button("config-cancel", t("Cancel", "取消").into(), 0).on_click(cx.listener(|this, _, _, cx| {
-                                        this.config = None;
-                                        cx.notify();
-                                    })),
+                                    button("config-cancel", t("Cancel", "取消").into(), 0)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config = None;
+                                            cx.notify();
+                                        })),
                                 )
                                 .child(
-                                    button("config-save", t("Save configuration", "保存配置").into(), 1)
-                                        .on_click(cx.listener(|this, _, _, cx| this.save_config(None, cx))),
+                                    button(
+                                        "config-save",
+                                        t("Save configuration", "保存配置").into(),
+                                        1,
+                                    )
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.save_config(None, cx)),
+                                    ),
                                 )
                                 .child(if live {
-                                    button("config-stop-rerun", t("Stop then rerun", "停止后重新运行").into(), 2)
-                                        .on_click(cx.listener(|this, _, _, cx| this.save_config(Some(true), cx)))
+                                    button(
+                                        "config-stop-rerun",
+                                        t("Stop then rerun", "停止后重新运行").into(),
+                                        2,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| this.save_config(Some(true), cx),
+                                    ))
                                 } else {
-                                    button("config-rerun", t("Rerun in new session", "在新会话中重新运行").into(), 0)
-                                        .on_click(cx.listener(|this, _, _, cx| this.save_config(Some(false), cx)))
+                                    button(
+                                        "config-rerun",
+                                        t("Rerun in new session", "在新会话中重新运行").into(),
+                                        0,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| this.save_config(Some(false), cx),
+                                    ))
                                 }),
                         ),
                 )
@@ -1189,20 +1392,40 @@ impl Shell {
 
 impl ConfigForm {
     fn fill(&mut self, config: &Value, window: &mut Window, cx: &mut App) {
-        let text = |key: &str| config.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let text = |key: &str| {
+            config
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
         self.revision = config.get("revision").and_then(Value::as_i64).unwrap_or(0);
         self.provider = text("provider");
         self.mode = text("mode");
-        self.project_id = config.get("projectId").and_then(Value::as_str).map(str::to_owned);
+        self.project_id = config
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let args = config
             .get("args")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
             .unwrap_or_default();
-        let (cwd, executable, title) = (display_path(&text("cwd")), text("executable"), text("title"));
+        let (cwd, executable, title) = (
+            display_path(&text("cwd")),
+            text("executable"),
+            text("title"),
+        );
         self.cwd.update(cx, |s, cx| s.set_value(cwd, window, cx));
-        self.executable.update(cx, |s, cx| s.set_value(executable, window, cx));
-        self.title.update(cx, |s, cx| s.set_value(title, window, cx));
+        self.executable
+            .update(cx, |s, cx| s.set_value(executable, window, cx));
+        self.title
+            .update(cx, |s, cx| s.set_value(title, window, cx));
         self.args.update(cx, |s, cx| s.set_value(args, window, cx));
         self.loaded = true;
     }

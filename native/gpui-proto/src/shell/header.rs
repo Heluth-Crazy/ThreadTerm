@@ -59,7 +59,7 @@ impl Shell {
                 .flex_none()
                 .h(px(if details { 28. } else { 24. }))
                 .min_w(px(30.))
-                .px(px(7.))
+                .px(px(if details { 0. } else { 7. }))
                 .rounded(px(5.))
                 .flex()
                 .items_center()
@@ -75,7 +75,8 @@ impl Shell {
                     |b, count| {
                         b.child(
                             div()
-                                .text_size(px(10.))
+                                .ml(px(-2.))
+                                .text_size(px(10.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.muted)
                                 .child(if count > 99 { "99+".into() } else { count.to_string() }),
@@ -213,6 +214,8 @@ impl Shell {
                         .child(
                             crumb("session-title")
                                 .aria_label(title.clone())
+                                .h(px(17.))
+                                .line_height(px(17.))
                                 .truncate()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -239,6 +242,7 @@ impl Shell {
                                     .text_color(p.muted)
                                     .child(
                                         crumb("project-crumb")
+                                            .h(px(16.)).line_height(px(16.)).px(px(3.)).mx(px(-3.))
                                             .min_w_0()
                                             .truncate()
                                             .on_click(cx.listener(move |s, _, _, cx| s.open_catalogue(project_target.clone(), cx)))
@@ -247,6 +251,7 @@ impl Shell {
                                     .child("·")
                                     .child(
                                         crumb("branch-crumb")
+                                            .h(px(16.)).line_height(px(16.)).px(px(3.)).mx(px(-3.))
                                             .min_w_0()
                                             .flex()
                                             .items_center()
@@ -289,7 +294,7 @@ impl Shell {
                         })),
                 )
             })
-            .child(div().flex_none().w(px(14.)))
+            .child(div().flex_none().w(px(10.)))
             .child(
                 div()
                     .flex_none()

@@ -141,9 +141,14 @@ impl Shell {
             .iter()
             .filter(|s| {
                 state("session", &s.id) == "archived"
-                    && s.project_id
-                        .as_deref()
-                        .is_some_and(|p| state("project", p) == "active")
+                    && s.project_id.as_deref().is_some_and(|p| {
+                        state("project", p) == "active"
+                            && self
+                                .catalogue_state
+                                .scope_project
+                                .as_deref()
+                                .is_none_or(|scope| scope == p)
+                    })
             })
             .collect();
         let ids: HashSet<&str> = settled.iter().map(|s| s.id.as_str()).collect();
@@ -317,7 +322,15 @@ impl Shell {
             .when(!settled.is_empty(), |this| {
                 this.child(
                     div()
-                        .id("settled-head").accessibility_id("settled-head").role(Role::Button)
+                        .id("settled-head")
+                        .accessibility_id("settled-head")
+                        .role(Role::Button)
+                        .aria_label(if zh {
+                            "已收尾的会话"
+                        } else {
+                            "Settled sessions"
+                        })
+                        .aria_expanded(open)
                         .h(px(28.))
                         .ml(px(10.))
                         .mr(px(22.))
@@ -333,6 +346,10 @@ impl Shell {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.settled_open = !this.settled_open;
                             this.settled_shown = PAGE;
+                            if this.settled_open {
+                                this.catalogue_state.tree_scroll.scroll_to_bottom();
+                            }
+                            this.persist_settled_shelf();
                             cx.notify();
                         }))
                         .child(icon(
@@ -365,6 +382,9 @@ impl Shell {
                                 let active = self.active.as_deref() == Some(session.id.as_str());
                                 div()
                                     .id(SharedString::from(format!("settled-{}", session.id)))
+                                    .accessibility_id(format!("settled-{}", session.id))
+                                    .role(Role::Button)
+                                    .aria_label(session.title.clone())
                                     .flex_none()
                                     .h(px(28.))
                                     .ml(px(10.))
@@ -402,6 +422,13 @@ impl Shell {
                                                 "restore-{}",
                                                 session.id
                                             )))
+                                            .accessibility_id(format!("restore-{}", session.id))
+                                            .role(Role::Button)
+                                            .aria_label(if zh {
+                                                "回到列表"
+                                            } else {
+                                                "Back to the list"
+                                            })
                                             .size(px(22.))
                                             .rounded(px(5.))
                                             .flex()
@@ -431,6 +458,13 @@ impl Shell {
                                 this.child(
                                     div()
                                         .id("settled-more")
+                                        .accessibility_id("settled-more")
+                                        .role(Role::Button)
+                                        .aria_label(if zh {
+                                            format!("再显示 {next} 个")
+                                        } else {
+                                            format!("Show {next} more")
+                                        })
                                         .h(px(28.))
                                         .ml(px(10.))
                                         .mr(px(22.))

@@ -60,6 +60,7 @@ pub enum Dialog {
         visibility: &'static str,
         project_id: Option<String>,
         worktree_path: Option<String>,
+        sessions: Vec<(String, String)>,
         busy: bool,
         issue: Option<String>,
     },
@@ -72,7 +73,7 @@ pub enum Dialog {
     Discover {
         project_id: String,
         path: String,
-        worktrees: Vec<(String, String)>,
+        worktrees: Vec<(String, String, bool)>,
     },
 }
 
@@ -126,6 +127,32 @@ fn live(session: &Session) -> bool {
             session.status.as_str(),
             "starting" | "running" | "idle" | "waiting"
         )
+}
+
+fn idle_menu_label(result: &Value, zh: bool) -> Option<String> {
+    let rows = result["sessions"].as_array()?;
+    let idle = rows.iter().filter(|row| row["idle"] == true);
+    let count = idle.clone().count();
+    if count == 0 {
+        return None;
+    }
+    let memory = result["memoryBytes"].as_u64().map(|_| {
+        let bytes = idle
+            .map(|row| row["memoryBytes"].as_u64().unwrap_or(0))
+            .sum::<u64>();
+        match bytes {
+            0..1024 => format!("{bytes} B"),
+            1024..1048576 => format!("{:.1} KB", bytes as f64 / 1024.),
+            1048576..1073741824 => format!("{:.1} MB", bytes as f64 / 1048576.),
+            _ => format!("{:.1} GB", bytes as f64 / 1073741824.),
+        }
+    });
+    let memory = memory.map(|size| format!(" · {size}")).unwrap_or_default();
+    Some(if zh {
+        format!("停止空闲会话（{count}{memory}）")
+    } else {
+        format!("Stop idle sessions ({count}{memory})")
+    })
 }
 
 /// `releaseBlockedReason`: why 停止（释放资源） is unavailable, if it is.
@@ -235,28 +262,65 @@ pub fn display_path(path: &str) -> String {
         .to_owned()
 }
 
+/// The menu edge is painted outside its padding, matching the desktop's half-pixel shadow.
+pub(super) fn menu_fill(p: Palette) -> Hsla {
+    match crate::palette::packed(p.raised) {
+        0xf5f5f7 => rgba(0xf4f4f6eb).into(),
+        0x2a2a2c => rgba(0x28282aeb).into(),
+        _ => p.raised.opacity(0.92),
+    }
+}
+
+pub(super) fn menu_shadow(p: Palette, palette: bool) -> Vec<BoxShadow> {
+    let (drop, blur, spread, alpha) = if palette {
+        (24., 70., -10., 0.4)
+    } else {
+        (12., 34., -6., 0.28)
+    };
+    vec![
+        BoxShadow {
+            color: if p.dark {
+                rgba(0xffffff1f).into()
+            } else {
+                rgba(0x00000024).into()
+            },
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(0.5),
+            inset: false,
+        },
+        BoxShadow {
+            color: hsla(0., 0., 0., alpha),
+            offset: point(px(0.), px(drop)),
+            blur_radius: px(blur),
+            spread_radius: px(spread),
+            inset: false,
+        },
+    ]
+}
+
 fn frame(id: &'static str, viewport: Size<Pixels>, p: Palette) -> Stateful<Div> {
     div()
         .id(id)
+        .accessibility_id(id)
+        .role(Role::Menu)
         .w(px(280.))
         .max_w(px((f32::from(viewport.width) - 16.).max(0.)))
         .max_h(px((f32::from(viewport.height) - 16.).max(0.)))
         .overflow_y_scroll()
         .p(px(5.))
         .rounded(px(9.))
-        .bg(p.raised.opacity(0.92))
-        .border_1()
-        .border_color(p.border)
-        .shadow(vec![BoxShadow {
-            color: hsla(0., 0., 0., 0.22),
-            offset: point(px(0.), px(12.)),
-            blur_radius: px(34.),
-            spread_radius: px(0.),
-            inset: false,
-        }])
+        .bg(menu_fill(p))
+        .shadow(menu_shadow(p, false))
         .flex()
         .flex_col()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+fn opens_above(y: Pixels, height: Pixels, viewport: Pixels) -> bool {
+    let above = y - px(8.);
+    let below = viewport - y - px(8.);
+    height > below && above > below
 }
 
 fn item(
@@ -270,8 +334,13 @@ fn item(
     let color: Hsla = if danger { rgb(0xff453a).into() } else { p.text };
     div()
         .id(SharedString::from(format!("menu-{key}")))
+        .accessibility_id(SharedString::from(format!("menu-{key}")))
+        .role(Role::MenuItem)
+        .aria_label(SharedString::from(label.to_owned()))
         .h(px(24.))
-        .px(px(10.))
+        .flex_none()
+        .pl(px(8.))
+        .pr(px(10.))
         .rounded(px(5.))
         .flex()
         .items_center()
@@ -280,22 +349,30 @@ fn item(
         .text_color(color)
         .when(disabled, |this| this.opacity(0.45))
         .when(!disabled, |this| {
-            this.cursor_pointer().hover(move |s| s.bg(p.fill_hover))
+            this.cursor_pointer()
+                .hover(move |s| s.bg(p.primary).text_color(gpui_kit::white()))
         })
         .child(icon(glyph, 13., if danger { color } else { p.muted }))
         .child(SharedString::from(label.to_owned()))
 }
 
 fn separator(p: Palette) -> Div {
-    div().my(px(4.)).h(px(1.)).bg(p.border)
+    div()
+        .flex_none()
+        .mx(px(9.))
+        .my(px(5.))
+        .h(px(1.))
+        .bg(p.border)
 }
 
 fn label(text: String, p: Palette) -> Div {
     div()
-        .px(px(8.))
-        .py(px(4.))
+        .flex_none()
+        .px(px(9.))
+        .pt(px(5.))
+        .pb(px(2.))
         .truncate()
-        .text_size(px(11.5))
+        .text_size(px(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(p.muted)
         .child(SharedString::from(text))
@@ -303,6 +380,7 @@ fn label(text: String, p: Palette) -> Div {
 
 fn note(text: &str, p: Palette) -> Div {
     div()
+        .flex_none()
         .px(px(8.))
         .py(px(4.))
         .text_size(px(11.))
@@ -311,86 +389,49 @@ fn note(text: &str, p: Palette) -> Div {
 }
 
 impl Shell {
-    fn confirm_catalogue_visibility(
+    pub(super) fn open_catalogue_menu(
         &mut self,
-        kind: &'static str,
-        id: String,
-        title: String,
-        visibility: &'static str,
-        project_id: Option<String>,
-        worktree_path: Option<String>,
+        target: MenuTarget,
+        at: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.menu = None;
-        self.dialog = Some(Dialog::CatalogueVisibility {
-            kind,
-            id,
-            title,
-            visibility,
-            project_id,
-            worktree_path,
-            busy: false,
-            issue: None,
-        });
-        cx.notify();
-    }
-
-    fn apply_catalogue_visibility(&mut self, cx: &mut Context<Self>) {
-        let Some(Dialog::CatalogueVisibility {
-            kind,
-            id,
-            visibility,
-            project_id,
-            worktree_path,
-            busy,
-            ..
-        }) = self.dialog.as_ref()
-        else {
-            return;
+        self.menu_request = self.menu_request.wrapping_add(1);
+        self.menu_height.set(px(0.));
+        let generation = self.menu_request;
+        self.menu_idle = None;
+        self.menu_repair_offered = false;
+        let request = match &target {
+            MenuTarget::Project(id) => Some(("session.processes", json!({"projectId": id}))),
+            MenuTarget::Branch {
+                project_id, path, ..
+            } => Some((
+                "session.processes",
+                json!({"projectId": project_id, "worktreePath": path}),
+            )),
+            MenuTarget::Session(id) if self.views.contains_key(id) => {
+                Some(("chat.snapshot", json!({"sessionId": id, "maxBytes": 4096})))
+            }
+            _ => None,
         };
-        if *busy {
-            return;
-        }
-        let (kind, id, visibility, project_id, worktree_path) = (
-            *kind,
-            id.clone(),
-            *visibility,
-            project_id.clone(),
-            worktree_path.clone(),
-        );
-        if let Some(Dialog::CatalogueVisibility { busy, .. }) = self.dialog.as_mut() {
-            *busy = true;
-        }
-        // Do not archive or remove a catalogue scope while it still owns a live
-        // session.  This is checked against a fresh runtime snapshot rather than
-        // the rendered sidebar, which may be one debounce behind the runtime.
-        let snapshot = self.store.read(cx).request("runtime.snapshot", json!({}));
-        let store = self.store.clone();
-        cx.spawn(async move |this, cx| {
-            let blocked = snapshot.await.ok().is_some_and(|snapshot| {
-                snapshot.get("sessions").and_then(Value::as_array).is_some_and(|sessions| sessions.iter().any(|session| {
-                    let active = !session.get("readOnly").and_then(Value::as_bool).unwrap_or(false)
-                        && matches!(session.get("status").and_then(Value::as_str), Some("starting" | "running" | "idle" | "waiting"));
-                    let in_project = project_id.as_deref().map_or(true, |project| session.get("projectId").and_then(Value::as_str) == Some(project));
-                    let in_worktree = worktree_path.as_deref().map_or(true, |path| session.get("worktreePath").and_then(Value::as_str).map_or(false, |session_path| crate::sidebar::canonical(session_path) == crate::sidebar::canonical(path)));
-                    active && in_project && in_worktree
-                }))
-            });
-            let _ = this.update(cx, |this, cx| {
-                if blocked {
-                    let zh = this.zh;
-                    if let Some(Dialog::CatalogueVisibility { busy, issue, .. }) = this.dialog.as_mut() {
-                        *busy = false;
-                        *issue = Some(if zh { "请先结束此范围内的活动会话。" } else { "End active sessions in this scope before changing its catalogue entry." }.into());
-                    }
-                } else {
-                    this.dialog = None;
-                    this.set_visibility(kind, vec![id], visibility, cx);
+        self.menu = Some((target, at));
+        if let Some((method, params)) = request {
+            let result = self.store.read(cx).request(method, params);
+            cx.spawn(async move |this, cx| {
+                if let Ok(result) = result.await {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.menu.is_some() && this.menu_request == generation {
+                            if method == "session.processes" {
+                                this.menu_idle = idle_menu_label(&result, this.zh);
+                            } else {
+                                this.menu_repair_offered = result["repair"]["offered"] == true;
+                            }
+                            cx.notify();
+                        }
+                    });
                 }
-                cx.notify();
-            });
-            store.update(cx, |store, cx| store.reload_soon(cx));
-        }).detach();
+            })
+            .detach();
+        }
         cx.notify();
     }
     fn copy(&mut self, text: String, cx: &mut Context<Self>) {
@@ -739,8 +780,7 @@ impl Shell {
     /// The menu only offers it for an open, controlled chat.
     fn repair_chat(&mut self, id: String, cx: &mut Context<Self>) {
         self.menu = None;
-        let epoch = self.store.read(cx).epoch(&id);
-        let Some(lease_epoch) = epoch else {
+        if self.store.read(cx).epoch(&id).is_none() {
             self.show_issue(
                 if self.zh {
                     "请先打开并取得此对话的控制权，再修复。"
@@ -764,7 +804,6 @@ impl Shell {
             busy: false,
             issue: None,
         });
-        let _ = lease_epoch;
         cx.notify();
     }
 
@@ -823,11 +862,33 @@ impl Shell {
 
     fn export_chat(&mut self, session: Session, cx: &mut Context<Self>) {
         self.menu = None;
-        let Some(client) = self.store.read(cx).client() else {return;};
-        let folder = session.worktree_path.clone().or_else(|| self.projects.iter().find(|p|Some(&p.id)==session.project_id.as_ref()).map(|p|p.path.clone()));
-        let directory=folder.map(std::path::PathBuf::from).filter(|p| !self.store.read(cx).is_peer() && p.is_dir())
-            .or_else(||std::env::var_os("USERPROFILE").map(std::path::PathBuf::from)).unwrap_or_default();
-        let selected = cx.prompt_for_new_path(&directory, Some(&format!("{}.md",markdown_title(&session.title))));
+        let Some(client) = self.store.read(cx).client() else {
+            self.show_issue(
+                if self.zh {
+                    "未连接到运行时。"
+                } else {
+                    "The runtime is disconnected."
+                }
+                .into(),
+                cx,
+            );
+            return;
+        };
+        let folder = session.worktree_path.clone().or_else(|| {
+            self.projects
+                .iter()
+                .find(|p| Some(&p.id) == session.project_id.as_ref())
+                .map(|p| p.path.clone())
+        });
+        let directory = folder
+            .map(std::path::PathBuf::from)
+            .filter(|p| !self.store.read(cx).is_peer() && p.is_dir())
+            .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from))
+            .unwrap_or_default();
+        let selected = cx.prompt_for_new_path(
+            &directory,
+            Some(&format!("{}.md", markdown_title(&session.title))),
+        );
         let session_id = session.id.clone();
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = selected.await else {
@@ -859,14 +920,16 @@ impl Shell {
                 .background_spawn(async move {
                     use std::io::Write as _;
                     let write = || -> std::io::Result<()> {
-                        let dir=path.parent().ok_or_else(||std::io::Error::other("Missing export folder"))?;
-                        let mut file=tempfile::NamedTempFile::new_in(dir)?;
+                        let dir = path
+                            .parent()
+                            .ok_or_else(|| std::io::Error::other("Missing export folder"))?;
+                        let mut file = tempfile::NamedTempFile::new_in(dir)?;
                         file.write_all(markdown.as_bytes())?;
                         file.flush()?;
                         file.persist(&path)?;
                         Ok(())
                     };
-                    write().map_err(|error|error.to_string())
+                    write().map_err(|error| error.to_string())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| match result {
@@ -1001,7 +1064,7 @@ impl Shell {
                         item("unsettle", "undo-2", t("Back to the list", "回到列表"), p, false, false)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.menu = None;
-                                this.set_visibility("session", vec![settle_id.clone()], "active", cx);
+                                this.unsettle(&settle_id, cx);
                                 cx.notify();
                             }))
                             .into_any_element()
@@ -1023,7 +1086,7 @@ impl Shell {
                         item("export-markdown", "download", t("Export as Markdown…", "导出为 Markdown…"), p, false, false)
                             .on_click(cx.listener(move |this, _, _, cx| this.export_chat(export.clone(), cx)))
                     ))
-                    .when(session.mode == "chat", |this| this.child(
+                    .when(self.menu_repair_offered, |this| this.child(
                         item("repair", "refresh-cw", t("Repair from native history", "从原生历史修复"), p, false, !repair_available)
                             .when(repair_available, |this| this.on_click(cx.listener(move |this, _, _, cx| this.repair_chat(repair_id.clone(), cx))))
                     ))
@@ -1076,13 +1139,13 @@ impl Shell {
                     .get(&id)
                     .into_iter()
                     .flatten()
-                    .filter(|tree| !tree.missing)
                     .map(|tree| {
                         (
                             tree.path.clone(),
                             tree.branch
                                 .clone()
                                 .unwrap_or_else(|| t("Local directory", "本地目录").to_owned()),
+                            tree.missing,
                         )
                     })
                     .collect();
@@ -1105,8 +1168,7 @@ impl Shell {
                         )
                     })
                     .collect();
-                let has_archived_trees = !archived_trees.is_empty();
-                let archived_tree_rows = archived_trees.clone();
+
                 let discover_project = id.clone();
                 let discover_path = project.path.clone();
                 let discover_worktrees = discovered.clone();
@@ -1141,6 +1203,16 @@ impl Shell {
                             this.open_folder(open_path.clone(), cx)
                         })),
                     )
+                    .child(item("refresh-project", "refresh-cw", t("Refresh directory status", "刷新目录状态"), p, false, false).on_click(cx.listener(|this, _, _, cx| {
+                        this.menu = None;
+                        this.store.update(cx, |store, cx| store.reload_soon(cx));
+                        cx.notify();
+                    })))
+                    .child(item("discover-worktrees", "git-branch", t("Discover existing worktrees", "发现已有分支工作树"), p, false, false).on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu = None;
+                        this.dialog = Some(Dialog::Discover { project_id: discover_project.clone(), path: discover_path.clone(), worktrees: discover_worktrees.clone() });
+                        cx.notify();
+                    })))
                     .child(
                         item(
                             "rename",
@@ -1185,19 +1257,31 @@ impl Shell {
                     .child(item("move-project-down", "arrow-down", t("Move down", "向下移动"), p, false, false).on_click(cx.listener(move |this, _, _, cx| {
                         this.move_project(move_down.clone(), 1, cx);
                     })))
-                    .child(item("refresh-project", "refresh-cw", t("Refresh directory status", "刷新目录状态"), p, false, false).on_click(cx.listener(|this, _, _, cx| {
-                        this.menu = None;
-                        this.store.update(cx, |store, cx| store.reload_soon(cx));
-                        cx.notify();
+                    .when_some(self.menu_idle.as_deref(), |card, summary| card.child(
+                        item("stop-idle", "x", summary, p, false, false).on_click(cx.listener(move |this, _, _, cx| {
+                            this.send("session.releaseIdle", json!({"projectId": release_project, "operationId": operation_id()}), cx);
+                        }))
+                    ))
+                    .child(separator(p))
+                    .child(item("archive-project", "archive", t("Archive", "归档"), p, false, false).on_click(cx.listener(move |this, _, _, cx| {
+                        this.confirm_catalogue_visibility("project", archive_project.clone(), archive_title.clone(), "archived", Some(archive_project.clone()), None, cx);
                     })))
-                    .child(item("discover-worktrees", "git-branch", t("Discover existing worktrees", "发现已有分支工作树"), p, false, false).on_click(cx.listener(move |this, _, _, cx| {
-                        this.menu = None;
-                        this.dialog = Some(Dialog::Discover { project_id: discover_project.clone(), path: discover_path.clone(), worktrees: discover_worktrees.clone() });
-                        cx.notify();
+                    .child(item("delete-project", "trash-2", t("Delete", "删除"), p, true, false).on_click(cx.listener(move |this, _, _, cx| {
+                        this.confirm_catalogue_visibility("project", remove_project.clone(), remove_title.clone(), "removed", Some(remove_project.clone()), None, cx);
                     })))
-                    .child(item("stop-idle", "power", t("Stop idle sessions", "停止空闲会话"), p, false, false).on_click(cx.listener(move |this, _, _, cx| {
-                        this.send("session.releaseIdle", json!({"projectId": release_project.clone(), "operationId": operation_id()}), cx);
-                    })))
+                    .child(separator(p))
+                    .child(label(t("Archived branches", "归档的分支").to_owned(), p))
+                    .when(archived_trees.is_empty(), |card| card.child(note(t("No archived branches", "暂无归档的分支"), p)))
+                    .children(archived_trees.into_iter().map(|(worktree, name)| {
+                        item(&format!("restore-branch-{worktree}"), "git-branch", &name, p, false, false)
+                            .child(div().flex_1())
+                            .child(t("Restore", "恢复"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.menu = None;
+                                this.set_visibility("worktree", vec![worktree.clone()], "active", cx);
+                                cx.notify();
+                            }))
+                    }))
                     .child(separator(p))
                     .child(
                         item(
@@ -1213,21 +1297,6 @@ impl Shell {
                             this.new_terminal(terminal_project.clone(), None, cx);
                         })),
                     )
-                    .child(separator(p))
-                    .child(item("archive-project", "archive", t("Archive", "归档"), p, false, false).on_click(cx.listener(move |this, _, _, cx| {
-                        this.confirm_catalogue_visibility("project", archive_project.clone(), archive_title.clone(), "archived", Some(archive_project.clone()), None, cx);
-                    })))
-                    .child(item("delete-project", "trash-2", t("Delete", "删除"), p, true, false).on_click(cx.listener(move |this, _, _, cx| {
-                        this.confirm_catalogue_visibility("project", remove_project.clone(), remove_title.clone(), "removed", Some(remove_project.clone()), None, cx);
-                    })))
-                    .when(has_archived_trees, |this| this.child(separator(p)).child(label(t("Archived branches", "归档的分支").to_owned(), p)).children(archived_tree_rows.into_iter().map(|(worktree, name)| {
-                        item("restore-branch", "undo-2", &name, p, false, false).on_click(cx.listener(move |this, _, _, cx| {
-                            this.menu = None;
-                            this.set_visibility("worktree", vec![worktree.clone()], "active", cx);
-                            cx.notify();
-                        }))
-                    })))
-                    .when(!has_archived_trees, |this| this.child(separator(p)).child(label(t("No archived branches", "暂无归档的分支").to_owned(), p)))
                     .child(note(t("Local catalogue only; files and Agent CLI history are retained.", "仅本应用归档，不影响磁盘或 Agent CLI"), p))
             }
             MenuTarget::Branch {
@@ -1248,6 +1317,8 @@ impl Shell {
                 })?;
                 let archive_worktree = worktree_id.clone();
                 let remove_worktree = worktree_id;
+                let idle_project = project_id.clone();
+                let idle_path = path.clone();
                 let archive_project = project_id.clone();
                 let remove_project = project_id.clone();
                 let archive_path = path.clone();
@@ -1325,21 +1396,11 @@ impl Shell {
                             cx.notify();
                         })),
                     )
-                    .child(separator(p))
-                    .child(
-                        item(
-                            "new-terminal",
-                            "plus",
-                            t("New terminal", "新建终端"),
-                            p,
-                            false,
-                            false,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.menu = None;
-                            this.new_terminal(project_id.clone(), Some(terminal_path.clone()), cx);
-                        })),
-                    )
+                    .when_some(self.menu_idle.as_deref(), |card, summary| card.child(
+                        item("stop-idle", "x", summary, p, false, false).on_click(cx.listener(move |this, _, _, cx| {
+                            this.send("session.releaseIdle", json!({"projectId": idle_project, "worktreePath": idle_path, "operationId": operation_id()}), cx);
+                        }))
+                    ))
                     .child(separator(p))
                     .child(
                         item(
@@ -1383,6 +1444,21 @@ impl Shell {
                             );
                         })),
                     )
+                    .child(separator(p))
+                    .child(
+                        item(
+                            "new-terminal",
+                            "plus",
+                            t("New terminal", "新建终端"),
+                            p,
+                            false,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.menu = None;
+                            this.new_terminal(project_id.clone(), Some(terminal_path.clone()), cx);
+                        })),
+                    )
                     .child(note(
                         t(
                             "Local catalogue only; files and Agent CLI history are retained.",
@@ -1413,56 +1489,53 @@ impl Shell {
                 )
                 .child(deferred(
                     anchored()
-                        .anchor(if f32::from(at.y) > f32::from(viewport.height) * 0.55 {
-                            Anchor::BottomLeft
-                        } else {
-                            Anchor::TopLeft
-                        })
+                        .anchor(
+                            if opens_above(at.y, self.menu_height.get(), viewport.height) {
+                                Anchor::BottomLeft
+                            } else {
+                                Anchor::TopLeft
+                            },
+                        )
                         .position(at)
                         .snap_to_window_with_margin(px(8.))
-                        .child(card),
+                        .child(div().relative().child(card).child({
+                            let height = self.menu_height.clone();
+                            canvas(
+                                move |bounds, window, _| {
+                                    if height.replace(bounds.size.height) != bounds.size.height {
+                                        window.refresh();
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0()
+                        })),
                 ))
                 .into_any_element(),
         )
     }
 
-    /// 新建终端 in a project or one of its worktrees (`session.create` with the shell provider), opened as a tab.
+    /// The catalogue opens the normal session creator with the clicked folder preselected.
     pub(super) fn new_terminal(
         &mut self,
         project_id: String,
         path: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let cwd = path.or_else(|| {
-            self.projects
-                .iter()
-                .find(|p| p.id == project_id)
-                .map(|p| p.path.clone())
-        });
-        let Some(cwd) = cwd else { return };
-        let request = self.store.read(cx).request(
-            "session.create",
-            json!({"projectId": project_id, "cwd": cwd, "provider": "shell", "mode": "terminal", "operationId": operation_id()}),
+        let Some(project) = self.projects.iter().find(|p| p.id == project_id) else {
+            return;
+        };
+        let mut form = crate::new_session::NewSession::new(
+            self.store.clone(),
+            cx.weak_entity(),
+            self.p,
+            self.zh,
+            Some(project_id),
         );
-        let store = self.store.clone();
-        cx.spawn(async move |this, cx| match request.await {
-            Ok(value) => {
-                if let Ok(session) = serde_json::from_value::<Session>(value) {
-                    let id = session.id.clone();
-                    store.update(cx, |store, cx| {
-                        if store.session(&id).is_none() {
-                            store.sessions.push(session);
-                        }
-                        store.reload_soon(cx);
-                    });
-                    let _ = this.update(cx, |this, cx| this.created(id, cx));
-                }
-            }
-            Err(error) => {
-                let _ = this.update(cx, |this, cx| this.show_issue(error.message, cx));
-            }
-        })
-        .detach();
+        form.cwd = Some(path.unwrap_or_else(|| project.path.clone()));
+        self.menu = None;
+        self.picker = Some(cx.new(|_| form));
         cx.notify();
     }
 
@@ -1535,7 +1608,7 @@ impl Shell {
                     .child(button("dialog-save", t("Save", "保存"), true, false).when(*busy, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| this.save_rename(cx))))
                     .into_any_element(),
             ),
-            Dialog::CatalogueVisibility { title, visibility, busy, issue, .. } => (
+            Dialog::CatalogueVisibility { title, visibility, sessions, busy, issue, .. } => (
                 if *visibility == "archived" { t("Archive catalogue entry", "归档目录记录") } else { t("Remove catalogue entry", "删除目录记录") },
                 div()
                     .flex()
@@ -1549,6 +1622,14 @@ impl Shell {
                     } else {
                         t("Remove this entry from the ThreadTerm catalogue.", "从 ThreadTerm 目录中删除此记录。")
                     })
+                    .when(!sessions.is_empty(), |body| body
+                        .child(if *visibility == "removed" {
+                            t("These sessions will end before deletion.", "删除前将结束下列会话。")
+                        } else {
+                            t("Release these sessions and archive the entry.", "释放下列会话并归档此记录。")
+                        })
+                        .children(sessions.iter().map(|(_, title)| div().pl(px(10.)).text_size(px(12.)).child(title.clone())))
+                    )
                     .child(div().text_size(px(12.)).text_color(p.muted).child(t("Files and Agent CLI history are retained.", "磁盘文件和 Agent CLI 历史会保留。")))
                     .when_some(issue.clone(), |this, issue| this.child(div().text_size(px(12.)).text_color(rgb(0xff453a)).child(SharedString::from(issue))))
                     .into_any_element(),
@@ -1559,7 +1640,7 @@ impl Shell {
                         this.dialog = None;
                         cx.notify();
                     })))
-                    .child(button("dialog-catalogue-visibility", if *busy { t("Working…", "正在处理…") } else if *visibility == "archived" { t("Archive", "归档") } else { t("Delete", "删除") }, *visibility == "archived", *visibility == "removed").when(*busy, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| this.apply_catalogue_visibility(cx))))
+                    .child(button("dialog-catalogue-visibility", if *busy { t("Working…", "正在处理…") } else if *visibility == "archived" { t("Archive", "归档") } else { if sessions.is_empty() { t("Delete", "删除") } else { t("End sessions and delete", "结束会话并删除") } }, *visibility == "archived", *visibility == "removed").when(*busy, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| this.apply_catalogue_visibility(cx))))
                     .into_any_element(),
             ),
             Dialog::Discover { project_id, path, worktrees } => (
@@ -1572,9 +1653,12 @@ impl Shell {
                     .text_color(p.text)
                     .child(div().text_size(px(12.)).text_color(p.muted).child(SharedString::from(display_path(path))))
                     .when(worktrees.is_empty(), |this| this.child(div().text_color(p.muted).child(t("No worktrees were found.", "未发现工作树。"))))
-                    .children(worktrees.iter().map(|(worktree_path, name)| {
+                    .children(worktrees.iter().enumerate().map(|(i, (worktree_path, name, missing))| {
                         let scope = WbScope { project_id: project_id.clone(), worktree_path: Some(worktree_path.clone()) };
-                        item("discovered-worktree", "git-branch", name, p, false, false)
+                        item(&format!("discovered-worktree-{i}"), "git-branch", name, p, false, false)
+                            .h(px(48.))
+                            .child(div().flex_1().truncate().text_size(px(11.)).text_color(p.muted).child(display_path(worktree_path)))
+                            .when(*missing, |row| row.child(t("Missing", "目录缺失")))
                             .on_click(cx.listener(move |this, _, _, cx| this.open_catalogue(scope.clone(), cx)))
                     }))
                     .into_any_element(),
@@ -1723,7 +1807,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{chat_markdown, display_path, markdown_title, release_blocked};
+    use super::{chat_markdown, display_path, idle_menu_label, markdown_title, release_blocked};
     use threadterm_client::protocol::{ChatItem, Session};
 
     fn session(value: serde_json::Value) -> Session {
@@ -1759,6 +1843,34 @@ mod tests {
             )
             .as_deref(),
             Some("The session is not running.")
+        );
+    }
+
+    #[test]
+    fn menu_flips_only_when_it_would_overflow_and_has_more_space_above() {
+        use gpui_kit::px;
+        assert!(!super::opens_above(px(510.), px(200.), px(900.)));
+        assert!(super::opens_above(px(510.), px(440.), px(900.)));
+        assert!(super::opens_above(px(889.), px(310.), px(900.)));
+        assert!(!super::opens_above(px(20.), px(890.), px(900.)));
+    }
+
+    #[test]
+    fn idle_process_count_and_memory_follow_runtime_eligibility() {
+        let rows = serde_json::json!({"memoryBytes":999999999,"sessions":[
+            {"idle":false,"memoryBytes":10000},{"idle":true,"memoryBytes":492306432}
+        ]});
+        assert_eq!(
+            idle_menu_label(&rows, true).as_deref(),
+            Some("停止空闲会话（1 · 469.5 MB）")
+        );
+        assert_eq!(
+            idle_menu_label(&serde_json::json!({"sessions":[{"idle":true}]}), false).as_deref(),
+            Some("Stop idle sessions (1)")
+        );
+        assert_eq!(
+            idle_menu_label(&serde_json::json!({"sessions":[{"idle":false}]}), false),
+            None
         );
     }
 

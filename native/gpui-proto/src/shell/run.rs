@@ -26,12 +26,19 @@ fn detected_group(entry: &serde_json::Value) -> String {
         other => other,
     };
     match entry["group"].as_str() {
-        Some(group) if !group.is_empty() && kind != "make" && kind != "compose" => format!("{label} · {group}"),
+        Some(group) if !group.is_empty() && kind != "make" && kind != "compose" => {
+            format!("{label} · {group}")
+        }
         _ => label.to_owned(),
     }
 }
 
-fn catalogue_entries(saved: &[serde_json::Value], shared: &[serde_json::Value], detected: &[serde_json::Value], zh: bool) -> Vec<RunEntry> {
+fn catalogue_entries(
+    saved: &[serde_json::Value],
+    shared: &[serde_json::Value],
+    detected: &[serde_json::Value],
+    zh: bool,
+) -> Vec<RunEntry> {
     let entry = |row: &serde_json::Value, command_id: String, group: String| RunEntry {
         command_id,
         group,
@@ -40,13 +47,24 @@ fn catalogue_entries(saved: &[serde_json::Value], shared: &[serde_json::Value], 
     };
     let mut rows: Vec<_> = saved
         .iter()
-        .filter_map(|row| Some(entry(row, row["id"].as_str()?.into(), if zh { "已固定" } else { "Pinned" }.into())))
+        .filter_map(|row| {
+            Some(entry(
+                row,
+                row["id"].as_str()?.into(),
+                if zh { "已固定" } else { "Pinned" }.into(),
+            ))
+        })
         .collect();
     rows.extend(shared.iter().filter_map(|row| {
         Some(entry(
             row,
             format!("repo:{}", row["id"].as_str()?),
-            if zh { "共享 · run.json" } else { "Shared · run.json" }.into(),
+            if zh {
+                "共享 · run.json"
+            } else {
+                "Shared · run.json"
+            }
+            .into(),
         ))
     }));
     rows.extend(
@@ -54,11 +72,19 @@ fn catalogue_entries(saved: &[serde_json::Value], shared: &[serde_json::Value], 
             .iter()
             .filter(|row| {
                 row["missingTool"].is_null()
-                    && !saved
-                        .iter()
-                        .any(|pinned| ["command", "cwd", "shell"].iter().all(|key| pinned[*key] == row[*key]))
+                    && !saved.iter().any(|pinned| {
+                        ["command", "cwd", "shell"]
+                            .iter()
+                            .all(|key| pinned[*key] == row[*key])
+                    })
             })
-            .filter_map(|row| Some(entry(row, format!("detected:{}", row["key"].as_str()?), detected_group(row)))),
+            .filter_map(|row| {
+                Some(entry(
+                    row,
+                    format!("detected:{}", row["key"].as_str()?),
+                    detected_group(row),
+                ))
+            }),
     );
     rows
 }
@@ -110,8 +136,21 @@ struct RunScope {
 }
 impl RunScope {
     fn current(shell: &Shell) -> Option<Self> {
-        shell.run_scope().map(|(project, cwd)| Self { project, cwd })
+        shell
+            .run_scope()
+            .map(|(project, cwd)| Self { project, cwd })
     }
+}
+
+fn session_in_run_scope(session: &Session, scope: &RunScope, projects: &[ProjectRow]) -> bool {
+    if session.project_id.as_deref() != Some(scope.project.as_str()) {
+        return false;
+    }
+    let Some(project) = projects.iter().find(|project| project.id == scope.project) else {
+        return false;
+    };
+    let cwd = session.worktree_path.as_deref().unwrap_or(&project.path);
+    sidebar::canonical(cwd) == sidebar::canonical(&scope.cwd)
 }
 
 #[derive(Clone)]
@@ -149,14 +188,54 @@ fn run_outcome(session: &Session, zh: bool) -> String {
         .into(),
         _ if run.is_some_and(|r| r["stopRequested"] == true) => t("Stopped", "已停止").into(),
         "interrupted" => t("Interrupted", "已中断").into(),
-        _ if session.status == "error" || session.exit_code.is_some_and(|v| v != 0) => match session.exit_code {
-            Some(code) if zh => format!("失败（退出码 {code}）"),
-            Some(code) => format!("Failed (exit {code})"),
-            None => t("Failed to start", "启动失败").into(),
-        },
-        _ if session.exit_code == Some(0) && run.is_some_and(|r| r["kind"] == "task") => t("Completed", "已完成").into(),
+        _ if session.status == "error" || session.exit_code.is_some_and(|v| v != 0) => {
+            match session.exit_code {
+                Some(code) if zh => format!("失败（退出码 {code}）"),
+                Some(code) => format!("Failed (exit {code})"),
+                None => t("Failed to start", "启动失败").into(),
+            }
+        }
+        _ if session.exit_code == Some(0) && run.is_some_and(|r| r["kind"] == "task") => {
+            t("Completed", "已完成").into()
+        }
         _ => t("Exited", "已退出").into(),
     }
+}
+
+fn run_failure_reason(error: &threadterm_client::RequestError, zh: bool) -> String {
+    let messages = match error.code.as_deref().unwrap_or(&error.message) {
+        "disconnected" => (
+            "The ThreadTerm runtime is disconnected.",
+            "ThreadTerm 运行时未连接。",
+        ),
+        "command_not_found" => (
+            "This saved command no longer exists.",
+            "此保存的命令已不存在。",
+        ),
+        "repo_entry_not_found" => (
+            "This shared entry no longer exists.",
+            "此共享条目已不存在。",
+        ),
+        "cwd_missing" => ("The working directory does not exist.", "工作目录不存在。"),
+        "cwd_outside_root" => (
+            "The working directory must stay inside this worktree.",
+            "工作目录必须位于此工作树内。",
+        ),
+        "shell_unavailable" => (
+            "This shell is not installed or available.",
+            "此 Shell 未安装或不可用。",
+        ),
+        "repo_config_invalid" => (
+            ".threadterm/run.json is invalid.",
+            ".threadterm/run.json 无效。",
+        ),
+        "dependency_failed" => (
+            "A required dependency failed to start.",
+            "所需依赖启动失败。",
+        ),
+        _ => return error.message.clone(),
+    };
+    if zh { messages.1 } else { messages.0 }.to_owned()
 }
 
 fn next_run_index(current: usize, delta: isize, count: usize) -> usize {
@@ -200,7 +279,9 @@ impl RunState {
         }
     }
     fn matches(&self, scope: &RunScope, ticket: u64) -> bool {
-        self.menu.as_ref().is_some_and(|menu| &menu.scope == scope && menu.ticket == ticket)
+        self.menu
+            .as_ref()
+            .is_some_and(|menu| &menu.scope == scope && menu.ticket == ticket)
     }
 }
 
@@ -209,27 +290,41 @@ impl Shell {
         let p = self.p;
         let zh = self.zh;
         let scope = RunScope::current(self);
-        let last = scope
-            .as_ref()
-            .and_then(|s| self.runs.last_entries.get(s).cloned().or_else(|| self.last_run_from_sessions(s)));
-        let latest = scope.as_ref().zip(last.as_ref()).and_then(|(scope, entry)| {
-            self.sessions
-                .iter()
-                .filter(|s| {
-                    s.project_id.as_ref() == Some(&scope.project)
-                        && s.worktree_path
-                            .as_deref()
-                            .is_some_and(|path| sidebar::canonical(path) == sidebar::canonical(&scope.cwd))
-                        && !s.read_only
-                        && !s.archived
-                        && s.run.as_ref().and_then(|r| r["commandId"].as_str()) == Some(entry.command_id.as_str())
-                })
-                .max_by_key(|s| &s.created_at)
+        let last = scope.as_ref().and_then(|s| {
+            self.runs
+                .last_entries
+                .get(s)
+                .cloned()
+                .or_else(|| self.last_run_from_sessions(s))
         });
-        let active = latest.filter(|s| matches!(s.status.as_str(), "starting" | "running" | "idle" | "waiting"));
-        let outcome = latest
-            .map(|s| run_outcome(s, zh))
-            .unwrap_or_else(|| if zh { "选择命令".into() } else { "Choose a command".into() });
+        let latest = scope
+            .as_ref()
+            .zip(last.as_ref())
+            .and_then(|(scope, entry)| {
+                self.sessions
+                    .iter()
+                    .filter(|s| {
+                        session_in_run_scope(s, scope, &self.projects)
+                            && !s.read_only
+                            && !s.archived
+                            && s.run.as_ref().and_then(|r| r["commandId"].as_str())
+                                == Some(entry.command_id.as_str())
+                    })
+                    .max_by_key(|s| &s.created_at)
+            });
+        let active = latest.filter(|s| {
+            matches!(
+                s.status.as_str(),
+                "starting" | "running" | "idle" | "waiting"
+            )
+        });
+        let outcome = latest.map(|s| run_outcome(s, zh)).unwrap_or_else(|| {
+            if zh {
+                "选择命令".into()
+            } else {
+                "Choose a command".into()
+            }
+        });
         let name = last
             .as_ref()
             .map(|s| s.name.clone())
@@ -274,11 +369,13 @@ impl Shell {
                                     return;
                                 }
                                 if let Some(id) = stopping.as_ref() {
-                                    if this
-                                        .sessions
-                                        .iter()
-                                        .any(|s| &s.id == id && matches!(s.status.as_str(), "starting" | "running" | "idle" | "waiting"))
-                                    {
+                                    if this.sessions.iter().any(|s| {
+                                        &s.id == id
+                                            && matches!(
+                                                s.status.as_str(),
+                                                "starting" | "running" | "idle" | "waiting"
+                                            )
+                                    }) {
                                         this.send_run_stop(id.clone(), cx);
                                     }
                                 } else {
@@ -287,7 +384,11 @@ impl Shell {
                             }))
                     })
                     .when(busy, |b| b.opacity(0.55))
-                    .child(icon(if active.is_some() { "square" } else { "play" }, 12., p.muted)),
+                    .child(icon(
+                        if active.is_some() { "square" } else { "play" },
+                        12.,
+                        p.muted,
+                    )),
             )
             .child(
                 div()
@@ -309,7 +410,9 @@ impl Shell {
                     .relative()
                     .child({
                         let anchor = self.run_anchor.clone();
-                        canvas(move |b, _, _| anchor.set(Some(b)), |_, _, _, _| {}).absolute().inset_0()
+                        canvas(move |b, _, _| anchor.set(Some(b)), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0()
                     })
                     .child(
                         div()
@@ -364,7 +467,13 @@ impl Shell {
             return;
         }
         let zh = self.zh;
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(if zh { "搜索命令…" } else { "Search commands…" }));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if zh {
+                "搜索命令…"
+            } else {
+                "Search commands…"
+            })
+        });
         input.update(cx, |input, cx| input.focus(window, cx));
         let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -410,10 +519,20 @@ impl Shell {
         self.runs.dismiss();
         self.runs.editor = Some(RunEditor {
             scope,
-            name: cx.new(|cx| InputState::new(window, cx).placeholder(if self.zh { "命令名称" } else { "Command name" })),
+            name: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(if self.zh {
+                    "命令名称"
+                } else {
+                    "Command name"
+                })
+            }),
             command: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .placeholder(if self.zh { "输入命令" } else { "Enter command" })
+                    .placeholder(if self.zh {
+                        "输入命令"
+                    } else {
+                        "Enter command"
+                    })
                     .auto_grow(4, 8)
             }),
             cwd: cx.new(|cx| {
@@ -520,9 +639,21 @@ impl Shell {
                             .into_iter()
                             .flatten()
                             .map(|row| RecentRun {
-                                name: row.get("name").and_then(|v| v.as_str()).unwrap_or("Run").into(),
-                                command: row.get("command").and_then(|v| v.as_str()).unwrap_or_default().into(),
-                                state: row.get("state").and_then(|v| v.as_str()).unwrap_or("unknown").into(),
+                                name: row
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Run")
+                                    .into(),
+                                command: row
+                                    .get("command")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .into(),
+                                state: row
+                                    .get("state")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("unknown")
+                                    .into(),
                                 exit_code: row.get("exitCode").and_then(|v| v.as_i64()),
                             })
                             .collect(),
@@ -542,7 +673,10 @@ impl Shell {
 
     fn load_run_entries(&mut self, scope: RunScope, ticket: u64, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        let saved = store.request("quickLaunch.list", serde_json::json!({"projectId": scope.project}));
+        let saved = store.request(
+            "quickLaunch.list",
+            serde_json::json!({"projectId": scope.project}),
+        );
         let folder = serde_json::json!({"projectId": scope.project, "cwd": scope.cwd});
         let detected = store.request("quickLaunch.detect", folder.clone());
         let shared = store.request("quickLaunch.repo.list", folder);
@@ -553,9 +687,11 @@ impl Shell {
                 (Ok(saved), Ok(shared), Ok(detected)) => {
                     if let Some(error) = shared["error"].as_str() {
                         Err(error.to_owned())
-                    } else if let (Some(saved), Some(shared), Some(detected)) =
-                        (saved.as_array(), shared["entries"].as_array(), detected["entries"].as_array())
-                    {
+                    } else if let (Some(saved), Some(shared), Some(detected)) = (
+                        saved.as_array(),
+                        shared["entries"].as_array(),
+                        detected["entries"].as_array(),
+                    ) {
                         Ok(catalogue_entries(saved, shared, detected, zh))
                     } else {
                         Err(if zh {
@@ -566,10 +702,14 @@ impl Shell {
                         .into())
                     }
                 }
-                (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => Err(error.to_string()),
+                (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+                    Err(run_failure_reason(&error, zh))
+                }
             };
             let _ = this.update(cx, |this, cx| {
-                if RunScope::current(this).as_ref() != Some(&scope) || !this.runs.matches(&scope, ticket) {
+                if RunScope::current(this).as_ref() != Some(&scope)
+                    || !this.runs.matches(&scope, ticket)
+                {
                     return;
                 }
                 this.runs.menu.as_mut().unwrap().view = match result {
@@ -603,19 +743,21 @@ impl Shell {
     fn last_run_from_sessions(&self, scope: &RunScope) -> Option<RunEntry> {
         self.sessions
             .iter()
-            .filter(|session| {
-                session.project_id.as_deref() == Some(scope.project.as_str())
-                    && session
-                        .worktree_path
-                        .as_deref()
-                        .is_some_and(|path| sidebar::canonical(path) == sidebar::canonical(&scope.cwd))
-            })
+            .filter(|session| session_in_run_scope(session, scope, &self.projects))
             .filter_map(|session| session.run.as_ref().map(|run| (session, run)))
             .max_by_key(|(session, _)| (&session.created_at, &session.updated_at))
             .and_then(|(_, run)| {
                 let command_id = run.get("commandId")?.as_str()?.to_owned();
-                let name = run.get("name").and_then(|value| value.as_str()).unwrap_or("Run").to_owned();
-                let command = run.get("command").and_then(|value| value.as_str()).unwrap_or(&name).to_owned();
+                let name = run
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("Run")
+                    .to_owned();
+                let command = run
+                    .get("command")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(&name)
+                    .to_owned();
                 Some(RunEntry {
                     name,
                     command,
@@ -628,7 +770,13 @@ impl Shell {
     /// Scope is checked at click time and on completion. A failure remains in the
     /// picker, where it supplies a retry instead of only reaching stderr.
     fn run(&mut self, scope: RunScope, entry: RunEntry, cx: &mut Context<Self>) {
-        if self.runs.start.as_ref().is_some_and(|(running, _)| running == &scope) || RunScope::current(self).as_ref() != Some(&scope) {
+        if self
+            .runs
+            .start
+            .as_ref()
+            .is_some_and(|(running, _)| running == &scope)
+            || RunScope::current(self).as_ref() != Some(&scope)
+        {
             return;
         }
         self.runs.start_ticket += 1;
@@ -643,6 +791,7 @@ impl Shell {
             ("commandId", entry.command_id.as_str())
         };
         params[field] = serde_json::json!(value);
+        let zh = self.zh;
         let request = self.store.read(cx).request("quickLaunch.run", params);
         let store = self.store.clone();
         cx.spawn(async move |this, cx| match request.await {
@@ -652,7 +801,8 @@ impl Shell {
                     .cloned()
                     .and_then(|value| serde_json::from_value::<Session>(value).ok());
                 let _ = this.update(cx, |this, cx| {
-                    if RunScope::current(this).as_ref() != Some(&scope) || this.runs.start.as_ref() != Some(&(scope.clone(), start_ticket))
+                    if RunScope::current(this).as_ref() != Some(&scope)
+                        || this.runs.start.as_ref() != Some(&(scope.clone(), start_ticket))
                     {
                         return;
                     }
@@ -673,9 +823,10 @@ impl Shell {
                 });
             }
             Err(error) => {
-                let reason = error.to_string();
+                let reason = run_failure_reason(&error, zh);
                 let _ = this.update(cx, |this, cx| {
-                    if RunScope::current(this).as_ref() != Some(&scope) || this.runs.start.as_ref() != Some(&(scope.clone(), start_ticket))
+                    if RunScope::current(this).as_ref() != Some(&scope)
+                        || this.runs.start.as_ref() != Some(&(scope.clone(), start_ticket))
                     {
                         return;
                     }
@@ -744,7 +895,12 @@ impl Shell {
             .as_ref()
             .map(|search| search.input.read(cx).value().trim().to_lowercase())
             .unwrap_or_default();
-        let active = self.runs.search.as_ref().map(|search| search.active).unwrap_or(0);
+        let active = self
+            .runs
+            .search
+            .as_ref()
+            .map(|search| search.active)
+            .unwrap_or(0);
         let item = self.runs.menu.as_ref().and_then(|menu| match &menu.view {
             RunMenuView::Ready(entries) => entries
                 .iter()
@@ -764,7 +920,11 @@ impl Shell {
         }
     }
 
-    pub(super) fn render_run_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_run_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let menu = self.runs.menu.as_ref()?;
         let p = self.p;
         let zh = self.zh;
@@ -775,6 +935,8 @@ impl Shell {
             .unwrap_or_default();
         let mut list = div()
             .id("run-results")
+            .accessibility_id("run-results")
+            .role(Role::ListBox)
             .max_h(px(420.))
             .min_h_0()
             .overflow_y_scroll()
@@ -782,7 +944,13 @@ impl Shell {
             .flex_col()
             .pr(px(9.))
             .when_some(search, |el, s| el.track_scroll(&s.scroll));
-        let note = |text: &'static str| div().p(px(10.)).text_size(px(12.)).text_color(p.muted).child(text);
+        let note = |text: &'static str| {
+            div()
+                .p(px(10.))
+                .text_size(px(12.))
+                .text_color(p.muted)
+                .child(text)
+        };
         match &menu.view {
             RunMenuView::Loading => {
                 list = list.child(note(if zh {
@@ -814,7 +982,11 @@ impl Shell {
                 let mut count = 0;
                 for (i, entry) in rows
                     .iter()
-                    .filter(|r| format!("{} {} {}", r.name, r.command, r.group).to_lowercase().contains(&query))
+                    .filter(|r| {
+                        format!("{} {} {}", r.name, r.command, r.group)
+                            .to_lowercase()
+                            .contains(&query)
+                    })
                     .enumerate()
                 {
                     count += 1;
@@ -846,25 +1018,35 @@ impl Shell {
                         .filter(|s| {
                             !s.archived
                                 && !s.read_only
-                                && s.project_id.as_ref() == Some(&scope.project)
-                                && s.worktree_path
-                                    .as_deref()
-                                    .is_some_and(|path| sidebar::canonical(path) == sidebar::canonical(&scope.cwd))
-                                && s.run
-                                    .as_ref()
-                                    .is_some_and(|r| r["commandId"].as_str() == Some(entry.command_id.as_str()))
+                                && session_in_run_scope(s, scope, &self.projects)
+                                && s.run.as_ref().is_some_and(|r| {
+                                    r["commandId"].as_str() == Some(entry.command_id.as_str())
+                                })
                         })
                         .max_by_key(|s| &s.created_at);
                     let (mark, color) = match latest {
-                        Some(s) if matches!(s.status.as_str(), "starting" | "running" | "idle" | "waiting") => ("●", p.running),
-                        Some(s) if s.status == "error" || s.exit_code.is_some_and(|code| code != 0) => ("×", p.danger),
+                        Some(s)
+                            if matches!(
+                                s.status.as_str(),
+                                "starting" | "running" | "idle" | "waiting"
+                            ) =>
+                        {
+                            ("●", p.running)
+                        }
+                        Some(s)
+                            if s.status == "error" || s.exit_code.is_some_and(|code| code != 0) =>
+                        {
+                            ("×", p.danger)
+                        }
                         _ => ("▶", p.text),
                     };
                     list = list.child(
                         div()
                             .id(format!("run-{i}"))
                             .accessibility_id(format!("run-{i}"))
-                            .role(Role::Button)
+                            .role(Role::ListBoxOption)
+                            .aria_label(entry.name.clone())
+                            .aria_selected(active)
                             .h(px(27.))
                             .flex_none()
                             .px(px(8.))
@@ -883,8 +1065,17 @@ impl Shell {
                                     cx.notify();
                                 }
                             }))
-                            .on_click(cx.listener(move |s, _, _, cx| s.run(destination.clone(), run.clone(), cx)))
-                            .child(div().flex_none().w(px(14.)).text_size(px(12.)).text_color(color).child(mark))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.run(destination.clone(), run.clone(), cx)
+                            }))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(14.))
+                                    .text_size(px(12.))
+                                    .text_color(color)
+                                    .child(mark),
+                            )
                             .child(
                                 div()
                                     .min_w_0()
@@ -940,15 +1131,13 @@ impl Shell {
             .id("run-menu")
             .w(px(360.).min(window.viewport_size().width - px(16.)))
             .max_h((window.viewport_size().height - px(16.)).min(px(488.)))
-            .p(px(4.))
+            .p(px(5.))
             .flex()
             .flex_col()
             .text_size(px(12.))
-            .bg(if p.dark { rgba(0x303032f5) } else { rgba(0xf4f4f6f5) })
+            .bg(super::menus::menu_fill(p))
             .rounded(px(9.))
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
+            .shadow(super::menus::menu_shadow(p, false))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
                 match e.keystroke.key.as_str() {
@@ -999,13 +1188,21 @@ impl Shell {
                         footer_button("run-new-command")
                             .on_click(cx.listener(|s, _, w, cx| s.open_run_editor(w, cx)))
                             .child(icon("plus", 12., p.muted))
-                            .child(if zh { "新建命令…" } else { "New command…" }),
+                            .child(if zh {
+                                "新建命令…"
+                            } else {
+                                "New command…"
+                            }),
                     )
                     .child(
                         footer_button("run-open-view")
                             .on_click(cx.listener(|s, _, _, cx| s.open_run_view(cx)))
                             .child(icon("play", 12., p.muted))
-                            .child(if zh { "打开运行视图" } else { "Open Run view" }),
+                            .child(if zh {
+                                "打开运行视图"
+                            } else {
+                                "Open Run view"
+                            }),
                     ),
             );
         Some(
@@ -1021,7 +1218,12 @@ impl Shell {
                         cx.notify();
                     }),
                 )
-                .child(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(card)))
+                .child(deferred(
+                    anchored()
+                        .position(at)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(card),
+                ))
                 .into_any_element(),
         )
     }
@@ -1037,15 +1239,27 @@ impl Shell {
         let p = self.p;
         let zh = self.zh;
         div()
+            .id("run-error")
+            .accessibility_id("run-error")
+            .role(Role::Alert)
+            .aria_label(format!("{label} · {reason}"))
             .px(px(10.))
             .py(px(10.))
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(div().text_size(px(12.5)).text_color(p.danger).child(format!("{label} · {reason}")))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(p.danger)
+                    .child(format!("{label} · {reason}")),
+            )
             .child(
                 div()
                     .id("run-retry")
+                    .accessibility_id("run-retry")
+                    .role(Role::Button)
+                    .aria_label(if zh { "重试" } else { "Retry" })
                     .h(px(26.))
                     .rounded(px(5.))
                     .flex()
@@ -1126,7 +1340,11 @@ impl Shell {
                                 .cursor_pointer()
                                 .hover(move |v| v.bg(p.fill_hover))
                                 .on_click(cx.listener(|this, _, w, cx| this.open_run_editor(w, cx)))
-                                .child(if zh { "新建命令…" } else { "New command…" }),
+                                .child(if zh {
+                                    "新建命令…"
+                                } else {
+                                    "New command…"
+                                }),
                         )
                         .child(
                             div()
@@ -1157,11 +1375,11 @@ impl Shell {
                         .flex_col()
                         .gap(px(6.))
                         .when(recent.loading, |el| {
-                            el.child(
-                                div()
-                                    .text_color(p.muted)
-                                    .child(if zh { "正在读取运行记录…" } else { "Loading runs…" }),
-                            )
+                            el.child(div().text_color(p.muted).child(if zh {
+                                "正在读取运行记录…"
+                            } else {
+                                "Loading runs…"
+                            }))
                         })
                         .when_some(recent.issue.clone(), |el, issue| {
                             el.child(div().text_color(p.danger).child(if zh {
@@ -1170,9 +1388,16 @@ impl Shell {
                                 format!("Check failed · {issue}")
                             }))
                         })
-                        .when(!recent.loading && recent.issue.is_none() && recent.rows.is_empty(), |el| {
-                            el.child(div().text_color(p.muted).child(if zh { "没有运行记录" } else { "No run history" }))
-                        })
+                        .when(
+                            !recent.loading && recent.issue.is_none() && recent.rows.is_empty(),
+                            |el| {
+                                el.child(div().text_color(p.muted).child(if zh {
+                                    "没有运行记录"
+                                } else {
+                                    "No run history"
+                                }))
+                            },
+                        )
                         .children(recent.rows.into_iter().enumerate().map(|(index, row)| {
                             let tone = if row.state == "failed" {
                                 p.danger
@@ -1194,7 +1419,12 @@ impl Shell {
                                         .flex()
                                         .gap(px(6.))
                                         .child(div().flex_1().truncate().child(row.name))
-                                        .child(div().text_size(px(11.)).text_color(tone).child(status(&row.state))),
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(tone)
+                                                .child(status(&row.state)),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -1205,7 +1435,12 @@ impl Shell {
                                         .child(row.command),
                                 )
                                 .when_some(row.exit_code, |el, code| {
-                                    el.child(div().text_size(px(11.)).text_color(p.muted).child(format!("exit {code}")))
+                                    el.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.muted)
+                                            .child(format!("exit {code}")),
+                                    )
                                 })
                         })),
                 )
@@ -1273,44 +1508,51 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(if zh { "新建命令" } else { "New command" }),
-            )
-            .child(div().text_size(px(12.)).text_color(p.muted).child(if zh { "名称" } else { "Name" }))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(if zh {
+                "新建命令"
+            } else {
+                "New command"
+            }))
+            .child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
+                "名称"
+            } else {
+                "Name"
+            }))
             .child(Input::new(&editor.name))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(p.muted)
-                    .child(if zh { "命令" } else { "Command" }),
-            )
+            .child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
+                "命令"
+            } else {
+                "Command"
+            }))
             .child(Textarea::new(&editor.command))
+            .child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
+                "工作目录"
+            } else {
+                "Working directory"
+            }))
+            .child(Input::new(&editor.cwd))
             .child(
                 div()
-                    .text_size(px(12.))
-                    .text_color(p.muted)
-                    .child(if zh { "工作目录" } else { "Working directory" }),
+                    .flex()
+                    .gap(px(6.))
+                    .children(kinds.into_iter().map(|(kind, label)| {
+                        let selected = editor.kind == kind;
+                        div()
+                            .id(SharedString::from(format!("run-kind-{kind}")))
+                            .h(px(26.))
+                            .px(px(9.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(if selected { p.fill_selected } else { p.soft })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(editor) = this.runs.editor.as_mut() {
+                                    editor.kind = kind.into();
+                                }
+                                cx.notify();
+                            }))
+                            .child(label)
+                    })),
             )
-            .child(Input::new(&editor.cwd))
-            .child(div().flex().gap(px(6.)).children(kinds.into_iter().map(|(kind, label)| {
-                let selected = editor.kind == kind;
-                div()
-                    .id(SharedString::from(format!("run-kind-{kind}")))
-                    .h(px(26.))
-                    .px(px(9.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .bg(if selected { p.fill_selected } else { p.soft })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(editor) = this.runs.editor.as_mut() {
-                            editor.kind = kind.into();
-                        }
-                        cx.notify();
-                    }))
-                    .child(label)
-            })))
             .when_some(editor.issue.clone(), |el, issue| {
                 el.child(div().text_size(px(12.)).text_color(p.danger).child(issue))
             })
@@ -1337,13 +1579,27 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{RunScope, RunState, catalogue_entries, next_run_index};
+    use super::{RunScope, RunState, catalogue_entries, next_run_index, session_in_run_scope};
+    use crate::sidebar::ProjectRow;
+    use threadterm_client::protocol::Session;
 
     fn scope(project: &str, cwd: &str) -> RunScope {
         RunScope {
             project: project.into(),
             cwd: cwd.into(),
         }
+    }
+
+    #[test]
+    fn vanished_command_explains_the_retry_and_unknown_errors_keep_the_runtime_reason() {
+        let mut error = threadterm_client::RequestError {
+            code: Some("command_not_found".into()),
+            message: "command_not_found".into(),
+        };
+        assert_eq!(super::run_failure_reason(&error, true), "此保存的命令已不存在。");
+        error.code = None;
+        error.message = "Cannot open build manifest".into();
+        assert_eq!(super::run_failure_reason(&error, false), error.message);
     }
 
     #[test]
@@ -1378,22 +1634,50 @@ mod tests {
     #[test]
     fn picker_groups_shared_and_detected_commands_and_suppresses_only_exact_pinned_twins() {
         use serde_json::json;
-        let saved = json!({"id":"mine","name":"Build","command":"npm run build","cwd":".","shell":"cmd"});
+        let saved =
+            json!({"id":"mine","name":"Build","command":"npm run build","cwd":".","shell":"cmd"});
         let shared = json!({"id":"tests","name":"Tests","command":"npm test"});
-        let detect =
-            json!({"key":"node:dev","source":{"kind":"node"},"group":"demo","name":"Dev","command":"npm run dev","cwd":".","shell":"cmd"});
+        let detect = json!({"key":"node:dev","source":{"kind":"node"},"group":"demo","name":"Dev","command":"npm run dev","cwd":".","shell":"cmd"});
         let mut twin = detect.clone();
         twin["command"] = saved["command"].clone();
         let mut missing = detect.clone();
         missing["missingTool"] = json!("node");
         let rows = catalogue_entries(&[saved], &[shared], &[twin, detect, missing], false);
         assert_eq!(
-            rows.iter().map(|r| (r.command_id.as_str(), r.group.as_str())).collect::<Vec<_>>(),
+            rows.iter()
+                .map(|r| (r.command_id.as_str(), r.group.as_str()))
+                .collect::<Vec<_>>(),
             [
                 ("mine", "Pinned"),
                 ("repo:tests", "Shared · run.json"),
                 ("detected:node:dev", "Node · demo")
             ]
         );
+    }
+
+    #[test]
+    fn root_run_history_matches_a_session_without_an_explicit_worktree() {
+        let project = ProjectRow {
+            id: "p".into(),
+            name: "Project".into(),
+            path: r"C:\Project".into(),
+            git: true,
+            pinned: false,
+        };
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "id": "s", "title": "Run", "provider": "shell", "mode": "terminal",
+            "status": "exited", "projectId": "p"
+        }))
+        .unwrap();
+        assert!(session_in_run_scope(
+            &session,
+            &scope("p", "c:/project/"),
+            &[project]
+        ));
+        assert!(!session_in_run_scope(
+            &session,
+            &scope("p", "c:/other"),
+            &[]
+        ));
     }
 }

@@ -1,25 +1,39 @@
+use super::catalogue_preferences::FoldKind;
 use super::*;
 
 pub struct CatalogueState {
-    recent: bool,
+    pub(super) recent: bool,
+    selected_row: Option<String>,
     /// `ProjectCatalog` keeps this view-local: changing it must never change the
     /// session/workbench scope.
-    scope_project: Option<String>,
+    pub(super) scope_project: Option<String>,
     pub(super) scope_open: bool,
-    tree_scroll: ScrollHandle,
+    pub(super) scope_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    pub(super) tree_scroll: ScrollHandle,
     /// Stable row id requested by a disclosure click.  `ScrollHandle` resolves
     /// the child bounds in prepaint, after the newly-expanded rows exist.
-    scroll_target: Option<String>,
+    scroll_target: std::cell::Cell<Option<String>>,
 }
 
 impl Default for CatalogueState {
     fn default() -> Self {
         Self {
             recent: false,
+            selected_row: None,
             scope_project: None,
             scope_open: false,
+            scope_anchor: Default::default(),
             tree_scroll: ScrollHandle::new(),
-            scroll_target: None,
+            scroll_target: Default::default(),
+        }
+    }
+}
+
+impl CatalogueState {
+    pub(super) fn with_recent(recent: bool) -> Self {
+        Self {
+            recent,
+            ..Self::default()
         }
     }
 }
@@ -28,6 +42,8 @@ impl Shell {
     fn session_row(&self, session: &Session, depth: usize, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let active = self.active.as_deref() == Some(session.id.as_str());
+        let show_actions =
+            active && self.catalogue_state.selected_row.as_deref() == Some(session.id.as_str());
         let id = session.id.clone();
         let attention = sidebar::attention(session);
         let ended = sidebar::ended(session);
@@ -45,6 +61,36 @@ impl Shell {
             _ => None,
         };
         let settleable = !settle::working(session);
+        // Desktop puts a parent's delegated-agent affordance at the row end,
+        // rather than overloading the provider tile.  Count only direct,
+        // visible children; nested delegates render below their own parent.
+        let delegates: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|child| {
+                !child.archived
+                    && self
+                        .visibility
+                        .get(&(String::from("session"), child.id.clone()))
+                        .is_none_or(|state| state == "active")
+                    && child
+                        .delegation
+                        .as_ref()
+                        .is_some_and(|delegate| delegate.parent_session_id == session.id)
+            })
+            .collect();
+        let delegate_count = delegates.len();
+        let delegate_key = format!("delegate:{}", session.id);
+        let delegate_open = self.open_folds.contains(&delegate_key);
+        let delegate_needs = delegates.iter().any(|child| {
+            matches!(
+                sidebar::activity_state(child),
+                "awaiting_approval" | "awaiting_input"
+            )
+        });
+        let delegate_running = delegates
+            .iter()
+            .any(|child| sidebar::activity_state(child) == "running");
         div()
             .id(SharedString::from(format!("session-{}", session.id)))
             .accessibility_id(format!("session-{}", session.id))
@@ -53,10 +99,10 @@ impl Shell {
             .group("session-row")
             .flex_none()
             .h(px(28.))
-            .mt(px(1.))
+            .when(session.group.is_none(), |row| row.mt(px(1.)))
             .ml(px(10.))
             .mr(px(22.))
-            .pl(px(34. + 16. * depth as f32))
+            .pl(px(36. + 16. * depth as f32))
             .pr(px(10.))
             .rounded(px(6.))
             .relative()
@@ -66,14 +112,17 @@ impl Shell {
             .cursor_pointer()
             .when(active, |this| this.bg(p.fill_selected))
             .when(!active, |this| this.hover(move |s| s.bg(p.fill_hover)))
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.open_session(id.clone(), window, cx)),
-            )
+            // Decide where typing goes on activation. The focusable shell would
+            // otherwise take focus on the press, hiding the previous editor.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.catalogue_state.selected_row = Some(id.clone());
+                this.open_session(id.clone(), window, cx);
+            }))
             .on_mouse_down(MouseButton::Right, {
                 let id = session.id.clone();
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.menu = Some((MenuTarget::Session(id.clone()), event.position));
-                    cx.notify();
+                    this.open_catalogue_menu(MenuTarget::Session(id.clone()), event.position, cx);
                 })
             })
             .child(
@@ -112,6 +161,69 @@ impl Shell {
                         session.title.clone()
                     })),
             )
+            .when(delegate_count > 0, |row| {
+                let key = delegate_key.clone();
+                row.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "delegate-toggle-{}",
+                            session.id
+                        )))
+                        .accessibility_id(format!("delegate-toggle-{}", session.id))
+                        .role(Role::Button)
+                        .aria_label(if self.zh {
+                            format!("{} 个子智能体", delegate_count)
+                        } else {
+                            format!("{} delegated agents", delegate_count)
+                        })
+                        .flex_none()
+                        .h(px(20.))
+                        .min_w(px(20.))
+                        .px(px(5.))
+                        .rounded(px(10.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(3.))
+                        .cursor_pointer()
+                        .bg(if delegate_open {
+                            p.fill_selected
+                        } else {
+                            p.soft
+                        })
+                        .text_size(px(10.))
+                        .text_color(if delegate_needs {
+                            rgb(0xff9f0a).into()
+                        } else {
+                            p.muted
+                        })
+                        .hover(move |pill| pill.bg(p.fill_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let open = if this.open_folds.remove(&key) {
+                                false
+                            } else {
+                                this.open_folds.insert(key.clone());
+                                true
+                            };
+                            this.persist_catalogue_fold(FoldKind::Disclosure, &key, open);
+                            this.catalogue_state
+                                .scroll_target
+                                .set(Some(format!("delegate-{key}")));
+                            cx.notify();
+                        }))
+                        .child(icon(
+                            if delegate_open {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            11.,
+                            if delegate_running { p.running } else { p.faint },
+                        ))
+                        .child(SharedString::from(delegate_count.to_string())),
+                )
+            })
             // Selected and hovered rows retain both desktop actions.
             .child({
                 let id = session.id.clone();
@@ -123,18 +235,22 @@ impl Shell {
                 div()
                     .flex_none()
                     .absolute()
-                    .right(px(22.))
-                    .size(px(20.))
+                    .right(px(15.))
+                    .size(px(22.))
                     .when_some(dot, |this, color| {
                         this.child(
                             div()
                                 .absolute()
                                 .right(px(-16.))
-                                .top(px(6.5))
-                                .size(px(7.))
+                                .top(px(7.5))
+                                .size(px(5.))
                                 .rounded_full()
                                 .bg(color)
-                                .when(settleable || active, |dot| dot.invisible()),
+                                // The resting attention marker remains visible;
+                                // a hovered/selected row draws its action tile over
+                                // this end of the row instead of permanently
+                                // suppressing the state.
+                                .when(show_actions, |dot| dot.invisible()),
                         )
                     })
                     .when(settleable, |this| {
@@ -143,11 +259,11 @@ impl Shell {
                                 .id(SharedString::from(format!("settle-{}", session.id)))
                                 .absolute()
                                 .inset_0()
-                                .rounded(px(5.))
+                                .rounded(px(6.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .when(!active, |button| {
+                                .when(!show_actions, |button| {
                                     button
                                         .invisible()
                                         .group_hover("session-row", |s| s.visible())
@@ -170,33 +286,114 @@ impl Shell {
                 div()
                     .flex_none()
                     .absolute()
-                    .right_0()
+                    .right(px(-8.))
                     .id(SharedString::from(format!(
                         "session-actions-{}",
                         session.id
                     )))
+                    .accessibility_id(format!("session-actions-{}", session.id))
+                    .role(Role::Button)
+                    .aria_label(if self.zh {
+                        "管理会话"
+                    } else {
+                        "Manage session"
+                    })
                     .size(px(22.))
                     .rounded(px(6.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(!active, |button| {
+                    .when(!show_actions, |button| {
                         button
                             .invisible()
                             .group_hover("session-row", |s| s.visible())
                     })
                     .hover(move |s| s.bg(p.raised))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.menu =
-                                Some((MenuTarget::Session(menu_id.clone()), event.position));
-                            cx.notify();
-                        }),
-                    )
+                    .map(|button| {
+                        self.catalogue_menu_anchor(button, MenuTarget::Session(menu_id), cx)
+                    })
                     .child(icon("ellipsis", 14., p.muted))
             })
+            .into_any_element()
+    }
+
+    fn catalogue_menu_anchor(
+        &self,
+        button: Stateful<Div>,
+        target: MenuTarget,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
+        let measured = bounds.clone();
+        button
+            .child(
+                canvas(move |at, _, _| measured.set(Some(at)), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let at = bounds
+                        .get()
+                        .map_or(event.position, |b| point(b.right() + px(6.), b.top()));
+                    shell.open_catalogue_menu(target.clone(), at, cx);
+                }),
+            )
+            .on_click(|_, _, cx| cx.stop_propagation())
+    }
+
+    fn catalogue_row_actions(&self, target: MenuTarget, cx: &Context<Self>) -> AnyElement {
+        let p = self.p;
+        let zh = self.zh;
+        let (key, project, path) = match &target {
+            MenuTarget::Project(id) => (format!("project-{id}"), id.clone(), None),
+            MenuTarget::Branch {
+                project_id, path, ..
+            } => (
+                format!("branch-{}", sidebar::canonical(path)),
+                project_id.clone(),
+                Some(path.clone()),
+            ),
+            MenuTarget::Session(_) => unreachable!("sessions have settle and manage actions"),
+        };
+        let button = |action: &str, title: &'static str| {
+            let id = SharedString::from(format!("{key}-{action}"));
+            div()
+                .id(id.clone())
+                .accessibility_id(id)
+                .role(Role::Button)
+                .aria_label(title)
+                .size(px(22.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.raised))
+        };
+        div()
+            .absolute()
+            .right(px(-8.))
+            .flex()
+            .gap(px(1.))
+            .invisible()
+            .group_hover("catalog-row", |s| s.visible())
+            .child(
+                button("terminal", if zh { "新建终端" } else { "New terminal" })
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        cx.stop_propagation();
+                        s.new_terminal(project.clone(), path.clone(), cx);
+                    }))
+                    .child(icon("plus", 13., p.muted)),
+            )
+            .child(
+                button("manage", if zh { "管理" } else { "Manage" })
+                    .relative()
+                    .map(|button| self.catalogue_menu_anchor(button, target, cx))
+                    .child(icon("ellipsis", 14., p.muted)),
+            )
             .into_any_element()
     }
 
@@ -246,8 +443,10 @@ impl Shell {
                 .hover(move |s| s.bg(p.fill_hover))
         };
         let mut out = Vec::new();
+        let scroll_target = self.catalogue_state.scroll_target.take();
         for entry in tree.rows() {
-            let row_index = out.len();
+            // The spacer, two navigation links and catalogue heading precede the tree.
+            let row_index = 4 + out.len();
             let row_id = match &entry {
                 Row::Project { id, .. } => format!("project-{id}"),
                 Row::Branch { key, .. } => format!("branch-{key}"),
@@ -266,20 +465,28 @@ impl Shell {
                 } => {
                     let fold_id = id.clone();
                     row(SharedString::from(format!("project-{id}")), 8.)
+                        .mt(px(0.))
                         .accessibility_id(format!("project-{id}"))
                         .role(Role::Button)
                         .aria_label(name.clone())
                         .on_mouse_down(MouseButton::Right, {
                             let id = id.clone();
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                this.menu = Some((MenuTarget::Project(id.clone()), event.position));
-                                cx.notify();
+                                this.open_catalogue_menu(
+                                    MenuTarget::Project(id.clone()),
+                                    event.position,
+                                    cx,
+                                );
                             })
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.closed_projects.remove(&fold_id) {
+                            let open = if this.closed_projects.remove(&fold_id) {
+                                true
+                            } else {
                                 this.closed_projects.insert(fold_id.clone());
-                            }
+                                false
+                            };
+                            this.persist_catalogue_fold(FoldKind::Project, &fold_id, open);
                             cx.notify();
                         }))
                         .child(icon(
@@ -296,29 +503,7 @@ impl Shell {
                                 .text_color(p.text)
                                 .child(SharedString::from(name)),
                         )
-                        .child({
-                            let project_id = id.clone();
-                            div()
-                                .id(SharedString::from(format!("project-terminal-{project_id}")))
-                                .accessibility_id(format!("project-terminal-{project_id}"))
-                                .role(Role::Button)
-                                .aria_label(if zh { "新建终端" } else { "New terminal" })
-                                .size(px(22.))
-                                .absolute()
-                                .right(px(10.))
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .invisible()
-                                .group_hover("catalog-row", |button| button.visible())
-                                .hover(move |button| button.bg(p.raised))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.new_terminal(project_id.clone(), None, cx)
-                                }))
-                                .child(icon("plus", 13., p.muted))
-                        })
+                        .child(self.catalogue_row_actions(MenuTarget::Project(id.clone()), cx))
                         .when(!open && count > 0, |this| {
                             this.child(
                                 div()
@@ -333,101 +518,98 @@ impl Shell {
                     key,
                     name,
                     attention,
+                    project_id,
+                    path,
+                    missing,
+                    empty,
                 } => {
                     let fold_key = key.clone();
+                    let target = MenuTarget::Branch {
+                        project_id: project_id.clone(),
+                        path: path.clone(),
+                        name: name.clone(),
+                    };
+                    let right_click = target.clone();
                     row(SharedString::from(format!("branch-{key}")), 22.)
+                        .mt(px(0.))
                         .accessibility_id(format!("branch-{key}"))
                         .role(Role::Button)
                         .aria_label(name.clone())
-                        .on_mouse_down(MouseButton::Right, {
-                            let key = key.clone();
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                // The branch key is the worktree's canonical path.
-                                let found = this.trees.iter().find_map(|(project, trees)| {
-                                    trees
-                                        .iter()
-                                        .find(|t| crate::sidebar::canonical(&t.path) == key)
-                                        .map(|t| (project.clone(), t.clone()))
-                                });
-                                if let Some((project_id, tree)) = found {
-                                    let name = tree.branch.clone().unwrap_or_else(|| {
-                                        crate::shell::menus::display_path(&tree.path)
-                                    });
-                                    this.menu = Some((
-                                        MenuTarget::Branch {
-                                            project_id,
-                                            path: tree.path,
-                                            name,
-                                        },
-                                        event.position,
-                                    ));
-                                    cx.notify();
-                                }
-                            })
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.closed_branches.remove(&fold_key) {
-                                this.closed_branches.insert(fold_key.clone());
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |s, event: &MouseDownEvent, _, cx| {
+                                s.open_catalogue_menu(right_click.clone(), event.position, cx);
+                            }),
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if empty {
+                                s.open_catalogue(
+                                    WbScope {
+                                        project_id: project_id.clone(),
+                                        worktree_path: Some(path.clone()),
+                                    },
+                                    cx,
+                                );
+                            } else {
+                                let open = if s.closed_branches.remove(&fold_key) {
+                                    true
+                                } else {
+                                    s.closed_branches.insert(fold_key.clone());
+                                    false
+                                };
+                                s.persist_catalogue_fold(FoldKind::Branch, &fold_key, open);
                             }
                             cx.notify();
                         }))
-                        .child(icon("git-branch", 14., p.muted))
+                        .child(
+                            div()
+                                .size(px(15.))
+                                .relative()
+                                .flex_none()
+                                .child(icon("git-branch", 14., p.muted))
+                                .when(attention == "needs", |slot| {
+                                    slot.child(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(-1.))
+                                            .right(px(-1.))
+                                            .size(px(5.))
+                                            .rounded_full()
+                                            .bg(p.warning),
+                                    )
+                                }),
+                        )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_color(p.text)
+                                .font_family(crate::MONO_FONT)
+                                .text_size(px(12.))
+                                .line_height(px(12.))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(if missing { p.faint } else { p.text })
+                                .when(missing, |label| label.line_through())
                                 .child(SharedString::from(name)),
                         )
-                        .child({
-                            let project_id = self.trees.iter().find_map(|(project, trees)| {
-                                trees
-                                    .iter()
-                                    .any(|tree| crate::sidebar::canonical(&tree.path) == key)
-                                    .then(|| project.clone())
-                            });
-                            let path = key.clone();
-                            div()
-                                .id(SharedString::from(format!("branch-terminal-{key}")))
-                                .accessibility_id(format!("branch-terminal-{key}"))
-                                .role(Role::Button)
-                                .aria_label(if zh { "新建终端" } else { "New terminal" })
-                                .size(px(22.))
-                                .absolute()
-                                .right(px(14.))
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .invisible()
-                                .group_hover("catalog-row", |button| button.visible())
-                                .hover(move |button| button.bg(p.raised))
-                                .when_some(project_id, |button, project_id| {
-                                    button.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.new_terminal(
-                                            project_id.clone(),
-                                            Some(path.clone()),
-                                            cx,
-                                        )
-                                    }))
-                                })
-                                .child(icon("plus", 13., p.muted))
+                        .when(missing, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.))
+                                    .text_color(p.faint)
+                                    .child(if zh { "已删除" } else { "Deleted" }),
+                            )
                         })
-                        .when(attention == "needs", |this| {
-                            this.child(div().size(px(7.)).rounded_full().bg(rgb(0xff9f0a)))
-                        })
-                        .when(attention == "running", |this| {
-                            this.child(div().size(px(7.)).rounded_full().bg(p.running))
-                        })
+                        .child(self.catalogue_row_actions(target, cx))
                         .into_any_element()
                 }
                 Row::OtherBranches {
                     project_id,
                     count,
                     open,
-                } => row(SharedString::from(format!("other-{project_id}")), 44.)
+                } => row(SharedString::from(format!("other-{project_id}")), 45.)
+                    .mt(px(0.))
                     .accessibility_id(format!("other-{project_id}"))
                     .role(Role::Button)
                     .aria_label(if open {
@@ -436,14 +618,21 @@ impl Shell {
                         "Show other branches"
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.open_folds.remove(&project_id) {
-                            this.open_folds.insert(project_id.clone());
-                            this.catalogue_state.scroll_target =
-                                Some(format!("other-{project_id}:reveal"));
+                        let open = if this.open_folds.remove(&project_id) {
+                            false
                         } else {
-                            this.catalogue_state.scroll_target =
-                                Some(format!("other-{project_id}"));
+                            this.open_folds.insert(project_id.clone());
+                            this.catalogue_state
+                                .scroll_target
+                                .set(Some(format!("other-{project_id}:reveal")));
+                            true
+                        };
+                        if !open {
+                            this.catalogue_state
+                                .scroll_target
+                                .set(Some(format!("other-{project_id}")));
                         }
+                        this.persist_catalogue_fold(FoldKind::Disclosure, &project_id, open);
                         cx.notify();
                     }))
                     .child(div().flex_1().text_size(px(12.)).text_color(p.muted).child(
@@ -456,7 +645,7 @@ impl Shell {
                     ))
                     .into_any_element(),
                 Row::OlderSessions { key, count, open } => {
-                    row(SharedString::from(format!("older-{key}")), 60.)
+                    row(SharedString::from(format!("older-{key}")), 63.)
                         .accessibility_id(format!("older-{key}"))
                         .role(Role::Button)
                         .aria_label(if open {
@@ -465,10 +654,16 @@ impl Shell {
                             "Show older sessions"
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.open_folds.remove(&key) {
+                            let open = if this.open_folds.remove(&key) {
+                                false
+                            } else {
                                 this.open_folds.insert(key.clone());
-                            }
-                            this.catalogue_state.scroll_target = Some(format!("older-{key}"));
+                                true
+                            };
+                            this.persist_catalogue_fold(FoldKind::Disclosure, &key, open);
+                            this.catalogue_state
+                                .scroll_target
+                                .set(Some(format!("older-{key}")));
                             cx.notify();
                         }))
                         .child(div().flex_1().text_size(px(12.)).text_color(p.muted).child(
@@ -491,10 +686,16 @@ impl Shell {
                             "Show finished agents"
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.open_folds.remove(&key) {
+                            let open = if this.open_folds.remove(&key) {
+                                false
+                            } else {
                                 this.open_folds.insert(key.clone());
-                            }
-                            this.catalogue_state.scroll_target = Some(format!("delegate-{key}"));
+                                true
+                            };
+                            this.persist_catalogue_fold(FoldKind::Disclosure, &key, open);
+                            this.catalogue_state
+                                .scroll_target
+                                .set(Some(format!("delegate-{key}")));
                             cx.notify();
                         }))
                         .child(icon(
@@ -538,21 +739,19 @@ impl Shell {
                 }
                 Row::Session { session, depth } => self.session_row(session, depth, cx),
             });
-            if self.catalogue_state.scroll_target.as_deref() == Some(row_id.as_str()) {
+            if scroll_target.as_deref() == Some(row_id.as_str()) {
                 self.catalogue_state.tree_scroll.scroll_to_item(row_index);
-            } else if self.catalogue_state.scroll_target.as_deref()
-                == Some(format!("{row_id}:reveal").as_str())
-            {
+            } else if scroll_target.as_deref() == Some(format!("{row_id}:reveal").as_str()) {
                 // The first expanded branch immediately follows this fold.
                 self.catalogue_state
                     .tree_scroll
-                    .scroll_to_item(row_index + 1);
+                    .scroll_to_top_of_item(row_index);
             }
         }
         out
     }
 
-    pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let zh = self.zh;
         let current = self.page;
@@ -571,6 +770,7 @@ impl Shell {
                 .role(Role::Button)
                 .aria_label(label.clone())
                 .h(px(28.))
+                .flex_none()
                 .ml(px(10.))
                 .mr(px(22.))
                 .px(px(8.))
@@ -687,22 +887,28 @@ impl Shell {
                             .accessibility_id("brand-home")
                             .role(Role::Button)
                             .aria_label("ThreadTerm")
-                            .size(px(18.))
-                            .rounded(px(5.))
-                            .bg(linear_gradient(
-                                180.,
-                                linear_color_stop(rgb(0x8f7dff), 0.),
-                                linear_color_stop(rgb(0x5a46e6), 1.),
-                            ))
+                            .flex_1()
+                            .h(px(18.))
                             .flex()
                             .items_center()
-                            .justify_center()
                             .cursor_pointer()
                             .tooltip(move |window, cx| crate::tooltip("ThreadTerm", window, cx))
                             .on_click(cx.listener(|this, _, window, cx| this.go_home(window, cx)))
-                            .child(icon("square-terminal", 12., hsla(0., 0., 1., 1.))),
+                            .child({
+                                static MARK: std::sync::OnceLock<std::sync::Arc<Image>> =
+                                    std::sync::OnceLock::new();
+                                let mark = MARK.get_or_init(|| {
+                                    std::sync::Arc::new(Image::from_bytes(
+                                        ImageFormat::Png,
+                                        include_bytes!(
+                                            "../../../../renderer/public/brand-mark.png"
+                                        )
+                                        .to_vec(),
+                                    ))
+                                });
+                                img(mark.clone()).size(px(18.))
+                            }),
                     )
-                    .child(div().flex_1())
                     .when_some(self.machine.as_ref(), |bar, m| {
                         bar.child(
                             div()
@@ -810,235 +1016,6 @@ impl Shell {
                     }))
                     .child(div().text_size(px(11.)).text_color(p.faint).child("Ctrl K")),
             )
-            .child(div().h(px(9.)))
-            .child(nav_row(
-                "inbox",
-                "inbox",
-                if zh { "待处理" } else { "Inbox" }.into(),
-                (inbox > 0).then(|| inbox.to_string()),
-            ))
-            .child(nav_row(
-                "terminals",
-                "square-terminal",
-                if zh { "所有终端" } else { "Terminals" }.into(),
-                (terminals > 0).then(|| terminals.to_string()),
-            ))
-            .child(
-                div()
-                    .mt(px(14.))
-                    .mb(px(4.))
-                    .mx(px(10.))
-                    .h(px(22.))
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(p.muted)
-                            .child(if self.catalogue_state.recent {
-                                if zh { "最近" } else { "Recent" }
-                            } else {
-                                if zh { "项目" } else { "Projects" }
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .gap(px(1.))
-                            .rounded(px(5.))
-                            .bg(p.soft)
-                            .child(
-                                div()
-                                    .id("catalog-projects")
-                                    .h(px(20.))
-                                    .px(px(7.))
-                                    .rounded(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(11.))
-                                    .cursor_pointer()
-                                    .when(!self.catalogue_state.recent, |tab| {
-                                        tab.bg(p.raised).text_color(p.text)
-                                    })
-                                    .when(self.catalogue_state.recent, |tab| {
-                                        tab.text_color(p.muted)
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.catalogue_state.recent = false;
-                                        cx.notify();
-                                    }))
-                                    .child(if zh { "项目" } else { "Projects" }),
-                            )
-                            .child(
-                                div()
-                                    .id("catalog-recent")
-                                    .h(px(20.))
-                                    .px(px(7.))
-                                    .rounded(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(11.))
-                                    .cursor_pointer()
-                                    .when(self.catalogue_state.recent, |tab| {
-                                        tab.bg(p.raised).text_color(p.text)
-                                    })
-                                    .when(!self.catalogue_state.recent, |tab| {
-                                        tab.text_color(p.muted)
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.catalogue_state.recent = true;
-                                        cx.notify();
-                                    }))
-                                    .child(if zh { "最近" } else { "Recent" }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("add-project")
-                            .size(px(20.))
-                            .rounded(px(5.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.fill_hover))
-                            .tooltip(move |window, cx| {
-                                crate::tooltip(
-                                    if zh { "添加项目" } else { "Add project" },
-                                    window,
-                                    cx,
-                                )
-                            })
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.add_project(window, cx)),
-                            )
-                            .child(icon("plus", 13., p.muted)),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .child(
-                                div()
-                                    .id("catalog-scope")
-                                    .accessibility_id("catalog-scope")
-                                    .role(Role::Button)
-                                    .aria_label(if zh { "项目范围" } else { "Project scope" })
-                                    .size(px(20.))
-                                    .rounded(px(5.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(move |button| button.bg(p.fill_hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.catalogue_state.scope_open =
-                                            !this.catalogue_state.scope_open;
-                                        cx.notify();
-                                    }))
-                                    .child(icon("ellipsis", 14., p.muted)),
-                            )
-                            .when(self.catalogue_state.scope_open, |this| {
-                                let projects: Vec<_> = self
-                                    .projects
-                                    .iter()
-                                    .filter(|project| {
-                                        self.visibility
-                                            .get(&(String::from("project"), project.id.clone()))
-                                            .is_none_or(|state| state == "active")
-                                    })
-                                    .cloned()
-                                    .collect();
-                                this.child(deferred(
-                                    div()
-                                        .id("catalog-scope-menu")
-                                        .accessibility_id("catalog-scope-menu")
-                                        .role(Role::Menu)
-                                        .on_mouse_down_out(cx.listener(|s,_,_,cx| {
-                                            s.catalogue_state.scope_open=false;
-                                            cx.notify();
-                                        }))
-                                        .absolute()
-                                        .top(px(24.))
-                                        .right_0()
-                                        .w(px(210.))
-                                        .max_h(px(300.))
-                                        .overflow_y_scroll()
-                                        .p(px(4.))
-                                        .rounded(px(7.))
-                                        .border_1()
-                                        .border_color(p.border)
-                                        .bg(p.control)
-                                        .shadow_md()
-                                        .child(
-                                            div()
-                                                .id("catalog-scope-all")
-                                                .accessibility_id("catalog-scope-all")
-                                                .role(Role::MenuItem)
-                                                .aria_label(if zh {
-                                                    "全部项目"
-                                                } else {
-                                                    "All projects"
-                                                })
-                                                .h(px(28.))
-                                                .px(px(8.))
-                                                .rounded(px(5.))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.))
-                                                .cursor_pointer()
-                                                .hover(move |row| row.bg(p.fill_hover))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.catalogue_state.scope_project = None;
-                                                    this.catalogue_state.scope_open = false;
-                                                    cx.notify();
-                                                }))
-                                                .child(icon("folder", 14., p.muted))
-                                                .child(if zh {
-                                                    "全部项目"
-                                                } else {
-                                                    "All projects"
-                                                }),
-                                        )
-                                        .children(projects.into_iter().map(|project| {
-                                            let id = project.id.clone();
-                                            let name = project.name.clone();
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "catalog-scope-{id}"
-                                                )))
-                                                .accessibility_id(format!("catalog-scope-{id}"))
-                                                .role(Role::MenuItem)
-                                                .aria_label(name.clone())
-                                                .h(px(28.))
-                                                .px(px(8.))
-                                                .rounded(px(5.))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.))
-                                                .cursor_pointer()
-                                                .when(
-                                                    self.catalogue_state.scope_project.as_deref()
-                                                        == Some(id.as_str()),
-                                                    |row| row.bg(p.fill_selected),
-                                                )
-                                                .hover(move |row| row.bg(p.fill_hover))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.catalogue_state.scope_project =
-                                                        Some(id.clone());
-                                                    this.catalogue_state.scope_open = false;
-                                                    cx.notify();
-                                                }))
-                                                .child(icon("folder", 14., p.muted))
-                                                .child(name)
-                                        })),
-                                ))
-                            }),
-                    ),
-            )
             .child(
                 div()
                     .id("tree")
@@ -1048,7 +1025,162 @@ impl Shell {
                     .track_scroll(&self.catalogue_state.tree_scroll)
                     .flex()
                     .flex_col()
-                    .pb(px(8.))
+                    .pb(px(23.))
+                    .child(div().h(px(9.)).flex_none())
+                    .child(nav_row(
+                        "inbox",
+                        "inbox",
+                        if zh { "待处理" } else { "Inbox" }.into(),
+                        (inbox > 0).then(|| inbox.to_string()),
+                    ))
+                    .child(nav_row(
+                        "terminals",
+                        "square-terminal",
+                        if zh { "所有终端" } else { "Terminals" }.into(),
+                        (terminals > 0).then(|| terminals.to_string()),
+                    ))
+                    .child(
+                        div()
+                            .mt(px(14.))
+                            .flex_none()
+                            .mb(px(3.))
+                            .mx(px(10.))
+                            .h(px(22.))
+                            .pr(px(12.))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(p.muted)
+                                    .child(if self.catalogue_state.recent {
+                                        if zh { "最近" } else { "Recent" }
+                                    } else {
+                                        if zh { "项目" } else { "Projects" }
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .w(px(74.))
+                                    .gap(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(p.soft)
+                                    .child(
+                                        div()
+                                            .id("catalog-projects")
+                                            .accessibility_id("catalog-projects")
+                                            .role(Role::Tab)
+                                            .aria_label(if zh { "项目" } else { "Projects" })
+                                            .aria_selected(!self.catalogue_state.recent)
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(20.))
+                                            .rounded(px(4.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.))
+                                            .cursor_pointer()
+                                            .when(!self.catalogue_state.recent, |tab| {
+                                                tab.bg(p.raised).text_color(p.text)
+                                            })
+                                            .when(self.catalogue_state.recent, |tab| {
+                                                tab.text_color(p.muted)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.catalogue_state.recent {
+                                                    this.catalogue_state.recent = false;
+                                                    this.persist_catalogue_view();
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(if zh { "项目" } else { "Projects" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("catalog-recent")
+                                            .accessibility_id("catalog-recent")
+                                            .role(Role::Tab)
+                                            .aria_label(if zh { "最近" } else { "Recent" })
+                                            .aria_selected(self.catalogue_state.recent)
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(20.))
+                                            .rounded(px(4.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.))
+                                            .cursor_pointer()
+                                            .when(self.catalogue_state.recent, |tab| {
+                                                tab.bg(p.raised).text_color(p.text)
+                                            })
+                                            .when(!self.catalogue_state.recent, |tab| {
+                                                tab.text_color(p.muted)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if !this.catalogue_state.recent {
+                                                    this.catalogue_state.recent = true;
+                                                    this.persist_catalogue_view();
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(if zh { "最近" } else { "Recent" }),
+                                    ),
+                            )
+                            .child(div().w(px(6.)).flex_none())
+                            .child(
+                                div()
+                                    .relative()
+                                    .child(
+                                        div()
+                                            .id("catalog-scope")
+                                            .accessibility_id("catalog-scope")
+                                            .role(Role::Button)
+                                            .aria_label(if zh {
+                                                "项目范围"
+                                            } else {
+                                                "Project scope"
+                                            })
+                                            .aria_expanded(self.catalogue_state.scope_open)
+                                            .w(px(20.))
+                                            .h(px(28.))
+                                            .rounded(px(5.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(move |button| button.bg(p.fill_hover))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.catalogue_state.scope_open =
+                                                    !this.catalogue_state.scope_open;
+                                                cx.notify();
+                                            }))
+                                            .relative()
+                                            .child({
+                                                let anchor =
+                                                    self.catalogue_state.scope_anchor.clone();
+                                                canvas(
+                                                    move |bounds, _, _| anchor.set(Some(bounds)),
+                                                    |_, _, _, _| {},
+                                                )
+                                                .absolute()
+                                                .inset_0()
+                                            })
+                                            .child(icon("ellipsis", 14., p.muted)),
+                                    )
+                                    .when(self.catalogue_state.scope_open, |el| {
+                                        el.child(
+                                            self.catalogue_scope_menu(window.viewport_size(), cx),
+                                        )
+                                    }),
+                            ),
+                    )
                     .children({
                         let rows = if self.catalogue_state.recent {
                             let mut sessions: Vec<_> = self
@@ -1080,12 +1212,15 @@ impl Shell {
                             ),
                             None => rows,
                         }
-                    }),
+                    })
+                    // Desktop keeps the settled shelf in the catalogue's scroll
+                    // flow; a long expanded shelf must not pin over tree rows.
+                    .child(self.render_settled(cx)),
             )
-            .child(self.render_settled(cx))
             .child(
                 div()
-                    .min_h(px(40.))
+                    .h(px(46.))
+                    .flex_none()
                     .px(px(16.))
                     .py(px(8.))
                     .flex()
@@ -1095,7 +1230,8 @@ impl Shell {
                     .child(
                         div()
                             .flex_none()
-                            .id("footer-avatar").size(px(22.))
+                            .id("footer-avatar")
+                            .size(px(22.))
                             .rounded_full()
                             .bg(p.soft)
                             .flex()

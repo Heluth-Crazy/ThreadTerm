@@ -64,12 +64,12 @@ impl Render for HoverTip {
         let theme = Theme::global(cx);
         let dark = theme.mode.is_dark();
         let p = if dark { Palette::dark() } else { Palette::light() };
-        let fill = if dark { rgba(0x303032eb) } else { rgba(0xf4f4f6eb) };
+        let fill = if dark { rgba(0x28282aeb) } else { rgba(0xf4f4f6eb) };
         let card = div().font(ui_font()).h(px(26.)).px(px(8.)).flex().items_center().whitespace_nowrap()
             .text_size(px(12.)).line_height(px(16.)).text_color(theme.colors.foreground)
             .bg(fill).border_1().border_color(if dark {rgba(0xffffff24)} else {rgba(0x00000024)})
-            .rounded(px(6.)).shadow(vec![BoxShadow {color:hsla(0.,0.,0.,0.18), offset:point(px(0.),px(4.)),
-                blur_radius:px(12.),spread_radius:px(0.),inset:false}]).child(self.text.clone());
+            .rounded(px(6.)).shadow(vec![BoxShadow {color:hsla(0.,0.,0.,0.28), offset:point(px(0.),px(12.)),
+                blur_radius:px(34.),spread_radius:px(-6.),inset:false}]).child(self.text.clone());
         if let Some(anchor) = self.anchor {
             let line = w.text_system().layout_line(self.text.clone(),px(12.),&[TextRun{len:self.text.len(),font:ui_font(),color:p.text,..Default::default()}],None);
             let left = anchor.center().x - (line.width + px(18.)) / 2.;

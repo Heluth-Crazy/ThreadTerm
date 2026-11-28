@@ -26,7 +26,11 @@ impl TabHistory {
     }
 
     pub(super) fn latest(&self, tabs: &[String]) -> Option<String> {
-        self.order.iter().find(|s| tabs.contains(s)).or_else(|| tabs.last()).cloned()
+        self.order
+            .iter()
+            .find(|s| tabs.contains(s))
+            .or_else(|| tabs.last())
+            .cloned()
     }
 
     fn next(&mut self, current: &str, reverse: bool) -> Option<String> {
@@ -43,7 +47,11 @@ impl TabHistory {
 
 impl Shell {
     pub(super) fn cycle_tab(&mut self, reverse: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.active.as_deref().and_then(|current| self.mru.next(current, reverse)) {
+        if let Some(id) = self
+            .active
+            .as_deref()
+            .and_then(|current| self.mru.next(current, reverse))
+        {
             self.open_session(id, w, cx);
         }
     }
@@ -53,7 +61,9 @@ impl Shell {
         if let Some(chat) = self.views.get(id) {
             return Some(chat.read(cx).composer().read(cx).focus_handle(cx));
         }
-        self.terminals.get(id).map(|(view, _)| view.read(cx).focus_handle(cx))
+        self.terminals
+            .get(id)
+            .map(|(view, _)| view.read(cx).focus_handle(cx))
     }
 
     pub(super) fn should_focus_session(&self, w: &Window, cx: &App) -> bool {
@@ -67,24 +77,42 @@ impl Shell {
     }
 
     pub(super) fn focus_session(&self, w: &mut Window, cx: &mut Context<Self>) {
-        self.session_focus(cx).unwrap_or_else(|| self.focus.clone()).focus(w, cx);
+        self.session_focus(cx)
+            .unwrap_or_else(|| self.focus.clone())
+            .focus(w, cx);
     }
 
     pub(super) fn remember_focus(&mut self, w: &Window, cx: &App) {
-        if !self.covered() && !self.overlay_visible {
-            self.previous_focus = w.focused(cx).map(|h| h.downgrade());
+        if !self.covered()
+            && !self.overlay_visible
+            && let Some(handle) = w.focused(cx)
+            && handle != self.focus
+        {
+            self.previous_focus = Some(handle.downgrade());
         }
     }
 
     pub(super) fn restore_focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.overlay_visible = false;
-        if let Some(target) = self.previous_focus.take().and_then(|h| h.upgrade()) {
-            target.focus(w, cx);
-        } else if self.page == Page::Session && self.catalogue_scope.is_none() {
-            self.focus_session(w, cx);
-        } else {
-            self.focus.focus(w, cx);
-        }
+        let target = self
+            .previous_focus
+            .take()
+            .and_then(|h| h.upgrade())
+            .or_else(|| {
+                (self.page == Page::Session && self.catalogue_scope.is_none())
+                    .then(|| self.session_focus(cx))
+                    .flatten()
+            })
+            .unwrap_or_else(|| self.focus.clone());
+        target.focus(w, cx);
+        // The dismissal click still belongs to the outgoing overlay's focus tree.
+        // Reattach after GPUI has committed the underlying view, unless another
+        // field or overlay has already taken focus.
+        cx.on_next_frame(w, move |s, w, cx| {
+            if !s.covered() && (w.focused(cx).is_none() || s.focus.is_focused(w)) {
+                target.focus(w, cx);
+            }
+        });
     }
 
     pub(super) fn update_overlay_focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -109,7 +137,10 @@ mod tests {
         }
         history.remove("c");
         history.remove("a");
-        assert_eq!(history.latest(&["b".into(), "d".into()]).as_deref(), Some("b"));
+        assert_eq!(
+            history.latest(&["b".into(), "d".into()]).as_deref(),
+            Some("b")
+        );
     }
 
     #[test]

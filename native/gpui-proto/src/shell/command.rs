@@ -3,8 +3,7 @@
 //!
 //! The palette lists actions, the workbench views (with a session open), projects and sessions; it filters on label,
 //! detail and group as you type; ↑ ↓ select, Enter runs, Esc closes. The session order is captured when it opens, so
-//! rows never move under the pointer. Not here: the Git / Run / Design Mode entries (they act on a focused
-//! workspace in the desktop) and 用量 (no usage page yet).
+//! rows never move under the pointer. Design Mode follows the availability of a browser annotation host.
 
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -114,6 +113,7 @@ impl Shell {
                     InputEvent::Change => {
                         if let Some(command) = this.command.as_mut() {
                             command.active = 0;
+                            command.results_scroll.scroll_to_item(0);
                         }
                         cx.notify();
                     }
@@ -352,8 +352,8 @@ impl Shell {
         // navigation. It keeps keyboard selection stable because the command
         // order is captured before filtering.
         out.sort_by_key(|entry| match entry.group {
-            "工作区" | "Workspace" => 0,
-            "浏览器" | "Browser" => 1,
+            "浏览器" | "Browser" => 0,
+            "工作区" | "Workspace" => 1,
             "动作" | "Actions" => 2,
             "项目" | "Projects" => 3,
             "群聊" | "Group chats" => 4,
@@ -474,6 +474,8 @@ impl Shell {
         let active = command.active.min(rows.len().saturating_sub(1));
         let mut list = div()
             .id("command-results")
+            .accessibility_id("command-results")
+            .role(Role::ListBox)
             .max_h(px(380.))
             .overflow_y_scroll()
             .track_scroll(&command.results_scroll)
@@ -509,10 +511,14 @@ impl Shell {
             // `cmd-<key>` for UI Automation (the group probe and screen readers find rows by it).
             let name = SharedString::from(format!("{} · {}", entry.label, entry.detail));
             list = list.child(
-                div()
-                    .id(SharedString::from(format!("command-{}", entry.key)))
+                gpui_kit::base::Button::new(SharedString::from(format!("command-{}", entry.key)))
                     .accessibility_id(SharedString::from(format!("cmd-{}", entry.key)))
-                    .role(Role::Button)
+                    .role(Role::ListBoxOption)
+                    .focusable(false)
+                    .disabled(disabled)
+                    .when(disabled, |row| row.aria_description(if zh { "此浏览器不支持设计模式。" } else { "Design Mode is unavailable in this browser." }))
+                    .aria_selected(selected)
+                    .when(selected, |row| row.aria_active_descendant())
                     .aria_label(name)
                     .flex_none()
                     .h(px(34.))
@@ -522,7 +528,7 @@ impl Shell {
                     .items_center()
                     .gap(px(10.))
                     .when(!disabled, |b| b.cursor_pointer())
-                    .when(disabled, |b| b.opacity(0.56))
+                    .when(disabled, |b| b.opacity(0.5))
                     .when(selected, |this| {
                         this.bg(p.primary).text_color(rgb(0xffffff))
                     })
@@ -639,20 +645,8 @@ impl Shell {
                         .w(px(620.).min(window.viewport_size().width - px(32.)))
                         .max_h(px(560.))
                         .rounded(px(14.))
-                        .bg(if p.dark {
-                            rgba(0x303032eb)
-                        } else {
-                            rgba(0xf4f4f6eb)
-                        })
-                        .border_1()
-                        .border_color(p.border)
-                        .shadow(vec![BoxShadow {
-                            color: hsla(0., 0., 0., 0.3),
-                            offset: point(px(0.), px(12.)),
-                            blur_radius: px(40.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
+                        .bg(super::menus::menu_fill(p))
+                        .shadow(super::menus::menu_shadow(p, true))
                         .flex()
                         .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -681,10 +675,15 @@ impl Shell {
                                 .items_center()
                                 .border_b_1()
                                 .border_color(p.border)
+                                .when(command.input.read(cx).focus_handle(cx).is_focused(window), |field| field.border_b_2().border_color(p.primary.opacity(0.45)))
                                 .child(
                                     div().flex_1().min_w_0().child(
                                         Input::new(&command.input)
                                             .appearance(false)
+                                            .px(px(0.))
+                                            .py(px(0.))
+                                            .h(px(36.))
+                                            .line_height(px(26.))
                                             .text_size(px(20.))
                                             .accessibility_id("command-input"),
                                     ),
@@ -753,6 +752,9 @@ impl Shell {
         let foot = |id: &'static str, text: &'static str| {
             div()
                 .id(id)
+                .accessibility_id(id)
+                .role(Role::Button)
+                .aria_label(text)
                 .flex_1()
                 .h(px(24.))
                 .px(px(10.))
@@ -781,36 +783,39 @@ impl Shell {
                 .child(
                     div()
                         .id("notifications")
+                        .accessibility_id("notifications")
+                        .role(Role::Menu)
+                        .aria_label(if zh { "通知" } else { "Notifications" })
                         .absolute()
                         .left(px(8.))
                         .top(px(54.))
                         .w(px(340.))
-                        .p(px(4.))
+                        .p(px(5.))
                         .rounded(px(9.))
-                        .bg(p.raised.opacity(0.92))
-                        .border_1()
-                        .border_color(p.border)
-                        .shadow(vec![BoxShadow {
-                            color: hsla(0., 0., 0., 0.25),
-                            offset: point(px(0.), px(8.)),
-                            blur_radius: px(24.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
+                        .bg(super::menus::menu_fill(p))
+                        .shadow(super::menus::menu_shadow(p, false))
                         .flex()
                         .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
-                                .h(px(42.))
+                                .id("notifications-header")
+                                .accessibility_id("notifications-header")
+                                .role(Role::Region)
+                                .aria_label(if zh {
+                                    "通知标题"
+                                } else {
+                                    "Notification header"
+                                })
+                                .h(px(45.))
                                 .flex_none()
                                 .px(px(10.))
                                 .border_b_1()
                                 .border_color(p.border)
                                 .flex()
                                 .items_center()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(p.text)
                                 .child(if zh {
                                     "通知 · 需要你处理的事项"
@@ -821,14 +826,21 @@ impl Shell {
                                 .child(
                                     div()
                                         .id("notifications-close")
-                                        .size(px(24.))
-                                        .rounded(px(5.))
+                                        .accessibility_id("notifications-close")
+                                        .role(Role::Button)
+                                        .aria_label(if zh {
+                                            "关闭通知"
+                                        } else {
+                                            "Close notifications"
+                                        })
+                                        .size(px(28.))
+                                        .rounded(px(6.))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(p.fill_hover))
-                                        .child(icon("x", 12., p.muted))
+                                        .child(icon("x", 16., p.muted))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.notifications_open = false;
                                             cx.notify();
@@ -838,9 +850,11 @@ impl Shell {
                         .child(
                             div()
                                 .id("notification-list")
+                                .accessibility_id("notification-list")
+                                .role(Role::ListBox)
                                 .max_h(px(360.))
                                 .overflow_y_scroll()
-                                .p(px(4.))
+                                .pr(px(11.))
                                 .flex()
                                 .flex_col()
                                 .when(empty, |this| {
@@ -862,12 +876,23 @@ impl Shell {
                                         (item.id.clone(), item.session_id.clone(), item.read);
                                     div()
                                         .id(SharedString::from(format!("notification-{}", item.id)))
+                                        .accessibility_id(SharedString::from(format!(
+                                            "notification-{}",
+                                            item.id
+                                        )))
+                                        .role(Role::ListBoxOption)
+                                        .aria_label(format!(
+                                            "{} · {}",
+                                            item.title,
+                                            kind(&item.kind)
+                                        ))
                                         .h(px(55.))
-                                        .px(px(10.))
-                                        .rounded(px(7.))
+                                        .flex_none()
+                                        .p(px(10.))
+                                        .rounded(px(6.))
                                         .flex()
                                         .items_start()
-                                        .gap(px(8.))
+                                        .gap(px(10.))
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(p.fill_hover))
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -883,16 +908,13 @@ impl Shell {
                                             cx.notify();
                                         }))
                                         .child(
-                                            div()
-                                                .mt(px(6.))
-                                                .flex_none()
-                                                .size(px(7.))
-                                                .rounded_full()
-                                                .bg(if read {
+                                            div().mt(px(6.)).flex_none().size(px(7.)).rounded_full().bg(
+                                                if read {
                                                     p.faint.opacity(0.4)
                                                 } else {
                                                     Hsla::from(rgb(0xff9500))
-                                                }),
+                                                },
+                                            ),
                                         )
                                         .child(
                                             div()
@@ -904,7 +926,8 @@ impl Shell {
                                                     div()
                                                         .truncate()
                                                         .text_size(px(13.))
-                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .line_height(px(17.))
+                                                        .font_weight(FontWeight::BOLD)
                                                         .text_color(p.text)
                                                         .child(SharedString::from(
                                                             item.title.clone(),
@@ -925,6 +948,14 @@ impl Shell {
                         )
                         .child(
                             div()
+                                .id("notifications-footer")
+                                .accessibility_id("notifications-footer")
+                                .role(Role::Region)
+                                .aria_label(if zh {
+                                    "通知操作"
+                                } else {
+                                    "Notification actions"
+                                })
                                 .h(px(37.))
                                 .flex_none()
                                 .p(px(6.))

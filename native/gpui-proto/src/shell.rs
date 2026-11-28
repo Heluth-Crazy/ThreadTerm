@@ -14,6 +14,9 @@ use crate::chat::ChatView;
 use menus::{Dialog, MenuTarget};
 
 mod catalogue;
+mod catalogue_preferences;
+mod catalogue_visibility;
+mod catalogue_scope_menu;
 mod scope;
 mod navigation;
 mod header;
@@ -127,6 +130,10 @@ pub struct Shell {
     terminals_page: Option<Entity<TerminalsPage>>,
     /// A right-click menu (`shell/menus.rs`): a session's, project's or branch's, and where it opened.
     menu: Option<(MenuTarget, Point<Pixels>)>,
+    menu_request: u64,
+    menu_height: std::rc::Rc<std::cell::Cell<Pixels>>,
+    menu_idle: Option<String>,
+    menu_repair_offered: bool,
     /// The rename or delete dialog a menu opened.
     dialog: Option<Dialog>,
     /// A refused menu action, shown for a few seconds.
@@ -160,6 +167,9 @@ pub struct Shell {
     panes: workspace::Panes,
     detail_state: details::DetailState,
     catalogue_state: catalogue::CatalogueState,
+    /// Native-profile directory for durable catalogue presentation choices.
+    /// Fixtures deliberately leave this unset and never read or write user state.
+    catalogue_preferences_root: Option<std::path::PathBuf>,
     mru: navigation::TabHistory,
     previous_focus: Option<WeakFocusHandle>,
     overlay_visible: bool,
@@ -219,11 +229,8 @@ impl Shell {
             StoreEvent::Lease(_) => this.sync(cx),
             StoreEvent::Runtime(event) => {
                 this.notify(event, window, cx);
-                if event.event == "state.changed" && event.data["kind"] == "git" &&
-                    this.header_git.as_ref().is_some_and(|(scope,_,_)| event.data["projectId"].as_str()==Some(&scope.project_id)
-                        && event.data["worktreePath"].as_str()==scope.worktree_path.as_deref()) {
-                    this.header_git=None;
-                    cx.notify();
+                if event.event == "state.changed" && event.data["kind"] == "git" {
+                    this.invalidate_header_git(event.data["projectId"].as_str(), event.data["worktreePath"].as_str(), cx);
                 }
                 if let Some(workbench) = this.wb() {
                     workbench.update(cx, |workbench, cx| workbench.on_runtime_event(event, cx));
@@ -250,6 +257,16 @@ impl Shell {
             subscriptions.push(cx.observe(hub, |_, _, cx| cx.notify()));
         }
         let terminal_offers=crate::browser::Preferences::load(store.read(cx).browser_profile_root().as_deref()).dev_server_offers;
+        let catalogue_preferences_root = if fixture {
+            None
+        } else {
+            // One catalogue preference set for every Shell in this native
+            // installation, including peer-machine windows.
+            crate::browser::native_root()
+        };
+        let catalogue_preferences = catalogue_preferences::Preferences::load(
+            catalogue_preferences_root.as_deref(),
+        );
         let mut this = Self {
             computers, machine: None, machine_action: None, project_form: None,
             p,
@@ -263,9 +280,9 @@ impl Shell {
             trees: HashMap::new(),
             visibility: HashMap::new(),
             inbox: 0,
-            closed_projects: HashSet::new(),
-            closed_branches: HashSet::new(),
-            open_folds: HashSet::new(),
+            closed_projects: catalogue_preferences.closed_projects.iter().cloned().collect(),
+            closed_branches: catalogue_preferences.closed_branches.iter().cloned().collect(),
+            open_folds: catalogue_preferences.open_folds.iter().cloned().collect(),
             groups: Vec::new(),
             rooms: HashMap::new(),
             group_overlay: None,
@@ -291,10 +308,16 @@ impl Shell {
             inbox_page: None,
             terminals_page: None,
             menu: None,
+            menu_request: 0,
+            menu_height: Default::default(),
+            menu_idle: None,
+            menu_repair_offered: false,
             dialog: None,
             menu_issue: None,
             menu_issue_task: None,
-            settled_open: false,
+            settled_open: catalogue_preferences.settled_open,
+            // Desktop restores only the shelf disclosure; pagination starts at
+            // one page in every new window.
             settled_shown: 10,
             settle_notice: None,
             settle_notice_task: None,
@@ -311,7 +334,8 @@ impl Shell {
             runs: Default::default(),
             panes: Default::default(),
             detail_state: Default::default(),
-            catalogue_state: Default::default(),
+            catalogue_state: catalogue::CatalogueState::with_recent(catalogue_preferences.recent),
+            catalogue_preferences_root,
             mru: Default::default(),
             previous_focus: None,
             overlay_visible: false,
@@ -587,7 +611,10 @@ impl Shell {
             return;
         }
         self.opened_first = true;
-        let wanted = self.options.session.clone().filter(|id| self.sessions.iter().any(|s| &s.id == id));
+        let wanted = self.options.session.clone().filter(|id| {
+            self.sessions.iter().any(|s| &s.id == id)
+                || id.strip_prefix("group:").is_some_and(|group| self.groups.iter().any(|g| g.id == group))
+        });
         let latest = self
             .sessions
             .iter()
@@ -662,7 +689,7 @@ impl Shell {
         let shell = cx.weak_entity();
         let store = self.store.clone();
         let computers = self.computers.clone();
-        self.remember_focus(window, cx);
+        if self.previous_focus.is_none() { self.remember_focus(window, cx); }
         self.settings_dialog = Some(cx.new(|cx| crate::settings::Dialog::new(store, shell, computers, self.p, tab, window, cx)));
         cx.notify();
     }
@@ -717,10 +744,17 @@ impl Shell {
     /// Where 运行 runs: the open session's project and worktree (or project folder).
     fn run_scope(&self) -> Option<(String, String)> {
         if self.page!=Page::Session || self.catalogue_scope.is_some() {return None;}
-        let session = self.active.as_ref().and_then(|id| self.sessions.iter().find(|s| &s.id == id))?;
-        let project = session.project_id.clone()?;
-        let cwd = session.worktree_path.clone().or_else(|| self.projects.iter().find(|p| p.id == project).map(|p| p.path.clone()))?;
-        Some((project, cwd))
+        let id = self.active.as_ref()?;
+        let session = self.sessions.iter().find(|s| &s.id == id)?;
+        let assigned = session.project_id.as_ref()
+            .and_then(|id| self.projects.iter().find(|p| &p.id == id))
+            .map(|project| (&project.id, session.worktree_path.as_ref().unwrap_or(&project.path)));
+        let (project, folder) = assigned.or_else(|| {
+            let choice = self.chosen_folders.get(id)?;
+            let project = self.projects.iter().find(|p| p.id == choice.project_id)?;
+            Some((&project.id, choice.worktree_path.as_ref().unwrap_or(&project.path)))
+        })?;
+        Some((project.clone(), folder.clone()))
     }
 
     pub fn open_session(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -736,8 +770,18 @@ impl Shell {
         self.choosing_folder = false;
         self.visible_room(Some(&id), cx);
         self.page = Page::Session;
-        if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
-            self.closed_projects.remove(&session.project_id.clone().unwrap_or_default());
+        if let Some(project_id) = self
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .and_then(|session| session.project_id.clone())
+            && self.closed_projects.remove(&project_id)
+        {
+            self.persist_catalogue_fold(
+                catalogue_preferences::FoldKind::Project,
+                &project_id,
+                true,
+            );
         }
         if !self.tabs.contains(&id) {
             self.tabs.push(id.clone());
@@ -1360,7 +1404,7 @@ impl Render for Shell {
             .child(div().size_full().when(framed, |el| el.p(px(10.)))
                 .child(div().size_full().flex().bg(p.bg)
                     .when(framed, |el| el.border_1().border_color(p.border).rounded(px(10.)).overflow_hidden())
-            .when(!self.sidebar_collapsed && !self.fullscreen, |this| this.child(self.sidebar(cx)))
+            .when(!self.sidebar_collapsed && !self.fullscreen, |this| this.child(self.sidebar(window, cx)))
             .child(
                 div()
                     .flex_1()
@@ -1392,7 +1436,7 @@ impl Render for Shell {
             .when_some(self.render_more_menu(window, cx), |this, menu| this.child(menu))
             .when_some(self.render_config(cx), |this, config| this.child(config))
             .when_some(issue, |this, issue| this.child(issue))
-            .when_some(self.render_tab_menu(cx), |this, menu| this.child(menu))
+            .when_some(self.render_tab_menu(window, cx), |this, menu| this.child(menu))
             .when_some(self.render_workspace_menu(window, cx), |this, menu| this.child(menu))
             .when_some(self.render_run_editor(cx), |this, editor| this.child(editor))
             .when_some(self.render_run_menu(window, cx), |this, menu| this.child(menu))

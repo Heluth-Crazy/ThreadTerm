@@ -9,24 +9,77 @@ pub(super) enum BrowserScope {
 
 fn branch_label(project: &ProjectRow, path: Option<&str>, trees: &[Worktree], zh: bool) -> String {
     if !project.git {
-        return (if zh { "非 Git 目录" } else { "No Git repository" }).into();
+        return (if zh {
+            "非 Git 目录"
+        } else {
+            "No Git repository"
+        })
+        .into();
     }
     let path = sidebar::canonical(path.unwrap_or(&project.path));
-    match trees.iter().find(|row| sidebar::canonical(&row.path) == path) {
+    match trees
+        .iter()
+        .find(|row| sidebar::canonical(&row.path) == path)
+    {
         Some(row) => row.branch.clone().unwrap_or_else(|| "detached HEAD".into()),
         None => (if zh { "分支未知" } else { "Unknown branch" }).into(),
     }
 }
 
-fn resolve_scope(projects: &[ProjectRow], assigned: Option<WbScope>, choice: Option<&WbScope>) -> Option<WbScope> {
-    let known = |scope: &WbScope| projects.iter().any(|project| project.id == scope.project_id);
-    assigned.filter(known).or_else(|| choice.filter(|scope| known(scope)).cloned())
+fn resolve_scope(
+    projects: &[ProjectRow],
+    assigned: Option<WbScope>,
+    choice: Option<&WbScope>,
+) -> Option<WbScope> {
+    let known = |scope: &WbScope| {
+        projects
+            .iter()
+            .any(|project| project.id == scope.project_id)
+    };
+    assigned
+        .filter(known)
+        .or_else(|| choice.filter(|scope| known(scope)).cloned())
 }
 
 impl Shell {
+    /// Clears only the header Git result belonging to a runtime Git event's
+    /// actual folder. Runtime paths may be verbatim/case-varied on Windows, so
+    /// compare canonical paths rather than raw JSON strings.
+    pub(super) fn invalidate_header_git(
+        &mut self,
+        project_id: Option<&str>,
+        path: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project_id) = project_id else { return };
+        let stale = self.header_git.as_ref().is_some_and(|(scope, _, _)| {
+            if scope.project_id != project_id {
+                return false;
+            }
+            let Some(project) = self
+                .projects
+                .iter()
+                .find(|project| project.id == scope.project_id)
+            else {
+                return false;
+            };
+            let scope_path = scope.worktree_path.as_deref().unwrap_or(&project.path);
+            match path {
+                Some(path) => sidebar::canonical(path) == sidebar::canonical(scope_path),
+                None => scope.worktree_path.is_none(),
+            }
+        });
+        if stale {
+            self.header_git = None;
+            cx.notify();
+        }
+    }
+
     pub(super) fn sync_header_git(&mut self, cx: &mut Context<Self>) {
         let scope = self.panel_scope(cx).filter(|s| {
-            self.page == Page::Session && self.catalogue_scope.is_none() && self.projects.iter().any(|p| p.id == s.project_id && p.git)
+            self.page == Page::Session
+                && self.catalogue_scope.is_none()
+                && self.projects.iter().any(|p| p.id == s.project_id && p.git)
         });
         if self.header_git.as_ref().map(|(scope, _, _)| scope) == scope.as_ref() {
             return;
@@ -36,16 +89,35 @@ impl Shell {
             return;
         };
         self.header_git = Some((scope.clone(), None, 0));
-        let req = self.store.read(cx).request("git.status", serde_json::json!(scope));
+        let req = self
+            .store
+            .read(cx)
+            .request("git.status", serde_json::json!(scope));
         cx.spawn(async move |this, cx| {
-            let Ok(result) = req.await else { return };
+            let result = req.await;
             let _ = this.update(cx, |s, cx| {
-                if let Some((target, branch, count)) = &mut s.header_git
-                    && target == &scope
-                {
-                    *count = result["changes"].as_array().map_or(0, Vec::len);
-                    *branch = result["branch"].as_str().map(str::to_owned);
-                    cx.notify();
+                match result {
+                    Ok(result) => {
+                        if let Some((target, branch, count)) = &mut s.header_git
+                            && target == &scope
+                        {
+                            *count = result["changes"].as_array().map_or(0, Vec::len);
+                            *branch = result["branch"].as_str().map(str::to_owned);
+                            cx.notify();
+                        }
+                    }
+                    Err(_) => {
+                        // Do not notify here: a failing status command must not
+                        // create a render→request retry loop. A later Store
+                        // update or matching Git runtime event will render again
+                        // and retry this scope.
+                        if s.header_git
+                            .as_ref()
+                            .is_some_and(|(target, _, _)| target == &scope)
+                        {
+                            s.header_git = None;
+                        }
+                    }
                 }
             });
         })
@@ -79,7 +151,10 @@ impl Shell {
         branch_label(
             project,
             scope.worktree_path.as_deref(),
-            self.trees.get(&project.id).map(Vec::as_slice).unwrap_or_default(),
+            self.trees
+                .get(&project.id)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
             self.zh,
         )
     }
@@ -90,7 +165,12 @@ impl Shell {
         };
         let root = scope
             .worktree_path
-            .or_else(|| self.projects.iter().find(|p| p.id == scope.project_id).map(|p| p.path.clone()))
+            .or_else(|| {
+                self.projects
+                    .iter()
+                    .find(|p| p.id == scope.project_id)
+                    .map(|p| p.path.clone())
+            })
             .unwrap_or_default();
         BrowserScope::Folder(scope.project_id, sidebar::canonical(&root))
     }
@@ -129,10 +209,9 @@ impl Shell {
         {
             self.unscoped_panel = None;
             self.toggle_panel(view, w, cx);
-        } else if self
-            .wb()
-            .is_some_and(|p| p.read(cx).open_view().is_some() && Some(p.read(cx).scope()) != scope.as_ref())
-        {
+        } else if self.wb().is_some_and(|p| {
+            p.read(cx).open_view().is_some() && Some(p.read(cx).scope()) != scope.as_ref()
+        }) {
             self.sync_panel(cx);
         }
     }
@@ -140,12 +219,23 @@ impl Shell {
     pub(super) fn scoped_workbench(&self, panel: Entity<Workbench>, cx: &App) -> AnyElement {
         let scope = panel.read(cx).scope();
         let project = self.projects.iter().find(|p| p.id == scope.project_id);
+        let project_name = project.map(|p| p.name.clone()).unwrap_or_default();
+        let branch = self.branch_name(scope);
+        let scope_label = if branch.is_empty() {
+            project_name.clone()
+        } else {
+            format!("{project_name} · {branch}")
+        };
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(
                 div()
+                    .id("workbench-scope")
+                    .accessibility_id("workbench-scope")
+                    .role(Role::Region)
+                    .aria_label(scope_label)
                     .flex_none()
                     .h(px(28.))
                     .px(px(12.))
@@ -157,14 +247,9 @@ impl Shell {
                     .bg(self.p.soft)
                     .text_size(px(11.))
                     .text_color(self.p.muted)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(project.map(|p| p.name.clone()).unwrap_or_default()),
-                    )
+                    .child(div().min_w_0().truncate().child(project_name))
                     .child(icon("git-branch", 11., self.p.muted))
-                    .child(div().min_w_0().truncate().child(self.branch_name(scope))),
+                    .child(div().min_w_0().truncate().child(branch)),
             )
             .child(div().flex_1().min_h_0().child(panel))
             .into_any_element()
@@ -184,14 +269,20 @@ impl Shell {
                 .get(&project.id)
                 .into_iter()
                 .flatten()
-                .filter(|t| !t.missing && sidebar::canonical(&t.path) != sidebar::canonical(&project.path))
+                .filter(|t| {
+                    !t.missing && sidebar::canonical(&t.path) != sidebar::canonical(&project.path)
+                })
             {
                 rows.push((
                     WbScope {
                         project_id: project.id.clone(),
                         worktree_path: Some(tree.path.clone()),
                     },
-                    format!("{} · {}", project.name, tree.branch.as_deref().unwrap_or("detached HEAD")),
+                    format!(
+                        "{} · {}",
+                        project.name,
+                        tree.branch.as_deref().unwrap_or("detached HEAD")
+                    ),
                     tree.path.clone(),
                 ));
             }
@@ -239,7 +330,11 @@ impl Shell {
                                 s.choosing_folder = !s.choosing_folder;
                                 cx.notify();
                             }))
-                            .child(if zh { "选择文件夹" } else { "Choose folder" }),
+                            .child(if zh {
+                                "选择文件夹"
+                            } else {
+                                "Choose folder"
+                            }),
                     ),
             )
             .when(self.choosing_folder, |el| {
@@ -251,27 +346,43 @@ impl Shell {
                         .overflow_y_scroll()
                         .children(choices.enumerate().map(|(i, (scope, name, path))| {
                             let session = self.active.clone();
+                            let accessible = format!("{} · {}", name, menus::display_path(&path));
                             button(format!("folder-choice-{i}").into())
                                 .w_full()
                                 .gap(px(6.))
+                                .aria_label(accessible)
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     if let Some(id) = &session
                                         && s.active.as_ref() == Some(id)
                                     {
                                         s.chosen_folders.insert(id.clone(), scope.clone());
+                                        // This can turn an unassigned session into a run
+                                        // scope. Invalidate an A→B→A lookup before it can
+                                        // paint or launch under the newly chosen folder.
+                                        s.runs.scope_changed();
                                         s.choosing_folder = false;
                                         cx.notify();
                                     }
                                 }))
                                 .child(icon("folder", 14., p.muted))
                                 .child(div().flex_none().child(name))
-                                .child(div().min_w_0().truncate().text_color(p.faint).child(menus::display_path(&path)))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(p.faint)
+                                        .child(menus::display_path(&path)),
+                                )
                         }))
                         .when(!self.store.read(cx).is_peer(), |el| {
                             el.child(
                                 button("panel-add-folder".into())
                                     .on_click(cx.listener(|s, _, w, cx| s.add_project(w, cx)))
-                                    .child(if zh { "添加文件夹…" } else { "Add folder…" }),
+                                    .child(if zh {
+                                        "添加文件夹…"
+                                    } else {
+                                        "Add folder…"
+                                    }),
                             )
                         }),
                 )
@@ -303,7 +414,10 @@ mod tests {
         };
         assert_eq!(resolve_scope(&projects, None, None), None);
         assert_eq!(resolve_scope(&projects, Some(assigned.clone()), None), None);
-        assert_eq!(resolve_scope(&projects, Some(assigned), Some(&choice)), Some(choice));
+        assert_eq!(
+            resolve_scope(&projects, Some(assigned), Some(&choice)),
+            Some(choice)
+        );
     }
 
     #[test]
@@ -323,6 +437,9 @@ mod tests {
             missing: false,
         };
         assert_eq!(branch_label(&p, None, &[w.clone()], false), "main");
-        assert_eq!(branch_label(&p, Some("C:/other"), &[w], false), "Unknown branch");
+        assert_eq!(
+            branch_label(&p, Some("C:/other"), &[w], false),
+            "Unknown branch"
+        );
     }
 }

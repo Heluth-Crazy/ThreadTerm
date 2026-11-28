@@ -115,6 +115,25 @@ mod tests {
         panes.popout_closed("session");
         assert!(!panes.has_popout("session"));
     }
+
+    #[test]
+    fn closing_a_pane_does_not_drop_its_live_popout_reference() {
+        let mut panes = Panes {
+            split: Some(Split::Horizontal),
+            secondary: Some("secondary".into()),
+            focus: PaneFocus::Secondary,
+            ..Default::default()
+        };
+        panes.popout_opened("secondary");
+
+        panes.closed("secondary", Some("primary"));
+
+        assert_eq!(panes.secondary, None);
+        assert_eq!(panes.split, None);
+        assert!(panes.has_popout("secondary"));
+        panes.popout_closed("secondary");
+        assert!(!panes.has_popout("secondary"));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,6 +297,7 @@ impl Shell {
                     .aria_label(title.clone())
                     .group("tab")
                     .h(px(if active { 33. } else { 32. }))
+                    .when(!active, |tab| tab.mb(px(1.)))
                     // The desktop's three-tab fixture resolves its content-sized
                     // 240px flex bases to ~153px each (23.03). GPUI does not have
                     // the browser's intrinsic flex-item sizing, so use that final
@@ -432,9 +452,12 @@ impl Shell {
                     })
                     .flex_none()
                     .size(px(28.))
+                    .ml(px(15.))
+                    .mb(px(3.))
                     .rounded(px(6.))
                     .flex()
                     .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx)))
                     .child(icon("plus", 15., p.muted)),
@@ -460,6 +483,7 @@ impl Shell {
                         "Workspace actions"
                     },
                 )
+                .mb(px(3.))
                 .accessibility_id("workspace-actions")
                 .role(Role::Button)
                 .aria_label(if self.zh {
@@ -467,18 +491,43 @@ impl Shell {
                 } else {
                     "Workspace actions"
                 })
-                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                    this.panes.menu = if this.panes.menu.is_some() {
-                        None
-                    } else {
-                        Some(event.position())
-                    };
-                    cx.notify();
-                })),
+                .map(|button| self.workspace_menu_button(button, None, cx)),
             )
     }
 
-    pub(super) fn render_tab_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn workspace_menu_button(
+        &self,
+        button: Stateful<Div>,
+        focus: Option<PaneFocus>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
+        let measured = bounds.clone();
+        button
+            .relative()
+            .child(
+                canvas(move |at, _, _| measured.set(Some(at)), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if let Some(focus) = focus {
+                    this.panes.focus = focus;
+                }
+                this.panes.menu = this
+                    .panes
+                    .menu
+                    .is_none()
+                    .then(|| bounds.get().map_or(event.position(), |at| at.origin));
+                cx.notify();
+            }))
+    }
+
+    pub(super) fn render_tab_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let (selected, at) = self.panes.tab_menu.clone()?;
         let p = self.p;
         let zh = self.zh;
@@ -521,81 +570,105 @@ impl Shell {
                         cx.notify();
                     }),
                 )
-                .child(
-                    div()
-                        .id("tab-context-menu")
-                        .accessibility_id("tab-context-menu")
-                        .role(Role::Menu)
-                        .aria_label(if zh { "标签操作" } else { "Tab actions" })
-                        .absolute()
-                        .left(at.x)
-                        .top(at.y)
-                        .w(px(190.))
-                        .p(px(4.))
-                        .rounded(px(7.))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.border)
-                        .shadow(vec![BoxShadow {
-                            color: hsla(0., 0., 0., 0.2),
-                            offset: point(px(0.), px(5.)),
-                            blur_radius: px(16.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .child({
-                            let id = selected.clone();
-                            action("tab-close-current", if zh { "关闭当前" } else { "Close" })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.panes.tab_menu = None;
-                                    this.close_tab(&id, window, cx);
-                                }))
-                        })
-                        .child({
-                            let id = selected.clone();
-                            action(
-                                "tab-close-others",
-                                if zh { "关闭其他" } else { "Close others" },
-                            )
-                            .when(!has_others, |row| row.opacity(0.4))
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    let close: Vec<_> = this
-                                        .tabs
-                                        .iter()
-                                        .filter(|tab| *tab != &id)
-                                        .cloned()
-                                        .collect();
-                                    if close.is_empty() {
-                                        return;
-                                    }
-                                    this.panes.tab_menu = None;
-                                    for tab in close {
-                                        this.close_tab(&tab, window, cx);
-                                    }
-                                },
-                            ))
-                        })
+                .child(deferred(
+                    anchored()
+                        .position(at)
+                        .anchor(
+                            if at.y + px(82.) > window.viewport_size().height - px(8.)
+                                && at.y > px(90.)
+                            {
+                                Anchor::BottomLeft
+                            } else {
+                                Anchor::TopLeft
+                            },
+                        )
+                        .snap_to_window_with_margin(px(8.))
                         .child(
-                            action("tab-close-all", if zh { "关闭所有" } else { "Close all" })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let close = this.tabs.clone();
-                                    this.panes.tab_menu = None;
-                                    for tab in close {
-                                        this.close_tab(&tab, window, cx);
-                                    }
-                                })),
+                            div()
+                                .id("tab-context-menu")
+                                .accessibility_id("tab-context-menu")
+                                .role(Role::Menu)
+                                .aria_label(if zh { "标签操作" } else { "Tab actions" })
+                                .w(px(190.))
+                                .max_w(window.viewport_size().width - px(16.))
+                                .max_h(window.viewport_size().height - px(16.))
+                                .overflow_y_scroll()
+                                .p(px(4.))
+                                .rounded(px(7.))
+                                .bg(p.raised)
+                                .border_1()
+                                .border_color(p.border)
+                                .shadow(vec![BoxShadow {
+                                    color: hsla(0., 0., 0., 0.2),
+                                    offset: point(px(0.), px(5.)),
+                                    blur_radius: px(16.),
+                                    spread_radius: px(0.),
+                                    inset: false,
+                                }])
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                                .child({
+                                    let id = selected.clone();
+                                    action(
+                                        "tab-close-current",
+                                        if zh { "关闭当前" } else { "Close" },
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.panes.tab_menu = None;
+                                            this.close_tab(&id, window, cx);
+                                        },
+                                    ))
+                                })
+                                .child({
+                                    let id = selected.clone();
+                                    action(
+                                        "tab-close-others",
+                                        if zh { "关闭其他" } else { "Close others" },
+                                    )
+                                    .when(!has_others, |row| row.opacity(0.4))
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            let close: Vec<_> = this
+                                                .tabs
+                                                .iter()
+                                                .filter(|tab| *tab != &id)
+                                                .cloned()
+                                                .collect();
+                                            if close.is_empty() {
+                                                return;
+                                            }
+                                            this.panes.tab_menu = None;
+                                            for tab in close {
+                                                this.close_tab(&tab, window, cx);
+                                            }
+                                        },
+                                    ))
+                                })
+                                .child(
+                                    action(
+                                        "tab-close-all",
+                                        if zh { "关闭所有" } else { "Close all" },
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            let close = this.tabs.clone();
+                                            this.panes.tab_menu = None;
+                                            for tab in close {
+                                                this.close_tab(&tab, window, cx);
+                                            }
+                                        },
+                                    )),
+                                ),
                         ),
-                )
+                ))
                 .into_any_element(),
         )
     }
 
     pub(super) fn render_workspace_menu(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let at = self.panes.menu?;
@@ -605,7 +678,10 @@ impl Shell {
         let focused_session = focused
             .as_ref()
             .and_then(|id| self.sessions.iter().find(|session| &session.id == id));
-        let can_pop_out = focused_session.is_some_and(|session| !session.read_only);
+        let focused_room = focused
+            .as_ref()
+            .is_some_and(|id| self.rooms.contains_key(id));
+        let can_pop_out = focused_room || focused_session.is_some_and(|session| !session.read_only);
         let can_fork = focused_session.is_some_and(|session| {
             session.mode == "chat"
                 && !session.read_only
@@ -636,7 +712,6 @@ impl Shell {
                 .gap(px(8.))
                 .text_color(text_color)
                 .cursor_pointer()
-                .hover(move |row| row.bg(p.fill_hover))
                 .child(icon(glyph, 14., icon_color))
                 .child(text)
         };
@@ -652,235 +727,257 @@ impl Shell {
                         cx.notify();
                     }),
                 )
-                .child(
-                    div()
-                        .id("workspace-menu")
-                        .accessibility_id("workspace-menu")
-                        .role(Role::Menu)
-                        .aria_label(if zh {
-                            "工作区操作"
-                        } else {
-                            "Workspace actions"
-                        })
-                        .absolute()
-                        .right(px(8.))
-                        .top(at.y)
-                        .w(px(280.))
-                        .p(px(4.))
-                        .rounded(px(10.))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.border)
-                        .shadow(vec![BoxShadow {
-                            color: hsla(0., 0., 0., 0.25),
-                            offset: point(px(0.), px(8.)),
-                            blur_radius: px(24.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(deferred(
+                    anchored()
+                        .position(point(window.viewport_size().width - px(8.), at.y))
+                        .anchor(Anchor::TopRight)
+                        .snap_to_window_with_margin(px(8.))
                         .child(
-                            item(
-                                "workspace-fullscreen",
-                                "panel-right",
-                                if zh {
-                                    "全屏窗格"
+                            div()
+                                .id("workspace-menu")
+                                .accessibility_id("workspace-menu")
+                                .role(Role::Menu)
+                                .aria_label(if zh {
+                                    "工作区操作"
                                 } else {
-                                    "Fullscreen pane"
-                                },
-                                hsla(0., 0., 1., 1.),
-                                hsla(0., 0., 1., 1.),
-                            )
-                            .bg(p.primary)
-                            .hover(move |row| row.bg(p.primary))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.fullscreen {
-                                    this.fullscreen = false;
-                                    this.panes.fullscreen = None;
-                                } else {
-                                    this.panes.fullscreen = Some(this.panes.focus);
-                                    this.fullscreen = true;
-                                }
-                                this.panes.menu = None;
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            item(
-                                "workspace-split-horizontal",
-                                "columns-2",
-                                if zh { "左右拆分" } else { "Split right" },
-                                p.muted,
-                                p.text,
-                            )
-                            .when(self.panes.split.is_some(), |row| row.opacity(0.4))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.panes.split.is_some() {
-                                    return;
-                                }
-                                this.panes.split = Some(Split::Horizontal);
-                                this.panes.focus = if this.panes.secondary.is_some() {
-                                    PaneFocus::Secondary
-                                } else {
-                                    PaneFocus::Primary
-                                };
-                                this.panes.menu = None;
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            item(
-                                "workspace-split-vertical",
-                                "rows-2",
-                                if zh { "上下拆分" } else { "Split down" },
-                                p.muted,
-                                p.text,
-                            )
-                            .when(self.panes.split.is_some(), |row| row.opacity(0.4))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.panes.split.is_some() {
-                                    return;
-                                }
-                                this.panes.split = Some(Split::Vertical);
-                                this.panes.focus = if this.panes.secondary.is_some() {
-                                    PaneFocus::Secondary
-                                } else {
-                                    PaneFocus::Primary
-                                };
-                                this.panes.menu = None;
-                                cx.notify();
-                            })),
-                        )
-                        .when(can_pop_out, |menu| {
-                            menu.child(
-                                item(
-                                    "workspace-popout",
-                                    "picture-in-picture",
-                                    if zh {
-                                        "弹出为浮窗"
-                                    } else {
-                                        "Open floating window"
-                                    },
-                                    p.muted,
-                                    p.text,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.pop_out_session(cx);
-                                    },
-                                )),
-                            )
-                        })
-                        .when(focused_running, |menu| {
-                            menu.child(
-                                item(
-                                    "workspace-stop",
-                                    "square",
-                                    if self.panes.stop_confirm.as_deref()
-                                        == self.focused_session_id()
-                                    {
+                                    "Workspace actions"
+                                })
+                                .w(px(280.))
+                                .max_w(window.viewport_size().width - px(16.))
+                                .max_h(window.viewport_size().height - px(16.))
+                                .overflow_y_scroll()
+                                .p(px(4.))
+                                .rounded(px(10.))
+                                .bg(p.raised)
+                                .border_1()
+                                .border_color(p.border)
+                                .shadow(vec![BoxShadow {
+                                    color: hsla(0., 0., 0., 0.25),
+                                    offset: point(px(0.), px(8.)),
+                                    blur_radius: px(24.),
+                                    spread_radius: px(0.),
+                                    inset: false,
+                                }])
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    item(
+                                        "workspace-fullscreen",
+                                        "panel-right",
                                         if zh {
-                                            "确认结束会话进程"
+                                            "全屏窗格"
                                         } else {
-                                            "Confirm end session process"
-                                        }
-                                    } else if zh {
-                                        "结束会话进程"
-                                    } else {
-                                        "End session process"
-                                    },
-                                    rgb(0xff3b30).into(),
-                                    rgb(0xff3b30).into(),
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        let target =
-                                            this.focused_session_id().map(ToOwned::to_owned);
-                                        if this.panes.stop_confirm == target && target.is_some() {
-                                            this.stop_active_session(cx);
-                                        } else {
-                                            this.panes.stop_confirm = target;
+                                            "Fullscreen pane"
+                                        },
+                                        hsla(0., 0., 1., 1.),
+                                        hsla(0., 0., 1., 1.),
+                                    )
+                                    .bg(p.primary)
+                                    .hover(move |row| row.bg(p.primary))
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            if this.fullscreen {
+                                                this.fullscreen = false;
+                                                this.panes.fullscreen = None;
+                                            } else {
+                                                this.panes.fullscreen = Some(this.panes.focus);
+                                                this.fullscreen = true;
+                                            }
+                                            this.panes.menu = None;
                                             cx.notify();
-                                        }
-                                    },
-                                )),
-                            )
-                        })
-                        .child(
-                            item(
-                                "workspace-close-pane",
-                                "x",
-                                if zh { "关闭窗格" } else { "Close pane" },
-                                p.faint,
-                                p.faint,
-                            )
-                            .when(self.panes.split.is_none(), |row| row.opacity(0.4))
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    if this.panes.split.is_none() {
-                                        return;
-                                    }
-                                    if this.panes.focus == PaneFocus::Secondary {
-                                        this.dismiss_secondary(cx);
-                                    } else if let Some(promote) = this.panes.secondary.take() {
-                                        this.panes.split = None;
-                                        this.panes.focus = PaneFocus::Primary;
-                                        this.panes.fullscreen = None;
-                                        this.fullscreen = false;
-                                        this.open_session(promote, window, cx);
-                                    } else {
-                                        this.dismiss_secondary(cx);
-                                    }
-                                    this.panes.stop_confirm = None;
-                                    this.panes.menu = None;
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .when(can_fork, |menu| {
-                            menu.child(
-                                div()
-                                    .mt(px(2.))
-                                    .pt(px(4.))
-                                    .border_t_1()
-                                    .border_color(p.border)
-                                    .child(
-                                        div()
-                                            .id("workspace-fork-session")
-                                            .accessibility_id("workspace-fork-session")
-                                            .role(Role::Button)
-                                            .aria_label(if zh {
-                                                "分叉会话"
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    item(
+                                        "workspace-split-horizontal",
+                                        "columns-2",
+                                        if zh { "左右拆分" } else { "Split right" },
+                                        p.muted,
+                                        p.text,
+                                    )
+                                    .hover(move |row| row.bg(p.fill_hover))
+                                    .when(self.panes.split.is_some(), |row| row.opacity(0.4))
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            if this.panes.split.is_some() {
+                                                return;
+                                            }
+                                            this.panes.split = Some(Split::Horizontal);
+                                            this.panes.focus = if this.panes.secondary.is_some() {
+                                                PaneFocus::Secondary
                                             } else {
-                                                "Fork session"
-                                            })
-                                            .h(px(24.))
-                                            .w_full()
-                                            .rounded(px(6.))
-                                            .border_1()
-                                            .border_color(p.border)
-                                            .bg(p.control)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(12.))
-                                            .cursor_pointer()
-                                            .hover(move |row| row.bg(p.fill_hover))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.fork_focused_session(cx)
-                                            }))
-                                            .child(if zh {
-                                                "分叉会话"
+                                                PaneFocus::Primary
+                                            };
+                                            this.panes.menu = None;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    item(
+                                        "workspace-split-vertical",
+                                        "rows-2",
+                                        if zh { "上下拆分" } else { "Split down" },
+                                        p.muted,
+                                        p.text,
+                                    )
+                                    .hover(move |row| row.bg(p.fill_hover))
+                                    .when(self.panes.split.is_some(), |row| row.opacity(0.4))
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            if this.panes.split.is_some() {
+                                                return;
+                                            }
+                                            this.panes.split = Some(Split::Vertical);
+                                            this.panes.focus = if this.panes.secondary.is_some() {
+                                                PaneFocus::Secondary
                                             } else {
-                                                "Fork session"
+                                                PaneFocus::Primary
+                                            };
+                                            this.panes.menu = None;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .when(can_pop_out, |menu| {
+                                    menu.child(
+                                        item(
+                                            "workspace-popout",
+                                            "picture-in-picture",
+                                            if zh {
+                                                "弹出为浮窗"
+                                            } else {
+                                                "Open floating window"
+                                            },
+                                            p.muted,
+                                            p.text,
+                                        )
+                                        .hover(move |row| row.bg(p.fill_hover))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.pop_out_session(cx);
                                             }),
-                                    ),
-                            )
-                        }),
-                )
+                                        ),
+                                    )
+                                })
+                                .when(focused_running, |menu| {
+                                    menu.child(
+                                        item(
+                                            "workspace-stop",
+                                            "square",
+                                            if self.panes.stop_confirm.as_deref()
+                                                == self.focused_session_id()
+                                            {
+                                                if zh {
+                                                    "确认结束会话进程"
+                                                } else {
+                                                    "Confirm end session process"
+                                                }
+                                            } else if zh {
+                                                "结束会话进程"
+                                            } else {
+                                                "End session process"
+                                            },
+                                            rgb(0xff3b30).into(),
+                                            rgb(0xff3b30).into(),
+                                        )
+                                        .hover(move |row| row.bg(p.fill_hover))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                let target = this
+                                                    .focused_session_id()
+                                                    .map(ToOwned::to_owned);
+                                                if this.panes.stop_confirm == target
+                                                    && target.is_some()
+                                                {
+                                                    this.stop_active_session(cx);
+                                                } else {
+                                                    this.panes.stop_confirm = target;
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    item(
+                                        "workspace-close-pane",
+                                        "x",
+                                        if zh { "关闭窗格" } else { "Close pane" },
+                                        p.faint,
+                                        p.faint,
+                                    )
+                                    .hover(move |row| row.bg(p.fill_hover))
+                                    .when(self.panes.split.is_none(), |row| row.opacity(0.4))
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            if this.panes.split.is_none() {
+                                                return;
+                                            }
+                                            if this.panes.focus == PaneFocus::Secondary {
+                                                this.dismiss_secondary(cx);
+                                            } else if let Some(promote) =
+                                                this.panes.secondary.take()
+                                            {
+                                                this.panes.split = None;
+                                                this.panes.focus = PaneFocus::Primary;
+                                                this.panes.fullscreen = None;
+                                                this.fullscreen = false;
+                                                this.open_session(promote, window, cx);
+                                            } else {
+                                                this.dismiss_secondary(cx);
+                                            }
+                                            this.panes.stop_confirm = None;
+                                            this.panes.menu = None;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .when(can_fork, |menu| {
+                                    menu.child(
+                                        div()
+                                            .mt(px(2.))
+                                            .pt(px(4.))
+                                            .border_t_1()
+                                            .border_color(p.border)
+                                            .child(
+                                                div()
+                                                    .id("workspace-fork-session")
+                                                    .accessibility_id("workspace-fork-session")
+                                                    .role(Role::Button)
+                                                    .aria_label(if zh {
+                                                        "分叉会话"
+                                                    } else {
+                                                        "Fork session"
+                                                    })
+                                                    .h(px(24.))
+                                                    .w_full()
+                                                    .rounded(px(6.))
+                                                    .border_1()
+                                                    .border_color(p.border)
+                                                    .bg(p.control)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(12.))
+                                                    .cursor_pointer()
+                                                    .hover(move |row| row.bg(p.fill_hover))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.fork_focused_session(cx)
+                                                    }))
+                                                    .child(if zh {
+                                                        "分叉会话"
+                                                    } else {
+                                                        "Fork session"
+                                                    }),
+                                            ),
+                                    )
+                                }),
+                        ),
+                ))
                 .into_any_element(),
         )
     }
@@ -1048,6 +1145,18 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.p;
+        // `visible_room` historically assumed a single active surface. A room
+        // hosted in the secondary pane must continue polling and refreshing,
+        // including after the two panes trade places through tab activation.
+        // Reconcile here because every path that changes pane topology renders
+        // the workspace, while the group catalogue itself remains single-pane.
+        for (id, room) in &self.rooms {
+            let visible = self.active.as_deref() == Some(id.as_str())
+                || self.panes.secondary.as_deref() == Some(id.as_str());
+            if room.read(cx).is_visible() != visible {
+                room.update(cx, |room, cx| room.set_visible(visible, cx));
+            }
+        }
         let secondary_id = self
             .panes
             .secondary
@@ -1223,13 +1332,13 @@ impl Shell {
                                 } else {
                                     "Secondary pane actions"
                                 })
-                                .on_click(cx.listener(
-                                    |this, event: &ClickEvent, _, cx| {
-                                        this.panes.focus = PaneFocus::Secondary;
-                                        this.panes.menu = Some(event.position());
-                                        cx.notify();
-                                    },
-                                )),
+                                .map(|button| {
+                                    self.workspace_menu_button(
+                                        button,
+                                        Some(PaneFocus::Secondary),
+                                        cx,
+                                    )
+                                }),
                             ),
                     )
                     .child(div().flex_1().min_h_0().child(view))

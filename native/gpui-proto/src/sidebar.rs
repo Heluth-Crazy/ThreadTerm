@@ -3,8 +3,9 @@
 //! "其他 N 个分支"; past the five newest quiet sessions a branch folds the rest into "更早的 N 个会话"; settled
 //! (archived) sessions leave the tree for the 已收尾 shelf. Sessions sort waiting-for-approval first, then newest first.
 //!
-//! The fold state is view-local (the desktop also does not persist it); Recent and the shelf are rendered by the
-//! shell around this projection.
+//! Fold membership is projected here, while the shell persists the native installation's open/closed choices like
+//! the desktop `useCatalogFolds` hook. Recent and the settled shelf are rendered and restored by the shell around
+//! this projection; fixtures remain isolated from those saved preferences.
 
 use std::collections::{HashMap, HashSet};
 
@@ -224,27 +225,6 @@ mod tests {
     }
 
     #[test]
-    fn five_quiet_sessions_remain_above_the_older_fold() {
-        let sessions: Vec<_> = (0..6)
-            .map(|index| session(&format!("session-{index}"), "chat", None))
-            .collect();
-        let folds = HashSet::new();
-
-        let rows = tree(&sessions, &folds).rows();
-
-        assert_eq!(
-            rows.iter()
-                .filter(|row| matches!(row, Row::Session { .. }))
-                .count(),
-            5
-        );
-        assert!(matches!(
-            rows.last(),
-            Some(Row::OlderSessions { count: 1, .. })
-        ));
-    }
-
-    #[test]
     fn terminal_badge_excludes_archived_and_hidden_sessions() {
         let mut archived = session("archived", "terminal", None);
         archived.archived = true;
@@ -259,6 +239,32 @@ mod tests {
         value.visibility = Box::leak(Box::new(visibility));
         assert_eq!(value.terminal_count(), 1);
     }
+
+    #[test]
+    fn quiet_sessions_keep_three_then_fold_the_remainder() {
+        let sessions = vec![
+            session("one", "chat", None),
+            session("two", "chat", None),
+            session("three", "chat", None),
+            session("four", "chat", None),
+            session("five", "chat", None),
+        ];
+        let folds = HashSet::new();
+        let rows = tree(&sessions, &folds).rows();
+        let visible = rows
+            .iter()
+            .filter(|row| matches!(row, Row::Session { depth: 0, .. }))
+            .count();
+        assert_eq!(visible, 3);
+        assert!(matches!(
+            rows.last(),
+            Some(Row::OlderSessions {
+                count: 2,
+                open: false,
+                ..
+            })
+        ));
+    }
 }
 
 pub enum Row<'a> {
@@ -270,6 +276,10 @@ pub enum Row<'a> {
         count: usize,
     },
     Branch {
+        project_id: String,
+        path: String,
+        missing: bool,
+        empty: bool,
         key: String,
         name: String,
         attention: &'static str,
@@ -353,11 +363,35 @@ impl<'a> Tree<'a> {
                 .is_none_or(|d| !ids.contains(d.parent_session_id.as_str()))
         };
         // `activeDelegateParents`: a parent whose delegate still works stays shown.
-        let working_parents: HashSet<&str> = visible
+        let mut working_parents: HashSet<&str> = visible
             .iter()
-            .filter(|s| live(s))
-            .filter_map(|s| s.delegation.as_ref().map(|d| d.parent_session_id.as_str()))
+            .filter_map(|s| s.delegation.as_ref())
+            .filter(|d| {
+                matches!(
+                    d.state.as_str(),
+                    "starting"
+                        | "running"
+                        | "awaiting_parent"
+                        | "awaiting_user"
+                        | "cancelling"
+                        | "cancel_failed"
+                )
+            })
+            .map(|d| d.parent_session_id.as_str())
             .collect();
+        let mut selected = self.active;
+        let mut ancestors = HashSet::new();
+        while let Some(parent) = selected
+            .and_then(|id| visible.iter().find(|s| s.id == id))
+            .and_then(|s| s.delegation.as_ref())
+            .map(|d| d.parent_session_id.as_str())
+        {
+            if !ancestors.insert(parent) {
+                break;
+            }
+            working_parents.insert(parent);
+            selected = Some(parent);
+        }
         let pinned = |s: &Session| {
             live(s)
                 || Some(s.id.as_str()) == self.active
@@ -560,6 +594,10 @@ impl<'a> Tree<'a> {
                     .max_by_key(|state| rank(state))
                     .unwrap_or("ended");
                 rows.push(Row::Branch {
+                    project_id: project.id.clone(),
+                    path: tree.path.clone(),
+                    missing: tree.missing,
+                    empty: sessions.is_empty(),
                     key: key.clone(),
                     name: label(tree, self.zh),
                     attention,
