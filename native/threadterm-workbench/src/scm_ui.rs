@@ -856,6 +856,7 @@ impl Workbench {
     pub(super) fn parity_review_ui(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut body = column()
             .id("agent-changes")
+            .accessibility_id("agent-changes")
             .size_full()
             .overflow_y_scroll()
             .p(px(10.))
@@ -910,6 +911,55 @@ impl Workbench {
                     )
                     .into_any_element();
             }
+            if let Some((summary, detail)) = review
+                .checkpoints
+                .iter()
+                .find(|checkpoint| checkpoint.status == "failed" && checkpoint.error.is_some())
+                .and_then(|checkpoint| checkpoint.error.as_ref())
+                .and_then(|detail| {
+                    crate::review::compact_git_error(detail)
+                        .map(|summary| (summary, detail.clone()))
+                })
+                .filter(|(summary, _)| self.issue.as_deref() != Some(summary.as_str()))
+            {
+                body = body.child(
+                    div()
+                        .id("agent-checkpoint-error")
+                        .accessibility_id("agent-checkpoint-error")
+                        .p(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .rounded(px(6.))
+                        .bg(self.theme.background)
+                        .text_color(self.theme.danger)
+                        .child(summary)
+                        .child(
+                            self.text_button(
+                                "agent-checkpoint-error-details",
+                                self.t("Details", "详情"),
+                            )
+                            .accessibility_id("agent-checkpoint-error-details")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_issue_detail = !this.show_issue_detail;
+                                cx.notify();
+                            })),
+                        )
+                        .when(self.show_issue_detail, |banner| {
+                            banner.child(
+                                div()
+                                    .id("agent-checkpoint-error-detail")
+                                    .accessibility_id("agent-checkpoint-error-detail")
+                                    .font_family(self.theme.mono_font.clone())
+                                    .text_size(px(11.))
+                                    .text_color(self.theme.muted)
+                                    .max_h(px(160.))
+                                    .overflow_y_scroll()
+                                    .child(detail),
+                            )
+                        }),
+                );
+            }
             let ready = review.checkpoints.iter().any(|c| c.status == "ready");
             body = body.child(line().mt(px(6.)).ml(px(4.)).mr(px(-2.)).flex_none().h(px(22.)).child(div().flex_1().text_size(px(11.)).text_color(self.theme.muted)
                 .child(if ready {self.t("Since latest checkpoint", "最新检查点以来")} else {self.t("No checkpoint yet", "暂无检查点")}))
@@ -963,13 +1013,25 @@ impl Workbench {
                         .map(str::to_owned),
                 };
                 let counts = if file.binary == Some(true) {
-                    self.t("Binary", "二进制").into()
+                    div()
+                        .text_size(px(11.))
+                        .text_color(self.theme.muted)
+                        .child(self.t("Binary", "二进制"))
                 } else {
-                    format!(
-                        "+{}  −{}",
-                        file.added.unwrap_or(0),
-                        file.removed.unwrap_or(0)
-                    )
+                    div()
+                        .flex()
+                        .gap(px(4.))
+                        .text_size(px(11.))
+                        .child(
+                            div()
+                                .text_color(self.theme.success)
+                                .child(format!("+{}", file.added.unwrap_or(0))),
+                        )
+                        .child(
+                            div()
+                                .text_color(self.theme.danger)
+                                .child(format!("−{}", file.removed.unwrap_or(0))),
+                        )
                 };
                 body = body.child(
                     self.row(format!("review/{}", file.path))

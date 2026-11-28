@@ -1739,6 +1739,8 @@ impl Workbench {
         self.confirm_reload = false;
         self.jump = None;
         self.issue = None;
+        self.issue_detail = None;
+        self.show_issue_detail = false;
         cx.notify()
     }
     pub fn open_file(

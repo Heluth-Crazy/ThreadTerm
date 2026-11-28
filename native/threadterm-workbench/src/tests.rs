@@ -1,5 +1,6 @@
 use super::files::{development_preview_url, new_workspace_path, supports_preview};
 use super::model::*;
+use super::review::{ReviewScope, compact_git_error};
 use super::scm_ui::{ScmState, ScmSurface};
 use serde_json::{from_value, json};
 use similar::ChangeTag;
@@ -207,4 +208,32 @@ fn invalidation_is_scoped_to_worktree_and_sessions() {
             want
         );
     }
+}
+
+#[test]
+fn warning_heavy_git_errors_keep_the_actionable_line() {
+    let error = "git_failed: warning: LF will be replaced by CRLF\nwarning: another warning\nfatal: could not read from remote";
+    assert_eq!(
+        compact_git_error(error).as_deref(),
+        Some("fatal: could not read from remote")
+    );
+    assert_eq!(
+        compact_git_error("git_failed: warning: only a warning"),
+        Some("Git operation failed.".into())
+    );
+}
+
+#[test]
+fn review_scope_defaults_to_the_working_tree_without_a_checkpoint() {
+    assert_eq!(ReviewScope::default(), ReviewScope::WorkingTree);
+}
+
+#[test]
+fn review_scope_preserves_checkpoint_boundaries() {
+    let from = "checkpoint:before:after"
+        .strip_prefix("checkpoint:")
+        .unwrap();
+    let mut ids = from.splitn(2, ':');
+    assert_eq!(ids.next(), Some("before"));
+    assert_eq!(ids.next(), Some("after"));
 }

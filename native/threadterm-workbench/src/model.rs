@@ -276,6 +276,9 @@ pub(crate) struct Checkpoint {
     pub label: Option<String>,
     pub status: String,
     pub kind: String,
+    #[serde(rename = "turnId")]
+    pub turn_id: Option<String>,
+    pub error: Option<String>,
 }
 #[derive(Deserialize)]
 pub(crate) struct Review {
