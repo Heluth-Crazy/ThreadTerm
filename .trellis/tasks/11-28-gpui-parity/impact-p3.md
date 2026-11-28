@@ -1,0 +1,8 @@
+This worktree has no .codegraph directory. The main checkout supplies the Trellis workflow, layer specifications, task brief, desktop sources and audit. Local references were traced with rg before editing.
+
+| Change | Callers and affected files | Risk and verification |
+| --- | --- | --- |
+| Workbench search, queue_search, refresh, request, new/set_scope/select_view, search_ui | input change subscriptions, header refresh, runtime event, view switch in lib.rs/ui.rs; scoped filesystem.search | Late results, filtered requests and invalid expressions. Test supersession, pending/error/empty transitions; inspect named UIA rows and reveal actions. |
+| Workbench::render and shared UI helpers | Workbench host + standalone workbench demo; files, source control, review and search renderers | Header actions must stay visible, scrollable results and file workspace must update without losing selection or drafts. |
+| Shell::render, new, toggle_panel, panel_theme, tool_group, sync_panel, tab bar and terminal host hooks | top-level session shell, all workbench views, Browser and TerminalView | Conflicts with the shell worker. Isolate the behavior in owned modules with tagged hooks; verify geometry, dark surface, divider reset, mouse exit and keyboard. |
+| ChatView composer attach/read/send/queue and WorkbenchEvent | Workbench file-recipient action through the shell to the chosen native chat | Render a removable file context and match the desktop message envelope. Attachments are session-scoped. Snapshot submitted attachments so success only clears that submission; cancellation, failure and later additions retain their draft data. |

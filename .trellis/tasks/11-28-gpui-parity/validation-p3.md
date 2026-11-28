@@ -1,0 +1,11 @@
+# P3 validation notes
+
+The first isolated probe found a main-thread stack overflow when opening Source Control on the audit worktree. Investigation reached level 3, following the tool switch through shell rendering, the workbench status request and group/row construction. The earlier source constructed every change row eagerly in a single render. The updated workbench separates the surfaces and virtualizes the change list, then verifies the same entry point with the reconstructed 1,494-file inventory. The private execution trace records the failed Source Control recipe and its later successful runs. The final UIA tree reports the audited group counts, and PrintWindow shows the visible rows.
+
+The README probe exposed a preview request being cleared while the file was loading. The normal file-opening probe was repeated after fixing that transition. The archived terminal probe is compared against the first Windows banner and the final prompt in both themes. The audit database contains the full replay stream and a 152 × 44 recorded geometry. The regression test feeds the control sequences to the parser and compares saved-grid and constrained-grid behavior.
+
+The file creation unit test exposed acceptance of rooted input (level 1). Relative paths may contain nested segments and Windows path separators. Absolute paths, drive prefixes, empty segments, and parent traversal are rejected before the filesystem request.
+
+A real manual checkpoint initially failed when Git for Windows exceeded MAX_PATH in the deeper disposable clone. The failing literal path came from the copied audit’s npm cache. After enabling Git long paths only in the private QA home, the same normal UI action created a ready checkpoint for the isolated terminal session. The default chat’s empty baseline was retained. The archived session’s stored launch directory was also redirected in the copied database before testing Rerun; its child was cmd.exe with no arguments.
+
+File and folder operations, review drafts and session document pins use the release backend and the private clone. The browser hover probe serves a single static page over loopback. UI input is posted to the private desktop window and each captured source records its observed DPI. Native screenshots and UIA traces remain under the P3 evidence directory.
