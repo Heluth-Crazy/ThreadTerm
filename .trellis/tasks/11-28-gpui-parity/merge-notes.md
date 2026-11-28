@@ -1,0 +1,69 @@
+# Native parity merge
+
+## Integration decisions
+
+The integration uses P2's extracted shell modules. The incoming branch had 20 conflict blocks in its original shell file. The merge worktree has no CodeGraph index. I traced the competing call paths from the two parents, their common ancestor, and the desktop route in `renderer/src/App.tsx`.
+
+| Overlap | Resolution and affected paths |
+| --- | --- |
+| Home | The P2 Home showed a new-session shortcut and six recent sessions. It served the same destination as P4's Workbench. Startup, the brand and closing the last tab use P4's full landing page. Explicit session, group, fixture and machine launch targets retain their own paths. |
+| Catalogue | P2's sidebar and project/worktree overview navigate within a project. P4's All Terminals page owns the cross-project catalogue. Its default scope and the sidebar badge both call `Store::current_terminal`. The badge test exercises the same predicate for archived and removed sessions. Inbox navigation uses P4's pending-work count, so reading an outstanding decision doesn't lower it. The bell retains P2's unread count. |
+| Run and folder scope | The run picker retains P2's request tickets, scope validation before launch, per-tab folder choices and error/retry UI. A group room resolves P1's group folder inside the session-page guard. File tabs and the editor belong to the resolved workbench scope. |
+| Header and panels | P2 owns the frame, breadcrumbs, branch query, Run split button and anchored tooltips. P3 supplies the shared tool buttons, file tabs, file workspace, terminal state, per-view widths and 12 px keyboard-accessible divider with double-click reset. The scoped Git status query supplies the changed-file badge even before the workbench opens. The restored frame provides the 11 px inset once. P3's terminal status and recorded geometry synchronize when a view binds and when the store changes, including P2's secondary pane. |
+| Session switching | Opening a session dismisses both pickers, switches from a file preview, records P4's durable recent history, updates P2's open-tab MRU and split panes, resets catalogue/run scope as needed, synchronizes the scoped panel and browser, and moves focus when eligible. |
+| Back and pages | Session Back follows the desktop route to the branch or All Terminals. The brand reaches the Workbench. P4 owns the page headers and search picker. The plus in the tab strip opens the picker and the sidebar compose action creates a session. |
+
+## Automated verification
+
+- The merge target was seeded with 40,199 files from the shared debug target. I touched the five workspace crates' Rust sources once, then rebuilt under the machine Cargo lock with one build job and line-table debug information.
+- The four requested crates passed 178 tests in one serial run. GPUI passed 123, Workbench 33, Terminal 12 and Client 10. Comparing the names of the GPUI tests across all four worker tips found 123 distinct tests, all present in the merged app. The additional Protocol test from P3's verification also passed.
+- The working-tree fast check passed all 14 stages, including 1,359 renderer tests.
+- All four private replay runtimes were stopped by recorded PID. Cargo cleaned the dedicated merge target under the machine lock, releasing 19.5 GiB across 41,009 files. The replay executable, scripts, screenshots and receipts are retained in the QA evidence directory.
+- The build reports an unused group label helper. A first compilation also identified a private recent-session field used by the catalogue. Restoring its crate visibility resolved that error.
+- [Build log](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/cargo-build-final.log>) · [Native tests](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/cargo-test-final.log>) · [Protocol test](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/cargo-test-protocol.log>) · [Fast check](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/check-fast-final.log>)
+
+The replay executable's SHA-256 is `fcc91f172acc558d1339135a75786f58bba673eddccd0ec267f1556a855cee47`. [Verified executable](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/final/app/threadterm-gpui-proto.exe>)
+
+## Native replay comparisons
+
+Each replay used its numbered private pipe, an isolated audit-data copy and PrintWindow on a private Windows desktop. P2 and P3 needed reconstructed copies of the retained fixture. P3's file and Git actions ran inside its disposable repository. The screenshots, UI Automation trees and per-control comparisons are in the [merged evidence directory](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/>).
+
+### P1 chat and group rooms
+
+All 20 light/dark states passed the worker's verifier, including question controls, provider menus, queue edit and withdrawal, tool disclosure, keyboard message navigation and group handoffs. The 87 per-finding pairs resolved every desktop and native control anchor and matched the original comparison dimensions. The extra group replay opened the run picker with 40 commands for the group's worktree. Back reached the scoped overview and the brand reached the full Workbench. [State verification and group evidence](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p1/verification.md>) · [87 finding pairs](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p1/after/by-id/>)
+
+P2's outer frame places the chat composer 11 px higher. Its header tools are 6 px shorter than P1's old buttons. The sidebar starts 11 px farther in, and the session rows are 12 px narrower. A focused composer can show the focus ring after session selection. [P1 screenshots](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p1/shots/>)
+
+The new frame and workspace-actions button bring P1's two partial findings closer to the desktop. The group rename target now measures 956 × 22 px, compared with 978 × 22 in P1 and 960 × 22 on desktop. The delegates button's right edge moved from x1428 to x1393, five pixels beyond desktop. [Group measurements](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p1/native-evidence/14-group.json>) · [Delegate measurements](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p1/native-evidence/39-delegates.json>)
+
+### P2 shell, tabs and window frame
+
+The final replay produced all 30 P2 states and all 126 finding pairs. The largest visible differences are in the dark group room, where P1 supplies the messages and composer, the dark file view, where P3 supplies the workspace, and the dark Inbox, where P4 groups the rows. The frame, menu placement and shell controls survived in both themes. [Worker-to-merge comparison](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/comparison-p2/report.md>) · [Six largest changes side by side](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/comparison-p2/high-difference-contact-sheet.png>)
+
+An unassigned session showed the folder prompt and then the branch for the explicitly chosen folder. Two loopback pages verified browser sharing in one folder, isolation across folders and restoration on return. All 15 pane transitions passed, including split directions, group pop-outs, closing by MRU, fullscreen, typing after dismissing Settings and retaining workbench search focus across a sidebar switch. An ended terminal opened directly in a secondary pane exposed Rerun before it had ever been primary. [Scope and browser observations](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p2/after/behaviour/shell-scope-results.json>) · [Pane transitions](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p2/after/behaviour/pane-focus-results.json>)
+
+Run lookup and launch failures exposed Retry. Removing a saved command after lookup produced zero launches. An empty project displayed the empty-command message. Returning to a previous scope rejected the earlier request in the Rust test. The short-window menu scrolled to its last action, and the full-height menu flipped above a low click. Palette keys scrolled the selection into view. A private terminal received typed input, and the project menu released only the disposable idle process. [Run retry](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p2/after/behaviour/run-start-results.json>) · [Empty and catalogue states](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p2/after/behaviour/extra-shell-results.json>) · [Keyboard and process receipts](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p2/after/behaviour/>)
+
+At 1440 × 900, five capture-free cold launches per frame mode had zero callback gaps over 33 ms, both idle and scrolling. Median scrolling p50/p95 was 15.5/30.2 ms in each mode. P2's worker measured 15.4/30.3 ms transparent and 15.4/30.2 ms opaque. Another 20 launches alternated the starting order and captured the frame. Across those launches there were three idle gaps above 33 ms and zero while scrolling. The task island expanded from 240 × 36 to 420 × 228 while the foreground window stayed the same. WebView2 hid under the palette and restored the same child window on dismissal. [Capture-free timings](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p2/frame-evidence-clean/timings.json>) · [P2 final verification](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p2/verification.md>)
+
+### P3 files, search, Git, browser and terminal
+
+The eight baseline recipes produced 66 verified comparison pairs. The Files panel and its divider retain the original bounds. At 1440 × 900 the divider measures 12 × 832 at (1119, 57). Inside the panel P2 adds a 28 px project/branch label above P3's controls. The Git badge can appear before any workbench panel opens, including on the browser and terminal surfaces. Its width depends on the private worktree's change count. The capture driver waits for this asynchronous header measurement before clicking Files. The light and dark saved-terminal shots retain the ended footer and recorded output. [Per-finding manifest](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p3/after/manifest.json>) · [Saved-terminal checks](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p3/after/terminal-after-check.json>)
+
+The corrected regex returned README results. The staged-selection probe showed both paths and a count of two, then a count of one when selecting one path. The divider reset on double-click, resized by keyboard and stopped on window leave. The loopback browser produced zero page-coloured pixels inside the tooltip band and painted the page below it. [Staged paths](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p3/after/staged-commit-selection.png>) · [Divider measurements](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p3/after/divider-leave-result.json>) · [Browser measurements](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p3/after/browser-tooltip-band.json>)
+
+The merged chat beside the workbench shows P1's reconnect diagnostic for the disconnected provider thread and the retained README context chip from the file-action probe. P2 groups the sidebar's completed delegates and displays the saved Run command in its split control. The shell's footer and toolbar geometry consequently differ from P3's standalone window. [Worker and merge side by side](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/worker-comparisons/>)
+
+The file comment survived closing and reopening, then recorded deletion at revision 2. The actual checkpoint reached ready with 28 skipped paths after enabling Git long paths in the disposable fixture. Rerun started one cmd.exe with no arguments in that private clone. [Runtime receipts](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p3/after/runtime-actions.json>)
+
+### P4 Workbench, picker, pages and Settings
+
+All 15 recipes completed with 44 audit pairs and seven Settings pairs. The ready Home showed Codex and an enabled New Chat button. The default catalogue and sidebar each showed 23 eligible sessions, and All Sessions rendered 40 cards. Searching by output produced one result and the selected worktree had 22. The failed-status filter found two sessions and the catalogue reported seven running, compared with three failed and six running in P4's earlier fixture. These counts and the order of the first few cards follow the current runtime state and MRU history. The delayed-create probe kept the draft, created one session in the chosen worktree and left the dismissed form closed. [P4 replay report](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p4/final-p4-report.md>) · [Creation receipt](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p4/after/delayed-create-state.json>)
+
+The visible Inbox count was 9 at first, 9 after reading, 10 when a new decision arrived, 10 after revealing it and 9 after resolving the original decision. The row stayed in place before reveal. The full Workbench's centred Agent and Create controls and the picker rows keep P4's screen coordinates. The frame moves the Inbox header and rows down 11 px. It narrows the four-column session cards by about 5–6 px each while preserving their 160 px height. The saved theme renders all eight requested colour swatches in the framed shell and P1's chat composer. [Inbox phases](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p4/after/inbox-bug-1-3/phase-state.json>) · [Settings and page comparisons](<D:/project/ThreadTerm/tt-qa-temp/parity-merge/p4/after/>)
+
+## Open issues
+
+- P1's group rename target and delegates trigger retain the 4 px and 5 px differences measured above.
+- The pinned GPUI renderer lacks a per-element backdrop blur. Native session menus and the session picker use a tinted background over the underlying window. [Shell decisions](questions-p2.md) · [Page decisions](questions-p4.md)
+- The native workbench API lacks a per-folder unsaved-editor query. Archive and remove confirmations can check session membership and revision, but cannot warn about private editor drafts. The desktop's Quick Open, external-file palette commands and browser annotation mode also have no native entry point. [Shell decisions](questions-p2.md)

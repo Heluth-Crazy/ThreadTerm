@@ -1050,16 +1050,8 @@ impl Shell {
     }
 
     pub(super) fn new_session_in_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let group = self.group_scope(cx);
-        let project = self
-            .active_project()
-            .or_else(|| group.as_ref().map(|g| g.project_id.clone()));
-        let cwd = self
-            .active
-            .as_deref()
-            .and_then(|id| self.store.read(cx).session(id))
-            .and_then(|s| s.worktree_path.clone())
-            .or_else(|| group.and_then(|g| g.worktree_path));
+        let scope = self.catalogue_scope.clone().or_else(|| self.panel_scope(cx));
+        let (project, cwd) = scope.map(|s| (Some(s.project_id), s.worktree_path)).unwrap_or_default();
         self.landing_new_session(project, cwd, None, String::new(), window, cx);
     }
 

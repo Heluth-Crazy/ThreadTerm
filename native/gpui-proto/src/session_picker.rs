@@ -95,26 +95,11 @@ impl Shell {
     }
 
     pub(super) fn pick_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let session = self
-            .sessions
-            .iter()
-            .find(|s| Some(&s.id) == self.active.as_ref());
-        let group = self.group_scope(cx);
-        let project = session
-            .and_then(|s| s.project_id.clone())
-            .or_else(|| group.as_ref().map(|g| g.project_id.clone()));
-        let root = self
-            .projects
-            .iter()
-            .find(|p| Some(&p.id) == project.as_ref())
-            .map(|p| p.path.clone())
-            .unwrap_or_default();
-        let folder = sidebar::canonical(
-            session
-                .and_then(|s| s.worktree_path.as_deref())
-                .or_else(|| group.as_ref().and_then(|g| g.worktree_path.as_deref()))
-                .unwrap_or(&root),
-        );
+        let scope = self.panel_scope(cx);
+        let project = scope.as_ref().map(|s| s.project_id.clone());
+        let root = self.projects.iter().find(|p| Some(&p.id) == project.as_ref())
+            .map(|p| p.path.clone()).unwrap_or_default();
+        let folder = sidebar::canonical(scope.as_ref().and_then(|s| s.worktree_path.as_deref()).unwrap_or(&root));
         let return_focus = window.focused(cx);
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(if self.zh {
