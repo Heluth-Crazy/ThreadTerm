@@ -140,6 +140,39 @@ pub(crate) fn new_workspace_path(parent: &str, name: &str) -> Option<String> {
 }
 
 impl Workbench {
+    fn move_tree_selection(&mut self, direction: i32, activate: bool, cx: &mut Context<Self>) {
+        let rows = self.tree.rows();
+        let Some(index) = (!rows.is_empty()).then(|| {
+            self.tree
+                .selected
+                .as_ref()
+                .and_then(|selected| rows.iter().position(|(_, entry)| entry.path == *selected))
+                .unwrap_or(0)
+        }) else {
+            return;
+        };
+        let next = if activate {
+            index
+        } else {
+            (index as i32 + direction).clamp(0, rows.len() as i32 - 1) as usize
+        };
+        let path = rows[next].1.path.clone();
+        let directory = rows[next].1.directory();
+        self.tree.selected = Some(path.clone());
+        self.file_workspace
+            .tree_scroll
+            .scroll_to_item(next, ScrollStrategy::Center);
+        if activate {
+            if directory {
+                self.toggle_dir(path, cx);
+                return;
+            }
+            self.open_file(path, None, cx);
+            return;
+        }
+        cx.notify();
+    }
+
     pub(super) fn clear_comment_input(&mut self) {
         self.file_workspace.comment = None;
         self.file_workspace.comment_path = None;
@@ -206,6 +239,7 @@ impl Workbench {
                 .into_any_element();
         }
         let entity = cx.entity();
+        let root_owner = entity.clone();
         // `uniform_list` owns the scrolling viewport. Giving its parent a
         // competing scrollbar prevents it from receiving a usable height.
         let mut tree = column().flex_1().min_h_0().p(px(6.));
@@ -215,6 +249,18 @@ impl Workbench {
         tree.id("files-tree")
             .role(Role::Tree)
             .aria_label(self.t("Files", "文件"))
+            .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _, cx| {
+                let (direction, activate) = match event.keystroke.key.as_str() {
+                    "up" => (-1, false),
+                    "down" => (1, false),
+                    "enter" | "space" => (0, true),
+                    _ => return,
+                };
+                root_owner.update(cx, |this, cx| {
+                    this.move_tree_selection(direction, activate, cx)
+                });
+                cx.stop_propagation();
+            }))
             .child(
                 uniform_list("explorer-tree", rows.len(), move |range, _, cx| {
                     let this = entity.read(cx);
@@ -236,6 +282,7 @@ impl Workbench {
                                 Glyph::ChevronRight
                             };
                             let owner = entity.clone();
+                            let key_owner = owner.clone();
                             this.row(format!("entry/{path}"))
                                 .role(Role::TreeItem)
                                 .aria_label(if dir {
@@ -272,7 +319,7 @@ impl Workbench {
                                     |row| row.child("●"),
                                 )
                                 .on_click(move |_, _, cx| {
-                                    owner.update(cx, |this, cx| {
+                                    key_owner.update(cx, |this, cx| {
                                         if dir {
                                             this.toggle_dir(path.clone(), cx)
                                         } else {
@@ -280,6 +327,21 @@ impl Workbench {
                                         }
                                     })
                                 })
+                                .on_key_down(
+                                    move |event: &KeyDownEvent, _: &mut Window, cx: &mut App| {
+                                        let key = event.keystroke.key.as_str();
+                                        let (direction, activate) = match key {
+                                            "up" => (-1, false),
+                                            "down" => (1, false),
+                                            "enter" | "space" => (0, true),
+                                            _ => return,
+                                        };
+                                        owner.update(cx, |this, cx| {
+                                            this.move_tree_selection(direction, activate, cx)
+                                        });
+                                        cx.stop_propagation();
+                                    },
+                                )
                         })
                         .collect()
                 })
@@ -1747,6 +1809,13 @@ impl Workbench {
         location: Option<(u32, u32)>,
         cx: &mut Context<Self>,
     ) {
+        if self.sidebar_list {
+            // ux-w1
+            self.tree.selected = Some(path.clone());
+            cx.emit(crate::sidebar::FileSelection { path, location });
+            cx.notify();
+            return;
+        }
         let changed = self.target.as_ref().map(Target::path) != Some(path.as_str());
         self.leave_detail(cx);
         self.visible = true;

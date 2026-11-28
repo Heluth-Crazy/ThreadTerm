@@ -5,11 +5,13 @@ mod files;
 mod git;
 mod model;
 pub mod panel_size;
+pub mod review; // ux-stub (W4)
 mod scm_actions;
 mod scm_compare;
 mod scm_rows;
 mod scm_ui;
 mod search;
+pub mod sidebar; // ux-w1
 pub mod switcher;
 mod ui;
 
@@ -88,6 +90,8 @@ enum Target {
         path: String,
     },
     Git(String, bool),
+    /// Whole working-tree review, including staged plus unstaged changes.
+    GitBranch(String),
     Compare {
         path: String,
         original_path: Option<String>,
@@ -114,6 +118,7 @@ impl Target {
             | Self::External { path: p, .. }
             | Self::File(p)
             | Self::Git(p, _)
+            | Self::GitBranch(p)
             | Self::Review { path: p, .. } => p,
         }
     }
@@ -162,6 +167,8 @@ pub enum WorkbenchEvent {
 pub struct Workbench {
     /// The host draws the view switcher itself (the app's header tool group): hide the panel's own strip.
     strip: bool,
+    sidebar_list: bool, // ux-w1
+    sidebar_focus: FocusHandle,
     client: Client,
     scope: Scope,
     lang: Language,
@@ -269,6 +276,8 @@ impl Workbench {
         }));
         let mut this = Self {
             strip: true,
+            sidebar_list: false, // ux-w1
+            sidebar_focus: cx.focus_handle(),
             client,
             scope,
             lang,

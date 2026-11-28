@@ -1,6 +1,32 @@
 use super::*;
 use crate::scm_ui::ScmSurface;
 
+/// Builds the branch review pair from the staged and unstaged views, so the
+/// Git sidebar opens exactly the aggregate change it counted.
+pub(crate) async fn branch_pair(
+    client: Client,
+    scope: Scope,
+    path: String,
+) -> anyhow::Result<Pair> {
+    let staged: Pair = client
+        .call(
+            "git.diff",
+            scope.params(json!({"path": path.clone(), "staged": true})),
+        )
+        .await?;
+    let unstaged: Pair = client
+        .call(
+            "git.diff",
+            scope.params(json!({"path": path, "staged": false})),
+        )
+        .await?;
+    Ok(Pair {
+        old_text: staged.old_text,
+        new_text: unstaged.new_text,
+        binary: staged.binary || unstaged.binary,
+    })
+}
+
 fn selected_commit_payload(
     status: &Status,
     selected_staged: &HashSet<String>,
@@ -336,6 +362,25 @@ impl Workbench {
         self.read_diff(target, cx)
     }
     pub(super) fn read_diff(&mut self, target: Target, cx: &mut Context<Self>) {
+        if let Target::GitBranch(path) = target {
+            let read = branch_pair(self.client.clone(), self.scope.clone(), path);
+            let compute = cx.background_spawn(async move {
+                let pair = read.await?;
+                Ok::<_, anyhow::Error>((!pair.binary).then(|| pair.rows()))
+            });
+            self.request(
+                "detail",
+                compute,
+                |this, rows, _| {
+                    this.detail = match rows {
+                        Some(rows) => Detail::Diff(rows),
+                        None => Detail::Notice(this.t("Binary file", "二进制文件").into()),
+                    }
+                },
+                cx,
+            );
+            return;
+        }
         let (method, params) = match target {
             Target::Git(path, staged) => (
                 "git.diff",
@@ -373,6 +418,7 @@ impl Workbench {
                 }
                 ("review.diff", args)
             }
+            Target::GitBranch(_) => unreachable!("handled before diff request"),
             _ => return,
         };
         let read = self.client.call::<Pair>(method, params);
