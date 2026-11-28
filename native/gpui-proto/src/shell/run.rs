@@ -99,9 +99,12 @@ pub struct RunState {
     search: Option<RunSearch>,
     start_ticket: u64,
     start: Option<(RunScope, u64)>,
-    pub(super) panel_open: bool,
+    pub(super) panel_scope: Option<RunScope>,
     editor: Option<RunEditor>,
     recents: BTreeMap<RunScope, RecentState>,
+    failures: BTreeMap<RunScope, (RunEntry, String)>,
+    needs_menu_focus: bool,
+    opener: Option<FocusHandle>,
 }
 
 struct RunEditor {
@@ -123,16 +126,26 @@ struct RecentState {
 
 #[derive(Clone)]
 struct RecentRun {
+    command_id: String,
     name: String,
     command: String,
     state: String,
     exit_code: Option<i64>,
 }
 
+fn order_recent_entries(entries: &mut [RunEntry], recent_ids: &[String]) {
+    entries.sort_by_key(|entry| {
+        recent_ids
+            .iter()
+            .position(|id| id == &entry.command_id)
+            .unwrap_or(usize::MAX)
+    });
+}
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct RunScope {
-    project: String,
-    cwd: String,
+pub(super) struct RunScope {
+    pub(super) project: String,
+    pub(super) cwd: String,
 }
 impl RunScope {
     fn current(shell: &Shell) -> Option<Self> {
@@ -142,7 +155,11 @@ impl RunScope {
     }
 }
 
-fn session_in_run_scope(session: &Session, scope: &RunScope, projects: &[ProjectRow]) -> bool {
+pub(super) fn session_in_run_scope(
+    session: &Session,
+    scope: &RunScope,
+    projects: &[ProjectRow],
+) -> bool {
     if session.project_id.as_deref() != Some(scope.project.as_str()) {
         return false;
     }
@@ -181,7 +198,18 @@ fn run_outcome(session: &Session, zh: bool) -> String {
     match session.status.as_str() {
         "starting" => t("Starting", "启动中").into(),
         "running" | "idle" | "waiting" => match readiness {
-            Some("ready") => t("Ready", "已就绪"),
+            Some("ready") => {
+                let port = run
+                    .and_then(|run| run["port"].as_u64())
+                    .map(|port| format!(":{port}"))
+                    .or_else(|| {
+                        run.and_then(|run| run["url"].as_str())
+                            .and_then(|url| url::Url::parse(url).ok())
+                            .and_then(|url| url.port().map(|port| format!(":{port}")))
+                    })
+                    .unwrap_or_default();
+                return format!("{} {port}", t("Ready", "就绪"));
+            }
             Some("waiting") => t("Starting", "启动中"),
             _ => t("Running", "运行中"),
         }
@@ -246,6 +274,10 @@ fn next_run_index(current: usize, delta: isize, count: usize) -> usize {
     }
 }
 
+fn needs_run_search(count: usize) -> bool {
+    count > 8
+}
+
 impl RunState {
     pub(super) fn covered(&self) -> bool {
         self.menu.is_some() || self.editor.is_some()
@@ -262,7 +294,7 @@ impl RunState {
         self.start = None;
         self.dismiss();
         self.editor = None;
-        self.panel_open = false;
+        self.panel_scope = None;
     }
     fn open(&mut self, scope: RunScope) -> bool {
         if self.menu.is_some() {
@@ -318,94 +350,158 @@ impl Shell {
                 "starting" | "running" | "idle" | "waiting"
             )
         });
-        let outcome = latest.map(|s| run_outcome(s, zh)).unwrap_or_else(|| {
-            if zh {
-                "选择命令".into()
-            } else {
-                "Choose a command".into()
-            }
-        });
         let name = last
             .as_ref()
             .map(|s| s.name.clone())
             .unwrap_or_else(|| if zh { "运行".into() } else { "Run".into() });
-        let stopping = active.map(|s| s.id.clone());
+        let label = if last.is_some() {
+            if zh {
+                format!("运行 {name}")
+            } else {
+                format!("Run {name}")
+            }
+        } else if zh {
+            "运行".into()
+        } else {
+            "Run".into()
+        };
+        let outcome = latest
+            .map(|session| run_outcome(session, zh))
+            .unwrap_or_else(|| {
+                if zh {
+                    "选择命令".into()
+                } else {
+                    "Choose a command".into()
+                }
+            });
         let expected_scope = scope.clone();
-        let busy = self.runs.start.is_some();
+        let busy = self
+            .runs
+            .start
+            .as_ref()
+            .is_some_and(|(start, _)| Some(start) == scope.as_ref());
+        let cached_failure = scope
+            .as_ref()
+            .and_then(|scope| self.runs.failures.get(scope));
+        let starting = busy
+            || cached_failure.is_none()
+                && latest.is_some_and(|session| {
+                    session.status == "starting"
+                        || active.is_some()
+                            && session
+                                .run
+                                .as_ref()
+                                .is_some_and(|r| r["readiness"] == "waiting")
+                });
+        let failed = cached_failure.is_some()
+            || latest.is_some_and(|session| {
+                !session
+                    .run
+                    .as_ref()
+                    .is_some_and(|r| r["stopRequested"] == true)
+                    && (session.status == "error"
+                        || session.exit_code.is_some_and(|code| code != 0))
+            });
+        let visible_label = if starting {
+            if zh {
+                "启动中".into()
+            } else {
+                "Starting".into()
+            }
+        } else if failed {
+            if zh { "失败".into() } else { "Failed".into() }
+        } else if active.is_some() {
+            outcome.clone()
+        } else {
+            label.clone()
+        };
+        let tooltip = if busy {
+            format!("{label} · {visible_label}")
+        } else if let Some((_, reason)) = cached_failure {
+            format!("{label} · {visible_label} · {reason}")
+        } else {
+            format!("{label} · {outcome}")
+        };
         div()
             .id("run-box")
-            .w(px(if compact { 185. } else { 380. }))
-            .min_w(px(92.))
-            .h(px(28.))
-            .px(px(3.))
+            .w(px(if compact { 60. } else { 172. }))
+            .h(px(26.))
             .flex()
             .items_center()
             .rounded(px(7.))
-            .bg(p.fill_hover)
             .child(
                 div()
                     .id("run-current")
                     .accessibility_id("run-current")
                     .role(Role::Button)
-                    .aria_label(if active.is_some() {
-                        if zh { "停止运行" } else { "Stop run" }
-                    } else if zh {
-                        "运行"
-                    } else {
-                        "Run"
-                    })
-                    .flex_none()
-                    .w(px(24.))
-                    .h(px(22.))
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |style| style.border_2().border_color(p.primary))
+                    .aria_label(tooltip.clone())
+                    .tooltip(move |window, cx| crate::tooltip(tooltip.clone(), window, cx))
+                    .w(px(if compact { 26. } else { 144. }))
+                    .min_w(px(if compact { 26. } else { 104. }))
+                    .h(px(26.))
+                    .px(px(if compact { 0. } else { 8. }))
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .rounded_l(px(7.))
+                    .gap(px(6.))
+                    .rounded(px(7.))
                     .when(!busy, |b| {
                         b.cursor_pointer()
                             .hover(move |s| s.bg(p.fill_hover))
+                            .active(move |s| s.bg(p.fill_selected))
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 if RunScope::current(this) != expected_scope {
                                     return;
                                 }
-                                if let Some(id) = stopping.as_ref() {
-                                    if this.sessions.iter().any(|s| {
-                                        &s.id == id
-                                            && matches!(
-                                                s.status.as_str(),
-                                                "starting" | "running" | "idle" | "waiting"
-                                            )
-                                    }) {
-                                        this.send_run_stop(id.clone(), cx);
-                                    }
-                                } else {
-                                    this.run_recent(w, cx);
-                                }
+                                this.run_recent(w, cx);
                             }))
                     })
                     .when(busy, |b| b.opacity(0.55))
-                    .child(icon(
-                        if active.is_some() { "square" } else { "play" },
-                        12.,
-                        p.muted,
-                    )),
+                    .child(if starting {
+                        crate::widgets_status::quiet_spinner("header-run-spinner", p)
+                    } else {
+                        div().flex_none().size(px(7.)).rounded_full().bg(if failed {
+                            p.danger
+                        } else if active.is_some() || latest.is_some_and(|s| s.exit_code == Some(0))
+                        {
+                            p.running
+                        } else {
+                            p.faint
+                        })
+                    })
+                    .when(!compact, |button| {
+                        button.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(visible_label),
+                        )
+                    }),
             )
             .child(
                 div()
                     .id("run-picker")
                     .accessibility_id("run-picker")
                     .role(Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |style| style.border_2().border_color(p.primary))
                     .aria_label(if zh { "选择命令" } else { "Choose command" })
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(22.))
-                    .px(px(6.))
+                    .flex_none()
+                    .w(px(28.))
+                    .h(px(26.))
                     .rounded(px(5.))
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .cursor_pointer()
                     .hover(move |s| s.bg(p.fill_hover))
+                    .active(move |s| s.bg(p.fill_selected))
                     .on_click(cx.listener(|this, _, w, cx| this.open_run_menu(w, cx)))
                     .relative()
                     .child({
@@ -414,54 +510,35 @@ impl Shell {
                             .absolute()
                             .inset_0()
                     })
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(7.))
-                            .rounded_full()
-                            .bg(if active.is_some() { p.running } else { p.faint }),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(12.))
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(p.muted)
-                            .child(outcome),
-                    )
-                    .child(icon("chevrons-up-down", 12., p.muted)),
+                    .child(icon("chevron-down", 14., p.muted)),
             )
             .into_any_element()
     }
 
-    fn send_run_stop(&mut self, id: String, cx: &mut Context<Self>) {
-        let req = self.store.read(cx).request(
-            "session.stop",
-            serde_json::json!({"sessionId":id,"operationId":crate::store::operation_id()}),
-        );
-        let store = self.store.clone();
-        cx.spawn(async move |shell, cx| {
-            let result = req.await;
-            store.update(cx, |s, cx| s.reload_soon(cx));
-            if let Err(error) = result {
-                let _ = shell.update(cx, |s, cx| s.show_issue(error.to_string(), cx));
-            }
-        })
-        .detach();
-    }
     pub(super) fn open_run_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scope) = RunScope::current(self) else {
             return;
         };
+        self.open_run_menu_for_scope(scope, window, cx);
+    }
+
+    pub(super) fn run_here(
+        &mut self,
+        project: String,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        self.open_run_menu_for_scope(RunScope { project, cwd: path }, window, cx);
+    }
+
+    fn open_run_menu_for_scope(
+        &mut self,
+        scope: RunScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.runs.open(scope.clone()) {
             cx.notify();
             return;
@@ -474,7 +551,8 @@ impl Shell {
                 "Search commands…"
             })
         });
-        input.update(cx, |input, cx| input.focus(window, cx));
+        self.runs.opener = window.focused(cx);
+        self.runs.needs_menu_focus = true;
         let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
                 if let Some(search) = this.runs.search.as_mut() {
@@ -491,29 +569,39 @@ impl Shell {
         });
         let ticket = self.runs.menu.as_ref().unwrap().ticket;
         self.load_run_entries(scope, ticket, cx);
+        // Recent command IDs reorder the catalogue when available. The
+        // catalogue itself remains usable while this secondary request loads.
+        self.load_recent_runs(self.runs.menu.as_ref().unwrap().scope.clone(), cx);
         cx.notify();
     }
 
     pub(super) fn open_run_view(&mut self, cx: &mut Context<Self>) {
-        let Some(scope) = RunScope::current(self) else {
-            return;
-        };
+        let scope = self
+            .runs
+            .menu
+            .as_ref()
+            .map(|menu| menu.scope.clone())
+            .or_else(|| RunScope::current(self));
+        let Some(scope) = scope else { return };
         self.runs.dismiss();
-        self.details_open = false;
-        self.browser_open = false;
         self.unscoped_panel = None;
         if let Some(panel) = self.wb() {
             panel.update(cx, |p, cx| p.hide(cx));
         }
-        self.runs.panel_open = true;
-        if self.runs.panel_open {
-            self.load_recent_runs(scope, cx);
-        }
+        self.runs.panel_scope = Some(scope.clone());
+        self.load_recent_runs(scope, cx);
         cx.notify();
     }
 
     fn open_run_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(scope) = RunScope::current(self) else {
+        let scope = self
+            .runs
+            .menu
+            .as_ref()
+            .map(|menu| menu.scope.clone())
+            .or_else(|| self.runs.panel_scope.clone())
+            .or_else(|| RunScope::current(self));
+        let Some(scope) = scope else {
             return;
         };
         self.runs.dismiss();
@@ -597,7 +685,7 @@ impl Shell {
                 match result {
                     Ok(_) => {
                         this.runs.editor = None;
-                        if this.runs.panel_open {
+                        if this.runs.panel_scope.as_ref() == Some(&scope) {
                             this.load_recent_runs(scope.clone(), cx);
                         }
                         this.store.update(cx, |store, cx| store.reload_soon(cx));
@@ -628,7 +716,14 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
-                if RunScope::current(this).as_ref() != Some(&scope) || !this.runs.panel_open {
+                if RunScope::current(this).as_ref() != Some(&scope)
+                    && this.runs.panel_scope.as_ref() != Some(&scope)
+                    && !this
+                        .runs
+                        .menu
+                        .as_ref()
+                        .is_some_and(|menu| menu.scope == scope)
+                {
                     return;
                 }
                 let state = match result {
@@ -639,6 +734,11 @@ impl Shell {
                             .into_iter()
                             .flatten()
                             .map(|row| RecentRun {
+                                command_id: row
+                                    .get("entryId")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .into(),
                                 name: row
                                     .get("name")
                                     .and_then(|v| v.as_str())
@@ -665,6 +765,23 @@ impl Shell {
                     },
                 };
                 this.runs.recents.insert(scope.clone(), state);
+                let recent = this
+                    .runs
+                    .recents
+                    .get(&scope)
+                    .map(|recent| {
+                        recent
+                            .rows
+                            .iter()
+                            .map(|row| row.command_id.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                if let Some(menu) = this.runs.menu.as_mut().filter(|menu| menu.scope == scope)
+                    && let RunMenuView::Ready(entries) = &mut menu.view
+                {
+                    order_recent_entries(entries, &recent);
+                }
                 cx.notify();
             });
         })
@@ -707,14 +824,27 @@ impl Shell {
                 }
             };
             let _ = this.update(cx, |this, cx| {
-                if RunScope::current(this).as_ref() != Some(&scope)
-                    || !this.runs.matches(&scope, ticket)
-                {
+                if !this.runs.matches(&scope, ticket) {
                     return;
                 }
                 this.runs.menu.as_mut().unwrap().view = match result {
                     Err(reason) => RunMenuView::LookupFailed(reason),
-                    Ok(entries) => RunMenuView::Ready(entries),
+                    Ok(mut entries) => {
+                        let recent = this
+                            .runs
+                            .recents
+                            .get(&scope)
+                            .map(|recent| {
+                                recent
+                                    .rows
+                                    .iter()
+                                    .map(|row| row.command_id.clone())
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        order_recent_entries(&mut entries, &recent);
+                        RunMenuView::Ready(entries)
+                    }
                 };
                 cx.notify();
             });
@@ -775,13 +905,16 @@ impl Shell {
             .start
             .as_ref()
             .is_some_and(|(running, _)| running == &scope)
-            || RunScope::current(self).as_ref() != Some(&scope)
         {
             return;
         }
         self.runs.start_ticket += 1;
         let start_ticket = self.runs.start_ticket;
         self.runs.start = Some((scope.clone(), start_ticket));
+        self.runs.last_entries.insert(scope.clone(), entry.clone());
+        self.runs.failures.remove(&scope);
+        self.runs.dismiss();
+        cx.notify();
         let mut params = serde_json::json!({"projectId": scope.project, "cwd": scope.cwd, "operationId": crate::store::operation_id()});
         let (field, value) = if let Some(key) = entry.command_id.strip_prefix("detected:") {
             ("detectedKey", key)
@@ -801,14 +934,11 @@ impl Shell {
                     .cloned()
                     .and_then(|value| serde_json::from_value::<Session>(value).ok());
                 let _ = this.update(cx, |this, cx| {
-                    if RunScope::current(this).as_ref() != Some(&scope)
-                        || this.runs.start.as_ref() != Some(&(scope.clone(), start_ticket))
-                    {
+                    if this.runs.start.as_ref() != Some(&(scope.clone(), start_ticket)) {
                         return;
                     }
                     this.runs.start = None;
-                    this.runs.last_entries.insert(scope.clone(), entry.clone());
-                    this.runs.dismiss();
+
                     if let Some(session) = session {
                         let id = session.id.clone();
                         store.update(cx, |store, cx| {
@@ -817,7 +947,14 @@ impl Shell {
                             }
                             store.reload_soon(cx);
                         });
-                        this.created(id, cx);
+                        if this.page == Page::Session
+                            && this.active.is_some()
+                            && RunScope::current(this).as_ref() == Some(&scope)
+                        {
+                            this.sync(cx);
+                        } else {
+                            this.created(id, cx);
+                        }
                     }
                     cx.notify();
                 });
@@ -825,13 +962,15 @@ impl Shell {
             Err(error) => {
                 let reason = run_failure_reason(&error, zh);
                 let _ = this.update(cx, |this, cx| {
-                    if RunScope::current(this).as_ref() != Some(&scope)
-                        || this.runs.start.as_ref() != Some(&(scope.clone(), start_ticket))
-                    {
+                    if this.runs.start.as_ref() != Some(&(scope.clone(), start_ticket)) {
                         return;
                     }
                     this.runs.start = None;
+                    this.runs
+                        .failures
+                        .insert(scope.clone(), (entry.clone(), reason.clone()));
                     this.runs.next_ticket += 1;
+                    this.runs.needs_menu_focus = true;
                     this.runs.menu = Some(RunMenu {
                         scope,
                         ticket: this.runs.next_ticket,
@@ -872,6 +1011,11 @@ impl Shell {
             })
             .unwrap_or_default();
         let count = filtered.len();
+        let failure_row = self
+            .runs
+            .menu
+            .as_ref()
+            .is_some_and(|menu| self.latest_run_failure(&menu.scope, self.zh).is_some());
         if let Some(search) = self.runs.search.as_mut() {
             search.active = next_run_index(search.active, delta, count);
             // The scroll list contains a 22px heading before each source group.
@@ -883,7 +1027,9 @@ impl Shell {
                 .enumerate()
                 .filter(|(index, entry)| *index == 0 || entry.group != filtered[*index - 1].group)
                 .count();
-            search.scroll.scroll_to_item(search.active + headings);
+            search
+                .scroll
+                .scroll_to_item(search.active + headings + usize::from(failure_row));
         }
         cx.notify();
     }
@@ -921,8 +1067,8 @@ impl Shell {
     }
 
     pub(super) fn render_run_menu(
-        &self,
-        window: &Window,
+        &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.runs.menu.as_ref()?;
@@ -933,6 +1079,18 @@ impl Shell {
         let query = search
             .map(|search| search.input.read(cx).value().trim().to_lowercase())
             .unwrap_or_default();
+        let show_search =
+            matches!(&menu.view, RunMenuView::Ready(rows) if needs_run_search(rows.len()));
+        if self.runs.needs_menu_focus && !matches!(menu.view, RunMenuView::Loading) {
+            self.runs.needs_menu_focus = false;
+            if let Some(search) = search.filter(|_| show_search) {
+                search.input.read(cx).focus_handle(cx).focus(window, cx);
+            } else {
+                self.run_list_focus.focus(window, cx);
+            }
+        }
+        let menu_focus = self.run_list_focus.clone();
+        let search_focus = search.map(|s| s.input.read(cx).focus_handle(cx));
         let mut list = div()
             .id("run-results")
             .accessibility_id("run-results")
@@ -978,6 +1136,15 @@ impl Shell {
                 ))
             }
             RunMenuView::Ready(rows) => {
+                if let Some((entry, reason)) = self.latest_run_failure(scope, zh) {
+                    list = list.child(self.run_error(
+                        if zh { "运行失败" } else { "Run failed" },
+                        reason,
+                        scope.clone(),
+                        Some(entry),
+                        cx,
+                    ));
+                }
                 let mut previous = None;
                 let mut count = 0;
                 for (i, entry) in rows
@@ -1112,6 +1279,9 @@ impl Shell {
                 .id(id)
                 .accessibility_id(id)
                 .role(Role::Button)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |style| style.border_2().border_color(p.primary))
                 .flex_1()
                 .h(px(24.))
                 .px(px(6.))
@@ -1121,6 +1291,7 @@ impl Shell {
                 .gap(px(6.))
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.fill_hover))
+                .active(move |s| s.bg(p.fill_selected))
         };
         let at = self
             .run_anchor
@@ -1129,6 +1300,9 @@ impl Shell {
             .unwrap_or(point(px(8.), px(46.)));
         let card = div()
             .id("run-menu")
+            .accessibility_id("run-menu")
+            .track_focus(&menu_focus)
+            .tab_stop(true)
             .w(px(360.).min(window.viewport_size().width - px(16.)))
             .max_h((window.viewport_size().height - px(16.)).min(px(488.)))
             .p(px(5.))
@@ -1139,41 +1313,55 @@ impl Shell {
             .rounded(px(9.))
             .shadow(super::menus::menu_shadow(p, false))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .capture_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
-                match e.keystroke.key.as_str() {
+            .capture_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+                let key = e.keystroke.key.as_str();
+                if key != "escape"
+                    && !(menu_focus.is_focused(w)
+                        || search_focus
+                            .as_ref()
+                            .is_some_and(|handle| handle.is_focused(w)))
+                {
+                    return;
+                }
+                match key {
                     "up" => s.move_run_active(-1, cx),
                     "down" => s.move_run_active(1, cx),
                     "enter" => s.run_selected(cx),
                     "escape" => {
                         s.runs.dismiss();
+                        if let Some(opener) = s.runs.opener.take() {
+                            opener.focus(w, cx);
+                        }
                         cx.notify();
                     }
                     _ => return,
                 }
                 cx.stop_propagation();
             }))
-            .when_some(search, |card, search| {
-                card.child(
-                    div()
-                        .flex_none()
-                        .h(px(21.))
-                        .mb(px(5.))
-                        .border_1()
-                        .border_color(p.primary.opacity(0.68))
-                        .rounded(px(6.))
-                        .bg(p.control)
-                        .flex()
-                        .items_center()
-                        .child(
-                            Input::new(&search.input)
-                                .appearance(false)
-                                .h(px(20.))
-                                .px(px(5.))
-                                .py_0()
-                                .text_size(px(12.))
-                                .accessibility_id("run-search"),
-                        ),
-                )
+            .when(show_search, |card| {
+                card.when_some(search, |card, search| {
+                    card.child(
+                        div()
+                            .flex_none()
+                            .h(px(21.))
+                            .mb(px(5.))
+                            .border_1()
+                            .border_color(p.primary.opacity(0.68))
+                            .rounded(px(6.))
+                            .bg(p.control)
+                            .flex()
+                            .items_center()
+                            .child(
+                                Input::new(&search.input)
+                                    .appearance(false)
+                                    .h(px(20.))
+                                    .px(px(5.))
+                                    .py_0()
+                                    .text_size(px(12.))
+                                    .accessibility_id("run-search"),
+                            ),
+                    )
+                })
             })
             .child(list)
             .child(
@@ -1222,10 +1410,37 @@ impl Shell {
                     anchored()
                         .position(at)
                         .snap_to_window_with_margin(px(8.))
-                        .child(card),
+                        .child(card.with_animation(
+                            "run-menu-fade",
+                            Animation::new(std::time::Duration::from_millis(120)),
+                            |el, progress| el.opacity(progress),
+                        )),
                 ))
                 .into_any_element(),
         )
+    }
+
+    fn latest_run_failure(&self, scope: &RunScope, zh: bool) -> Option<(RunEntry, String)> {
+        if let Some(failure) = self.runs.failures.get(scope) {
+            return Some(failure.clone());
+        }
+        let entry = self.last_run_from_sessions(scope)?;
+        let session = self
+            .sessions
+            .iter()
+            .filter(|s| session_in_run_scope(s, scope, &self.projects))
+            .filter(|s| {
+                s.run
+                    .as_ref()
+                    .is_some_and(|r| r["commandId"] == entry.command_id)
+            })
+            .max_by_key(|s| (&s.created_at, &s.updated_at))?;
+        (session
+            .run
+            .as_ref()
+            .is_some_and(|r| r["stopRequested"] != true)
+            && (session.status == "error" || session.exit_code.is_some_and(|code| code != 0)))
+        .then(|| (entry, run_outcome(session, zh)))
     }
 
     fn run_error(
@@ -1238,6 +1453,23 @@ impl Shell {
     ) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
+        let output_session = retry
+            .as_ref()
+            .and_then(|entry| {
+                self.sessions
+                    .iter()
+                    .filter(|session| {
+                        session_in_run_scope(session, &scope, &self.projects)
+                            && session
+                                .run
+                                .as_ref()
+                                .and_then(|run| run["commandId"].as_str())
+                                == Some(entry.command_id.as_str())
+                    })
+                    .max_by_key(|session| &session.created_at)
+            })
+            .map(|session| session.id.clone());
+        let has_output_session = output_session.is_some();
         div()
             .id("run-error")
             .accessibility_id("run-error")
@@ -1256,46 +1488,81 @@ impl Shell {
             )
             .child(
                 div()
-                    .id("run-retry")
-                    .accessibility_id("run-retry")
-                    .role(Role::Button)
-                    .aria_label(if zh { "重试" } else { "Retry" })
-                    .h(px(26.))
-                    .rounded(px(5.))
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(p.fill_hover))
-                    .on_click(cx.listener(move |this, _, _, cx| match retry.clone() {
-                        Some(entry) => this.run(scope.clone(), entry, cx),
-                        None => {
-                            if RunScope::current(this).as_ref() == Some(&scope) {
-                                this.runs.next_ticket += 1;
-                                let ticket = this.runs.next_ticket;
-                                this.runs.menu = Some(RunMenu {
-                                    scope: scope.clone(),
-                                    ticket,
-                                    view: RunMenuView::Loading,
-                                });
-                                this.load_run_entries(scope.clone(), ticket, cx);
-                                cx.notify();
-                            }
-                        }
-                    }))
-                    .child(if zh { "重试" } else { "Retry" }),
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("run-retry")
+                            .accessibility_id("run-retry")
+                            .role(Role::Button)
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(move |style| style.border_2().border_color(p.primary))
+                            .aria_label(if zh { "重试" } else { "Retry" })
+                            .flex_1()
+                            .h(px(26.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(p.fill_hover))
+                            .active(move |style| style.bg(p.fill_selected))
+                            .on_click(cx.listener(move |this, _, _, cx| match retry.clone() {
+                                Some(entry) => this.run(scope.clone(), entry, cx),
+                                None => {
+                                    this.runs.next_ticket += 1;
+                                    let ticket = this.runs.next_ticket;
+                                    this.runs.menu = Some(RunMenu {
+                                        scope: scope.clone(),
+                                        ticket,
+                                        view: RunMenuView::Loading,
+                                    });
+                                    this.load_run_entries(scope.clone(), ticket, cx);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(if zh { "重试" } else { "Retry" }),
+                    )
+                    .child(
+                        div()
+                            .id("run-view-output")
+                            .accessibility_id("run-view-output")
+                            .role(Role::Button)
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(move |style| style.border_2().border_color(p.primary))
+                            .aria_label(if zh { "查看输出" } else { "View output" })
+                            .flex_1()
+                            .h(px(26.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(p.fill_hover))
+                            .active(move |style| style.bg(p.fill_selected))
+                            .when_some(output_session, |button, session_id| {
+                                button.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.runs.dismiss();
+                                    this.open_session(session_id.clone(), window, cx);
+                                }))
+                            })
+                            .when(!has_output_session, |button| {
+                                button
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_run_view(cx)))
+                            })
+                            .child(if zh { "查看输出" } else { "View output" }),
+                    ),
             )
             .into_any_element()
     }
 
     pub(super) fn render_run_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.runs.panel_open {
-            return None;
-        }
-        let scope = RunScope::current(self)?;
+        let scope = self.runs.panel_scope.as_ref()?;
         let p = self.p;
         let zh = self.zh;
-        let recent = self.runs.recents.get(&scope).cloned().unwrap_or_default();
+        let recent = self.runs.recents.get(scope).cloned().unwrap_or_default();
         let status = |state: &str| match (zh, state) {
             (true, "running") => "运行中",
             (true, "completed") => "已完成",
@@ -1355,7 +1622,7 @@ impl Shell {
                                 .cursor_pointer()
                                 .hover(move |v| v.bg(p.fill_hover))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.runs.panel_open = false;
+                                    this.runs.panel_scope = None;
                                     cx.notify();
                                 }))
                                 .flex()
@@ -1596,7 +1863,10 @@ mod tests {
             code: Some("command_not_found".into()),
             message: "command_not_found".into(),
         };
-        assert_eq!(super::run_failure_reason(&error, true), "此保存的命令已不存在。");
+        assert_eq!(
+            super::run_failure_reason(&error, true),
+            "此保存的命令已不存在。"
+        );
         error.code = None;
         error.message = "Cannot open build manifest".into();
         assert_eq!(super::run_failure_reason(&error, false), error.message);
@@ -1629,6 +1899,37 @@ mod tests {
         assert_eq!(next_run_index(0, -1, 0), 0);
         assert_eq!(next_run_index(0, -1, 3), 2);
         assert_eq!(next_run_index(2, 1, 3), 0);
+    }
+
+    #[test]
+    fn search_appears_only_after_eight_commands() {
+        assert!(!super::needs_run_search(8));
+        assert!(super::needs_run_search(9));
+    }
+
+    #[test]
+    fn recent_command_ids_move_known_catalogue_rows_first_without_duplicates() {
+        let mut rows = vec![
+            super::RunEntry {
+                command_id: "saved".into(),
+                name: "Saved".into(),
+                command: "a".into(),
+                group: "Pinned".into(),
+            },
+            super::RunEntry {
+                command_id: "detected:x".into(),
+                name: "Detected".into(),
+                command: "b".into(),
+                group: "Node".into(),
+            },
+        ];
+        super::order_recent_entries(&mut rows, &["detected:x".into(), "stale".into()]);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.command_id.as_str())
+                .collect::<Vec<_>>(),
+            ["detected:x", "saved"]
+        );
     }
 
     #[test]
@@ -1679,5 +1980,15 @@ mod tests {
             &scope("p", "c:/other"),
             &[]
         ));
+    }
+
+    #[test]
+    fn ready_service_status_includes_its_runtime_port() {
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "id": "run", "title": "Dev", "provider": "shell", "mode": "terminal",
+            "status": "running", "run": {"kind": "service", "readiness": "ready", "port": 5173}
+        }))
+        .unwrap();
+        assert_eq!(super::run_outcome(&session, true), "就绪 :5173");
     }
 }

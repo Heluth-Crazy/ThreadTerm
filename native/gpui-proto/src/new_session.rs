@@ -10,6 +10,35 @@ use crate::shell::Shell;
 use crate::store::{Store, operation_id};
 use crate::{icon, tile};
 
+/// The location inherited by every new draft entry point. // ux-stub
+#[derive(Clone, Default)]
+pub struct DraftScope {
+    pub machine: Option<String>,
+    pub project_id: Option<String>,
+    pub worktree_path: Option<String>,
+    pub agent: Option<String>,
+}
+
+impl Shell {
+    /// Opens a fresh draft without sending the user through the session picker. // ux-stub
+    pub fn open_new_draft(
+        &mut self,
+        scope: DraftScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = scope.machine;
+        self.landing_new_session(
+            scope.project_id,
+            scope.worktree_path,
+            scope.agent,
+            String::new(),
+            window,
+            cx,
+        );
+    }
+}
+
 /// runtime.snapshot deliberately returns an empty provider list while its shared capability
 /// probe runs. Keep the first Workbench usable without delaying the rest of the catalogue.
 pub(crate) fn await_provider_detection(client: threadterm_client::Client, cx: &mut Context<Store>) {
@@ -610,6 +639,20 @@ impl Render for NewSession {
                             .text_color(p.text)
                             .child(if zh { "新建会话" } else { "New session" }),
                     )
+                    // ux-stub: W3 renders this link on the full draft surface.
+                    .child(gpui_kit::base::Button::new("open-existing-session")
+                        .accessibility_id("open-existing-session")
+                        .accessibility_label(if zh { "打开已有会话" } else { "Open existing session" })
+                        .text_size(px(12.)).text_color(p.primary).px(px(6.)).rounded(px(5.))
+                        .hover(move |s| s.bg(p.fill_hover)).active(move |s| s.bg(p.fill_selected))
+                        .focus_visible(move |s| s.border_2().border_color(p.primary))
+                        .child(if zh { "打开已有会话" } else { "Open existing session" })
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            let _ = this.shell.update(cx, |shell, cx| {
+                                shell.close_picker(cx);
+                                shell.pick_session(w, cx);
+                            });
+                        })))
                     .child(
                         div()
                             .id("close-new")

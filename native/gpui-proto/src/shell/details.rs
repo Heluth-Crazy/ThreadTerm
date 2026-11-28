@@ -1,7 +1,4 @@
-//! The header's ⓘ and ⋯ (`SessionWorkspace.tsx`): the session details panel on the right (session information with
-//! 配置, 关注, 整理: pin, bookmark, archive, intent; 全屏), the ⋯ menu (配置, 切换会话), and the configuration dialog
-//! (`SessionConfigDialog.tsx`: provider, mode, folder, executable, arguments, title; save, rerun in a new session, or
-//! stop then rerun). Pinned documents are scoped to their session and worktree.
+//! Session details, pinned documents and launch parameters.
 
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -10,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use threadterm_client::protocol::Session;
-use threadterm_workbench::View as WbView;
+use super::content::Content;
 
 use super::Shell;
 use super::menus::display_path;
@@ -48,9 +45,6 @@ pub struct DetailState {
     documents: HashMap<String, Vec<SessionDocument>>,
     loading_documents: HashSet<String>,
     document_issues: HashMap<String, String>,
-    intent_menu_open: bool,
-    intent_focus: Option<FocusHandle>,
-    intent_index: usize,
 }
 
 fn active(session: &Session) -> bool {
@@ -67,31 +61,6 @@ impl Shell {
             .as_ref()
             .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
             .cloned()
-    }
-
-    /// ⓘ: the details panel takes the right side (the workbench closes), or closes.
-    pub(super) fn toggle_details(&mut self, cx: &mut Context<Self>) {
-        self.details_open = !self.details_open;
-        self.detail_state.intent_menu_open = false;
-        if self.details_open {
-            self.detail_state
-                .intent_focus
-                .get_or_insert_with(|| cx.focus_handle());
-        }
-        if self.details_open {
-            self.browser_open = false;
-        }
-        if self.details_open
-            && let Some(workbench) = self.wb()
-        {
-            workbench.update(cx, |workbench, cx| workbench.hide(cx));
-        }
-        if self.details_open
-            && let Some(session) = self.active_session()
-        {
-            self.load_documents(&session.id, cx);
-        }
-        cx.notify();
     }
 
     pub(super) fn load_documents(&mut self, session_id: &str, cx: &mut Context<Self>) {
@@ -246,9 +215,6 @@ impl Shell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.details_open {
-            return None;
-        }
         let session = self.active_session()?;
         let p = self.p;
         let zh = self.zh;
@@ -284,11 +250,9 @@ impl Shell {
                 .flex_col()
         };
         let button = |id: &'static str, glyph: &'static str, label: &'static str, on: bool| {
-            div()
-                .id(id)
+            gpui_kit::base::Button::new(id)
                 .accessibility_id(id)
-                .role(Role::Button)
-                .aria_label(label)
+                .accessibility_label(label)
                 .h(px(26.))
                 .flex_none()
                 .px(px(8.))
@@ -308,6 +272,8 @@ impl Shell {
                 .text_size(px(12.5))
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.fill_hover))
+                .active(move |s| s.bg(p.fill_selected))
+                .focus_visible(move |s| s.border_2().border_color(p.primary))
                 .when(!glyph.is_empty(), |b| {
                     b.child(icon(glyph, 13., if on { p.primary } else { p.text }))
                 })
@@ -355,7 +321,7 @@ impl Shell {
                     .child(display_path(&root)),
             )
             .child(
-                button("details-config", "", t("Configure", "配置"), false)
+                button("details-config", "", t("Launch parameters", "启动参数"), false)
                     .mt(px(8.))
                     .on_click(cx.listener(|s, _, w, cx| s.open_config(w, cx))),
             );
@@ -426,17 +392,14 @@ impl Shell {
                     .items_center()
                     .gap(px(6.))
                     .when(!doc.missing, |row| {
-                        row.cursor_pointer()
+                        row.role(Role::Button).focusable().tab_stop(true).cursor_pointer()
                             .hover(move |r| r.bg(p.fill_hover))
+                            .active(move |r| r.bg(p.fill_selected))
+                            .focus_visible(move |r| r.border_2().border_color(p.primary))
                             .on_click({
                                 let open = doc.path.clone();
                                 cx.listener(move |s, _, w, cx| {
-                                    s.toggle_panel(WbView::Files, w, cx);
-                                    if let Some(panel) = s.wb() {
-                                        panel.update(cx, |v, cx| {
-                                            v.open_file(open.clone(), None, cx)
-                                        });
-                                    }
+                                    s.open_content(Content::File { path: open.clone() }, w, cx);
                                 })
                             })
                     })
@@ -451,10 +414,11 @@ impl Shell {
                             .child(doc.title.unwrap_or(doc.path)),
                     )
                     .child(
-                        div()
-                            .id(format!("details-unpin-{remove}"))
-                            .role(Role::Button)
-                            .aria_label(t("Unpin", "取消固定"))
+                        gpui_kit::base::Button::new(format!("details-unpin-{remove}"))
+                            .accessibility_label(t("Unpin", "取消固定"))
+                            .hover(move |s| s.bg(p.fill_hover))
+                            .active(move |s| s.bg(p.fill_selected))
+                            .focus_visible(move |s| s.border_2().border_color(p.primary))
                             .size(px(22.))
                             .flex()
                             .items_center()
@@ -529,23 +493,12 @@ impl Shell {
                 .gap(px(4.))
                 .text_size(px(11.))
                 .cursor_pointer()
+                .hover(move |s| s.bg(p.fill_hover))
+                .active(move |s| s.bg(p.fill_selected))
+                .focus_visible(move |s| s.border_2().border_color(p.primary))
                 .child(icon(glyph, 14., if on { p.primary } else { p.text }))
                 .child(label)
         };
-        let choices = [
-            ("none", t("No intent", "无")),
-            ("review", t("Review", "评审")),
-            ("fix", t("Fix", "修复")),
-            ("research", t("Research", "调研")),
-            ("test", t("Test", "测试")),
-            ("docs", t("Documentation", "文档")),
-        ];
-        let selected = session.intent.as_deref().unwrap_or("none");
-        let index = choices
-            .iter()
-            .position(|(v, _)| *v == selected)
-            .unwrap_or(0);
-        let open = self.detail_state.intent_menu_open;
         let organize = block()
             .child(heading(t("Organize", "整理")))
             .child(
@@ -604,118 +557,6 @@ impl Shell {
                         }),
                     ),
             )
-            .child(
-                div()
-                    .mt(px(10.))
-                    .line_height(px(16.))
-                    .text_size(px(12.))
-                    .text_color(p.muted)
-                    .child(t("Intent", "意图")),
-            )
-            .child(
-                div()
-                    .id("details-intent")
-                    .accessibility_id("details-intent")
-                    .role(Role::ComboBox)
-                    .aria_label(t("Intent", "意图"))
-                    .aria_expanded(open)
-                    .tab_index(0)
-                    .mt(px(5.))
-                    .h(px(24.))
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.control)
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        s.detail_state.intent_menu_open = !open;
-                        s.detail_state.intent_index = index;
-                        if let Some(handle) = &s.detail_state.intent_focus {
-                            handle.focus(w, cx);
-                        }
-                        cx.notify();
-                    }))
-                    .when_some(self.detail_state.intent_focus.as_ref(), |b, h| {
-                        b.track_focus(h)
-                    })
-                    .on_key_down(cx.listener(move |s, e: &KeyDownEvent, _, cx| {
-                        match e.keystroke.key.as_str() {
-                            "down" | "up" => {
-                                if !s.detail_state.intent_menu_open {
-                                    s.detail_state.intent_index = index;
-                                }
-                                let step = if e.keystroke.key == "down" {
-                                    1
-                                } else {
-                                    choices.len() - 1
-                                };
-                                s.detail_state.intent_index =
-                                    (s.detail_state.intent_index + step) % choices.len();
-                                s.detail_state.intent_menu_open = true;
-                            }
-                            "enter" | "space" => {
-                                if s.detail_state.intent_menu_open {
-                                    s.organize_active(
-                                        json!({"intent":choices[s.detail_state.intent_index].0}),
-                                        cx,
-                                    );
-                                } else {
-                                    s.detail_state.intent_index = index;
-                                }
-                                s.detail_state.intent_menu_open = !s.detail_state.intent_menu_open;
-                            }
-                            "escape" if s.detail_state.intent_menu_open => {
-                                s.detail_state.intent_menu_open = false
-                            }
-                            _ => return,
-                        }
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
-                    .child(div().flex_1().text_size(px(12.5)).child(choices[index].1))
-                    .child(icon("chevrons-up-down", 11., p.muted)),
-            )
-            .when(open, |el| {
-                el.child(
-                    div()
-                        .id("details-intent-menu")
-                        .role(Role::ListBox)
-                        .rounded(px(6.))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.border)
-                        .p(px(4.))
-                        .on_mouse_down_out(cx.listener(|s, _, _, cx| {
-                            s.detail_state.intent_menu_open = false;
-                            cx.notify();
-                        }))
-                        .children(choices.into_iter().enumerate().map(|(i, (value, label))| {
-                            div()
-                                .id(format!("details-intent-{value}"))
-                                .role(Role::ListBoxOption)
-                                .aria_selected(i == index)
-                                .h(px(24.))
-                                .px(px(8.))
-                                .rounded(px(4.))
-                                .flex()
-                                .items_center()
-                                .text_size(px(12.))
-                                .when(i == self.detail_state.intent_index, |r| {
-                                    r.bg(p.fill_selected)
-                                })
-                                .cursor_pointer()
-                                .hover(move |r| r.bg(p.fill_hover))
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.detail_state.intent_menu_open = false;
-                                    s.organize_active(json!({"intent":value}), cx);
-                                }))
-                                .child(label)
-                        })),
-                )
-            })
             .when(session.mode == "chat", |el| {
                 el.child(
                     button(
@@ -745,7 +586,7 @@ impl Shell {
             .mt(px(8.))
             .on_click(cx.listener(|s, _, _, cx| {
                 s.fullscreen = true;
-                s.details_open = false;
+
                 cx.notify();
             })),
         );
@@ -761,45 +602,6 @@ impl Shell {
                     rgb(0xf6f6f8).into()
                 })
                 .text_color(p.text)
-                .child(
-                    div()
-                        .flex_none()
-                        .h(px(43.))
-                        .pt(px(10.))
-                        .pl(px(14.))
-                        .pr(px(6.))
-                        .border_b_1()
-                        .border_color(p.border)
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(t("Session details", "会话详情")),
-                        )
-                        .child(
-                            div()
-                                .id("details-close")
-                                .accessibility_id("details-close")
-                                .role(Role::Button)
-                                .aria_label(t("Close", "关闭"))
-                                .w(px(26.))
-                                .h(px(24.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.fill_hover))
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.details_open = false;
-                                    cx.notify();
-                                }))
-                                .child(icon("x", 15., p.muted)),
-                        ),
-                )
                 .child(
                     div()
                         .id("details-scroll")
@@ -820,121 +622,6 @@ impl Shell {
                 .into_any_element(),
         )
     }
-
-    // ── ⋯ menu ──────────────────────────────────────────────────────────────────────────────────
-
-    pub(super) fn activate_more(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.more_menu = None;
-        match index {
-            0 => self.open_config(window, cx),
-            1 => self.open_command(window, cx),
-            _ => {
-                if let Some(mut scope) = self.panel_scope(cx) {
-                    if scope.worktree_path.is_none() {
-                        scope.worktree_path = self
-                            .projects
-                            .iter()
-                            .find(|p| p.id == scope.project_id)
-                            .map(|p| p.path.clone());
-                    }
-                    self.open_catalogue(scope, cx);
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    pub(super) fn render_more_menu(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let at = self.more_menu?;
-        let p = self.p;
-        let rows = if self.zh {
-            ["配置", "切换会话", "工作树"]
-        } else {
-            ["Configure", "Switch session", "Worktree"]
-        };
-        let can_open_worktree = self.panel_scope(cx).is_some();
-        let ids = ["more-config", "more-switch", "more-worktree"];
-        let icons = ["settings", "square-terminal", "folder"];
-        let card = div()
-            .id("more-menu")
-            .accessibility_id("session-more-menu")
-            .role(Role::Menu)
-            .w(px(208.))
-            .p(px(5.))
-            .rounded(px(9.))
-            .bg(super::menus::menu_fill(p))
-            .shadow(super::menus::menu_shadow(p, false))
-            .flex()
-            .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(rows.into_iter().enumerate().map(|(i, label)| {
-                let selected = i == self.more_selection;
-                let enabled = i != 2 || can_open_worktree;
-                let ink = if selected { p.on_accent } else { p.text };
-                div()
-                    .id(ids[i])
-                    .accessibility_id(ids[i])
-                    .role(Role::MenuItem)
-                    .aria_label(label)
-                    .flex_none()
-                    .h(px(24.))
-                    .px(px(8.))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(12.5))
-                    .text_color(ink)
-                    .when(selected, |b| b.bg(p.primary))
-                    .when(!enabled, |b| b.opacity(0.45))
-                    .when(enabled, |b| {
-                        b.cursor_pointer()
-                            .on_hover(cx.listener(move |s, hover: &bool, _, cx| {
-                                if *hover && s.more_selection != i {
-                                    s.more_selection = i;
-                                    cx.notify();
-                                }
-                            }))
-                            .on_click(cx.listener(move |s, _, w, cx| s.activate_more(i, w, cx)))
-                    })
-                    .child(icon(icons[i], 13., ink))
-                    .child(label)
-            }));
-        let origin = point(
-            at.x.min(window.viewport_size().width - px(208.))
-                .max(px(0.)),
-            at.y,
-        );
-        Some(
-            div()
-                .id("more-scrim")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|s, _, _, cx| {
-                        s.more_menu = None;
-                        cx.notify();
-                    }),
-                )
-                .child(deferred(
-                    anchored().position(origin).snap_to_window().child(card),
-                ))
-                .into_any_element(),
-        )
-    }
-
-    // ── 配置 ────────────────────────────────────────────────────────────────────────────────────
 
     pub(super) fn open_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.active_session() else {
@@ -991,7 +678,7 @@ impl Shell {
                     Err(error) => {
                         form.issue = Some(if error.message.is_empty() {
                             (if zh {
-                                "无法读取此会话配置。"
+                                "无法读取此会话启动参数。"
                             } else {
                                 "Unable to read this session configuration."
                             })
@@ -1061,7 +748,7 @@ impl Shell {
                 Err(error) => {
                     let message = if error.message.is_empty() {
                         (if zh {
-                            "配置未保存。"
+                            "启动参数未保存。"
                         } else {
                             "Configuration was not saved."
                         })
@@ -1176,8 +863,12 @@ impl Shell {
             }
         }
         let chip = |id: String, label: String, on: bool, enabled: bool| {
-            div()
-                .id(SharedString::from(id))
+            gpui_kit::base::Button::new(SharedString::from(id))
+                .accessibility_label(label.clone())
+                .disabled(!enabled || form.busy)
+                .hover(move |s| s.bg(p.fill_hover))
+                .active(move |s| s.bg(p.fill_selected))
+                .focus_visible(move |s| s.border_2().border_color(p.primary))
                 .h(px(26.))
                 .px(px(9.))
                 .rounded(px(6.))
@@ -1195,8 +886,12 @@ impl Shell {
         let field =
             |label: &'static str| div().text_size(px(11.5)).text_color(p.muted).child(label);
         let button = |id: &'static str, text: String, kind: u8| {
-            div()
-                .id(id)
+            gpui_kit::base::Button::new(id)
+                .accessibility_label(text.clone())
+                .disabled(form.busy)
+                .hover(move |s| s.opacity(0.9))
+                .active(move |s| s.opacity(0.75))
+                .focus_visible(move |s| s.border_2().border_color(p.primary))
                 .h(px(28.))
                 .px(px(12.))
                 .rounded(px(7.))
@@ -1217,7 +912,7 @@ impl Shell {
             div()
                 .text_size(px(12.5))
                 .text_color(p.muted)
-                .child(t("Loading configuration…", "正在加载配置…"))
+                .child(t("Loading configuration…", "正在加载启动参数…"))
                 .into_any_element()
         } else {
             div()
@@ -1270,7 +965,7 @@ impl Shell {
                 .when(form.confirm_stop, |this| {
                     this.child(div().text_size(px(12.)).text_color(rgb(0xff9f0a)).child(t(
                         "End this active session and create a new session from its saved configuration? Press again to confirm.",
-                        "结束此活动会话，并按其已保存的配置创建新会话？再按一次确认。",
+                        "结束此活动会话，并按其已保存的启动参数创建新会话？再按一次确认。",
                     )))
                 })
                 .into_any_element()
@@ -1318,7 +1013,7 @@ impl Shell {
                                         .text_size(px(15.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.text)
-                                        .child(t("Session configuration", "会话配置")),
+                                        .child(t("Launch parameters", "启动参数")),
                                 )
                                 .when_some(
                                     session.as_ref().map(|s| s.title.clone()),
@@ -1357,7 +1052,7 @@ impl Shell {
                                 .child(
                                     button(
                                         "config-save",
-                                        t("Save configuration", "保存配置").into(),
+                                        t("Save launch parameters", "保存启动参数").into(),
                                         1,
                                     )
                                     .on_click(
@@ -1385,12 +1080,15 @@ impl Shell {
                                 }),
                         ),
                 )
+                .with_animation("launch-parameters-fade", Animation::new(std::time::Duration::from_millis(120)), |view, progress| view.opacity(progress))
                 .into_any_element(),
         )
     }
 }
 
 impl ConfigForm {
+    pub(super) fn busy(&self) -> bool { self.busy }
+
     fn fill(&mut self, config: &Value, window: &mut Window, cx: &mut App) {
         let text = |key: &str| {
             config

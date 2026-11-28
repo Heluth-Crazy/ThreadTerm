@@ -300,13 +300,17 @@ pub(super) fn menu_shadow(p: Palette, palette: bool) -> Vec<BoxShadow> {
 }
 
 fn frame(id: &'static str, viewport: Size<Pixels>, p: Palette) -> Stateful<Div> {
+    menu_frame(id, p)
+        .max_w((viewport.width - px(16.)).max(px(0.)))
+        .max_h((viewport.height - px(16.)).max(px(0.)))
+}
+
+fn menu_frame(id: &'static str, p: Palette) -> Stateful<Div> {
     div()
         .id(id)
         .accessibility_id(id)
         .role(Role::Menu)
         .w(px(280.))
-        .max_w(px((f32::from(viewport.width) - 16.).max(0.)))
-        .max_h(px((f32::from(viewport.height) - 16.).max(0.)))
         .overflow_y_scroll()
         .p(px(5.))
         .rounded(px(9.))
@@ -388,7 +392,138 @@ fn note(text: &str, p: Palette) -> Div {
         .child(SharedString::from(text.to_owned()))
 }
 
+/// Use the catalogue's existing actions until W1 supplies its grouped menu. // ux-stub
+pub fn session_menu(shell: &Shell, session_id: &str, cx: &mut Context<Shell>) -> Stateful<Div> {
+    let p = shell.p;
+    let zh = shell.zh;
+    let t = |en: &'static str, cn: &'static str| if zh { cn } else { en };
+    let card = menu_frame("session-menu", p);
+    let Some(session) = shell.sessions.iter().find(|s| s.id == session_id).cloned() else { return card };
+    let id = session.id.clone();
+    let path = session
+        .worktree_path
+        .clone()
+        .or_else(|| {
+            shell.projects
+                .iter()
+                .find(|p| Some(&p.id) == session.project_id.as_ref())
+                .map(|p| p.path.clone())
+        })
+        .unwrap_or_default();
+    let archived = session.archived
+        || shell
+            .visibility
+            .get(&("session".to_owned(), id.clone()))
+            .is_some_and(|v| v == "archived");
+    let blocked = live(&session)
+        .then(|| release_blocked(&session, &shell.store.read(cx).providers, zh));
+    let awaiting = session
+        .activity
+        .as_ref()
+        .is_some_and(|a| a.state == "awaiting_input");
+    let s = session.clone();
+    let (copy_path, open_path) = (path.clone(), path);
+    let (release_id, settle_id, ack, follow, mark, pin) = (
+        id.clone(),
+        id.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+    );
+    let (rename_id, rename_title, delete) =
+        (id.clone(), session.title.clone(), s.clone());
+    let repair_id = id.clone();
+    let details_id = id.clone();
+    let repair_available =
+        session.mode == "chat" && shell.store.read(cx).epoch(&id).is_some();
+    let export = session.clone();
+    card
+        .child(label(session.title.clone(), p))
+        .child(item("session-details", "info", t("Session details", "会话详情"), p, false, false).on_click(cx.listener(move |this, _, window, cx| {
+            this.menu = None;
+            this.open_session(details_id.clone(), window, cx);
+            this.open_content(super::content::Content::Details, window, cx);
+        })))
+        .child(item("copy-path", "copy", t("Copy directory path", "复制目录路径"), p, false, false).on_click(cx.listener(move |this, _, _, cx| this.copy(display_path(&copy_path), cx))))
+        .child(item("open-folder", "folder", t("Open directory", "查看目录"), p, false, false).on_click(cx.listener(move |this, _, _, cx| this.open_folder(open_path.clone(), cx))))
+        .child(
+            item("pin", "pin", if session.pinned { t("Unpin from quick switch", "取消固定快捷选择") } else { t("Pin to quick switch", "固定到快捷选择") }, p, false, false)
+                .on_click(cx.listener(move |this, _, _, cx| this.organize(&pin, json!({"pinned": !pin.pinned}), cx))),
+        )
+        .child(separator(p))
+        .when_some(blocked, |this, blocked| {
+            let disabled = blocked.is_some();
+            this.child(item("release", "power", t("Stop (release resources)", "停止（释放资源）"), p, false, disabled).when(!disabled, |this| {
+                this.on_click(cx.listener(move |this, _, _, cx| {
+                    this.send("session.releaseResources", json!({"sessionId": release_id, "operationId": operation_id()}), cx)
+                }))
+            }))
+            .when_some(blocked, |this, reason| this.child(note(&reason, p)))
+        })
+        .child(if archived {
+            item("unsettle", "undo-2", t("Back to the list", "回到列表"), p, false, false)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    this.unsettle(&settle_id, cx);
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            item("settle", "check", t("Settle", "收尾"), p, false, false)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    this.settle(&settle_id, cx);
+                    cx.notify();
+                }))
+                .into_any_element()
+        })
+        .child(item("delete", "trash-2", t("Delete", "删除"), p, true, false).on_click(cx.listener(move |this, _, _, cx| {
+            this.menu = None;
+            this.dialog = Some(Dialog::Delete { id: delete.id.clone(), title: delete.title.clone(), active: live(&delete), busy: false, issue: None });
+            cx.notify();
+        })))
+        .when(session.mode == "chat", |this| this.child(
+            item("export-markdown", "download", t("Export as Markdown…", "导出为 Markdown…"), p, false, false)
+                .on_click(cx.listener(move |this, _, _, cx| this.export_chat(export.clone(), cx)))
+        ))
+        .when(shell.menu_repair_offered, |this| this.child(
+            item("repair", "refresh-cw", t("Repair from native history", "从原生历史修复"), p, false, !repair_available)
+                .when(repair_available, |this| this.on_click(cx.listener(move |this, _, _, cx| this.repair_chat(repair_id.clone(), cx))))
+        ))
+        .child(separator(p))
+        .when(awaiting, |this| {
+            this.child(item("ack", "check-check", t("Mark handled", "标记已处理"), p, false, false).on_click(cx.listener(move |this, _, _, cx| {
+                let revision = ack.activity.as_ref().map(|a| a.revision).unwrap_or(0);
+                this.send("session.attention.acknowledge", json!({"sessionId": ack.id, "expectedRevision": revision, "operationId": operation_id()}), cx)
+            })))
+        })
+        .child(
+            item("follow", "eye", if session.followed { t("Unfollow", "取消关注") } else { t("Follow", "关注") }, p, false, false).on_click(cx.listener(move |this, _, _, cx| {
+                this.send("session.update", json!({"sessionId": follow.id, "followed": !follow.followed, "operationId": operation_id()}), cx)
+            })),
+        )
+        .child(
+            item("bookmark", "bookmark", if session.bookmarked { t("Remove bookmark", "移除书签") } else { t("Bookmark", "添加书签") }, p, false, false)
+                .on_click(cx.listener(move |this, _, _, cx| this.organize(&mark, json!({"bookmarked": !mark.bookmarked}), cx))),
+        )
+        .child(item("rename", "pencil", t("Rename session", "重命名会话"), p, false, false).on_click(cx.listener(move |this, _, window, cx| {
+            this.begin_rename(Some(rename_id.clone()), None, rename_title.clone(), window, cx)
+        })))
+        .child(note(t("Local catalogue only; files and Agent CLI history are retained.", "仅本应用归档，不影响磁盘或 Agent CLI"), p))
+}
+
 impl Shell {
+    /// The one session-menu entry point for the header, tree and tabs. // ux-stub
+    pub(super) fn open_session_menu(
+        &mut self,
+        session_id: &str,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_catalogue_menu(MenuTarget::Session(session_id.to_owned()), at, cx);
+    }
+
     pub(super) fn open_catalogue_menu(
         &mut self,
         target: MenuTarget,
@@ -480,6 +615,11 @@ impl Shell {
     }
 
     pub(super) fn show_issue(&mut self, text: String, cx: &mut Context<Self>) {
+        self.show_notice(text, false, cx);
+    }
+
+    pub(super) fn show_notice(&mut self, text: String, neutral: bool, cx: &mut Context<Self>) {
+        self.neutral_notice = neutral;
         self.menu_issue = Some(text);
         self.menu_issue_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -1003,114 +1143,9 @@ impl Shell {
         let zh = self.zh;
         let t = |en: &'static str, cn: &'static str| if zh { cn } else { en };
         let card = match target {
-            MenuTarget::Session(id) => {
-                let session = self.sessions.iter().find(|s| s.id == id)?.clone();
-                let path = session
-                    .worktree_path
-                    .clone()
-                    .or_else(|| {
-                        self.projects
-                            .iter()
-                            .find(|p| Some(&p.id) == session.project_id.as_ref())
-                            .map(|p| p.path.clone())
-                    })
-                    .unwrap_or_default();
-                let archived = session.archived
-                    || self
-                        .visibility
-                        .get(&("session".to_owned(), id.clone()))
-                        .is_some_and(|v| v == "archived");
-                let blocked = live(&session)
-                    .then(|| release_blocked(&session, &self.store.read(cx).providers, zh));
-                let awaiting = session
-                    .activity
-                    .as_ref()
-                    .is_some_and(|a| a.state == "awaiting_input");
-                let s = session.clone();
-                let (copy_path, open_path) = (path.clone(), path);
-                let (release_id, settle_id, ack, follow, mark, pin) = (
-                    id.clone(),
-                    id.clone(),
-                    s.clone(),
-                    s.clone(),
-                    s.clone(),
-                    s.clone(),
-                );
-                let (rename_id, rename_title, delete) =
-                    (id.clone(), session.title.clone(), s.clone());
-                let repair_id = id.clone();
-                let repair_available =
-                    session.mode == "chat" && self.store.read(cx).epoch(&id).is_some();
-                let export = session.clone();
-                frame("session-menu", viewport, p)
-                    .child(label(session.title.clone(), p))
-                    .child(item("copy-path", "copy", t("Copy directory path", "复制目录路径"), p, false, false).on_click(cx.listener(move |this, _, _, cx| this.copy(display_path(&copy_path), cx))))
-                    .child(item("open-folder", "folder", t("Open directory", "查看目录"), p, false, false).on_click(cx.listener(move |this, _, _, cx| this.open_folder(open_path.clone(), cx))))
-                    .child(
-                        item("pin", "pin", if session.pinned { t("Unpin from quick switch", "取消固定快捷选择") } else { t("Pin to quick switch", "固定到快捷选择") }, p, false, false)
-                            .on_click(cx.listener(move |this, _, _, cx| this.organize(&pin, json!({"pinned": !pin.pinned}), cx))),
-                    )
-                    .child(separator(p))
-                    .when_some(blocked, |this, blocked| {
-                        let disabled = blocked.is_some();
-                        this.child(item("release", "power", t("Stop (release resources)", "停止（释放资源）"), p, false, disabled).when(!disabled, |this| {
-                            this.on_click(cx.listener(move |this, _, _, cx| {
-                                this.send("session.releaseResources", json!({"sessionId": release_id, "operationId": operation_id()}), cx)
-                            }))
-                        }))
-                        .when_some(blocked, |this, reason| this.child(note(&reason, p)))
-                    })
-                    .child(if archived {
-                        item("unsettle", "undo-2", t("Back to the list", "回到列表"), p, false, false)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = None;
-                                this.unsettle(&settle_id, cx);
-                                cx.notify();
-                            }))
-                            .into_any_element()
-                    } else {
-                        item("settle", "check", t("Settle", "收尾"), p, false, false)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = None;
-                                this.settle(&settle_id, cx);
-                                cx.notify();
-                            }))
-                            .into_any_element()
-                    })
-                    .child(item("delete", "trash-2", t("Delete", "删除"), p, true, false).on_click(cx.listener(move |this, _, _, cx| {
-                        this.menu = None;
-                        this.dialog = Some(Dialog::Delete { id: delete.id.clone(), title: delete.title.clone(), active: live(&delete), busy: false, issue: None });
-                        cx.notify();
-                    })))
-                    .when(session.mode == "chat", |this| this.child(
-                        item("export-markdown", "download", t("Export as Markdown…", "导出为 Markdown…"), p, false, false)
-                            .on_click(cx.listener(move |this, _, _, cx| this.export_chat(export.clone(), cx)))
-                    ))
-                    .when(self.menu_repair_offered, |this| this.child(
-                        item("repair", "refresh-cw", t("Repair from native history", "从原生历史修复"), p, false, !repair_available)
-                            .when(repair_available, |this| this.on_click(cx.listener(move |this, _, _, cx| this.repair_chat(repair_id.clone(), cx))))
-                    ))
-                    .child(separator(p))
-                    .when(awaiting, |this| {
-                        this.child(item("ack", "check-check", t("Mark handled", "标记已处理"), p, false, false).on_click(cx.listener(move |this, _, _, cx| {
-                            let revision = ack.activity.as_ref().map(|a| a.revision).unwrap_or(0);
-                            this.send("session.attention.acknowledge", json!({"sessionId": ack.id, "expectedRevision": revision, "operationId": operation_id()}), cx)
-                        })))
-                    })
-                    .child(
-                        item("follow", "eye", if session.followed { t("Unfollow", "取消关注") } else { t("Follow", "关注") }, p, false, false).on_click(cx.listener(move |this, _, _, cx| {
-                            this.send("session.update", json!({"sessionId": follow.id, "followed": !follow.followed, "operationId": operation_id()}), cx)
-                        })),
-                    )
-                    .child(
-                        item("bookmark", "bookmark", if session.bookmarked { t("Remove bookmark", "移除书签") } else { t("Bookmark", "添加书签") }, p, false, false)
-                            .on_click(cx.listener(move |this, _, _, cx| this.organize(&mark, json!({"bookmarked": !mark.bookmarked}), cx))),
-                    )
-                    .child(item("rename", "pencil", t("Rename session", "重命名会话"), p, false, false).on_click(cx.listener(move |this, _, window, cx| {
-                        this.begin_rename(Some(rename_id.clone()), None, rename_title.clone(), window, cx)
-                    })))
-                    .child(note(t("Local catalogue only; files and Agent CLI history are retained.", "仅本应用归档，不影响磁盘或 Agent CLI"), p))
-            }
+            MenuTarget::Session(id) => session_menu(self, &id, cx)
+                .max_w((viewport.width - px(16.)).max(px(0.)))
+                .max_h((viewport.height - px(16.)).max(px(0.))),
             MenuTarget::Project(id) => {
                 let project = self.projects.iter().find(|p| p.id == id)?.clone();
                 let (copy_path, open_path, terminal_project, rename_id, pin_id) = (
@@ -1306,6 +1341,8 @@ impl Shell {
             } => {
                 let (copy_path, open_path, branch, terminal_path) =
                     (path.clone(), path.clone(), name.clone(), path.clone());
+                let run_project = project_id.clone();
+                let run_path = path.clone();
                 let worktree_id = self.trees.get(&project_id).and_then(|trees| {
                     trees
                         .iter()
@@ -1402,6 +1439,12 @@ impl Shell {
                         }))
                     ))
                     .child(separator(p))
+                    .child(
+                        item("run-in-branch", "play", t("Run here…", "在此运行…"), p, false, false)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.run_here(run_project.clone(), run_path.clone(), window, cx);
+                            })),
+                    )
                     .child(
                         item(
                             "archive-branch",
@@ -1785,8 +1828,10 @@ impl Shell {
     pub(super) fn render_issue(&self) -> Option<AnyElement> {
         let issue = self.menu_issue.clone()?;
         let p = self.p;
+        let neutral = self.neutral_notice;
         Some(
-            div()
+            div().id("shell-notice").accessibility_id("shell-notice")
+                .role(if neutral { Role::Status } else { Role::Alert }).aria_label(issue.clone())
                 .absolute()
                 .left(px(260.))
                 .bottom(px(16.))
@@ -1796,7 +1841,7 @@ impl Shell {
                 .rounded(px(8.))
                 .bg(p.raised)
                 .border_1()
-                .border_color(rgb(0xff453a))
+                .border_color(if neutral { p.border } else { rgb(0xff453a).into() })
                 .text_size(px(12.5))
                 .text_color(p.text)
                 .child(SharedString::from(issue))

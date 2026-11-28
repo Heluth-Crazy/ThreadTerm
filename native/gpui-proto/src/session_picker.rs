@@ -94,7 +94,8 @@ impl Shell {
         )
     }
 
-    pub(super) fn pick_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    // ux-w2: the draft links to the scoped session picker.
+    pub(crate) fn pick_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scope = self.panel_scope(cx);
         let project = scope.as_ref().map(|s| s.project_id.clone());
         let root = self.projects.iter().find(|p| Some(&p.id) == project.as_ref())

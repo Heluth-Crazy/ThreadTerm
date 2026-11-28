@@ -3,8 +3,19 @@ use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum BrowserScope {
-    Folder(String, String),
+    /// Browser navigation belongs to a session as well as its project folder.
+    /// Two sessions on the same worktree must never silently share a page.
+    SessionFolder(String, String, String),
     Unassigned(Option<String>),
+}
+
+impl BrowserScope {
+    pub(super) fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::SessionFolder(id, _, _) => Some(id),
+            Self::Unassigned(id) => id.as_deref(),
+        }
+    }
 }
 
 fn branch_label(project: &ProjectRow, path: Option<&str>, trees: &[Worktree], zh: bool) -> String {
@@ -52,21 +63,25 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(project_id) = project_id else { return };
-        let stale = self.header_git.as_ref().is_some_and(|(scope, _, _)| {
-            if scope.project_id != project_id {
+        let stale = self.header_git.as_ref().is_some_and(|header| {
+            if header.scope.project_id != project_id {
                 return false;
             }
             let Some(project) = self
                 .projects
                 .iter()
-                .find(|project| project.id == scope.project_id)
+                .find(|project| project.id == header.scope.project_id)
             else {
                 return false;
             };
-            let scope_path = scope.worktree_path.as_deref().unwrap_or(&project.path);
+            let scope_path = header
+                .scope
+                .worktree_path
+                .as_deref()
+                .unwrap_or(&project.path);
             match path {
                 Some(path) => sidebar::canonical(path) == sidebar::canonical(scope_path),
-                None => scope.worktree_path.is_none(),
+                None => header.scope.worktree_path.is_none(),
             }
         });
         if stale {
@@ -81,39 +96,58 @@ impl Shell {
                 && self.catalogue_scope.is_none()
                 && self.projects.iter().any(|p| p.id == s.project_id && p.git)
         });
-        if self.header_git.as_ref().map(|(scope, _, _)| scope) == scope.as_ref() {
+        if self.header_git.as_ref().map(|header| &header.scope) == scope.as_ref() {
             return;
         }
         self.header_git = None;
         let Some(scope) = scope.filter(|_| self.store.read(cx).client().is_some()) else {
             return;
         };
-        self.header_git = Some((scope.clone(), None, 0));
-        let req = self
+        self.header_git = Some(HeaderGit {
+            head: None,
+            truncated: false,
+            scope: scope.clone(),
+            branch: None,
+            paths: Vec::new(),
+        });
+        let status = self
             .store
             .read(cx)
             .request("git.status", serde_json::json!(scope));
+        let mut compare_params = serde_json::json!(scope.clone());
+        compare_params["base"] = serde_json::json!("HEAD");
+        let compare = self
+            .store
+            .read(cx)
+            .request("git.compare.files", compare_params);
         cx.spawn(async move |this, cx| {
-            let result = req.await;
+            let (status, compare) = futures::join!(status, compare);
             let _ = this.update(cx, |s, cx| {
-                match result {
-                    Ok(result) => {
-                        if let Some((target, branch, count)) = &mut s.header_git
-                            && target == &scope
+                match (status, compare) {
+                    (Ok(status), Ok(compare)) => {
+                        if let Some(header) = &mut s.header_git
+                            && header.scope == scope
                         {
-                            *count = result["changes"].as_array().map_or(0, Vec::len);
-                            *branch = result["branch"].as_str().map(str::to_owned);
+                            header.branch = status["branch"].as_str().map(str::to_owned);
+                            header.head = compare["head"].as_str().map(str::to_owned);
+                            header.truncated = compare["truncated"] == true;
+                            header.paths = compare["files"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|file| file["path"].as_str().map(str::to_owned))
+                                .collect();
                             cx.notify();
                         }
                     }
-                    Err(_) => {
+                    _ => {
                         // Do not notify here: a failing status command must not
                         // create a render→request retry loop. A later Store
                         // update or matching Git runtime event will render again
                         // and retry this scope.
                         if s.header_git
                             .as_ref()
-                            .is_some_and(|(target, _, _)| target == &scope)
+                            .is_some_and(|header| header.scope == scope)
                         {
                             s.header_git = None;
                         }
@@ -140,8 +174,9 @@ impl Shell {
     }
 
     pub(super) fn branch_name(&self, scope: &WbScope) -> String {
-        if let Some((current, Some(branch), _)) = &self.header_git
-            && current == scope
+        if let Some(header) = &self.header_git
+            && header.scope == *scope
+            && let Some(branch) = &header.branch
         {
             return branch.clone();
         }
@@ -159,9 +194,41 @@ impl Shell {
         )
     }
 
-    pub(super) fn browser_scope(&self, cx: &App) -> BrowserScope {
+    /// Copy shown below the embedded preview. It is computed at render time so
+    /// a browser restored for another session cannot retain its former owner.
+    pub(super) fn browser_source_line(&self, cx: &App) -> String {
+        let session = self
+            .active
+            .as_ref()
+            .and_then(|id| self.sessions.iter().find(|session| &session.id == id));
+        let session_title = session
+            .map(|session| session.title.as_str())
+            .unwrap_or(if self.zh { "此会话" } else { "this session" });
         let Some(scope) = self.panel_scope(cx) else {
-            return BrowserScope::Unassigned(self.active.clone());
+            return if self.zh {
+                format!("反馈发给「{session_title}」")
+            } else {
+                format!("Feedback goes to {session_title}")
+            };
+        };
+        let project = self
+            .projects
+            .iter()
+            .find(|project| project.id == scope.project_id)
+            .map(|project| project.name.as_str())
+            .unwrap_or_default();
+        let branch = self.branch_name(&scope);
+        if self.zh {
+            format!("来自 {project} / {branch} · 反馈发给「{session_title}」")
+        } else {
+            format!("From {project} / {branch} · Feedback goes to {session_title}")
+        }
+    }
+
+    pub(super) fn browser_scope(&self, cx: &App) -> BrowserScope {
+        let session_id = self.active.clone();
+        let Some(scope) = self.panel_scope(cx) else {
+            return BrowserScope::Unassigned(session_id);
         };
         let root = scope
             .worktree_path
@@ -172,7 +239,11 @@ impl Shell {
                     .map(|p| p.path.clone())
             })
             .unwrap_or_default();
-        BrowserScope::Folder(scope.project_id, sidebar::canonical(&root))
+        BrowserScope::SessionFolder(
+            session_id.unwrap_or_else(|| "catalogue".into()),
+            scope.project_id,
+            sidebar::canonical(&root),
+        )
     }
 
     pub(super) fn sync_browser_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -190,9 +261,11 @@ impl Shell {
             }
         }
         if let Some((browser, subscription)) = self.parked_browsers.remove(&next) {
+            let source = self.browser_source_line(cx);
             browser.update(cx, |b, cx| {
                 b.set_theme(self.p, cx);
                 b.set_language(self.zh, cx);
+                b.set_source(source, cx);
             });
             self.browser = Some((browser, subscription));
             self.browser_key = Some(next);

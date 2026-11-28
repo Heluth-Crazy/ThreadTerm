@@ -1465,6 +1465,10 @@ impl Workbench {
                 };
                 let id = id.to_owned();
                 let path = path.to_owned();
+                if this.navigation_host {
+                    cx.emit(WorkbenchEvent::OpenExternalFile { path, id });
+                    return;
+                }
                 this.target = Some(Target::External {
                     id: id.clone(),
                     path: path.clone(),
@@ -1552,7 +1556,7 @@ impl Workbench {
         );
     }
 
-    fn open_external_id(&mut self, id: String, path: String, cx: &mut Context<Self>) {
+    pub fn open_external_id(&mut self, id: String, path: String, cx: &mut Context<Self>) {
         self.leave_detail(cx);
         self.visible = true;
         if !self.file_workspace.tabs.iter().any(|tab| tab.id == id) {
@@ -1747,6 +1751,13 @@ impl Workbench {
         location: Option<(u32, u32)>,
         cx: &mut Context<Self>,
     ) {
+        // ux-w2
+        if self.navigation_host {
+            self.tree.selected = Some(path.clone());
+            cx.emit(WorkbenchEvent::OpenContentFile { path, location });
+            cx.notify();
+            return;
+        }
         let changed = self.target.as_ref().map(Target::path) != Some(path.as_str());
         self.leave_detail(cx);
         self.visible = true;

@@ -6681,6 +6681,18 @@ pub(crate) struct ScopedVisibility {
 }
 
 impl Store {
+    // ux-w2 · tabs use the same acceptance receipts as the inbox.
+    pub(crate) fn has_pending_acceptance_for(&self, parent_session_id: &str) -> bool {
+        self.sessions.iter().any(|session| {
+            self.page_visibility(session) == "active"
+                && session.delegation.as_ref().is_some_and(|delegation| {
+                    delegation.parent_session_id == parent_session_id
+                        && delegation.state == "completed"
+                        && !self.inbox_receipts.accepted_delegations.contains(&delegation.id)
+                })
+        })
+    }
+
     pub(crate) fn current_terminal(&self, session: &Session) -> bool {
         session.code_review.is_none() && self.page_visibility(session) == "active"
     }

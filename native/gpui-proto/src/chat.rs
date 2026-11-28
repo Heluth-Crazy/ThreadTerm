@@ -409,6 +409,41 @@ impl ChatView {
         cx.notify();
     }
 
+    // ux-w2 · append to the existing session composer and attachment queue.
+    /// Adds browser feedback to the unsent composer draft. A screenshot is
+    /// optional because WebView2 preview capture may fail independently of the
+    /// selected element and its comment.
+    pub fn attach_browser_feedback(
+        &mut self,
+        text: String,
+        screenshot: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut image_added = false;
+        if let Some(data_url) = screenshot {
+            let used = self.attachments.iter().map(|(url, _)| url.len()).sum::<usize>();
+            if self.attachments.len() < MAX_IMAGES && used.saturating_add(data_url.len()) <= MAX_IMAGE_BYTES {
+                if let Some(image) = decode_data_url(&data_url) {
+                    self.attachments.push((data_url, image));
+                    image_added = true;
+                }
+            }
+        }
+        let current = self.composer.read(cx).value().to_owned();
+        let draft = attachments::join_drafts(&current, &text);
+        self.composer.update(cx, |composer, cx| composer.set_value(draft, window, cx));
+        if !image_added {
+            self.notice = Some(if self.zh {
+                "页面截图未添加，评论已保留在草稿中。"
+            } else {
+                "The page screenshot was not added. The comment remains in the draft."
+            }.into());
+        }
+        self.save_draft_soon(cx);
+        cx.notify();
+    }
+
     pub fn set_palette(&mut self, p: Palette, cx: &mut Context<Self>) {
         self.p = p;
         self.list.remeasure();
@@ -2289,12 +2324,20 @@ impl ChatView {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("remove-attachment-{at}")))
+                                    .accessibility_id(format!("remove-attachment-{at}"))
+                                    .role(Role::Button)
+                                    .aria_label(if zh { "移除图片" } else { "Remove image" })
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .focus_visible(move |s| s.border_2().border_color(p.primary))
                                     .absolute()
                                     .top(px(-6.))
                                     .right(px(-6.))
                                     .size(px(18.))
                                     .rounded_full()
                                     .bg(p.text)
+                                    .hover(move |s| s.bg(p.muted))
+                                    .active(move |s| s.bg(p.faint))
                                     .flex()
                                     .items_center()
                                     .justify_center()

@@ -1,4 +1,5 @@
 //! A scoped native workbench. Initialize gpui-kit in the host and forward runtime events to the entity.
+mod content; // ux-w2
 mod file_comments;
 mod file_context;
 mod files;
@@ -80,7 +81,7 @@ pub enum View {
     AgentChanges,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Target {
     File(String),
     External {
@@ -157,11 +158,16 @@ pub enum WorkbenchEvent {
         context: FileContext,
     },
     PreviewAddress(String),
+    // ux-w2 · navigation in a hosted sidebar opens the session’s content pane.
+    OpenContentFile { path: String, location: Option<(u32, u32)> },
+    OpenExternalFile { path: String, id: String },
+    OpenContentDiff { path: String, scope: String },
 }
 
 pub struct Workbench {
     /// The host draws the view switcher itself (the app's header tool group): hide the panel's own strip.
     strip: bool,
+    navigation_host: bool, // ux-w2 · tree and search live outside the content pane
     client: Client,
     scope: Scope,
     lang: Language,
@@ -269,6 +275,7 @@ impl Workbench {
         }));
         let mut this = Self {
             strip: true,
+            navigation_host: false, // ux-w2
             client,
             scope,
             lang,

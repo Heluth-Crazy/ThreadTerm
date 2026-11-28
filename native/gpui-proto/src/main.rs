@@ -24,6 +24,7 @@ mod store;
 mod stress;
 mod tiles;
 mod turns;
+mod widgets_status;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -56,37 +57,23 @@ pub fn ui_font() -> Font {
 /// Standard menu material, including the UI font's CJK fallback.
 struct HoverTip {
     text: SharedString,
-    anchor: Option<Bounds<Pixels>>,
 }
 
 impl Render for HoverTip {
-    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::global(cx);
         let dark = theme.mode.is_dark();
-        let p = if dark { Palette::dark() } else { Palette::light() };
         let fill = if dark { rgba(0x28282aeb) } else { rgba(0xf4f4f6eb) };
-        let card = div().font(ui_font()).h(px(26.)).px(px(8.)).flex().items_center().whitespace_nowrap()
+        div().font(ui_font()).h(px(26.)).px(px(8.)).flex().items_center().whitespace_nowrap()
             .text_size(px(12.)).line_height(px(16.)).text_color(theme.colors.foreground)
             .bg(fill).border_1().border_color(if dark {rgba(0xffffff24)} else {rgba(0x00000024)})
             .rounded(px(6.)).shadow(vec![BoxShadow {color:hsla(0.,0.,0.,0.28), offset:point(px(0.),px(12.)),
-                blur_radius:px(34.),spread_radius:px(-6.),inset:false}]).child(self.text.clone());
-        if let Some(anchor) = self.anchor {
-            let line = w.text_system().layout_line(self.text.clone(),px(12.),&[TextRun{len:self.text.len(),font:ui_font(),color:p.text,..Default::default()}],None);
-            let left = anchor.center().x - (line.width + px(18.)) / 2.;
-            anchored().position(point(left,anchor.bottom()+px(6.))).snap_to_window_with_margin(px(6.)).child(card).into_any_element()
-        } else {card.into_any_element()}
+                blur_radius:px(34.),spread_radius:px(-6.),inset:false}]).child(self.text.clone())
     }
 }
 
 pub fn tooltip(text: impl Into<SharedString>, _window: &mut Window, cx: &mut App) -> AnyView {
-    cx.new(|_| HoverTip{text:text.into(),anchor:None}).into()
-}
-
-fn toolbar_tip(button: Stateful<Div>, text: &'static str, _p: Palette) -> Stateful<Div> {
-    let bounds = std::rc::Rc::new(std::cell::Cell::new(None));
-    let layout = bounds.clone();
-    button.relative().child(canvas(move |at,_,_|layout.set(Some(at)),|_,_,_,_|{}).absolute().inset_0())
-        .tooltip(move |_,cx|cx.new(|_|HoverTip{text:text.into(),anchor:bounds.get()}).into())
+    cx.new(|_| HoverTip { text: text.into() }).into()
 }
 
 // ── Small building blocks ────────────────────────────────────────────────────────────────────────

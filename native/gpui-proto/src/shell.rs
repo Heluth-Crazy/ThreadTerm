@@ -18,24 +18,33 @@ mod session_picker;
 #[path = "workbench_landing.rs"]
 mod workbench_landing;
 
+mod browser_feedback;
 mod catalogue;
 mod catalogue_preferences;
-mod catalogue_visibility;
 mod catalogue_scope_menu;
-mod scope;
-mod navigation;
+mod catalogue_visibility;
+pub mod content;
 mod header;
-mod overview;
+mod header_branch;
+mod navigation;
+mod scope;
+pub mod sidebar_views;
+use content::Content;
 mod command;
 mod details;
 mod menus;
+mod overview;
+mod preview_servers;
+mod run;
 mod settle;
 mod workspace;
-mod run;
 
 pub use command::OpenCommand;
-use threadterm_workbench::{Language as WbLanguage, Scope as WbScope, View as WbView, Workbench, WorkbenchEvent, WorkbenchTheme};
 use threadterm_terminal::{TerminalHost, TerminalView};
+use threadterm_workbench::{
+    Language as WbLanguage, Scope as WbScope, View as WbView, Workbench, WorkbenchEvent,
+    WorkbenchTheme,
+};
 
 /// What a terminal view asks of its session; the shell sends it with the session's lease, in order.
 enum TermAction {
@@ -71,6 +80,9 @@ use crate::sidebar::{self, ProjectRow, Row};
 use crate::store::{Link, Store, StoreEvent};
 use crate::{apply_theme, icon, icon_button, stress, tip};
 
+const SESSION_HEADER_HEIGHT: f32 = 46.;
+const SESSION_TAB_BAR_HEIGHT: f32 = 43.;
+
 #[derive(Default)]
 pub struct Options {
     pub fixture: bool,
@@ -86,6 +98,14 @@ pub struct Options {
 
 #[path = "group/shell_hooks.rs"]
 mod group_hooks;
+
+struct HeaderGit {
+    scope: WbScope,
+    head: Option<String>,
+    truncated: bool,
+    branch: Option<String>,
+    paths: Vec<String>,
+}
 
 pub struct Shell {
     groups: Vec<threadterm_client::protocol::group::GroupSummary>,
@@ -111,6 +131,7 @@ pub struct Shell {
     open_folds: HashSet<String>,
     /// Open sessions, in tab order, and the views of those that were shown.
     tabs: Vec<String>,
+    tab_close_hint_seen: bool,
     views: HashMap<String, Entity<ChatView>>,
     terminals: HashMap<String, (Entity<TerminalView>, Task<()>)>,
     active: Option<String>,
@@ -129,7 +150,7 @@ pub struct Shell {
     /// The accelerators last registered, so a settings change re-registers only when they differ.
     shortcuts: String,
     terminal_offers: bool,
-    taskbar_badge: Option<(u16,bool)>,
+    taskbar_badge: Option<(u16, bool)>,
     island: Option<AnyWindowHandle>,
     page: Page,
     preview_palette: Option<Palette>,
@@ -146,6 +167,7 @@ pub struct Shell {
     dialog: Option<Dialog>,
     /// A refused menu action, shown for a few seconds.
     menu_issue: Option<String>,
+    neutral_notice: bool,
     menu_issue_task: Option<Task<()>>,
     /// The 已收尾 shelf: open or not, how many rows it shows, and the 撤销 notice after a settle.
     settled_open: bool,
@@ -160,12 +182,10 @@ pub struct Shell {
     sidebar_collapsed: bool,
     /// The window's root focus, so Ctrl K reaches the shell when nothing inside has focus.
     focus: FocusHandle,
+    /// Header branch picker returns keyboard focus to its breadcrumb trigger.
+    branch_crumb_focus: FocusHandle,
     /// ⓘ: the session details panel on the right (instead of the workbench).
     details_open: bool,
-    /// ⋯: the header's session menu, where it opened.
-    more_menu: Option<Point<Pixels>>,
-    more_selection: usize,
-    more_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// 配置: the session configuration dialog.
     config: Option<details::ConfigForm>,
     /// 全屏: only the open session shows; Esc leaves.
@@ -184,7 +204,8 @@ pub struct Shell {
     overlay_visible: bool,
     chosen_folders: HashMap<String, WbScope>,
     unscoped_panel: Option<WbView>,
-    header_git: Option<(WbScope, Option<String>, usize)>,
+    header_git: Option<HeaderGit>,
+    header_branch: Option<header_branch::HeaderBranchMenu>,
     choosing_folder: bool,
     browser_key: Option<scope::BrowserScope>,
     parked_browsers: HashMap<scope::BrowserScope, (Entity<Browser>, Subscription)>,
@@ -195,56 +216,84 @@ pub struct Shell {
     /// 浏览器 (`browser.rs`): made on first use, and whether the panel shows it.
     browser: Option<(Entity<Browser>, Subscription)>,
     browser_open: bool,
-    /// The panel's width for the workbench and for the browser, and whether its edge is being dragged.
-    panel_width: threadterm_workbench::panel_size::PanelWidths, // parity-p3
+    content: content::ContentState,
     /// The window was closed to the tray (the browser's page counts as closed meanwhile).
     window_hidden: bool,
     /// Where 运行 was last drawn (window coordinates): its menu opens under it.
+    preview_servers: preview_servers::PreviewServers,
+    run_list_focus: FocusHandle,
     run_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     _subscriptions: Vec<Subscription>,
 }
 
-/// What the header's tool group opens on the right.
-#[derive(Clone, Copy, PartialEq)]
-enum Tool {
-    View(WbView),
-    Browser,
-    Details,
-}
-
 impl Shell {
-    pub fn new(p: Palette, store: Entity<Store>, fixture_items: Vec<ChatItem>, options: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut subscriptions = vec![cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| match event {
-            StoreEvent::Changed | StoreEvent::Ready => {
-                if matches!(event, StoreEvent::Ready)
-                    && let (Some(workbench), Some(client)) = (this.wb(), this.store.read(cx).client())
-                {
-                    workbench.update(cx, |workbench, cx| workbench.set_client(client, cx));
-                }
-                this.sync(cx);
-                if matches!(event, StoreEvent::Ready) && this.store.read(cx).is_peer() {
-                    // Output authentication is bound to the new control group after a reconnect.
-                    let ids: Vec<_> = this.terminals.keys().cloned().collect();
-                    for id in ids { this.bind_terminal(&id, window, cx); }
-                }
-                this.open_first(window, cx);
-                if !this.options.detached && !this.fixture && !this.store.read(cx).is_peer() {
-                    this.apply_shortcuts(cx);
-                    this.apply_island(cx);
-                    this.apply_taskbar_badge(window,cx);
-                }
-            }
-            StoreEvent::Lease(_) => this.sync(cx),
-            StoreEvent::Runtime(event) => {
-                this.notify(event, window, cx);
-                if event.event == "state.changed" && event.data["kind"] == "git" {
-                    this.invalidate_header_git(event.data["projectId"].as_str(), event.data["worktreePath"].as_str(), cx);
-                }
-                if let Some(workbench) = this.wb() {
-                    workbench.update(cx, |workbench, cx| workbench.on_runtime_event(event, cx));
-                }
-            }
-        })];
+    pub fn new(
+        p: Palette,
+        store: Entity<Store>,
+        fixture_items: Vec<ChatItem>,
+        options: Options,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut subscriptions =
+            vec![
+                cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| {
+                    match event {
+                        StoreEvent::Changed | StoreEvent::Ready => {
+                            if matches!(event, StoreEvent::Ready)
+                                && let (Some(workbench), Some(client)) =
+                                    (this.wb(), this.store.read(cx).client())
+                            {
+                                workbench
+                                    .update(cx, |workbench, cx| workbench.set_client(client, cx));
+                            }
+                            if matches!(event, StoreEvent::Ready)
+                                && let Some(client) = this.store.read(cx).client()
+                            {
+                                for editor in this.content.editors() {
+                                    editor.update(cx, |wb, cx| wb.set_client(client.clone(), cx));
+                                }
+                            }
+                            this.sync(cx);
+                            if matches!(event, StoreEvent::Ready) && this.store.read(cx).is_peer() {
+                                // Output authentication is bound to the new control group after a reconnect.
+                                let ids: Vec<_> = this.terminals.keys().cloned().collect();
+                                for id in ids {
+                                    this.bind_terminal(&id, window, cx);
+                                }
+                            }
+                            this.open_first(window, cx);
+                            if !this.options.detached
+                                && !this.fixture
+                                && !this.store.read(cx).is_peer()
+                            {
+                                this.apply_shortcuts(cx);
+                                this.apply_island(cx);
+                                this.apply_taskbar_badge(window, cx);
+                            }
+                        }
+                        StoreEvent::Lease(_) => this.sync(cx),
+                        StoreEvent::Runtime(event) => {
+                            this.notify(event, window, cx);
+                            if event.event == "state.changed" && event.data["kind"] == "git" {
+                                this.invalidate_header_git(
+                                    event.data["projectId"].as_str(),
+                                    event.data["worktreePath"].as_str(),
+                                    cx,
+                                );
+                            }
+                            for editor in this.content.editors() {
+                                editor.update(cx, |wb, cx| wb.on_runtime_event(event, cx));
+                            }
+                            if let Some(workbench) = this.wb() {
+                                workbench.update(cx, |workbench, cx| {
+                                    workbench.on_runtime_event(event, cx)
+                                });
+                            }
+                        }
+                    }
+                }),
+            ];
         subscriptions.push(cx.observe_window_appearance(window, |s, _, cx| s.sync(cx)));
         subscriptions.push(cx.on_release(|shell, cx| {
             for id in shell.terminals.keys() {
@@ -254,17 +303,21 @@ impl Shell {
         let fixture = options.fixture;
         let local = !options.detached && !fixture && !store.read(cx).is_peer();
         if store.read(cx).is_peer() {
-            subscriptions.push(cx.observe(&store, |s,store,cx| {
+            subscriptions.push(cx.observe(&store, |s, store, cx| {
                 s.link = store.read(cx).link.clone();
                 cx.notify();
             }));
         }
         let owner = cx.weak_entity();
-        let computers = local.then(|| cx.new(|cx| crate::machines::Computers::new(store.clone(), owner, p, window, cx)));
+        let computers = local.then(|| {
+            cx.new(|cx| crate::machines::Computers::new(store.clone(), owner, p, window, cx))
+        });
         if let Some(hub) = &computers {
             subscriptions.push(cx.observe(hub, |_, _, cx| cx.notify()));
         }
-        let terminal_offers=crate::browser::Preferences::load(store.read(cx).browser_profile_root().as_deref()).dev_server_offers;
+        let terminal_offers =
+            crate::browser::Preferences::load(store.read(cx).browser_profile_root().as_deref())
+                .dev_server_offers;
         let catalogue_preferences_root = if fixture {
             None
         } else {
@@ -272,12 +325,14 @@ impl Shell {
             // installation, including peer-machine windows.
             crate::browser::native_root()
         };
-        let catalogue_preferences = catalogue_preferences::Preferences::load(
-            catalogue_preferences_root.as_deref(),
-        );
+        let catalogue_preferences =
+            catalogue_preferences::Preferences::load(catalogue_preferences_root.as_deref());
         let recent_sessions = workbench_landing::recent_sessions(&store, fixture, cx);
         let mut this = Self {
-            computers, machine: None, machine_action: None, project_form: None,
+            computers,
+            machine: None,
+            machine_action: None,
+            project_form: None,
             p,
             zh: true,
             theme_forced: options.theme.is_some(),
@@ -289,13 +344,22 @@ impl Shell {
             trees: HashMap::new(),
             visibility: HashMap::new(),
             inbox: 0,
-            closed_projects: catalogue_preferences.closed_projects.iter().cloned().collect(),
-            closed_branches: catalogue_preferences.closed_branches.iter().cloned().collect(),
+            closed_projects: catalogue_preferences
+                .closed_projects
+                .iter()
+                .cloned()
+                .collect(),
+            closed_branches: catalogue_preferences
+                .closed_branches
+                .iter()
+                .cloned()
+                .collect(),
             open_folds: catalogue_preferences.open_folds.iter().cloned().collect(),
             groups: Vec::new(),
             rooms: HashMap::new(),
             group_overlay: None,
             tabs: Vec::new(),
+            tab_close_hint_seen: false,
             views: HashMap::new(),
             terminals: HashMap::new(),
             active: None,
@@ -304,7 +368,9 @@ impl Shell {
             window: window.window_handle(),
             opened_first: false,
             picker: None,
-            landing: None, session_picker: None, created_notices: Vec::new(), // parity-p4
+            landing: None,
+            session_picker: None,
+            created_notices: Vec::new(), // parity-p4
             pending_open: None,
             #[cfg(windows)]
             desktop: None,
@@ -324,6 +390,7 @@ impl Shell {
             menu_repair_offered: false,
             dialog: None,
             menu_issue: None,
+            neutral_notice: false,
             menu_issue_task: None,
             settled_open: catalogue_preferences.settled_open,
             // Desktop restores only the shelf disclosure; pagination starts at
@@ -335,14 +402,12 @@ impl Shell {
             notifications_open: false,
             sidebar_collapsed: false,
             focus: cx.focus_handle(),
+            branch_crumb_focus: cx.focus_handle(),
             details_open: false,
-            more_menu: None,
-            more_selection: 0,
-            more_anchor: Default::default(),
             config: None,
             fullscreen: false,
             runs: Default::default(),
-            panes: Default::default(),
+            panes: workspace::Panes::new(cx),
             detail_state: Default::default(),
             catalogue_state: catalogue::CatalogueState::with_recent(catalogue_preferences.recent),
             catalogue_preferences_root,
@@ -352,6 +417,7 @@ impl Shell {
             chosen_folders: HashMap::new(),
             unscoped_panel: None,
             header_git: None,
+            header_branch: None,
             choosing_folder: false,
             browser_key: None,
             parked_browsers: HashMap::new(),
@@ -360,8 +426,10 @@ impl Shell {
             browser: None,
             browser_open: false,
             recent_sessions,
-            panel_width: Default::default(), // parity-p3
+            content: content::ContentState::new(cx),
             window_hidden: false,
+            preview_servers: Default::default(),
+            run_list_focus: cx.focus_handle(),
             run_anchor: Default::default(),
             _subscriptions: subscriptions,
         };
@@ -370,7 +438,14 @@ impl Shell {
         }
         this.sync(cx);
         if fixture {
-            this.open_session(this.options.session.clone().unwrap_or_else(|| "chat-1".into()), window, cx);
+            this.open_session(
+                this.options
+                    .session
+                    .clone()
+                    .unwrap_or_else(|| "chat-1".into()),
+                window,
+                cx,
+            );
         } else if this.options.detached {
             this.open_first(window, cx);
         }
@@ -604,6 +679,15 @@ impl Shell {
             }
             self.tabs.retain(|id| known.contains(id));
             self.views.retain(|id, _| known.contains(id));
+            self.content.retain(&known);
+            self.parked_browsers.retain(|scope, _| scope.session_id().is_some_and(|id| known.contains(id)));
+            if self.browser_key.as_ref().and_then(scope::BrowserScope::session_id).is_some_and(|id| !known.contains(id)) {
+                if let Some((browser, _)) = self.browser.take() {
+                    browser.update(cx, |browser, cx| browser.show(false, true, cx));
+                }
+                self.browser_key = None;
+                self.browser_open = false;
+            }
             self.chosen_folders.retain(|id, _| known.contains(id));
             self.mru.retain(&self.tabs);
             if self.active.as_ref().is_some_and(|id| !known.contains(id)) {
@@ -641,8 +725,20 @@ impl Shell {
 
     fn set_palette(&mut self, p: Palette, cx: &mut Context<Self>) {
         self.p = p;
-        if let Some(view) = &self.landing { view.update(cx, |v,cx| { v.p = p; cx.notify(); }); } // parity-p4
-        if self.machine.is_none() && let Some(hub) = &self.computers { hub.update(cx, |hub, cx| { hub.p = p; cx.notify() }); }
+        if let Some(view) = &self.landing {
+            view.update(cx, |v, cx| {
+                v.p = p;
+                cx.notify();
+            });
+        } // parity-p4
+        if self.machine.is_none()
+            && let Some(hub) = &self.computers
+        {
+            hub.update(cx, |hub, cx| {
+                hub.p = p;
+                cx.notify()
+            });
+        }
         apply_theme(&p, cx);
         for room in self.rooms.values() {
             room.update(cx, |s, cx| {
@@ -657,8 +753,13 @@ impl Shell {
         for (view, _) in self.terminals.values() {
             view.update(cx, |view, cx| view.set_theme(theme, cx));
         }
+        for editor in self.content.editors() {
+            editor.update(cx, |wb, cx| wb.set_theme(Self::panel_theme(&p), cx));
+        }
         if let Some(workbench) = self.wb() {
-            workbench.update(cx, |workbench, cx| workbench.set_theme(Self::panel_theme(&p), cx));
+            workbench.update(cx, |workbench, cx| {
+                workbench.set_theme(Self::panel_theme(&p), cx)
+            });
         }
         if let Some((browser, _)) = &self.browser {
             browser.update(cx, |browser, cx| browser.set_theme(p, cx));
@@ -737,14 +838,25 @@ impl Shell {
 
     pub(crate) fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         let (store, p, shell) = (self.store.clone(), self.p, cx.weak_entity());
-        self.picker = None; self.session_picker = None; // parity-p4
+        self.picker = None;
+        self.session_picker = None; // parity-p4
         match page {
-            Page::Landing if self.landing.is_none() => self.landing = Some(cx.new(|cx| workbench_landing::WorkbenchLanding::new(store, shell, p, window, cx))), // parity-p4
-            Page::Inbox if self.inbox_page.is_none() => self.inbox_page = Some(cx.new(|cx| InboxPage::new(store, shell, p, window, cx))), // parity-p4
-            Page::Terminals => self.terminals_page = Some(cx.new(|cx| TerminalsPage::new(store, shell, p, window, cx))), // parity-p4
+            Page::Landing if self.landing.is_none() => {
+                self.landing = Some(cx.new(|cx| {
+                    workbench_landing::WorkbenchLanding::new(store, shell, p, window, cx)
+                }))
+            } // parity-p4
+            Page::Inbox if self.inbox_page.is_none() => {
+                self.inbox_page = Some(cx.new(|cx| InboxPage::new(store, shell, p, window, cx)))
+            } // parity-p4
+            Page::Terminals => {
+                self.terminals_page =
+                    Some(cx.new(|cx| TerminalsPage::new(store, shell, p, window, cx)))
+            } // parity-p4
             _ => {}
         }
         self.visible_room(None, cx);
+        self.header_branch = None;
         self.catalogue_scope = None;
         self.runs.scope_changed();
         self.page = page;
@@ -779,6 +891,7 @@ impl Shell {
         }
         let focus_session = self.should_focus_session(window, cx);
         let old_run = self.run_scope();
+        self.header_branch = None;
         if let Some(wb) = self.wb() {
             wb.update(cx, |wb, cx| wb.show_session(cx));
         }
@@ -814,20 +927,29 @@ impl Shell {
             self.previous_focus = None;
             self.overlay_visible = false;
         }
-        if old_run != self.run_scope() { self.runs.scope_changed(); }
-        let keep_previous = previous.as_deref().is_some_and(|id| self.pane_keeps_visible(id));
+        if old_run != self.run_scope() {
+            self.runs.scope_changed();
+        }
+        let keep_previous = previous
+            .as_deref()
+            .is_some_and(|id| self.pane_keeps_visible(id));
         self.store.update(cx, |store, _| {
             if let Some(previous) = previous {
                 store.set_visible(&previous, keep_previous);
             }
             store.set_visible(&id, true);
         });
+        self.content.finish_transition();
+        self.browser_open = self.selected_content() == Some(&Content::Browser);
+        self.details_open = self.selected_content() == Some(&Content::Details);
         if self.details_open && !id.starts_with("group:") {
             self.load_documents(&id, cx);
         }
         self.sync_panel(cx);
         self.sync_browser_scope(window, cx);
-        if focus_session { self.focus_session(window, cx); }
+        if focus_session {
+            self.focus_session(window, cx);
+        }
         cx.notify();
     }
 
@@ -922,18 +1044,21 @@ impl Shell {
 
     /// A header tool button: opens the panel on that view, or closes it when that view is already open.
     pub fn toggle_panel(&mut self, view: WbView, window: &mut Window, cx: &mut Context<Self>) {
-        self.runs.panel_open = false;
-        self.details_open = false;
-        self.browser_open = false;
         self.choosing_folder = false;
         if self.panel_scope(cx).is_none() {
             self.unscoped_panel = (self.unscoped_panel != Some(view)).then_some(view);
-            if let Some(panel) = self.wb() { panel.update(cx, |p, cx| p.hide(cx)); }
+            if let Some(panel) = self.wb() {
+                panel.update(cx, |p, cx| p.hide(cx));
+            }
             cx.notify();
             return;
         }
         self.unscoped_panel = None;
-        if self.workbench.as_ref().is_some_and(|(_, zh, _)| *zh != self.zh) {
+        if self
+            .workbench
+            .as_ref()
+            .is_some_and(|(_, zh, _)| *zh != self.zh)
+        {
             self.workbench = None;
         }
         if let Some(workbench) = self.wb() {
@@ -951,50 +1076,99 @@ impl Shell {
             cx.notify();
             return;
         }
-        let (Some(client), Some(scope)) = (self.store.read(cx).client(), self.panel_scope(cx)) else { return };
-        let (lang, theme) = (if self.zh { WbLanguage::Chinese } else { WbLanguage::English }, Self::panel_theme(&self.p));
-        let workbench = cx.new(|cx| {
-            let mut workbench = Workbench::new(client, scope, lang, theme, window, cx);
-            workbench.set_strip(false, cx);
-            workbench.select_view(view, cx);
+        let Some(scope) = self.panel_scope(cx) else {
+            return;
+        };
+        let Some((workbench, subscription)) = self.create_workbench(scope, window, cx) else {
+            return;
+        };
+        workbench.update(cx, |wb, cx| {
+            wb.set_navigation_host();
+            wb.select_view(view, cx);
             if view == WbView::Search {
-                workbench.focus_search(window, cx);
+                wb.focus_search(window, cx);
             }
-            workbench
-        });
-        cx.observe(&workbench, |_, _, cx| cx.notify()).detach(); // parity-p3
-        let subscription = cx.subscribe_in(&workbench, window, |s, _, event: &WorkbenchEvent, window, cx| match event { // parity-p3
-            WorkbenchEvent::Closed => cx.notify(),
-            WorkbenchEvent::Compose { session_id, text } => { // parity-p3
-                s.open_session(session_id.clone(), window, cx); // parity-p3
-                if let Some(chat) = s.views.get(session_id) { Workbench::append_draft(&chat.read(cx).composer().clone(), text, window, cx); } // parity-p3
-            },
-            WorkbenchEvent::AttachFileContext { session_id, context } => { // parity-p3
-                s.open_session(session_id.clone(), window, cx);
-                if let Some(chat) = s.views.get(session_id) { chat.update(cx, |chat, cx| chat.attach_file_context(context.clone(), cx)); }
-            },
-            WorkbenchEvent::PreviewAddress(url) => s.preview_web(url.clone(), window, cx), // parity-p3
         });
         self.workbench = Some((workbench, self.zh, subscription));
         self.sync_panel(cx);
         cx.notify();
     }
 
-    /// 浏览器 in the header: opens the panel on the browser, or closes it.
-    fn toggle_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.runs.panel_open = false;
-        if self.browser_open {
-            self.browser_open = false;
+    fn create_workbench(
+        &self,
+        scope: WbScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Entity<Workbench>, Subscription)> {
+        let client = self.store.read(cx).client()?;
+        let lang = if self.zh {
+            WbLanguage::Chinese
         } else {
-            self.unscoped_panel = None;
-            self.ensure_browser(window, cx);
-            self.details_open = false;
-            if let Some(workbench) = self.wb() {
-                workbench.update(cx, |workbench, cx| workbench.hide(cx));
-            }
-            self.browser_open = true;
+            WbLanguage::English
+        };
+        let theme = Self::panel_theme(&self.p);
+        let workbench = cx.new(|cx| {
+            let mut wb = Workbench::new(client, scope, lang, theme, window, cx);
+            wb.set_strip(false, cx);
+            wb
+        });
+        cx.observe(&workbench, |_, _, cx| cx.notify()).detach();
+        let subscription = cx.subscribe_in(
+            &workbench,
+            window,
+            |s, _, event: &WorkbenchEvent, window, cx| match event {
+                // parity-p3
+                WorkbenchEvent::Closed => cx.notify(),
+                WorkbenchEvent::OpenContentFile { path, location } => {
+                    s.open_document_at(path.clone(), *location, window, cx);
+                }
+                WorkbenchEvent::OpenExternalFile { path, id } => {
+                    s.open_external_document(path.clone(), id.clone(), window, cx);
+                }
+                WorkbenchEvent::OpenContentDiff { path, scope } => {
+                    s.open_content(
+                        Content::Diff {
+                            path: path.clone(),
+                            scope: scope.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                WorkbenchEvent::Compose { session_id, text } => {
+                    // parity-p3
+                    s.open_session(session_id.clone(), window, cx); // parity-p3
+                    if let Some(chat) = s.views.get(session_id) {
+                        Workbench::append_draft(
+                            &chat.read(cx).composer().clone(),
+                            text,
+                            window,
+                            cx,
+                        );
+                    } // parity-p3
+                }
+                WorkbenchEvent::AttachFileContext {
+                    session_id,
+                    context,
+                } => {
+                    // parity-p3
+                    s.open_session(session_id.clone(), window, cx);
+                    if let Some(chat) = s.views.get(session_id) {
+                        chat.update(cx, |chat, cx| chat.attach_file_context(context.clone(), cx));
+                    }
+                }
+                WorkbenchEvent::PreviewAddress(url) => s.preview_web(url.clone(), window, cx), // parity-p3
+            },
+        );
+        Some((workbench, subscription))
+    }
+
+    fn toggle_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_content() == Some(&Content::Browser) {
+            self.close_content_item(&Content::Browser, window, cx);
+        } else {
+            self.open_content(Content::Browser, window, cx);
         }
-        cx.notify();
     }
 
     pub(crate) fn set_terminal_offers(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -1028,13 +1202,23 @@ impl Shell {
     }
     fn ensure_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Browser> {
         if let Some((browser, _)) = &self.browser {
+            let source = self.browser_source_line(cx);
+            let feedback = self.active_chat().is_some();
+            browser.update(cx, |browser, cx| {
+                browser.set_source(source, cx);
+                browser.set_feedback_enabled(feedback, cx);
+            });
             return browser.clone();
         }
         let scope = self.browser_scope(cx);
         if let Some((browser, subscription)) = self.parked_browsers.remove(&scope) {
+            let source = self.browser_source_line(cx);
+            let feedback = self.active_chat().is_some();
             browser.update(cx, |b, cx| {
                 b.set_theme(self.p, cx);
                 b.set_language(self.zh, cx);
+                b.set_source(source, cx);
+                b.set_feedback_enabled(feedback, cx);
             });
             self.browser_key = Some(scope);
             self.browser = Some((browser.clone(), subscription));
@@ -1043,12 +1227,20 @@ impl Shell {
         let (p, zh) = (self.p, self.zh);
         let root = self.store.read(cx).browser_profile_root();
         let browser = cx.new(|cx| Browser::new(p, zh, root, window, cx));
-        let subscription = cx.subscribe(&browser, |this, _, event: &BrowserEvent, cx| match event {
-            BrowserEvent::Close => {
-                this.browser_open = false;
-                cx.notify();
-            }
+        let source = self.browser_source_line(cx);
+        let feedback = self.active_chat().is_some();
+        browser.update(cx, |browser, cx| {
+            browser.set_source(source, cx);
+            browser.set_feedback_enabled(feedback, cx);
         });
+        let origin = self.active.clone();
+        let subscription = cx.subscribe_in(
+            &browser,
+            window,
+            move |shell, _, event: &BrowserEvent, window, cx| {
+                shell.handle_browser_event(origin.as_deref(), event, window, cx);
+            },
+        );
         self.browser_key = Some(scope);
         self.browser = Some((browser.clone(), subscription));
         browser
@@ -1059,30 +1251,10 @@ impl Shell {
         if crate::browser::Preferences::load(self.store.read(cx).browser_profile_root().as_deref()).link_target == "system" { cx.open_url(&url); return; }
         self.preview_web(url,window,cx);
     }
-    fn preview_web(&mut self,url:String,window:&mut Window,cx:&mut Context<Self>){
-        let browser = self.ensure_browser(window, cx);
-        if !self.browser_open {
-            self.toggle_browser(window, cx);
-        }
-        browser.update(cx, |browser, cx| browser.navigate(url, window, cx));
-    }
-
-    fn toggle_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
-        self.runs.panel_open = false;
-        match tool {
-            Tool::View(view) => self.toggle_panel(view, window, cx),
-            Tool::Browser => self.toggle_browser(window, cx),
-            Tool::Details => self.toggle_details(cx),
-        }
-    }
-
-    fn open_tool(&self, cx: &App) -> Option<Tool> {
-        if self.details_open {
-            Some(Tool::Details)
-        } else if self.browser_open {
-            Some(Tool::Browser)
-        } else {
-            self.panel_view(cx).map(Tool::View)
+    fn preview_web(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_content(Content::Browser, window, cx);
+        if let Some((browser, _)) = &self.browser {
+            browser.update(cx, |browser, cx| browser.navigate(url, window, cx));
         }
     }
 
@@ -1093,7 +1265,8 @@ impl Shell {
             || self.dialog.is_some()
             || self.notifications_open || self.catalogue_state.scope_open
             || self.command.is_some()
-            || self.more_menu.is_some()
+            || self.header_branch.is_some()
+            || self.content.menu_open
             || self.config.is_some()
             || self.runs.covered() || self.panes.covered()
             || self.group_overlay.is_some()
@@ -1104,11 +1277,6 @@ impl Shell {
 
     fn wb(&self) -> Option<Entity<Workbench>> {
         self.workbench.as_ref().map(|(workbench, _, _)| workbench.clone())
-    }
-
-    fn workspace_workbench(&self, cx: &App) -> Option<Entity<Workbench>> {
-        let scope = self.panel_scope(cx)?;
-        self.wb().filter(|workbench| workbench.read(cx).scope() == &scope)
     }
 
     fn panel_view(&self, cx: &App) -> Option<WbView> {
@@ -1167,6 +1335,7 @@ impl Shell {
 
     fn close_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(at) = self.tabs.iter().position(|tab| tab == id) else { return };
+        self.note_background_session_hint(id, cx);
         self.tabs.remove(at);
         self.workspace_tab_closed(id);
         self.mru.remove(id);
@@ -1214,24 +1383,38 @@ impl Shell {
     fn active_project(&self) -> Option<String> {
         self.active.as_ref().and_then(|id| self.sessions.iter().find(|s| &s.id == id)).and_then(|s| s.project_id.clone())
     }
-
-
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.opened_first && let Some(action) = self.machine_action.take() {
+        if self.opened_first
+            && let Some(action) = self.machine_action.take()
+        {
             match action {
                 crate::machines::Action::Open => (),
                 crate::machines::Action::Session(id) => self.open_session(id, window, cx),
                 crate::machines::Action::New(project, path) => {
-                    let mut form = NewSession::new(self.store.clone(), cx.weak_entity(), self.p, self.zh, project);
+                    let mut form = NewSession::new(
+                        self.store.clone(),
+                        cx.weak_entity(),
+                        self.p,
+                        self.zh,
+                        project,
+                    );
                     form.cwd = path;
                     self.picker = Some(cx.new(|_| form));
                 }
                 crate::machines::Action::AddProject => {
                     let shell = cx.weak_entity();
-                    self.project_form = Some(cx.new(|cx| crate::machines::ProjectForm::new(self.store.clone(), shell, self.p, window, cx)));
+                    self.project_form = Some(cx.new(|cx| {
+                        crate::machines::ProjectForm::new(
+                            self.store.clone(),
+                            shell,
+                            self.p,
+                            window,
+                            cx,
+                        )
+                    }));
                 }
             }
         }
@@ -1240,55 +1423,74 @@ impl Render for Shell {
         }
         self.sync_panel_if_needed(window, cx);
         self.sync_header_git(cx);
+        self.sync_terminal_preview_servers(cx);
         self.sync_browser_scope(window, cx);
         self.update_overlay_focus(window, cx);
         let p = self.p;
-        let session = self.active.as_ref().and_then(|id| self.sessions.iter().find(|s| &s.id == id)).cloned();
-        let page: Option<AnyElement> = self.render_catalogue_scope(cx).or_else(|| match self.page {
-            Page::Landing => self.landing.clone().map(IntoElement::into_any_element),
-            Page::Session => self
-                .active
-                .as_ref()
-                .and_then(|id| self.rooms.get(id))
-                .map(|room| room.clone().into_any_element()),
-            Page::Inbox => self.inbox_page.clone().map(|v| v.into_any_element()),
-            Page::Terminals => self.terminals_page.clone().map(|v| v.into_any_element()),
-        });
-        let terminal = self.active.as_ref().and_then(|id| self.terminals.get(id)).map(|(view, _)| view.clone());
+        let session = self
+            .active
+            .as_ref()
+            .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
+            .cloned();
+        let page: Option<AnyElement> =
+            self.render_catalogue_scope(cx).or_else(|| match self.page {
+                Page::Landing => self.landing.clone().map(IntoElement::into_any_element),
+                Page::Session => self
+                    .active
+                    .as_ref()
+                    .and_then(|id| self.rooms.get(id))
+                    .map(|room| room.clone().into_any_element()),
+                Page::Inbox => self.inbox_page.clone().map(|v| v.into_any_element()),
+                Page::Terminals => self.terminals_page.clone().map(|v| v.into_any_element()),
+            });
+        let terminal = self
+            .active
+            .as_ref()
+            .and_then(|id| self.terminals.get(id))
+            .map(|(view, _)| view.clone());
         // 待处理, 所有终端, 设置 and 电脑 replace the session area (`App.tsx` routes): no tabs, tools or side panel.
         let on_session = self.page == Page::Session && self.catalogue_scope.is_none();
-        let page = if on_session {
-            self.workspace_workbench(cx).and_then(|wb| wb.update(cx, |wb, cx| wb.workspace_body(window, cx))).or(page)
-        } else {
-            page
-        };
         let catalog_page = matches!(self.page, Page::Inbox | Page::Terminals);
         let viewport = f32::from(window.viewport_size().width);
         let compact = viewport < 1180.;
-        let panel = self
-            .workbench
-            .as_ref()
-            .filter(|(workbench, _, _)| on_session && workbench.read(cx).open_view().is_some())
-            .map(|(workbench, _, _)| workbench.clone());
-        let covered = self.covered();
-        let browser = self.browser.as_ref().map(|(browser, _)| browser.clone());
-        if let Some(browser) = &browser {
-            let open = self.browser_open && !self.window_hidden && on_session;
-            browser.update(cx, |browser, cx| browser.show(open, covered, cx));
-        }
-        let workspace_width = viewport - self.catalog_sidebar_width();
-        let panel_view = if self.browser_open || self.runs.panel_open { None } else { self.panel_view(cx) };
-        let width = self.panel_width.width(panel_view, workspace_width);
-        let side = match browser.filter(|_| self.browser_open && on_session) {
-            Some(browser) => Some(browser.into_any_element()),
-            None if on_session && self.runs.panel_open => self.render_run_view(cx),
-            None if on_session && !self.details_open && self.unscoped_panel.is_some() => Some(self.folder_prompt(cx)),
-            None => panel.map(|panel| self.scoped_workbench(panel, cx)),
+        let workspace_width = (viewport - self.catalog_sidebar_width()).max(1.);
+        let side = if on_session && !self.fullscreen {
+            if self.runs.panel_scope.is_some() {
+                self.render_run_view(cx)
+            } else {
+                self.render_content(window, cx)
+            }
+        } else {
+            None
         };
-        let tab_room = workspace_width - if side.is_some() { width } else { 0. }
-            - if self.details_open && session.is_some() { 304. } else { 0. };
-        let edge = self.panel_width.divider(panel_view, workspace_width, p.primary, window, self.zh, |s: &mut Shell| &mut s.panel_width, cx);
-        let details = if on_session && session.is_some() && !self.fullscreen { self.render_details(window, cx) } else { None };
+        let stacked = workspace_width < 720.;
+        let extent = if stacked {
+            (f32::from(window.viewport_size().height) - SESSION_HEADER_HEIGHT - SESSION_TAB_BAR_HEIGHT)
+                .max(1.)
+        } else {
+            workspace_width
+        };
+        let width = self.content_extent(extent, stacked);
+        let covered = self.covered()
+            || self.runs.panel_scope.is_some()
+            || self.fullscreen
+            || self.content.drag.is_some();
+        if let Some((browser, _)) = &self.browser {
+            let open =
+                self.browser_open && !self.window_hidden && on_session && !self.content.closing();
+            let source = self.browser_source_line(cx);
+            let servers = self.folder_preview_urls();
+            let standalone = self.single_browser();
+            let feedback_enabled = self.active_chat().is_some();
+            browser.update(cx, |browser, cx| {
+                browser.set_source(source, cx);
+                browser.set_project_preview_urls(servers, cx);
+                browser.set_standalone_toolbar(standalone, cx);
+                browser.set_feedback_enabled(feedback_enabled, cx);
+                browser.show(open, covered, cx);
+            });
+        }
+        let tab_room = workspace_width;
         let body: AnyElement = if let Some(page) = page { page } else if let Some(terminal) = terminal {
             let id = self.active.clone().unwrap_or_default();
             let ended = session.as_ref().is_some_and(|s| s.read_only || !matches!(s.status.as_str(), "starting" | "running" | "idle" | "waiting")); // parity-p3
@@ -1360,44 +1562,72 @@ impl Render for Shell {
         let menu = self.render_menu(window, cx);
         let dialog = self.render_dialog(cx);
         let issue = self.render_issue();
-        let primary = div().flex_1().min_w_0().h_full().flex().flex_col()
-            .when(!self.fullscreen && on_session, |el| el.child(self.tab_bar(tab_room, cx)))
-            .child(div().flex_1().min_h_0().child(body)).into_any_element();
-        let primary = if on_session { self.workspace_body(primary, window, cx) } else { primary };
-        self.panel_width.track(div(), workspace_width, |s: &mut Shell| &mut s.panel_width, cx)
+        let primary = if on_session {
+            self.workspace_body(body, window, cx)
+        } else {
+            body
+        };
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .when(stacked, |row| row.flex_col())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(primary),
+            )
+            .when_some(side, |row, side| {
+                let edge = self.content_divider(extent, stacked, cx);
+                row.child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .when(stacked, |p| p.h(px(width)).w_full())
+                        .when(!stacked, |p| p.w(px(width)).h_full())
+                        .child(side)
+                        .child(edge),
+                )
+            });
+        self.track_content_drag(div(), extent, stacked, cx)
             .relative()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.remember_focus(window, cx);
                 let key = event.keystroke.key.as_str();
-                if this.more_menu.is_some() {
-                    let count = if this.panel_scope(cx).is_some() { 3 } else { 2 };
-                    match key {
-                        "escape" => this.more_menu = None,
-                        "up" => this.more_selection = (this.more_selection + count - 1) % count,
-                        "down" => this.more_selection = (this.more_selection + 1) % count,
-                        "enter" | "space" => this.activate_more(this.more_selection, window, cx),
-                        _ => return,
-                    }
+                if key == "escape" && this.config.as_ref().is_some_and(|form| !form.busy()) {
+                    this.config = None;
+                    this.restore_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 if key == "escape" && this.catalogue_state.scope_open {
-                    this.catalogue_state.scope_open=false;
+                    this.catalogue_state.scope_open = false;
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
-                if event.keystroke.key == "tab" && event.keystroke.modifiers.control && !this.covered() {
+                if event.keystroke.key == "tab"
+                    && event.keystroke.modifiers.control
+                    && !this.covered()
+                {
                     this.cycle_tab(event.keystroke.modifiers.shift, window, cx);
                     cx.stop_propagation();
                 }
             }))
             .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, _, _| {
-                if !e.modifiers.control { this.mru.finish_cycle(); }
+                if !e.modifiers.control {
+                    this.mru.finish_cycle();
+                }
             }))
             .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && (s.group_overlay.is_some() || s.picker.is_some()) {
+                if event.keystroke.key == "escape"
+                    && (s.group_overlay.is_some() || s.picker.is_some())
+                {
                     s.close_picker(cx);
                 }
             }))
@@ -1406,7 +1636,14 @@ impl Render for Shell {
             .font(crate::ui_font())
             .text_color(p.text)
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &OpenCommand, window, cx| { if this.settings_dialog.is_none() && this.picker.is_none() && this.session_picker.is_none() { this.open_command(window, cx); } }))
+            .on_action(cx.listener(|this, _: &OpenCommand, window, cx| {
+                if this.settings_dialog.is_none()
+                    && this.picker.is_none()
+                    && this.session_picker.is_none()
+                {
+                    this.open_command(window, cx);
+                }
+            }))
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
                 this.remember_focus(window, cx);
                 if let Some((browser, _)) = &this.browser {
@@ -1419,63 +1656,100 @@ impl Render for Shell {
                     cx.notify();
                 }
             }))
-            .child(div().size_full()
-                .child(div().relative().size_full().flex().bg(p.bg)
-            .when(!self.sidebar_collapsed && !self.fullscreen, |this| this.child(self.sidebar(window, cx)))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
+                    .relative()
+                    .size_full()
                     .flex()
-                    .flex_col()
-                    .when(!self.fullscreen && !catalog_page, |this| this.child(self.header(session.as_ref(), compact, cx)))
+                    .bg(p.bg)
+                    .when(!self.sidebar_collapsed && !self.fullscreen, |root| {
+                        root.child(self.sidebar_surface(window, cx))
+                    })
                     .child(
                         div()
                             .flex_1()
-                            .min_h_0()
+                            .min_w_0()
+                            .h_full()
                             .flex()
-                            .child(primary)
-                            .when_some(side, |this, side| {
-                                this.child(div().relative().w(px(width)).flex_none().h_full().child(side).child(edge)) // parity-p3
+                            .flex_col()
+                            .when(!self.fullscreen && !catalog_page, |el| {
+                                el.child(self.header(session.as_ref(), compact, cx))
                             })
-                            .when_some(details, |this, details| {
-                                this.child(div().w(px(304.)).flex_none().h_full().border_l_1().border_color(p.border).child(details))
-                            }),
+                            .when(!self.fullscreen && on_session, |el| {
+                                el.child(self.tab_bar(tab_room, cx))
+                            })
+                            .child(body),
+                    )
+                    .when(catalog_page && !self.fullscreen, |root| {
+                        root.child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .top_0()
+                                .child(self.header(None, compact, cx)),
+                        )
+                    })
+                    .when(
+                        catalog_page && self.sidebar_collapsed && !self.fullscreen,
+                        |root| root.child(workbench_landing::show_sidebar(self.p, cx)),
                     ),
             )
-            .when(catalog_page && !self.fullscreen, |root| root.child(div().absolute().right_0().top_0().child(self.header(None, compact, cx))))
-            .when(catalog_page && self.sidebar_collapsed && !self.fullscreen, |root| root.child(workbench_landing::show_sidebar(self.p, cx)))
-                ))
-            .when_some(self.project_form.clone(), |this, form| this.child(crate::machines::project_overlay(form, cx)))
+            .when_some(self.project_form.clone(), |this, form| {
+                this.child(crate::machines::project_overlay(form, cx))
+            })
             .when_some(menu, |this, menu| this.child(menu))
             .when_some(dialog, |this, dialog| this.child(dialog))
-            .when_some(self.render_notifications(cx), |this, popover| this.child(popover))
-            .when_some(self.render_command(window, cx), |this, command| this.child(command))
-            .when_some(self.render_more_menu(window, cx), |this, menu| this.child(menu))
+            .when_some(self.render_notifications(cx), |this, popover| {
+                this.child(popover)
+            })
+            .when_some(self.render_command(window, cx), |this, command| {
+                this.child(command)
+            })
             .when_some(self.render_config(cx), |this, config| this.child(config))
             .when_some(issue, |this, issue| this.child(issue))
-            .when_some(self.render_tab_menu(window, cx), |this, menu| this.child(menu))
-            .when_some(self.render_workspace_menu(window, cx), |this, menu| this.child(menu))
-            .when_some(self.render_run_editor(cx), |this, editor| this.child(editor))
-            .when_some(self.render_run_menu(window, cx), |this, menu| this.child(menu))
-            .when_some(self.group_overlay.clone().or_else(|| self.picker.clone().map(Into::into)), |this, picker| {
-                this.child(
-                    div()
-                        .id("picker-scrim")
-                        .occlude()
-                        .absolute()
-                        .inset_0()
-                        .bg(hsla(0., 0., 0., 0.35))
-                        .flex()
-                        .justify_center()
-                        .pt(px(120.))
-                        .on_click(cx.listener(|this, _, _, cx| this.close_picker(cx)))
-                        .child(div().id("picker").on_click(|_, _, cx| cx.stop_propagation()).child(picker)),
-                )
+            .when_some(self.render_workspace_menu(window, cx), |this, menu| {
+                this.child(menu)
             })
-            .when_some(self.render_session_picker(window, cx), |root, picker| root.child(picker)) // parity-p4
-            .when_some(self.settings_dialog.clone(), |root, dialog| root.child(dialog))
+            .when_some(self.render_header_branch_menu(window, cx), |root, menu| {
+                root.child(menu)
+            })
+            .when_some(self.render_run_editor(cx), |this, editor| {
+                this.child(editor)
+            })
+            .when_some(self.render_run_menu(window, cx), |this, menu| {
+                this.child(menu)
+            })
+            .when_some(
+                self.group_overlay
+                    .clone()
+                    .or_else(|| self.picker.clone().map(Into::into)),
+                |this, picker| {
+                    this.child(
+                        div()
+                            .id("picker-scrim")
+                            .occlude()
+                            .absolute()
+                            .inset_0()
+                            .bg(hsla(0., 0., 0., 0.35))
+                            .flex()
+                            .justify_center()
+                            .pt(px(120.))
+                            .on_click(cx.listener(|this, _, _, cx| this.close_picker(cx)))
+                            .child(
+                                div()
+                                    .id("picker")
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .child(picker),
+                            ),
+                    )
+                },
+            )
+            .when_some(self.render_session_picker(window, cx), |root, picker| {
+                root.child(picker)
+            }) // parity-p4
+            .when_some(self.settings_dialog.clone(), |root, dialog| {
+                root.child(dialog)
+            })
             .when_some(self.created_notice(cx), |root, notice| root.child(notice)) // parity-p4
     }
 }

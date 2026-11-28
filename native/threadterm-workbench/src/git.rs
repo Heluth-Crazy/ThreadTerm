@@ -331,6 +331,14 @@ impl Workbench {
         true
     }
     pub(super) fn open_diff(&mut self, target: Target, cx: &mut Context<Self>) {
+        // ux-w2 · retain the exact index/checkpoint/base selected in the list.
+        if self.navigation_host {
+            cx.emit(WorkbenchEvent::OpenContentDiff {
+                path: target.path().to_owned(),
+                scope: serde_json::to_string(&target).expect("serializable diff target"),
+            });
+            return;
+        }
         self.leave_detail(cx);
         self.target = Some(target.clone());
         self.read_diff(target, cx)

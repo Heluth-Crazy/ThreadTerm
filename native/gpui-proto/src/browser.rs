@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
+use gpui_kit::base::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -23,24 +24,75 @@ use serde::{Deserialize, Serialize};
 use crate::icon;
 use crate::palette::Palette;
 
+#[cfg(windows)]
+mod capture;
+
 /// How long a closed panel keeps its page (and the 150–250 MB of WebView2 processes behind it).
-#[derive(Clone,serde::Serialize,serde::Deserialize)]
-#[serde(default,rename_all="camelCase")]
-pub(crate) struct Preferences {pub unload_after_minutes:u32,pub link_target:String,pub dev_server_offers:bool}
-impl Default for Preferences {fn default()->Self{Self{unload_after_minutes:10,link_target:"builtin".into(),dev_server_offers:true}}}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Preferences {
+    pub unload_after_minutes: u32,
+    pub link_target: String,
+    pub dev_server_offers: bool,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            unload_after_minutes: 10,
+            link_target: "builtin".into(),
+            dev_server_offers: true,
+        }
+    }
+}
 impl Preferences {
-    pub fn load(root: Option<&std::path::Path>)->Self{root.and_then(|p|std::fs::read(p.join("browser-preferences.json")).ok()).and_then(|v|serde_json::from_slice(&v).ok()).unwrap_or_default()}
-    pub fn save(&self, root: Option<&std::path::Path>)->anyhow::Result<()>{
+    pub fn load(root: Option<&std::path::Path>) -> Self {
+        root.and_then(|p| std::fs::read(p.join("browser-preferences.json")).ok())
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or_default()
+    }
+    pub fn save(&self, root: Option<&std::path::Path>) -> anyhow::Result<()> {
         use std::io::Write;
-        let root=root.ok_or_else(||anyhow::anyhow!("Browser profile unavailable"))?;
+        let root = root.ok_or_else(|| anyhow::anyhow!("Browser profile unavailable"))?;
         std::fs::create_dir_all(&root)?;
-        let mut file=tempfile::NamedTempFile::new_in(&root)?;
-        file.write_all(&serde_json::to_vec(self)?)?;file.persist(root.join("browser-preferences.json"))?;Ok(())
+        let mut file = tempfile::NamedTempFile::new_in(&root)?;
+        file.write_all(&serde_json::to_vec(self)?)?;
+        file.persist(root.join("browser-preferences.json"))?;
+        Ok(())
     }
 }
 const RECENT: usize = 8;
-/// Ports dev servers usually listen on; the start view offers the ones that answer on 127.0.0.1.
-const DEV_PORTS: &[u16] = &[3000, 3001, 4173, 4200, 4321, 5000, 5173, 5174, 8000, 8080, 8081, 8888, 9000];
+
+// Installed only on demand. It lives in the page's isolated browsing context
+// and posts a narrow payload back through Wry, never executing page supplied
+// script. Escape tears the picker down without changing the draft.
+const ISSUE_PICKER_SCRIPT: &str = r#"(() => {
+  const key = '__threadtermIssuePicker';
+  if (window[key]) return;
+  const post = value => window.ipc && window.ipc.postMessage(JSON.stringify(value));
+  const selector = element => {
+    if (element.id) return '#' + CSS.escape(element.id);
+    const parts = [];
+    for (let node = element; node && node.nodeType === 1 && parts.length < 5; node = node.parentElement) {
+      let part = node.tagName.toLowerCase();
+      const siblings = node.parentElement && [...node.parentElement.children].filter(child => child.tagName === node.tagName);
+      if (siblings && siblings.length > 1) part += ':nth-of-type(' + (siblings.indexOf(node) + 1) + ')';
+      parts.unshift(part);
+      if (node.id) break;
+    }
+    return parts.join(' > ');
+  };
+  const highlight = document.createElement('div');
+  highlight.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;border:2px solid #0a84ff;background:rgba(10,132,255,.13);display:none';
+  document.documentElement.appendChild(highlight);
+  let dragStart = null;
+  const clear = () => { document.removeEventListener('mousemove', move, true); document.removeEventListener('click', pick, true); document.removeEventListener('mousedown', beginArea, true); document.removeEventListener('mouseup', finishArea, true); document.removeEventListener('keydown', cancel, true); highlight.remove(); delete window[key]; };
+  const move = event => { const rect = dragStart ? {left:Math.min(dragStart.x,event.clientX),top:Math.min(dragStart.y,event.clientY),width:Math.abs(event.clientX-dragStart.x),height:Math.abs(event.clientY-dragStart.y)} : event.target.getBoundingClientRect(); Object.assign(highlight.style, {display:'block',left:rect.left+'px',top:rect.top+'px',width:rect.width+'px',height:rect.height+'px'}); };
+  const pick = event => { event.preventDefault(); event.stopPropagation(); const element = event.target; const rect = element.getBoundingClientRect(); clear(); post({kind:'threadterm-issue-target',url:location.href,selector:selector(element),text:(element.innerText || element.textContent || '').trim().slice(0,500),rect:{x:rect.x,y:rect.y,width:rect.width,height:rect.height},viewport:{width:innerWidth,height:innerHeight}}); };
+  const beginArea = event => { event.preventDefault(); event.stopPropagation(); dragStart = {x:event.clientX,y:event.clientY}; };
+  const finishArea = event => { if (!dragStart) return; event.preventDefault(); event.stopPropagation(); const x=Math.min(dragStart.x,event.clientX), y=Math.min(dragStart.y,event.clientY), width=Math.abs(event.clientX-dragStart.x), height=Math.abs(event.clientY-dragStart.y); if (width < 3 || height < 3) { dragStart=null; return; } clear(); post({kind:'threadterm-issue-target',url:location.href,selector:'[selected area]',text:'',rect:{x,y,width,height},viewport:{width:innerWidth,height:innerHeight}}); };
+  const cancel = event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); clear(); post({kind:'threadterm-issue-cancelled'}); } };
+  window[key] = true; document.addEventListener('mousemove', move, true); document.addEventListener('click', pick, true); document.addEventListener('mousedown', beginArea, true); document.addEventListener('mouseup', finishArea, true); document.addEventListener('keydown', cancel, true);
+})();"#;
 
 enum PageEvent {
     Ready,
@@ -50,11 +102,45 @@ enum PageEvent {
     Title(String),
     /// `window.open` or a `target=_blank` link: shown in the same page.
     Open(String),
+    IssueTarget(IssueTarget),
+    IssueScreenshot(u64, Result<String, String>),
+    IssueCancelled,
 }
 
 /// The ✕ in the toolbar.
 pub enum BrowserEvent {
-    Close,
+    Feedback {
+        target: IssueTarget,
+        comment: String,
+        /// Data URL from WebView2 CapturePreview when it is available.
+        screenshot: Option<String>,
+    },
+    ServersChanged,
+}
+
+/// Enough stable page context for a draft. Browser scripts send only this
+/// small, JSON-safe value across the WebView2 IPC boundary.
+#[derive(Clone, Debug, Deserialize)]
+pub struct IssueTarget {
+    pub url: String,
+    pub selector: String,
+    pub text: String,
+    pub rect: IssueRect,
+    pub viewport: IssueViewport,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct IssueRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct IssueViewport {
+    pub width: f64,
+    pub height: f64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -67,9 +153,11 @@ pub struct Browser {
     p: Palette,
     profile_root: Option<PathBuf>,
     #[cfg(windows)]
-    clear_requests: Vec<futures::channel::oneshot::Sender<Result<(),String>>>,
+    clear_requests: Vec<futures::channel::oneshot::Sender<Result<(), String>>>,
     zh: bool,
     address: Entity<InputState>,
+    feedback_input: Entity<InputState>,
+    issue_focus: FocusHandle,
     /// Text for the address field, applied while drawing (setting it needs the window); the placeholder after a
     /// language change, likewise.
     address_text: Option<String>,
@@ -81,12 +169,24 @@ pub struct Browser {
     queued: Option<String>,
     url: Option<String>,
     title: String,
+    /// Shell-provided provenance for the page currently open in this session.
+    source: String,
+    feedback_target: Option<IssueTarget>,
+    feedback_screenshot: Option<String>,
+    feedback_capture_error: Option<String>,
+    feedback_capture_pending: bool,
+    feedback_capture_timeout: Option<Task<()>>,
+    feedback_new: bool,
+    issue_picker_armed: bool,
+    restore_issue_focus: bool,
+    feedback_enabled: bool,
+    standalone_toolbar: bool,
+    capture_generation: u64,
     loading: bool,
     can_back: bool,
-    can_forward: bool,
     error: Option<String>,
     recent: Vec<Recent>,
-    servers: Vec<u16>,
+    servers: Vec<String>,
     /// The panel shows the browser; something of the shell's covers it.
     open: bool,
     covered: bool,
@@ -102,7 +202,6 @@ pub struct Browser {
     /// When making the page started (for the timing lines on stderr).
     started: Option<Instant>,
     release: Option<Task<()>>,
-    scan: Option<Task<()>>,
     _events: Task<()>,
     _subscription: Subscription,
 }
@@ -110,15 +209,32 @@ pub struct Browser {
 impl EventEmitter<BrowserEvent> for Browser {}
 
 impl Browser {
-    pub fn new(p: Palette, zh: bool, profile_root: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        p: Palette,
+        zh: bool,
+        profile_root: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let address = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder(zh)));
-        let subscription = cx.subscribe_in(&address, window, |this, address, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. })
-                && let Some(url) = normalize(address.read(cx).value().trim())
-            {
-                this.navigate(url, window, cx);
-            }
+        let feedback_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if zh {
+                "用一句话说明问题"
+            } else {
+                "Describe the issue in one sentence"
+            })
         });
+        let subscription = cx.subscribe_in(
+            &address,
+            window,
+            |this, address, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && let Some(url) = normalize(address.read(cx).value().trim())
+                {
+                    this.navigate(url, window, cx);
+                }
+            },
+        );
         let (events, mut rx) = unbounded();
         let pump = cx.spawn(async move |this, cx| {
             while let Some(event) = rx.next().await {
@@ -129,6 +245,8 @@ impl Browser {
             p,
             zh,
             address,
+            feedback_input,
+            issue_focus: cx.focus_handle(),
             address_text: None,
             relabel: false,
             #[cfg(windows)]
@@ -137,9 +255,20 @@ impl Browser {
             queued: None,
             url: None,
             title: String::new(),
+            source: String::new(),
+            feedback_target: None,
+            feedback_screenshot: None,
+            feedback_capture_error: None,
+            feedback_capture_pending: false,
+            feedback_capture_timeout: None,
+            feedback_new: false,
+            issue_picker_armed: false,
+            restore_issue_focus: false,
+            feedback_enabled: false,
+            standalone_toolbar: false,
+            capture_generation: 0,
             loading: false,
             can_back: false,
-            can_forward: false,
             error: None,
             recent: load_recent(profile_root.as_deref()),
             profile_root,
@@ -156,7 +285,6 @@ impl Browser {
             events,
             started: None,
             release: None,
-            scan: None,
             _events: pump,
             _subscription: subscription,
         }
@@ -180,6 +308,53 @@ impl Browser {
         }
     }
 
+    /// Refreshes the compact provenance line after session, branch, or project
+    /// metadata changes. The WebView itself is deliberately untouched.
+    pub fn set_source(&mut self, source: String, cx: &mut Context<Self>) {
+        if self.source != source {
+            self.source = source;
+            cx.notify();
+        }
+    }
+
+    /// When Preview is the only item, its toolbar shares the top row with the pane controls.
+    pub fn set_standalone_toolbar(&mut self, standalone: bool, cx: &mut Context<Self>) {
+        if self.standalone_toolbar != standalone {
+            self.standalone_toolbar = standalone;
+            cx.notify();
+        }
+    }
+
+    pub fn set_feedback_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.feedback_enabled != enabled {
+            self.feedback_enabled = enabled;
+            if !enabled {
+                self.feedback_target = None;
+                self.feedback_screenshot = None;
+                self.feedback_capture_error = None;
+                self.feedback_capture_pending = false;
+                self.feedback_capture_timeout = None;
+                self.capture_generation = self.capture_generation.wrapping_add(1);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_project_preview_urls(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
+        let mut valid = Vec::new();
+        for url in urls {
+            if (url.starts_with("http://") || url.starts_with("https://")) && !valid.contains(&url)
+            {
+                valid.push(url);
+            }
+        }
+        if self.servers != valid {
+            self.servers = valid;
+            cx.emit(BrowserEvent::ServersChanged);
+            cx.notify();
+        }
+    }
+
     /// Called by the shell on every draw: whether the panel shows the browser and whether one of its overlays is open.
     pub fn show(&mut self, open: bool, covered: bool, cx: &mut Context<Self>) {
         if (open, covered) == (self.open, self.covered) {
@@ -187,16 +362,19 @@ impl Browser {
         }
         let was_open = self.open;
         (self.open, self.covered) = (open, covered);
-        if !open { self.clear_tooltip(cx); }
+        if !open {
+            self.clear_tooltip(cx);
+        }
         if !open || covered {
             self.hide_page();
         }
-        if was_open && !open { self.rearm_unload(cx); }
+        if was_open && !open {
+            self.rearm_unload(cx);
+        }
         if open && !was_open {
             self.release = None;
             if self.url.is_none() {
                 self.focus_blank_address = true;
-                self.scan_servers(cx);
             }
         }
         cx.notify();
@@ -205,35 +383,60 @@ impl Browser {
     pub(crate) fn rearm_unload(&mut self, cx: &mut Context<Self>) {
         self.release = None;
         let minutes = Preferences::load(self.profile_root.as_deref()).unload_after_minutes;
-        if self.open || minutes == 0 { return; }
+        if self.open || minutes == 0 {
+            return;
+        }
         self.release = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(u64::from(minutes)*60)).await;
-            let _ = this.update(cx, |s,cx| s.release_page(cx));
+            cx.background_executor()
+                .timer(Duration::from_secs(u64::from(minutes) * 60))
+                .await;
+            let _ = this.update(cx, |s, cx| s.release_page(cx));
         }));
     }
 
     #[cfg(windows)]
-    pub(crate) fn clear_profile(&mut self, window: &Window) -> futures::channel::oneshot::Receiver<Result<(),String>> {
+    pub(crate) fn clear_profile(
+        &mut self,
+        window: &Window,
+    ) -> futures::channel::oneshot::Receiver<Result<(), String>> {
         let (tx, rx) = futures::channel::oneshot::channel();
         if let Some(page) = self.page.borrow().as_ref() {
-            let _ = tx.send(page.clear_all_browsing_data().map_err(|e|e.to_string()));
+            let _ = tx.send(page.clear_all_browsing_data().map_err(|e| e.to_string()));
             return rx;
         }
-        if !self.profile_root.as_ref().is_some_and(|r| r.join("browser").exists()) {
+        if !self
+            .profile_root
+            .as_ref()
+            .is_some_and(|r| r.join("browser").exists())
+        {
             let _ = tx.send(Ok(()));
             return rx;
         }
         self.clear_requests.push(tx);
         self.build(window);
-        if !self.building { self.finish_clear(); }
+        if !self.building {
+            self.finish_clear();
+        }
         rx
     }
     #[cfg(windows)]
     fn finish_clear(&mut self) {
-        if self.clear_requests.is_empty() { return; }
-        let result = self.page.borrow().as_ref().ok_or_else(|| self.error.clone().unwrap_or_else(||"Browser unavailable".into()))
-            .and_then(|p| p.clear_all_browsing_data().map_err(|e|e.to_string()));
-        for tx in self.clear_requests.drain(..) { let _ = tx.send(result.clone()); }
+        if self.clear_requests.is_empty() {
+            return;
+        }
+        let result = self
+            .page
+            .borrow()
+            .as_ref()
+            .ok_or_else(|| {
+                self.error
+                    .clone()
+                    .unwrap_or_else(|| "Browser unavailable".into())
+            })
+            .and_then(|p| p.clear_all_browsing_data().map_err(|e| e.to_string()));
+        for tx in self.clear_requests.drain(..) {
+            let _ = tx.send(result.clone());
+        }
     }
 
     pub fn navigate(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -248,7 +451,9 @@ impl Browser {
                 if let Err(error) = page.load_url(&url) {
                     self.error = Some(error.to_string());
                 }
-                let _ = page.focus();
+                if window.is_window_active() {
+                    let _ = page.focus();
+                }
                 cx.notify();
                 return;
             }
@@ -310,15 +515,17 @@ impl Browser {
         let (slot, events) = (self.page.clone(), self.events.clone());
         let profile = self.profile_root.as_ref().map(|root| root.join("browser"));
         let dark = self.p.dark;
-        outside_app(move || match make_page(parent, &url, profile, dark, events.clone()) {
-            Ok(page) => {
-                *slot.borrow_mut() = Some(page);
-                let _ = events.unbounded_send(PageEvent::Ready);
-            }
-            Err(error) => {
-                let _ = events.unbounded_send(PageEvent::Failed(error.to_string()));
-            }
-        });
+        outside_app(
+            move || match make_page(parent, &url, profile, dark, events.clone()) {
+                Ok(page) => {
+                    *slot.borrow_mut() = Some(page);
+                    let _ = events.unbounded_send(PageEvent::Ready);
+                }
+                Err(error) => {
+                    let _ = events.unbounded_send(PageEvent::Failed(error.to_string()));
+                }
+            },
+        );
     }
 
     fn on_page(&mut self, event: PageEvent, cx: &mut Context<Self>) {
@@ -326,11 +533,17 @@ impl Browser {
             PageEvent::Ready => {
                 self.building = false;
                 #[cfg(windows)]
-                if !self.clear_requests.is_empty() { self.finish_clear(); self.rearm_unload(cx); }
+                if !self.clear_requests.is_empty() {
+                    self.finish_clear();
+                    self.rearm_unload(cx);
+                }
                 // Made at no size and hidden: the next paint gives it the panel's rectangle.
                 self.applied.set((None, false));
                 if let Some(started) = self.started {
-                    eprintln!("browser: page made after {} ms", started.elapsed().as_millis());
+                    eprintln!(
+                        "browser: page made after {} ms",
+                        started.elapsed().as_millis()
+                    );
                 }
                 #[cfg(windows)]
                 if let (Some(url), Some(page)) = (self.queued.take(), self.page.borrow().as_ref()) {
@@ -345,6 +558,14 @@ impl Browser {
                 self.finish_clear();
             }
             PageEvent::Started(url) => {
+                self.capture_generation = self.capture_generation.wrapping_add(1);
+                if self.feedback_target.take().is_some() {
+                    self.feedback_screenshot = None;
+                    self.feedback_capture_error = None;
+                    self.feedback_capture_pending = false;
+                    self.feedback_capture_timeout = None;
+                }
+                self.issue_picker_armed = false;
                 self.loading = true;
                 self.set_url(url);
             }
@@ -354,10 +575,12 @@ impl Browser {
                 #[cfg(windows)]
                 if let Some(page) = self.page.borrow().as_ref() {
                     self.can_back = page.can_go_back().unwrap_or(false);
-                    self.can_forward = page.can_go_forward().unwrap_or(false);
                 }
                 if let Some(started) = self.started.take() {
-                    eprintln!("browser: first page loaded after {} ms", started.elapsed().as_millis());
+                    eprintln!(
+                        "browser: first page loaded after {} ms",
+                        started.elapsed().as_millis()
+                    );
                 }
                 self.remember(url, self.title.clone());
             }
@@ -369,11 +592,69 @@ impl Browser {
                     self.remember(url, title);
                 }
             }
-            PageEvent::Open(url) => {
+            PageEvent::Open(url) =>
+            {
                 #[cfg(windows)]
                 if let Some(page) = self.page.borrow().as_ref() {
                     let _ = page.load_url(&url);
                 }
+            }
+            PageEvent::IssueTarget(mut target) => {
+                if !self.issue_picker_armed {
+                    return;
+                }
+                self.issue_picker_armed = false;
+                self.capture_generation = self.capture_generation.wrapping_add(1);
+                if let Some(url) = &self.url {
+                    target.url = url.clone();
+                }
+                self.feedback_screenshot = None;
+                self.feedback_capture_error = None;
+                #[cfg(windows)]
+                {
+                    self.feedback_capture_pending = true;
+                    if let Some(page) = self.page.borrow().as_ref() {
+                        capture::capture_preview(
+                            page,
+                            &target,
+                            self.capture_generation,
+                            self.events.clone(),
+                        );
+                        let generation = self.capture_generation;
+                        let events = self.events.clone();
+                        self.feedback_capture_timeout = Some(cx.spawn(async move |_this, cx| {
+                            cx.background_executor().timer(Duration::from_secs(5)).await;
+                            let _ = events.unbounded_send(PageEvent::IssueScreenshot(
+                                generation,
+                                Err("Screenshot timed out".into()),
+                            ));
+                        }));
+                    } else {
+                        self.feedback_capture_pending = false;
+                    }
+                }
+                self.feedback_target = Some(target);
+                self.feedback_new = true;
+            }
+            PageEvent::IssueScreenshot(generation, result)
+                if self.feedback_capture_pending && generation == self.capture_generation =>
+            {
+                self.feedback_capture_pending = false;
+                self.feedback_capture_timeout = None;
+                match result {
+                    Ok(image) => self.feedback_screenshot = Some(image),
+                    Err(error) => self.feedback_capture_error = Some(error),
+                }
+            }
+            PageEvent::IssueScreenshot(_, _) => {}
+            PageEvent::IssueCancelled => {
+                if !self.issue_picker_armed {
+                    return;
+                }
+                self.issue_picker_armed = false;
+                self.feedback_target = None;
+                self.feedback_screenshot = None;
+                self.restore_issue_focus = true;
             }
         }
         cx.notify();
@@ -396,44 +677,69 @@ impl Browser {
         save_recent(self.profile_root.as_deref(), &self.recent);
     }
 
-    fn scan_servers(&mut self, cx: &mut Context<Self>) {
-        let probe = cx.background_executor().spawn(async {
-            std::thread::scope(|scope| {
-                let probes: Vec<_> = DEV_PORTS
-                    .iter()
-                    .map(|&port| {
-                        scope.spawn(move || {
-                            let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-                            std::net::TcpStream::connect_timeout(&address, Duration::from_millis(150)).is_ok().then_some(port)
-                        })
-                    })
-                    .collect();
-                probes.into_iter().filter_map(|probe| probe.join().ok().flatten()).collect::<Vec<u16>>()
-            })
-        });
-        self.scan = Some(cx.spawn(async move |this, cx| {
-            let servers = probe.await;
-            let _ = this.update(cx, |this, cx| {
-                this.servers = servers;
-                cx.notify();
-            });
-        }));
-    }
-
     fn go(&mut self, step: Step, cx: &mut Context<Self>) {
         #[cfg(windows)]
         if let Some(page) = self.page.borrow().as_ref() {
             let _ = match step {
                 Step::Back => page.go_back(),
-                Step::Forward => page.go_forward(),
                 Step::Reload => page.reload(),
-                Step::DevTools => {
-                    page.open_devtools();
-                    Ok(())
-                }
             };
         }
         let _ = step;
+        cx.notify();
+    }
+
+    fn start_issue_picker(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.issue_picker_armed = true;
+        #[cfg(windows)]
+        if let Some(page) = self.page.borrow().as_ref() {
+            let _ = page.evaluate_script(ISSUE_PICKER_SCRIPT);
+            if window.is_window_active() {
+                let _ = page.focus();
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = cx;
+        cx.notify();
+    }
+
+    fn cancel_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.feedback_target = None;
+        self.feedback_screenshot = None;
+        self.feedback_capture_error = None;
+        self.feedback_capture_pending = false;
+        self.feedback_capture_timeout = None;
+        self.feedback_new = false;
+        self.feedback_capture_timeout = None;
+        self.issue_picker_armed = false;
+        self.capture_generation = self.capture_generation.wrapping_add(1);
+        self.issue_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn submit_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.feedback_target.take() else {
+            return;
+        };
+        if self.feedback_capture_pending {
+            self.feedback_target = Some(target);
+            return;
+        }
+        let comment = self.feedback_input.read(cx).value().trim().to_owned();
+        if comment.is_empty() {
+            self.feedback_target = Some(target);
+            return;
+        }
+        let screenshot = self.feedback_screenshot.take();
+        self.capture_generation = self.capture_generation.wrapping_add(1);
+        self.feedback_capture_timeout = None;
+        cx.emit(BrowserEvent::Feedback {
+            target,
+            comment,
+            screenshot,
+        });
+        self.feedback_new = false;
+        self.issue_focus.focus(window, cx);
         cx.notify();
     }
 
@@ -448,7 +754,9 @@ impl Browser {
                 return;
             }
             self.tooltip_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_millis(450)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(450))
+                    .await;
                 let _ = this.update(cx, move |this, cx| {
                     if this.tooltip_target == Some(label) {
                         this.tooltip_visible = Some(label);
@@ -459,7 +767,9 @@ impl Browser {
         } else if self.tooltip_target == Some(label) {
             self.tooltip_target = None;
             self.tooltip_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.tooltip_target.is_none() && this.tooltip_visible.take().is_some() {
                         cx.notify();
@@ -472,49 +782,52 @@ impl Browser {
     fn clear_tooltip(&mut self, cx: &mut Context<Self>) {
         self.tooltip_target = None;
         self.tooltip_task = None;
-        if self.tooltip_visible.take().is_some() { cx.notify(); }
+        if self.tooltip_visible.take().is_some() {
+            cx.notify();
+        }
     }
 
-    fn tool(&self, id: &'static str, name: &'static str, label: &'static str, enabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let p = self.p;
-        div()
-            .id(id)
+    fn tool(
+        &self,
+        id: &'static str,
+        name: &'static str,
+        label: &'static str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        Button::new(id)
+            .w(px(28.))
+            .h(px(26.))
+            .p_0()
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.hover_tool(label, *hovered, cx)))
             .accessibility_id(format!("browser-{id}"))
-            .role(Role::Button)
-            .aria_label(label)
-            .flex_none()
-            .size(px(28.))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(enabled, |this| this.cursor_pointer().hover(move |s| s.bg(p.fill_hover)))
-            .on_hover(cx.listener(move |this, visible: &bool, _, cx| this.hover_tool(label, *visible, cx)))
-            .child(icon(name, 15., if enabled { p.muted } else { p.faint.opacity(0.6) }))
-    }
-
-    fn panel_close_tool(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let p = self.p;
-        let label = if self.zh { "关闭侧栏" } else { "Close side bar" };
-        div()
-            .id("close")
-            .accessibility_id("browser-close")
-            .role(Role::Button)
-            .aria_label(label)
-            .flex_none()
-            .w(px(26.))
-            .h(px(24.))
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .justify_center()
+            .accessibility_label(label)
+            .flex().items_center().justify_center().rounded(px(6.))
+            .disabled(!enabled)
             .cursor_pointer()
-            .hover(move |s| s.bg(p.fill_hover))
-            .on_hover(cx.listener(move |this, visible: &bool, _, cx| this.hover_tool(label, *visible, cx)))
-            .child(icon("x", 15., p.muted))
+            .hover(move |s| s.bg(self.p.fill_hover))
+            .active(move |s| s.bg(self.p.fill_selected))
+            .focus_visible(move |s| s.border_2().border_color(self.p.primary))
+            .child(icon(
+                name,
+                15.,
+                if enabled {
+                    self.p.muted
+                } else {
+                    self.p.faint.opacity(0.6)
+                },
+            ))
     }
 
-    fn row(&self, id: SharedString, glyph: &'static str, title: String, detail: String, url: String, cx: &mut Context<Self>) -> AnyElement {
+    fn row(
+        &self,
+        id: SharedString,
+        glyph: &'static str,
+        title: String,
+        detail: String,
+        url: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = self.p;
         div()
             .id(id.clone())
@@ -529,24 +842,56 @@ impl Browser {
             .gap(px(8.))
             .cursor_pointer()
             .hover(move |s| s.bg(p.fill_hover))
-            .on_click(cx.listener(move |this, _, window, cx| this.navigate(url.clone(), window, cx)))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.navigate(url.clone(), window, cx)),
+            )
             .child(icon(glyph, 14., p.muted))
-            .child(div().flex_shrink(1.).min_w_0().truncate().text_color(p.text).child(title))
-            .child(div().flex_1().min_w_0().truncate().text_color(p.faint).child(detail))
+            .child(
+                div()
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .truncate()
+                    .text_color(p.text)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(p.faint)
+                    .child(detail),
+            )
             .into_any_element()
     }
 
     fn start_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
-        let heading = |text: &'static str| div().px(px(8.)).pb(px(4.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(p.faint).child(text);
+        let heading = |text: &'static str| {
+            div()
+                .px(px(8.))
+                .pb(px(4.))
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.faint)
+                .child(text)
+        };
         let servers: Vec<AnyElement> = self
             .servers
             .clone()
             .into_iter()
-            .map(|port| {
-                let url = format!("http://localhost:{port}");
-                self.row(format!("server-{port}").into(), "server", format!("localhost:{port}"), String::new(), url, cx)
+            .enumerate()
+            .map(|(index, url)| {
+                let label = host(&url);
+                self.row(
+                    format!("server-{index}").into(),
+                    "server",
+                    label,
+                    String::new(),
+                    url,
+                    cx,
+                )
             })
             .collect();
         let recent: Vec<AnyElement> = self
@@ -556,8 +901,19 @@ impl Browser {
             .enumerate()
             .map(|(i, r)| {
                 let host = host(&r.url);
-                let title = if r.title.trim().is_empty() { host.clone() } else { r.title.clone() };
-                self.row(format!("recent-{i}").into(), "globe", title, host, r.url, cx)
+                let title = if r.title.trim().is_empty() {
+                    host.clone()
+                } else {
+                    r.title.clone()
+                };
+                self.row(
+                    format!("recent-{i}").into(),
+                    "globe",
+                    title,
+                    host,
+                    r.url,
+                    cx,
+                )
             })
             .collect();
         let empty = servers.is_empty() && recent.is_empty();
@@ -572,15 +928,29 @@ impl Browser {
             .gap(px(18.))
             .text_size(px(12.5))
             .when(!servers.is_empty(), |this| {
-                this.child(div().flex().flex_col().child(heading(if zh { "本机服务" } else { "Local servers" })).children(servers))
-            })
-            .when(!recent.is_empty(), |this| this.child(div().flex().flex_col().child(heading(if zh { "最近" } else { "Recent" })).children(recent)))
-            .when(empty, |this| {
                 this.child(
                     div()
-                        .text_color(p.muted)
-                        .child(if zh { "输入网址，或运行服务后在这里打开。" } else { "Enter an address, or run a service to open it here." }),
+                        .flex()
+                        .flex_col()
+                        .child(heading(if zh { "本机服务" } else { "Local servers" }))
+                        .children(servers),
                 )
+            })
+            .when(!recent.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(heading(if zh { "最近" } else { "Recent" }))
+                        .children(recent),
+                )
+            })
+            .when(empty, |this| {
+                this.child(div().text_color(p.muted).child(if zh {
+                    "输入网址，或运行服务后在这里打开。"
+                } else {
+                    "Enter an address, or run a service to open it here."
+                }))
             })
             .into_any_element()
     }
@@ -589,55 +959,61 @@ impl Browser {
 #[derive(Clone, Copy)]
 enum Step {
     Back,
-    Forward,
     Reload,
-    DevTools,
 }
 
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.relabel) {
             let text = placeholder(self.zh);
-            self.address.update(cx, |input, cx| input.set_placeholder(text, window, cx));
+            self.address
+                .update(cx, |input, cx| input.set_placeholder(text, window, cx));
         }
         if self.focus_blank_address && self.open && self.url.is_none() {
             let focus = self.address.read(cx).focus_handle(cx);
             focus.focus(window, cx);
             self.focus_blank_address = false;
         }
+        if self.open && self.feedback_new && !self.feedback_capture_pending {
+            self.feedback_input
+                .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+            self.feedback_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+            self.feedback_new = false;
+        }
+        if self.open && self.restore_issue_focus {
+            self.issue_focus.focus(window, cx);
+            self.restore_issue_focus = false;
+        }
         let editing = self.address.read(cx).focus_handle(cx).is_focused(window);
         if !editing && let Some(text) = self.address_text.take() {
-            self.address.update(cx, |input, cx| input.set_value(text, window, cx));
+            self.address
+                .update(cx, |input, cx| input.set_value(text, window, cx));
         }
         #[cfg(windows)]
-        if self.open && self.url.is_some() && self.page.borrow().is_none() && !self.building && self.error.is_none() {
+        if self.open
+            && self.url.is_some()
+            && self.page.borrow().is_none()
+            && !self.building
+            && self.error.is_none()
+        {
             self.queued = self.url.clone();
             self.build(window);
         }
         let p = self.p;
         let zh = self.zh;
-        let secure = self.url.as_deref().is_some_and(|u| u.starts_with("https://"));
+        let secure = self
+            .url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://"));
         let has_page = self.url.is_some();
-        let header = div()
-            .h(px(43.))
-            .flex_none()
-            .pt(px(10.))
-            .pl(px(14.))
-            .pr(px(6.))
-            .flex()
-            .items_center()
-            .border_b_1()
-            .border_color(p.border)
-            .bg(p.raised)
-            .child(div().flex_1().min_w_0().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(if zh { "浏览器" } else { "Browser" }))
-            .child(
-                self.panel_close_tool(cx)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Close))),
-            );
         let toolbar = div()
-            .h(px(38.))
+            .h(px(42.))
             .flex_none()
-            .px(px(6.))
+            .pl(px(6.))
+            .pr(px(if self.standalone_toolbar { 62. } else { 6. }))
             .flex()
             .items_center()
             .gap(px(2.))
@@ -645,16 +1021,24 @@ impl Render for Browser {
             .border_color(p.border)
             .when(has_page, |this| {
                 this.child(
-                    self.tool("back", "arrow-left", if zh { "后退" } else { "Back" }, self.can_back, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.go(Step::Back, cx))),
+                    self.tool(
+                        "back",
+                        "arrow-left",
+                        if zh { "后退" } else { "Back" },
+                        self.can_back,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Step::Back, cx))),
                 )
                 .child(
-                    self.tool("forward", "arrow-right", if zh { "前进" } else { "Forward" }, self.can_forward, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.go(Step::Forward, cx))),
-                )
-                .child(
-                    self.tool("reload", "rotate-cw", if zh { "刷新" } else { "Reload" }, true, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.go(Step::Reload, cx))),
+                    self.tool(
+                        "reload",
+                        "rotate-cw",
+                        if zh { "刷新" } else { "Reload" },
+                        true,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Step::Reload, cx))),
                 )
             })
             .child(
@@ -667,29 +1051,89 @@ impl Render for Browser {
                     .pr(px(4.))
                     .rounded(px(7.))
                     .bg(p.soft)
-                    .when(editing, |field| field.border_2().border_color(p.primary).bg(p.bg))
+                    .when(editing, |field| {
+                        field.border_2().border_color(p.primary).bg(p.bg)
+                    })
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .child(icon(if secure { "lock" } else { "globe" }, 12., p.faint))
-                    .child(div().flex_1().min_w_0().text_size(px(12.)).child(Input::new(&self.address).appearance(false).bordered(false).focus_bordered(false).px_0().aria_label(if zh {"地址"} else {"Address"}))),
+                    .child(
+                        div().flex_1().min_w_0().text_size(px(12.)).child(
+                            Input::new(&self.address).accessibility_id("browser-address")
+                                .appearance(false)
+                                .bordered(false)
+                                .focus_bordered(false)
+                                .px_0()
+                                .aria_label(if zh { "地址" } else { "Address" }),
+                        ),
+                    ),
             )
             .when(has_page, |this| {
-                this.child(
-                    self.tool("devtools", "code-xml", if zh { "开发者工具" } else { "Developer tools" }, true, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.go(Step::DevTools, cx))),
-                )
+                this.when(self.feedback_enabled, |this| {
+                    this.child(
+                        Button::new("browser-issue")
+                            .accessibility_id("browser-issue")
+                            .track_focus(&self.issue_focus)
+                            .accessibility_label(if zh { "指出问题" } else { "Report issue" })
+                            .h(px(26.))
+                            .px(px(8.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.fill_hover))
+                            .active(move |s| s.bg(p.fill_selected))
+                            .focus_visible(move |s| s.border_2().border_color(p.primary))
+                            .child(icon("message-square", 14., p.muted))
+                            .child(if zh { "指出问题" } else { "Report issue" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_issue_picker(window, cx)
+                            })),
+                    )
+                })
                 .child({
                     let url = self.url.clone();
-                    self.tool("external", "external-link", if zh { "在浏览器中打开" } else { "Open in browser" }, true, cx)
-                        .on_click(move |_, _, cx| {
-                            if let Some(url) = &url {
-                                cx.open_url(url);
-                            }
-                        })
+                    self.tool(
+                        "external",
+                        "external-link",
+                        if zh {
+                            "在浏览器中打开"
+                        } else {
+                            "Open in browser"
+                        },
+                        true,
+                        cx,
+                    )
+                    .on_click(move |_, _, cx| {
+                        if let Some(url) = &url {
+                            cx.open_url(url);
+                        }
+                    })
                 })
             });
-        let progress = div().h(px(2.)).flex_none().when(self.loading && has_page, |this| this.bg(p.primary.opacity(0.7)));
+        let progress = div()
+            .h(px(2.))
+            .flex_none()
+            .when(self.loading && has_page, |this| {
+                this.bg(p.primary.opacity(0.7))
+            });
+        let source = (!self.source.is_empty()).then(|| {
+            div()
+                .id("browser-source")
+                .accessibility_id("browser-source")
+                .role(Role::Label)
+                .aria_label(self.source.clone())
+                .h(px(24.))
+                .flex_none()
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .border_b_1()
+                .border_color(p.border)
+                .bg(p.bg)
+                .text_size(px(11.))
+                .text_color(p.muted)
+                .truncate()
+                .child(self.source.clone())
+        });
         // The WebView2 page is a child HWND and would cover a normal GPUI tooltip. Reserving this
         // row keeps the delayed tip below the chrome and outside the page's canvas bounds.
         let tooltip = self.tooltip_visible.map(|text| {
@@ -708,6 +1152,133 @@ impl Render for Browser {
                 .bg(p.bg)
                 .child(crate::tooltip(text, window, cx))
         });
+        // Keep the full WebView visible until CapturePreview finishes. The card
+        // occupies its own row below the child HWND and cannot obscure it.
+        let card = self
+            .feedback_target
+            .clone()
+            .filter(|_| !self.feedback_capture_pending)
+            .map(|target| {
+                let target_label = if target.text.trim().is_empty() {
+                    target.selector.clone()
+                } else {
+                    target.text.clone()
+                };
+
+                let capture_error = self.feedback_capture_error.clone();
+                div()
+                    .id("browser-feedback-card")
+                    .accessibility_id("browser-feedback-card")
+                    .role(Role::Group)
+                    .aria_label(if zh { "页面反馈" } else { "Page feedback" })
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .bg(p.bg)
+                    .px(px(14.))
+                    .py(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        match event.keystroke.key.as_str() {
+                            "escape" => this.cancel_feedback(window, cx),
+                            "enter"
+                                if this
+                                    .feedback_input
+                                    .read(cx)
+                                    .focus_handle(cx)
+                                    .is_focused(window) =>
+                            {
+                                this.submit_feedback(window, cx)
+                            }
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if zh { "指出问题" } else { "Report issue" }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .truncate()
+                            .child(target_label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.faint)
+                            .truncate()
+                            .child(target.selector),
+                    )
+                    .when_some(capture_error, |this, error| {
+                        this.child(div().text_size(px(11.)).text_color(p.muted).child(if zh {
+                            format!("截图未添加，仍可保留评论。{error}")
+                        } else {
+                            format!(
+                                "Screenshot was not added. You can still keep the comment. {error}"
+                            )
+                        }))
+                    })
+                    .child(
+                        Input::new(&self.feedback_input)
+                            .accessibility_id("browser-feedback-comment")
+                            .aria_label(if zh {
+                                "问题说明"
+                            } else {
+                                "Issue description"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("browser-feedback-cancel")
+                                    .accessibility_id("browser-feedback-cancel")
+                                    .accessibility_label(if zh { "取消" } else { "Cancel" })
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.fill_hover))
+                                    .active(move |s| s.bg(p.fill_selected))
+                                    .focus_visible(move |s| s.border_2().border_color(p.primary))
+                                    .child(if zh { "取消" } else { "Cancel" })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_feedback(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("browser-feedback-add")
+                                    .accessibility_id("browser-feedback-add")
+                                    .accessibility_label(if zh {
+                                        "加入草稿"
+                                    } else {
+                                        "Add to draft"
+                                    })
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .bg(p.primary)
+                                    .text_color(p.bg)
+                                    .cursor_pointer()
+                                    .active(move |s| s.bg(p.primary.opacity(0.8)))
+                                    .focus_visible(move |s| s.border_2().border_color(p.primary))
+                                    .child(if zh { "加入草稿" } else { "Add to draft" })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_feedback(window, cx)
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            });
         let body: AnyElement = if let Some(error) = self.error.clone() {
             div()
                 .size_full()
@@ -720,14 +1291,22 @@ impl Render for Browser {
                 .text_size(px(12.5))
                 .text_color(p.muted)
                 .child(icon("globe", 28., p.faint))
-                .child(if zh { "页面打不开" } else { "The page could not open" })
+                .child(if zh {
+                    "页面打不开"
+                } else {
+                    "The page could not open"
+                })
                 .child(div().text_color(p.faint).child(error))
                 .into_any_element()
         } else if !has_page {
             self.start_view(cx)
         } else {
             #[cfg(windows)]
-            let (page, applied, show) = (self.page.clone(), self.applied.clone(), self.open && !self.covered);
+            let (page, applied, show) = (
+                self.page.clone(),
+                self.applied.clone(),
+                self.open && !self.covered,
+            );
             div()
                 .size_full()
                 .relative()
@@ -775,11 +1354,12 @@ impl Render for Browser {
             .flex_col()
             .bg(p.bg)
             .text_color(p.text)
-            .child(header)
             .child(toolbar)
             .child(progress)
+            .when_some(source, |this, source| this.child(source))
             .when_some(tooltip, |this, tooltip| this.child(tooltip))
             .child(div().flex_1().min_h_0().child(body))
+            .children(card)
     }
 }
 
@@ -793,8 +1373,16 @@ pub fn normalize(text: &str) -> Option<String> {
         return Some(text.to_owned());
     }
     let host = text.split(['/', '?', '#']).next().unwrap_or_default();
-    let name = host.rsplit_once(':').map_or(host, |(name, port)| if port.chars().all(|c| c.is_ascii_digit()) { name } else { host });
-    let local = name == "localhost" || name.ends_with(".localhost") || name.parse::<std::net::IpAddr>().is_ok();
+    let name = host.rsplit_once(':').map_or(host, |(name, port)| {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            name
+        } else {
+            host
+        }
+    });
+    let local = name == "localhost"
+        || name.ends_with(".localhost")
+        || name.parse::<std::net::IpAddr>().is_ok();
     if !text.contains(char::is_whitespace) && (local || name.contains('.')) {
         let scheme = if local { "http" } else { "https" };
         return Some(format!("{scheme}://{text}"));
@@ -802,7 +1390,9 @@ pub fn normalize(text: &str) -> Option<String> {
     let query: String = text
         .bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
             b' ' => "+".into(),
             _ => format!("%{b:02X}"),
         })
@@ -818,18 +1408,22 @@ fn placeholder(zh: bool) -> &'static str {
 
 fn host(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    rest.split(['/', '?', '#']).next().unwrap_or(rest).to_owned()
+    rest.split(['/', '?', '#'])
+        .next()
+        .unwrap_or(rest)
+        .to_owned()
 }
 
 pub(crate) fn native_root() -> Option<PathBuf> {
     std::env::var_os("THREADTERM_NATIVE_DATA")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("ThreadTermNative")))
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("ThreadTermNative"))
+        })
 }
 
 fn load_recent(root: Option<&std::path::Path>) -> Vec<Recent> {
-    root
-        .and_then(|root| std::fs::read(root.join("browser-recent.json")).ok())
+    root.and_then(|root| std::fs::read(root.join("browser-recent.json")).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }
@@ -844,7 +1438,10 @@ fn save_recent(root: Option<&std::path::Path>, recent: &[Recent]) {
 #[cfg(windows)]
 fn hwnd(window: &Window) -> Option<isize> {
     use raw_window_handle::RawWindowHandle;
-    match raw_window_handle::HasWindowHandle::window_handle(window).ok()?.as_raw() {
+    match raw_window_handle::HasWindowHandle::window_handle(window)
+        .ok()?
+        .as_raw()
+    {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
         _ => None,
     }
@@ -854,14 +1451,26 @@ fn hwnd(window: &Window) -> Option<isize> {
 fn rect(bounds: Bounds<Pixels>) -> wry::Rect {
     use wry::dpi::{LogicalPosition, LogicalSize};
     wry::Rect {
-        position: LogicalPosition::new(f64::from(f32::from(bounds.origin.x)), f64::from(f32::from(bounds.origin.y))).into(),
-        size: LogicalSize::new(f64::from(f32::from(bounds.size.width)), f64::from(f32::from(bounds.size.height))).into(),
+        position: LogicalPosition::new(
+            f64::from(f32::from(bounds.origin.x)),
+            f64::from(f32::from(bounds.origin.y)),
+        )
+        .into(),
+        size: LogicalSize::new(
+            f64::from(f32::from(bounds.size.width)),
+            f64::from(f32::from(bounds.size.height)),
+        )
+        .into(),
     }
 }
 
 #[cfg(windows)]
 fn theme(dark: bool) -> wry::Theme {
-    if dark { wry::Theme::Dark } else { wry::Theme::Light }
+    if dark {
+        wry::Theme::Dark
+    } else {
+        wry::Theme::Light
+    }
 }
 
 /// The main window, as wry takes its parent.
@@ -870,9 +1479,14 @@ struct Parent(isize);
 
 #[cfg(windows)]
 impl raw_window_handle::HasWindowHandle for Parent {
-    fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
-        let hwnd = std::num::NonZeroIsize::new(self.0).ok_or(raw_window_handle::HandleError::Unavailable)?;
-        let raw = raw_window_handle::RawWindowHandle::Win32(raw_window_handle::Win32WindowHandle::new(hwnd));
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        let hwnd = std::num::NonZeroIsize::new(self.0)
+            .ok_or(raw_window_handle::HandleError::Unavailable)?;
+        let raw = raw_window_handle::RawWindowHandle::Win32(
+            raw_window_handle::Win32WindowHandle::new(hwnd),
+        );
         // SAFETY: the main window outlives the page made in it (the shell owns both and closes the page first).
         Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(raw) })
     }
@@ -888,7 +1502,7 @@ fn make_page(
 ) -> wry::Result<wry::WebView> {
     use wry::WebViewBuilderExtWindows as _;
     let mut context = wry::WebContext::new(profile);
-    let (title, load, open) = (events.clone(), events.clone(), events);
+    let (title, load, open, ipc) = (events.clone(), events.clone(), events.clone(), events);
     wry::WebViewBuilder::new_with_web_context(&mut context)
         .with_url(url)
         .with_bounds(rect(Bounds::default()))
@@ -910,6 +1524,25 @@ fn make_page(
             let _ = open.unbounded_send(PageEvent::Open(url));
             wry::NewWindowResponse::Deny
         })
+        .with_ipc_handler(move |request| {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(request.body()) else {
+                return;
+            };
+            let Some(kind) = value.get("kind").and_then(serde_json::Value::as_str) else {
+                return;
+            };
+            match kind {
+                "threadterm-issue-target" => {
+                    if let Ok(target) = serde_json::from_value::<IssueTarget>(value) {
+                        let _ = ipc.unbounded_send(PageEvent::IssueTarget(target));
+                    }
+                }
+                "threadterm-issue-cancelled" => {
+                    let _ = ipc.unbounded_send(PageEvent::IssueCancelled);
+                }
+                _ => {}
+            }
+        })
         .build_as_child(&Parent(parent))
 }
 
@@ -928,7 +1561,12 @@ fn outside_app(job: impl FnOnce() + 'static) {
 }
 
 #[cfg(windows)]
-unsafe extern "system" fn run_jobs(_: windows_sys::Win32::Foundation::HWND, _: u32, id: usize, _: u32) {
+unsafe extern "system" fn run_jobs(
+    _: windows_sys::Win32::Foundation::HWND,
+    _: u32,
+    id: usize,
+    _: u32,
+) {
     use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
     unsafe { KillTimer(std::ptr::null_mut(), id) };
     let jobs = JOBS.with(|jobs| std::mem::take(&mut *jobs.borrow_mut()));
@@ -943,11 +1581,26 @@ mod tests {
 
     #[test]
     fn addresses() {
-        assert_eq!(normalize("localhost:5173").as_deref(), Some("http://localhost:5173"));
-        assert_eq!(normalize("127.0.0.1:8080/a").as_deref(), Some("http://127.0.0.1:8080/a"));
-        assert_eq!(normalize("example.com").as_deref(), Some("https://example.com"));
-        assert_eq!(normalize("https://x.dev/p?q=1").as_deref(), Some("https://x.dev/p?q=1"));
-        assert_eq!(normalize("rust gpui").as_deref(), Some("https://www.bing.com/search?q=rust+gpui"));
+        assert_eq!(
+            normalize("localhost:5173").as_deref(),
+            Some("http://localhost:5173")
+        );
+        assert_eq!(
+            normalize("127.0.0.1:8080/a").as_deref(),
+            Some("http://127.0.0.1:8080/a")
+        );
+        assert_eq!(
+            normalize("example.com").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            normalize("https://x.dev/p?q=1").as_deref(),
+            Some("https://x.dev/p?q=1")
+        );
+        assert_eq!(
+            normalize("rust gpui").as_deref(),
+            Some("https://www.bing.com/search?q=rust+gpui")
+        );
         assert_eq!(normalize("  "), None);
         assert_eq!(host("http://localhost:5173/a?b"), "localhost:5173");
     }
