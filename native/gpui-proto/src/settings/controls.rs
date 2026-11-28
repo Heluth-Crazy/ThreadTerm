@@ -40,13 +40,22 @@ impl Dialog {
                 },
                 p,
             )
-            .w(px(210.))
+            .w(px(190.))
+            .min_h(px(32.))
+            .justify_start()
             .on_click(cx.listener(move |s, _, w, cx| {
                 s.popup = Some(key.into());
                 w.focus(&s.focus, cx);
                 cx.notify()
             }));
-            shortcuts = shortcuts.child(row().child(tr(zh, cn, en)).child(field));
+            shortcuts = shortcuts.child(
+                row()
+                    .when(key == "showMainWindow", |row| {
+                        row.pb(px(12.)).border_b_1().border_color(p.border)
+                    })
+                    .child(tr(zh, cn, en))
+                    .child(field),
+            );
             let _ = other;
         }
         let native = note["native"] == true;

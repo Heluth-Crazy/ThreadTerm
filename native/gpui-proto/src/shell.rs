@@ -13,6 +13,8 @@ use crate::browser::{Browser, BrowserEvent};
 use crate::chat::ChatView;
 use menus::{Dialog, MenuTarget};
 
+#[path = "session_picker.rs"] mod session_picker; // parity-p4
+#[path = "workbench_landing.rs"] mod workbench_landing; // parity-p4
 mod command;
 mod details;
 mod menus;
@@ -56,6 +58,7 @@ pub struct RunEntry {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
+    Landing, // parity-p4
     Session,
     Inbox,
     Terminals,
@@ -112,6 +115,9 @@ pub struct Shell {
     window: AnyWindowHandle,
     opened_first: bool,
     picker: Option<Entity<NewSession>>,
+    session_picker: Option<session_picker::SessionPicker>, // parity-p4
+    landing: Option<Entity<workbench_landing::WorkbenchLanding>>, // parity-p4
+    pub(crate) created_notices: Vec<(String, Option<String>)>, // parity-p4
     /// A created session to open on the next render (opening needs the window).
     pending_open: Option<String>,
     #[cfg(windows)]
@@ -166,6 +172,7 @@ pub struct Shell {
     panel_width: threadterm_workbench::panel_size::PanelWidths, // parity-p3
     /// The window was closed to the tray (the browser's page counts as closed meanwhile).
     window_hidden: bool,
+    pub(crate) recent_sessions: Vec<String>, // parity-p4
     /// Sessions opened before the current one, for the header's back button.
     back: Vec<String>,
     going_back: bool,
@@ -227,6 +234,7 @@ impl Shell {
             subscriptions.push(cx.observe(hub, |_, _, cx| cx.notify()));
         }
         let terminal_offers=crate::browser::Preferences::load(store.read(cx).browser_profile_root().as_deref()).dev_server_offers;
+        let recent_sessions = workbench_landing::recent_sessions(&store, fixture, cx); // parity-p4
         let mut this = Self {
             computers, machine: None, machine_action: None, project_form: None,
             p,
@@ -255,6 +263,7 @@ impl Shell {
             window: window.window_handle(),
             opened_first: false,
             picker: None,
+            landing: None, session_picker: None, created_notices: Vec::new(), // parity-p4
             pending_open: None,
             #[cfg(windows)]
             desktop: None,
@@ -289,6 +298,7 @@ impl Shell {
             browser_open: false,
             panel_width: Default::default(), // parity-p3
             window_hidden: false,
+            recent_sessions, // parity-p4
             back: Vec::new(),
             going_back: false,
             run_anchor: Default::default(),
@@ -531,21 +541,18 @@ impl Shell {
         cx.notify();
     }
 
-    /// The first time the data is in: the session asked for on the command line, or the latest chat.
+    /// The first time the data is in: the session asked for on the command line, or the Workbench. // parity-p4
     fn open_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.opened_first || !self.store.read(cx).loaded || self.fixture {
             return;
         }
         self.opened_first = true;
         let wanted = self.options.session.clone().filter(|id| self.sessions.iter().any(|s| &s.id == id));
-        let latest = self
-            .sessions
-            .iter()
-            .filter(|s| s.mode == "chat" && !s.archived && s.code_review.is_none() && s.group.is_none())
-            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
-            .map(|s| s.id.clone());
-        if (self.machine_action.is_none() || matches!(self.machine_action, Some(crate::machines::Action::Open))) && let Some(id) = wanted.or(latest) {
+        // parity-p4: an explicit launch target takes precedence over the Workbench.
+        if let Some(id) = wanted {
             self.open_session(id, window, cx);
+        } else {
+            self.show_page(Page::Landing, window, cx);
         }
         match self.options.page.as_deref() {
             Some("computers") if self.computers.is_some() => self.open_settings("computers", window, cx),
@@ -558,6 +565,7 @@ impl Shell {
 
     fn set_palette(&mut self, p: Palette, cx: &mut Context<Self>) {
         self.p = p;
+        if let Some(view) = &self.landing { view.update(cx, |v,cx| { v.p = p; cx.notify(); }); } // parity-p4
         if self.machine.is_none() && let Some(hub) = &self.computers { hub.update(cx, |hub, cx| { hub.p = p; cx.notify() }); }
         apply_theme(&p, cx);
         for room in self.rooms.values() {
@@ -609,6 +617,7 @@ impl Shell {
     }
 
     pub(crate) fn open_settings(&mut self, tab: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = None; self.session_picker = None; // parity-p4
         let shell = cx.weak_entity();
         let store = self.store.clone();
         let computers = self.computers.clone();
@@ -649,11 +658,13 @@ impl Shell {
         cx.notify();
     }
 
-    pub(crate) fn show_page(&mut self, page: Page, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         let (store, p, shell) = (self.store.clone(), self.p, cx.weak_entity());
+        self.picker = None; self.session_picker = None; // parity-p4
         match page {
-            Page::Inbox if self.inbox_page.is_none() => self.inbox_page = Some(cx.new(|cx| InboxPage::new(store, shell, p, cx))),
-            Page::Terminals if self.terminals_page.is_none() => self.terminals_page = Some(cx.new(|cx| TerminalsPage::new(store, shell, p, cx))),
+            Page::Landing if self.landing.is_none() => self.landing = Some(cx.new(|cx| workbench_landing::WorkbenchLanding::new(store, shell, p, window, cx))), // parity-p4
+            Page::Inbox if self.inbox_page.is_none() => self.inbox_page = Some(cx.new(|cx| InboxPage::new(store, shell, p, window, cx))), // parity-p4
+            Page::Terminals => self.terminals_page = Some(cx.new(|cx| TerminalsPage::new(store, shell, p, window, cx))), // parity-p4
             _ => {}
         }
         self.visible_room(None, cx);
@@ -816,6 +827,8 @@ impl Shell {
             return;
         }
         if let Some(wb) = self.wb() { wb.update(cx, |wb, cx| wb.show_session(cx)); } // parity-p3
+        self.picker = None; self.session_picker = None; // parity-p4
+        self.remember_session(&id, cx); // parity-p4
         self.visible_room(Some(&id), cx);
         self.page = Page::Session;
         if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
@@ -1079,6 +1092,7 @@ impl Shell {
             || self.config.is_some()
             || self.run_menu.is_some()
             || self.group_overlay.is_some()
+            || self.session_picker.is_some() // parity-p4
             || self.picker.is_some()
             || self.project_form.is_some()
     }
@@ -1180,15 +1194,13 @@ impl Shell {
             self.active = None;
             if let Some(next) = self.tabs.get(at.min(self.tabs.len().saturating_sub(1))).cloned() {
                 self.open_session(next, window, cx);
-            }
+            } else { self.show_page(Page::Landing, window, cx); } // parity-p4
         }
         cx.notify();
     }
 
-    fn new_chat(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let (store, shell, p, zh, project) = (self.store.clone(), cx.weak_entity(), self.p, self.zh, self.active_project());
-        self.picker = Some(cx.new(|_| NewSession::new(store, shell, p, zh, project)));
-        cx.notify();
+    fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_session_in_scope(window, cx); // parity-p4
     }
 
     pub fn close_picker(&mut self, cx: &mut Context<Self>) {
@@ -1207,12 +1219,13 @@ impl Shell {
 
     /// Whether ‹ has somewhere to go: the session area from a page, else an earlier session that still exists.
     fn can_go_back(&self) -> bool {
-        self.page != Page::Session
+        self.page != Page::Landing || self.active.is_some() // parity-p4
             || self.back.iter().any(|id| self.active.as_ref() != Some(id) && (self.sessions.iter().any(|s| &s.id == id) || self.rooms.contains_key(id)))
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != Page::Session {
+            if self.active.is_none() { self.show_page(Page::Landing, window, cx); return; } // parity-p4
             self.page = Page::Session;
             self.visible_room(self.active.as_deref(), cx);
             cx.notify();
@@ -1227,6 +1240,7 @@ impl Shell {
                 return;
             }
         }
+        self.show_page(Page::Landing, window, cx); // parity-p4
     }
 
     fn active_project(&self) -> Option<String> {
@@ -1502,19 +1516,7 @@ impl Shell {
                 .child(div().flex_1().text_color(p.text).child(label))
                 .when_some(count, |this, count| this.child(div().text_size(px(12.)).text_color(p.muted).child(count)))
         };
-        let tree = sidebar::Tree {
-            groups: &self.groups,
-            projects: &self.projects,
-            sessions: &self.sessions,
-            trees: &self.trees,
-            visibility: &self.visibility,
-            closed_projects: &self.closed_projects,
-            closed_branches: &self.closed_branches,
-            open_folds: &self.open_folds,
-            active: self.active.as_deref(),
-            zh,
-        };
-        let terminals = tree.terminal_count();
+        let terminals = self.sessions.iter().filter(|s| self.store.read(cx).current_terminal(s)).count(); // parity-p4
         let (link_label, link_color) = match &self.link {
             _ if self.fixture => (if zh { "示例数据" } else { "Sample data" }.to_owned(), p.muted),
             Link::Connecting => (if zh { "正在连接运行时…" } else { "Connecting…" }.to_owned(), p.muted),
@@ -1542,6 +1544,8 @@ impl Shell {
                     .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
+                            .id("brand-home").accessibility_id("brand-home").role(Role::Button).aria_label("ThreadTerm").cursor_pointer() // parity-p4
+                            .on_click(cx.listener(|s, _, w, cx| s.show_page(Page::Landing, w, cx))) // parity-p4
                             .size(px(18.))
                             .rounded(px(5.))
                             .bg(linear_gradient(180., linear_color_stop(rgb(0x8f7dff), 0.), linear_color_stop(rgb(0x5a46e6), 1.)))
@@ -1606,7 +1610,7 @@ impl Shell {
                     .items_center()
                     .gap(px(6.))
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| { if this.settings_dialog.is_none() { this.open_command(window, cx); } }))
+                    .on_click(cx.listener(|this, _, window, cx| { if this.settings_dialog.is_none() && this.session_picker.is_none() && this.picker.is_none() { this.open_command(window, cx); } })) // parity-p4
                     .child(icon("search", 14., p.faint))
                     .child(div().flex_1().text_color(p.faint).child(if zh { "搜索" } else { "Search" }))
                     .child(div().text_size(px(11.)).text_color(p.faint).child("Ctrl K")),
@@ -1692,6 +1696,13 @@ impl Shell {
                 .hover(move |s| if danger { s.bg(rgb(0xe81123)) } else { s.bg(p.fill_hover) })
                 .child(icon(glyph, 14., p.text))
         };
+        // parity-p4: catalogue pages supply their own page header under the caption controls.
+        let caption = div().flex_none().h_full().flex().child(control("min", "minus", WindowControlArea::Min, false))
+            .child(control("max", "square", WindowControlArea::Max, false)).child(control("close", "x", WindowControlArea::Close, true));
+        if matches!(self.page, Page::Inbox | Page::Terminals) {
+            return div().h(px(46.)).flex().child(caption);
+        }
+        if self.page == Page::Landing { return self.landing_header(caption, cx); } // parity-p4
         let on_session = self.page == Page::Session;
         let room = self.active.as_ref().and_then(|id| self.rooms.get(id)).filter(|_| on_session);
         let session = session.or_else(|| self.group_header_session(cx)).filter(|_| on_session); // parity-p1
@@ -1805,15 +1816,7 @@ impl Shell {
                 )
             })
             .child(div().flex_none().w(px(20.)))
-            .child(
-                div()
-                    .flex_none()
-                    .h_full()
-                    .flex()
-                    .child(control("min", "minus", WindowControlArea::Min, false))
-                    .child(control("max", "square", WindowControlArea::Max, false))
-                    .child(control("close", "x", WindowControlArea::Close, true)),
-            )
+            .child(caption) // parity-p4
     }
 
     fn tab_bar(&self, room: f32, inset: bool, cx: &mut Context<Self>) -> impl IntoElement { // parity-p3
@@ -1908,9 +1911,10 @@ impl Shell {
                     .id("new-tab")
                     .accessibility_id("new-tab")
                     .role(Role::Button)
-                    .aria_label(if self.zh { "新建" } else { "New session" })
+                    // parity-p4: the tab strip opens an existing session.
+                    .aria_label(if self.zh { "打开会话" } else { "Open session" })
                     .tooltip({
-                        let text = if self.zh { "新建" } else { "New session" };
+                        let text = if self.zh { "打开会话" } else { "Open session" };
                         move |window, cx| crate::tooltip(text, window, cx)
                     })
                     .flex_none()
@@ -1919,7 +1923,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_session(window, cx))) // parity-p4
                     .child(icon("plus", 15., p.muted)),
             )
             .child(div().flex_1())
@@ -1951,6 +1955,7 @@ impl Render for Shell {
         let p = self.p;
         let session = self.active.as_ref().and_then(|id| self.sessions.iter().find(|s| &s.id == id)).cloned();
         let page: Option<AnyElement> = match self.page {
+            Page::Landing => self.landing.clone().map(|v| v.into_any_element()), // parity-p4
             Page::Session => self
                 .active
                 .as_ref()
@@ -1963,6 +1968,7 @@ impl Render for Shell {
         let terminal = self.active.as_ref().and_then(|id| self.terminals.get(id)).map(|(view, _)| view.clone());
         // 待处理, 所有终端, 设置 and 电脑 replace the session area (`App.tsx` routes): no tabs, tools or side panel.
         let on_session = self.page == Page::Session;
+        let catalog_page = matches!(self.page, Page::Inbox | Page::Terminals); // parity-p4
         let viewport = f32::from(window.viewport_size().width);
         let compact = viewport < 1180.;
         let panel = self
@@ -2072,7 +2078,7 @@ impl Render for Shell {
             .font(crate::ui_font())
             .text_color(p.text)
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &OpenCommand, window, cx| { if this.settings_dialog.is_none() { this.open_command(window, cx); } }))
+            .on_action(cx.listener(|this, _: &OpenCommand, window, cx| { if this.settings_dialog.is_none() && this.session_picker.is_none() && this.picker.is_none() { this.open_command(window, cx); } })) // parity-p4
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| {
                 if let Some((browser, _)) = &this.browser {
                     browser.read(cx).take_keyboard();
@@ -2092,7 +2098,7 @@ impl Render for Shell {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .when(!self.fullscreen, |this| this.child(self.header(session.as_ref(), compact, inset_workspace, cx)))
+                    .when(!self.fullscreen && !catalog_page, |this| this.child(self.header(session.as_ref(), compact, inset_workspace, cx))) // parity-p4
                     .child(
                         div()
                             .flex_1()
@@ -2117,6 +2123,8 @@ impl Render for Shell {
                             }),
                     ),
             )
+            .when(catalog_page && !self.fullscreen, |root| root.child(div().absolute().right_0().top_0().child(self.header(None, compact, false, cx)))) // parity-p4
+            .when(catalog_page && self.sidebar_collapsed, |root| root.child(workbench_landing::show_sidebar(self.p, cx))) // parity-p4
             .when_some(self.project_form.clone(), |this, form| this.child(crate::machines::project_overlay(form, cx)))
             .when_some(menu, |this, menu| this.child(menu))
             .when_some(dialog, |this, dialog| this.child(dialog))
@@ -2141,6 +2149,8 @@ impl Render for Shell {
                         .child(div().id("picker").on_click(|_, _, cx| cx.stop_propagation()).child(picker)),
                 )
             })
+            .when_some(self.render_session_picker(window, cx), |root, picker| root.child(picker)) // parity-p4
             .when_some(self.settings_dialog.clone(), |root, dialog| root.child(dialog))
+            .when_some(self.created_notice(cx), |root, notice| root.child(notice)) // parity-p4
     }
 }

@@ -402,12 +402,26 @@ impl Dialog {
             let opened = self.popup.as_ref() == Some(&menu_id);
             let menu_key = menu_id.clone();
             let mut menu = div().relative().child(crate::tip(
-                button(menu_id.clone(), "⋯", p)
+                div()
+                    .id(menu_id.clone())
+                    .accessibility_id(menu_id.clone())
+                    .role(Role::Button)
+                    .tab_stop(true)
                     .aria_label(format!("{name} {}", tr(zh, "的更多操作", "actions")))
+                    .size(px(28.))
+                    .flex_none()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.))
+                    .rounded(px(5.))
+                    .hover(move |d| d.bg(p.fill_hover))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.popup = (!opened).then(|| menu_key.clone());
                         cx.notify()
-                    })),
+                    }))
+                    .child("⋯"),
                 tr(zh, "更多操作", "Actions"),
             ));
             if opened {
