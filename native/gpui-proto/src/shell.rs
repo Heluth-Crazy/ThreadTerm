@@ -1276,9 +1276,7 @@ impl Render for Shell {
             let open = self.browser_open && !self.window_hidden && on_session;
             browser.update(cx, |browser, cx| browser.show(open, covered, cx));
         }
-        // The restored window frame supplies the 11 px workbench inset on each edge.
-        let framed = !window.is_maximized() && !window.is_fullscreen();
-        let workspace_width = viewport - if framed { 22. } else { 0. } - self.catalog_sidebar_width();
+        let workspace_width = viewport - self.catalog_sidebar_width();
         let panel_view = if self.browser_open || self.runs.panel_open { None } else { self.panel_view(cx) };
         let width = self.panel_width.width(panel_view, workspace_width);
         let side = match browser.filter(|_| self.browser_open && on_session) {
@@ -1421,9 +1419,8 @@ impl Render for Shell {
                     cx.notify();
                 }
             }))
-            .child(div().size_full().when(framed, |el| el.p(px(10.)))
+            .child(div().size_full()
                 .child(div().relative().size_full().flex().bg(p.bg)
-                    .when(framed, |el| el.border_1().border_color(p.border).rounded(px(10.)).overflow_hidden())
             .when(!self.sidebar_collapsed && !self.fullscreen, |this| this.child(self.sidebar(window, cx)))
             .child(
                 div()

@@ -1050,7 +1050,7 @@ impl Shell {
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
-                window_background: WindowBackgroundAppearance::Transparent,
+                window_background: WindowBackgroundAppearance::Opaque,
                 ..Default::default()
             },
             cx,

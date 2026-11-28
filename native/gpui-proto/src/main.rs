@@ -167,20 +167,15 @@ pub fn apply_theme(p: &Palette, cx: &mut App) {
     Theme::sync_base(cx);
 }
 
-/// Component inputs, selections and overlays need a Base Root. Its default themed
-/// background would fill the clear pixels around our restored window.
+/// Component inputs, selections and overlays share the native window's root.
 fn open_shell_window(
     options: WindowOptions,
     cx: &mut App,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<Shell>,
 ) -> anyhow::Result<AnyWindowHandle> {
-    let transparent = options.window_background == WindowBackgroundAppearance::Transparent;
-    let handle = cx.open_window(options, |window,cx| {
-        let shell = build(window,cx);
-        cx.new(|cx| {
-            let root = gpui_kit::base::Root::new(shell,window,cx);
-            if transparent {root.bg(hsla(0.,0.,0.,0.))} else {root}
-        })
+    let handle = cx.open_window(options, |window, cx| {
+        let shell = build(window, cx);
+        cx.new(|cx| gpui_kit::base::Root::new(shell, window, cx))
     })?;
     Ok(handle.into())
 }
@@ -200,8 +195,9 @@ fn main() {
         selection_probe: flag("--selection-probe"),
         page: value("--page"),
     };
+    let qa_no_activate = flag("--qa-no-activate");
     let palette = if theme == Some(false) { Palette::light() } else { Palette::dark() };
-    let opaque_probe = options.scroll_test && flag("--qa-opaque-frame");
+
     let (island, island_demo) = (flag("--island") || flag("--island-demo"), flag("--island-demo"));
     let started = Instant::now();
     // One ThreadTerm per runtime: a second launch only brings the first one forward.
@@ -241,11 +237,11 @@ fn main() {
             return;
         }
         let window_options = WindowOptions {
+            // PrintWindow probes can exercise the window without taking the owner's focus.
+            focus: !qa_no_activate,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1420.), px(880.)), cx))),
             titlebar: Some(TitlebarOptions { title: Some("ThreadTerm".into()), appears_transparent: true, traffic_light_position: None }),
-            // The shell supplies the opaque, rounded application surface. Keeping the
-            // host transparent exposes its 10 px desktop-style gutter around it.
-            window_background: if opaque_probe { WindowBackgroundAppearance::Opaque } else { WindowBackgroundAppearance::Transparent },
+            window_background: WindowBackgroundAppearance::Opaque,
             ..Default::default()
         };
         let (store, items) = if options.fixture {
