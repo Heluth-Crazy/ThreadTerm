@@ -1,7 +1,32 @@
+use super::files::{development_preview_url, new_workspace_path, supports_preview};
 use super::model::*;
+use super::scm_ui::{ScmState, ScmSurface};
 use serde_json::{from_value, json};
 use similar::ChangeTag;
 use std::collections::HashSet;
+
+#[test]
+fn source_control_starts_on_the_changes_surface_without_cached_data() {
+    let state = ScmState::default();
+    assert_eq!(state.surface, ScmSurface::Changes);
+    assert!(state.history.is_none());
+    assert!(state.stashes.is_none());
+    assert!(state.actions.amend_subject.is_none());
+    assert!(!state.actions.recent_actions);
+}
+
+#[test]
+fn source_control_keeps_selected_staged_paths_separate_from_the_default_commit() {
+    let mut state = ScmState::default();
+    state.selected_staged.insert("src/lib.rs".into());
+    state.selected_staged.insert("src/main.rs".into());
+    assert_eq!(state.selected_staged.len(), 2);
+    state.selected_staged.remove("src/lib.rs");
+    assert_eq!(
+        state.selected_staged.into_iter().collect::<Vec<_>>(),
+        ["src/main.rs"]
+    );
+}
 
 #[test]
 fn porcelain_groups_both_sides_and_all_conflict_pairs() {
@@ -49,6 +74,62 @@ fn tree_expands_sorted_children_and_hides_git() {
     );
     tree.expanded.clear();
     assert_eq!(tree.rows().len(), 2);
+}
+#[test]
+fn preview_control_is_limited_to_desktop_preview_formats() {
+    assert!(supports_preview("README.md"));
+    assert!(supports_preview("docs/Guide.MDX"));
+    assert!(supports_preview("index.html"));
+    assert!(!supports_preview("src/lib.rs"));
+    assert!(!supports_preview("README"));
+}
+
+#[test]
+fn preview_addresses_accept_absolute_http_urls() {
+    for url in [
+        "http://localhost:3000/",
+        "http://[::1]:3000/",
+        "https://example.com/page",
+    ] {
+        assert_eq!(development_preview_url(url).as_deref(), Some(url));
+    }
+    for value in [
+        "localhost:3000",
+        "file:///C:/test",
+        "mailto:user@example.com",
+        "",
+    ] {
+        assert!(development_preview_url(value).is_none());
+    }
+}
+#[test]
+fn new_tree_paths_stay_within_the_workspace() {
+    assert_eq!(
+        new_workspace_path("src", "main.rs"),
+        Some("src/main.rs".into())
+    );
+    assert_eq!(
+        new_workspace_path("", "docs/guide.md"),
+        Some("docs/guide.md".into())
+    );
+    assert_eq!(
+        new_workspace_path("src", "nested\\file.rs"),
+        Some("src/nested/file.rs".into())
+    );
+    for value in [
+        "",
+        " / ",
+        ".",
+        "..",
+        "../escape",
+        "a/../../escape",
+        "/rooted",
+        "\\rooted",
+        "D:\\rooted",
+        "\\\\server\\file",
+    ] {
+        assert_eq!(new_workspace_path("src", value), None, "{value}");
+    }
 }
 #[test]
 fn grouped_matches_keep_utf16_preview_offsets() {

@@ -12,10 +12,13 @@ use alacritty_terminal::{
     term::TermMode,
 };
 use futures::channel::oneshot;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 pub use screen::TerminalTheme;
+use serde_json::json;
 use std::sync::Arc;
-use threadterm_client::{Client, Endpoint};
+use threadterm_client::{Client, Endpoint, protocol::Session as RuntimeSession};
+use uuid::Uuid;
 use worker::{Command, GridSize, Session, Worker};
 
 /// These callbacks must enqueue their work promptly. Parser-generated replies also use
@@ -26,15 +29,70 @@ pub trait TerminalHost: Send + Sync + 'static {
 }
 
 const FONT_SIZE: f32 = 13.;
-const HEIGHT: f32 = FONT_SIZE * 1.35;
-const FAMILY: &str = "Cascadia Mono";
+const HEIGHT: f32 = 20.;
+const FAMILY: &str = "Cascadia Code";
 const CJK_FAMILY: &str = "Microsoft YaHei UI";
 
 pub enum TerminalEvent {
     OpenLink(String),
     PreviewServer(String),
+    Reran(RuntimeSession),
+    Resumed(RuntimeSession),
 }
 impl EventEmitter<TerminalEvent> for TerminalView {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FooterAction {
+    None,
+    Rerun,
+    Resume,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TerminalSurfaceState {
+    live: bool,
+    agent_provider: bool,
+    action: FooterAction,
+}
+
+fn terminal_surface_state(
+    status: &str,
+    read_only: bool,
+    provider: &str,
+    terminal_agent: Option<&str>,
+    has_native_history: bool,
+) -> TerminalSurfaceState {
+    let live = !read_only && matches!(status, "starting" | "running" | "idle" | "waiting");
+    let provider = terminal_agent.unwrap_or(provider);
+    let agent_provider = !matches!(provider, "shell" | "custom");
+    let action = if live || read_only {
+        FooterAction::None
+    } else if agent_provider && has_native_history {
+        FooterAction::Resume
+    } else {
+        FooterAction::Rerun
+    };
+    TerminalSurfaceState {
+        live,
+        agent_provider,
+        action,
+    }
+}
+
+fn can_continue_session(ended: bool, action: FooterAction, rerunning: bool) -> bool {
+    ended && action != FooterAction::None && !rerunning
+}
+
+fn retry_operation_id(next: &mut Option<String>, generate: impl FnOnce() -> String) -> String {
+    next.get_or_insert_with(generate).clone()
+}
+
+fn recorded_geometry(cols: Option<u16>, rows: Option<u16>) -> Option<(u16, u16)> {
+    match (cols, rows) {
+        (Some(cols @ 2..=1000), Some(rows @ 1..=500)) => Some((cols, rows)),
+        _ => None,
+    }
+}
 
 pub struct TerminalView {
     hint_settings: (bool, bool),
@@ -42,6 +100,8 @@ pub struct TerminalView {
     zh: bool,
     focus: FocusHandle,
     host: Arc<dyn TerminalHost>,
+    client: Client,
+    session_id: String,
     pending: Option<Session>,
     worker: Option<Worker>,
     sender: async_channel::Sender<screen::Screen>,
@@ -50,12 +110,24 @@ pub struct TerminalView {
     bounds: Bounds<Pixels>,
     width: Pixels,
     grid: Option<GridSize>,
+    /// A saved terminal must retain the grid used for its last live frame.
+    frozen_grid: Option<GridSize>,
+    /// A session opened after it ended replays bytes at the grid recorded by its PTY.
+    recorded_geometry: Option<(u16, u16)>,
     composition: ime::Composition,
     selecting: bool,
     pressed: Option<MouseButton>,
     last_mouse: Option<(usize, usize)>,
     wheel_remainder: f32,
     error: Option<String>,
+    ended: bool,
+    read_only: bool,
+    released: bool,
+    agent_provider: bool,
+    action: FooterAction,
+    rerunning: bool,
+    rerun_error: Option<String>,
+    retry_operation_id: Option<String>,
     _frames: Task<()>,
 }
 
@@ -69,6 +141,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let session_id = session_id.into();
         let focus = cx.focus_handle();
         let (sender, frames) = async_channel::bounded(1);
         let task = cx.spawn(async move |this, cx| {
@@ -87,14 +160,14 @@ impl TerminalView {
         cx.observe_window_activation(window, |_, _, cx| cx.notify())
             .detach();
         cx.on_focus(&focus, window, |view, _, cx| {
-            if view.mode().contains(TermMode::FOCUS_IN_OUT) {
+            if !view.ended && view.mode().contains(TermMode::FOCUS_IN_OUT) {
                 view.host.input("\x1b[I".into())
             }
             cx.notify()
         })
         .detach();
         cx.on_blur(&focus, window, |view, _, cx| {
-            if view.mode().contains(TermMode::FOCUS_IN_OUT) {
+            if !view.ended && view.mode().contains(TermMode::FOCUS_IN_OUT) {
                 view.host.input("\x1b[O".into())
             }
             view.composition = Default::default();
@@ -106,10 +179,12 @@ impl TerminalView {
             focus,
             host,
             pending: Some(Session {
-                id: session_id.into(),
-                client,
+                id: session_id.clone(),
+                client: client.clone(),
                 endpoint,
             }),
+            client,
+            session_id,
             worker: None,
             hint_settings: (false, false),
             dismissed_offer: None,
@@ -120,12 +195,22 @@ impl TerminalView {
             bounds: Bounds::default(),
             width: px(8.),
             grid: None,
+            frozen_grid: None,
+            recorded_geometry: None,
             composition: Default::default(),
             selecting: false,
             pressed: None,
             last_mouse: None,
             wheel_remainder: 0.,
             error: None,
+            ended: false,
+            read_only: false,
+            released: false,
+            agent_provider: false,
+            action: FooterAction::None,
+            rerunning: false,
+            rerun_error: None,
+            retry_operation_id: None,
             _frames: task,
         }
     }
@@ -146,6 +231,103 @@ impl TerminalView {
             self.zh = zh;
             cx.notify();
         }
+    }
+
+    /// Synchronize the desktop terminal surface's closed-session state and footer action.
+    pub fn update_session(&mut self, session: &RuntimeSession, zh: bool, cx: &mut Context<Self>) {
+        let state = terminal_surface_state(
+            &session.status,
+            session.read_only,
+            &session.provider,
+            session.terminal_agent.as_deref(),
+            session.native_id.is_some(),
+        );
+        let live = state.live;
+        let agent_provider = state.agent_provider;
+        let action = state.action;
+        let was_live = !self.ended;
+        let saved_geometry = recorded_geometry(session.cols, session.rows);
+        let changed = self.ended != !live
+            || self.read_only != session.read_only
+            || self.released != session.released
+            || self.agent_provider != agent_provider
+            || self.action != action
+            || (!live && self.grid.is_none() && self.recorded_geometry != saved_geometry)
+            || self.zh != zh;
+        if self.session_id != session.id {
+            self.session_id = session.id.clone();
+            self.retry_operation_id = None;
+        }
+        self.ended = !live;
+        self.read_only = session.read_only;
+        self.released = session.released;
+        self.agent_provider = agent_provider;
+        self.action = action;
+        self.zh = zh;
+        if live {
+            self.recorded_geometry = None;
+            self.frozen_grid = None;
+        } else if was_live && self.grid.is_some() {
+            self.frozen_grid = self.grid;
+            self.recorded_geometry = None;
+        } else if self.grid.is_none() {
+            self.recorded_geometry = saved_geometry;
+        }
+        if changed {
+            self.composition = Default::default();
+            self.selecting = false;
+            self.pressed = None;
+            cx.notify();
+        }
+    }
+
+    fn continue_session(&mut self, cx: &mut Context<Self>) {
+        if !can_continue_session(self.ended, self.action, self.rerunning) {
+            return;
+        }
+        self.rerunning = true;
+        self.rerun_error = None;
+        let client = self.client.clone();
+        let session_id = self.session_id.clone();
+        let action = self.action;
+        let released = self.released;
+        let operation_id =
+            retry_operation_id(&mut self.retry_operation_id, || Uuid::new_v4().to_string());
+        cx.spawn(async move |this, cx| {
+            let (method, params) = match action {
+                FooterAction::Rerun => ("session.rerun", json!({"sessionId": session_id, "operationId": operation_id})),
+                FooterAction::Resume => ("session.resume", json!({"sessionId": session_id, "operationId": operation_id, "resume": released})),
+                FooterAction::None => return,
+            };
+            let result = client
+                .request(method, params)
+                .await
+                .and_then(|value| {
+                    serde_json::from_value::<RuntimeSession>(value).map_err(|error| {
+                        threadterm_client::RequestError {
+                            code: Some("invalid_session".into()),
+                            message: error.to_string(),
+                        }
+                    })
+                });
+            let _ = this.update(cx, |view, cx| {
+                view.rerunning = false;
+                match result {
+                    Ok(session) => {
+                        view.retry_operation_id = None;
+                        match action {
+                            FooterAction::Rerun => cx.emit(TerminalEvent::Reran(session)),
+                            FooterAction::Resume => cx.emit(TerminalEvent::Resumed(session)),
+                            FooterAction::None => {}
+                        }
+                    }
+                    Err(error) => view.rerun_error = Some(error.message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Durable byte offset of the snapshot currently presented.
@@ -181,7 +363,7 @@ impl TerminalView {
     fn input(&self, data: String) {
         // Input uses the independent control pipe. Bytes typed while the output pipe is
         // authenticating fall after the replay boundary and arrive through the live stream.
-        if !data.is_empty() {
+        if !self.ended && !data.is_empty() {
             self.host.input(data);
             self.command(Command::ClearSelection)
         }
@@ -189,6 +371,9 @@ impl TerminalView {
 
     fn layout(&mut self, bounds: Bounds<Pixels>, window: &Window) {
         self.bounds = bounds;
+        if self.frozen_grid.is_some() {
+            return;
+        }
         if self.grid.is_none() {
             let system = window.text_system();
             self.width = system
@@ -204,11 +389,17 @@ impl TerminalView {
         if bounds.size.width < self.width * 2. || bounds.size.height < px(HEIGHT) {
             return;
         }
+        let (cols, rows) = self.recorded_geometry.unwrap_or_else(|| {
+            (
+                (bounds.size.width / self.width).floor().clamp(2., 1000.) as u16,
+                (bounds.size.height / px(HEIGHT)).floor().clamp(1., 500.) as u16,
+            )
+        });
         let grid = GridSize {
             cell_width: f32::from(self.width).round() as u16,
             cell_height: HEIGHT.round() as u16,
-            cols: (bounds.size.width / self.width).floor().clamp(2., 1000.) as u16,
-            rows: (bounds.size.height / px(HEIGHT)).floor().clamp(1., 500.) as u16,
+            cols,
+            rows,
         };
         if self.grid == Some(grid) {
             return;
@@ -229,7 +420,14 @@ impl TerminalView {
         } else {
             self.command(Command::Resize(grid))
         }
-        self.host.resize(grid.cols, grid.rows);
+        // Archived/read-only output belongs to a recorded PTY; changing that PTY's
+        // grid would both reflow the saved byte stream and mutate a session that has
+        // no controlling surface.
+        if !self.ended {
+            self.host.resize(grid.cols, grid.rows);
+        } else if self.recorded_geometry.is_some() {
+            self.frozen_grid = Some(grid);
+        }
     }
 
     fn hit(&self, p: Point<Pixels>) -> (usize, usize, Side) {
@@ -272,7 +470,7 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
-        if self.mode().intersects(TermMode::MOUSE_MODE) && !e.modifiers.shift {
+        if !self.ended && self.mode().intersects(TermMode::MOUSE_MODE) && !e.modifiers.shift {
             if let Some(code) = button(e.button) {
                 self.pressed = Some(e.button);
                 self.mouse(code, x, y, false, e.modifiers)
@@ -288,7 +486,8 @@ impl TerminalView {
         let (x, y, side) = self.hit(e.position);
         if self.selecting && e.pressed_button == Some(MouseButton::Left) {
             self.select(x, y, side, false)
-        } else if !e.modifiers.shift
+        } else if !self.ended
+            && !e.modifiers.shift
             && self.last_mouse != Some((x, y))
             && (self.mode().contains(TermMode::MOUSE_MOTION)
                 || (e.pressed_button.is_some() && self.mode().contains(TermMode::MOUSE_DRAG)))
@@ -309,6 +508,7 @@ impl TerminalView {
             self.select(x, y, side, false);
             self.selecting = false
         } else if self.pressed == Some(e.button)
+            && !self.ended
             && self.mode().intersects(TermMode::MOUSE_MODE)
             && let Some(code) = button(e.button)
         {
@@ -321,7 +521,11 @@ impl TerminalView {
         let lines = self.wheel_remainder.trunc() as i32;
         self.wheel_remainder -= lines as f32;
         let (x, y, _) = self.hit(e.position);
-        if self.mode().intersects(TermMode::MOUSE_MODE) && !e.modifiers.shift {
+        if self.ended {
+            if lines != 0 {
+                self.command(Command::Scroll(Scroll::Delta(lines)))
+            }
+        } else if self.mode().intersects(TermMode::MOUSE_MODE) && !e.modifiers.shift {
             for _ in 0..lines.unsigned_abs().min(100) {
                 self.mouse(if lines > 0 { 64 } else { 65 }, x, y, false, e.modifiers)
             }
@@ -367,7 +571,9 @@ impl TerminalView {
             return;
         }
         if s.modifiers.control && !s.modifiers.alt && s.key.eq_ignore_ascii_case("c") {
-            self.copy(!s.modifiers.shift, cx)
+            self.copy(!self.ended && !s.modifiers.shift, cx)
+        } else if self.ended {
+            return;
         } else if s.modifiers.control && s.modifiers.shift && s.key.eq_ignore_ascii_case("v") {
             if let Some(t) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 self.input(keys::paste(&t, self.mode()))
@@ -406,6 +612,8 @@ impl Render for TerminalView {
             .track_focus(&self.focus)
             .key_context("Terminal")
             .size_full()
+            .flex()
+            .flex_col()
             .overflow_hidden()
             .relative()
             .bg(rgb(self.theme.background()))
@@ -420,21 +628,180 @@ impl Render for TerminalView {
             .on_mouse_move(cx.listener(Self::moved))
             .on_scroll(cx.listener(Self::wheel))
             .child(
-                canvas(
-                    move |bounds, w, cx| pre.update(cx, |v, _| v.layout(bounds, w)),
-                    move |bounds, (), w, cx| {
-                        view.update(cx, |v, cx| {
-                            w.handle_input(
-                                &v.focus,
-                                ElementInputHandler::new(bounds, view.clone()),
-                                cx,
-                            );
-                            v.paint(w, cx);
-                        });
-                    },
-                )
-                .size_full(),
+                div().flex_1().min_h_0().p(px(10.)).px(px(16.)).child(
+                    canvas(
+                        move |bounds, w, cx| pre.update(cx, |v, _| v.layout(bounds, w)),
+                        move |bounds, (), w, cx| {
+                            view.update(cx, |v, cx| {
+                                w.handle_input(
+                                    &v.focus,
+                                    ElementInputHandler::new(bounds, view.clone()),
+                                    cx,
+                                );
+                                v.paint(w, cx);
+                            });
+                        },
+                    )
+                    .size_full(),
+                ),
             );
+        if self.ended {
+            let title = if self.read_only {
+                if self.zh {
+                    "只读记录"
+                } else {
+                    "Read-only record"
+                }
+            } else if self.zh {
+                "会话已结束"
+            } else {
+                "Session ended"
+            };
+            let detail = self.rerun_error.as_deref().unwrap_or(if self.read_only {
+                if self.zh {
+                    "这是保存的终端输出，无法继续输入。"
+                } else {
+                    "Showing saved terminal output; it can't take input."
+                }
+            } else if self.zh {
+                "正在显示保存的输出。"
+            } else {
+                "Showing saved output."
+            });
+            let action = if self.rerunning {
+                if self.zh {
+                    if self.action == FooterAction::Resume {
+                        "恢复中…"
+                    } else {
+                        "重新执行中…"
+                    }
+                } else {
+                    if self.action == FooterAction::Resume {
+                        "Resuming…"
+                    } else {
+                        "Running again…"
+                    }
+                }
+            } else if self.action == FooterAction::Resume {
+                if self.zh {
+                    "继续会话"
+                } else {
+                    "Continue session"
+                }
+            } else if self.agent_provider {
+                if self.zh {
+                    "新建同配置会话"
+                } else {
+                    "New with same config"
+                }
+            } else if self.zh {
+                "重新执行"
+            } else {
+                "Run again"
+            };
+            root = root.child(
+                div()
+                    .id("terminal-ended-banner")
+                    .h(px(44.))
+                    .flex_none()
+                    // The desktop banner is asymmetric: 16px left for its status
+                    // content and 10px right so the action lands at x=1345.
+                    .pl(px(16.))
+                    .pr(px(10.))
+                    .py(px(7.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .border_t_1()
+                    .border_color(rgb(if self.theme == TerminalTheme::Dark {
+                        0x404042
+                    } else {
+                        0xdedee0
+                    }))
+                    .bg(rgb(if self.theme == TerminalTheme::Dark {
+                        0x252527
+                    } else {
+                        0xf5f5f7
+                    }))
+                    .text_size(px(12.))
+                    .when(
+                        !(self.released && self.action == FooterAction::Resume),
+                        |this| {
+                            this.child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(self.theme.foreground()))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(rgb(if self.theme == TerminalTheme::Dark {
+                                        0xa1a1a6
+                                    } else {
+                                        0x6e6e73
+                                    }))
+                                    .child(detail.to_owned()),
+                            )
+                        },
+                    )
+                    .when(
+                        self.released && self.action == FooterAction::Resume,
+                        |this| this.child(div().flex_1()),
+                    )
+                    .when(self.action != FooterAction::None, |this| {
+                        this.child(
+                            div()
+                                .id("terminal-rerun")
+                                .accessibility_id("terminal-rerun")
+                                .role(Role::Button)
+                                .aria_label(action)
+                                .focusable()
+                                .tab_stop(!self.rerunning)
+                                .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                                    if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                                        this.continue_session(cx);
+                                        cx.stop_propagation();
+                                    }
+                                }))
+                                .h(px(28.))
+                                .px(px(12.))
+                                .rounded(px(6.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .border_1()
+                                .border_color(rgb(if self.theme == TerminalTheme::Dark {
+                                    0x55575a
+                                } else {
+                                    0xc7c7cc
+                                }))
+                                .bg(rgb(if self.theme == TerminalTheme::Dark {
+                                    0x3a3a3c
+                                } else {
+                                    0xffffff
+                                }))
+                                .text_color(rgb(self.theme.foreground()))
+                                .when(!self.rerunning, |this| {
+                                    this.cursor_pointer()
+                                        .hover(|this| {
+                                            this.bg(rgb(if self.theme == TerminalTheme::Dark {
+                                                0x48484a
+                                            } else {
+                                                0xf0f0f2
+                                            }))
+                                        })
+                                        .on_click(
+                                            cx.listener(|view, _, _, cx| view.continue_session(cx)),
+                                        )
+                                })
+                                .when(self.rerunning, |this| this.opacity(0.6))
+                                .child(action),
+                        )
+                    }),
+            );
+        }
         if self.hint_settings.1
             && let Some(url) = self
                 .screen
@@ -508,5 +875,138 @@ impl Render for TerminalView {
             );
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod terminal_surface_tests {
+    use super::{
+        FAMILY, FooterAction, HEIGHT, can_continue_session, recorded_geometry, retry_operation_id,
+        terminal_surface_state,
+    };
+
+    #[test]
+    fn matches_the_desktop_terminal_grid_metrics() {
+        assert_eq!(FAMILY, "Cascadia Code");
+        assert_eq!(HEIGHT, 20.);
+    }
+
+    #[test]
+    fn derives_desktop_ended_actions_from_session_capability() {
+        struct Case {
+            name: &'static str,
+            status: &'static str,
+            read_only: bool,
+            provider: &'static str,
+            terminal_agent: Option<&'static str>,
+            native_history: bool,
+            live: bool,
+            action: FooterAction,
+        }
+        let cases = [
+            Case {
+                name: "live shell",
+                status: "running",
+                read_only: false,
+                provider: "shell",
+                terminal_agent: None,
+                native_history: false,
+                live: true,
+                action: FooterAction::None,
+            },
+            Case {
+                name: "read only record",
+                status: "exited",
+                read_only: true,
+                provider: "agent",
+                terminal_agent: None,
+                native_history: true,
+                live: false,
+                action: FooterAction::None,
+            },
+            Case {
+                name: "ended shell reruns",
+                status: "exited",
+                read_only: false,
+                provider: "shell",
+                terminal_agent: None,
+                native_history: false,
+                live: false,
+                action: FooterAction::Rerun,
+            },
+            Case {
+                name: "agent history resumes",
+                status: "exited",
+                read_only: false,
+                provider: "agent",
+                terminal_agent: None,
+                native_history: true,
+                live: false,
+                action: FooterAction::Resume,
+            },
+            Case {
+                name: "agent without history reruns",
+                status: "exited",
+                read_only: false,
+                provider: "agent",
+                terminal_agent: None,
+                native_history: false,
+                live: false,
+                action: FooterAction::Rerun,
+            },
+            Case {
+                name: "terminal agent overrides provider",
+                status: "exited",
+                read_only: false,
+                provider: "agent",
+                terminal_agent: Some("custom"),
+                native_history: true,
+                live: false,
+                action: FooterAction::Rerun,
+            },
+        ];
+        for case in cases {
+            let state = terminal_surface_state(
+                case.status,
+                case.read_only,
+                case.provider,
+                case.terminal_agent,
+                case.native_history,
+            );
+            assert_eq!(state.live, case.live, "{}", case.name);
+            assert_eq!(state.action, case.action, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn continuation_guard_blocks_live_read_only_and_duplicate_requests() {
+        assert!(can_continue_session(true, FooterAction::Rerun, false));
+        assert!(can_continue_session(true, FooterAction::Resume, false));
+        assert!(!can_continue_session(false, FooterAction::Rerun, false));
+        assert!(!can_continue_session(true, FooterAction::None, false));
+        assert!(!can_continue_session(true, FooterAction::Rerun, true));
+    }
+
+    #[test]
+    fn retry_operation_id_is_stable_until_a_response_clears_it() {
+        let mut operation = None;
+        let first = retry_operation_id(&mut operation, || "first-id".to_owned());
+        let second = retry_operation_id(&mut operation, || "second-id".to_owned());
+        assert_eq!(first, "first-id");
+        assert_eq!(second, "first-id");
+        operation = None; // successful response clears the retained id.
+        assert_eq!(
+            retry_operation_id(&mut operation, || "third-id".to_owned()),
+            "third-id"
+        );
+    }
+
+    #[test]
+    fn archived_replay_uses_only_valid_recorded_geometry() {
+        assert_eq!(recorded_geometry(Some(152), Some(44)), Some((152, 44)));
+        assert_eq!(recorded_geometry(Some(1), Some(44)), None);
+        assert_eq!(recorded_geometry(Some(152), Some(0)), None);
+        assert_eq!(recorded_geometry(None, Some(44)), None);
+        assert_eq!(recorded_geometry(Some(152), None), None);
     }
 }

@@ -90,6 +90,12 @@ pub struct Browser {
     /// The panel shows the browser; something of the shell's covers it.
     open: bool,
     covered: bool,
+    /// Focus the empty omnibox when the panel opens, matching the desktop blank-browser entry state.
+    focus_blank_address: bool,
+    /// The browser's tips occupy a GPUI row between its chrome and the child WebView2 HWND.
+    tooltip_target: Option<&'static str>,
+    tooltip_visible: Option<&'static str>,
+    tooltip_task: Option<Task<()>>,
     /// What the page was last given: its rectangle (window coordinates) and whether it shows.
     applied: Rc<Cell<(Option<Bounds<Pixels>>, bool)>>,
     events: UnboundedSender<PageEvent>,
@@ -142,6 +148,10 @@ impl Browser {
             servers: Vec::new(),
             open: false,
             covered: false,
+            focus_blank_address: false,
+            tooltip_target: None,
+            tooltip_visible: None,
+            tooltip_task: None,
             applied: Rc::new(Cell::new((None, false))),
             events,
             started: None,
@@ -177,6 +187,7 @@ impl Browser {
         }
         let was_open = self.open;
         (self.open, self.covered) = (open, covered);
+        if !open { self.clear_tooltip(cx); }
         if !open || covered {
             self.hide_page();
         }
@@ -184,6 +195,7 @@ impl Browser {
         if open && !was_open {
             self.release = None;
             if self.url.is_none() {
+                self.focus_blank_address = true;
                 self.scan_servers(cx);
             }
         }
@@ -425,7 +437,45 @@ impl Browser {
         cx.notify();
     }
 
-    fn tool(&self, id: &'static str, name: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
+    fn hover_tool(&mut self, label: &'static str, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            let changing_tool = self.tooltip_visible.is_some();
+            self.tooltip_target = Some(label);
+            self.tooltip_task = None;
+            if changing_tool {
+                self.tooltip_visible = Some(label);
+                cx.notify();
+                return;
+            }
+            self.tooltip_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(450)).await;
+                let _ = this.update(cx, move |this, cx| {
+                    if this.tooltip_target == Some(label) {
+                        this.tooltip_visible = Some(label);
+                        cx.notify();
+                    }
+                });
+            }));
+        } else if self.tooltip_target == Some(label) {
+            self.tooltip_target = None;
+            self.tooltip_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.tooltip_target.is_none() && this.tooltip_visible.take().is_some() {
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+    }
+
+    fn clear_tooltip(&mut self, cx: &mut Context<Self>) {
+        self.tooltip_target = None;
+        self.tooltip_task = None;
+        if self.tooltip_visible.take().is_some() { cx.notify(); }
+    }
+
+    fn tool(&self, id: &'static str, name: &'static str, label: &'static str, enabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.p;
         div()
             .id(id)
@@ -433,13 +483,35 @@ impl Browser {
             .role(Role::Button)
             .aria_label(label)
             .flex_none()
-            .size(px(26.))
-            .rounded(px(6.))
+            .size(px(28.))
+            .rounded_full()
             .flex()
             .items_center()
             .justify_center()
             .when(enabled, |this| this.cursor_pointer().hover(move |s| s.bg(p.fill_hover)))
+            .on_hover(cx.listener(move |this, visible: &bool, _, cx| this.hover_tool(label, *visible, cx)))
             .child(icon(name, 15., if enabled { p.muted } else { p.faint.opacity(0.6) }))
+    }
+
+    fn panel_close_tool(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = self.p;
+        let label = if self.zh { "关闭侧栏" } else { "Close side bar" };
+        div()
+            .id("close")
+            .accessibility_id("browser-close")
+            .role(Role::Button)
+            .aria_label(label)
+            .flex_none()
+            .w(px(26.))
+            .h(px(24.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill_hover))
+            .on_hover(cx.listener(move |this, visible: &bool, _, cx| this.hover_tool(label, *visible, cx)))
+            .child(icon("x", 15., p.muted))
     }
 
     fn row(&self, id: SharedString, glyph: &'static str, title: String, detail: String, url: String, cx: &mut Context<Self>) -> AnyElement {
@@ -493,8 +565,8 @@ impl Browser {
             .id("browser-start")
             .size_full()
             .overflow_y_scroll()
-            .px(px(10.))
-            .py(px(14.))
+            .px(px(18.))
+            .py(px(24.))
             .flex()
             .flex_col()
             .gap(px(18.))
@@ -506,14 +578,8 @@ impl Browser {
             .when(empty, |this| {
                 this.child(
                     div()
-                        .pt(px(90.))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(10.))
                         .text_color(p.muted)
-                        .child(icon("globe", 28., p.faint))
-                        .child(if zh { "输入网址，或点对话里的链接" } else { "Type an address, or click a link in the chat" }),
+                        .child(if zh { "输入网址，或运行服务后在这里打开。" } else { "Enter an address, or run a service to open it here." }),
                 )
             })
             .into_any_element()
@@ -534,6 +600,11 @@ impl Render for Browser {
             let text = placeholder(self.zh);
             self.address.update(cx, |input, cx| input.set_placeholder(text, window, cx));
         }
+        if self.focus_blank_address && self.open && self.url.is_none() {
+            let focus = self.address.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+            self.focus_blank_address = false;
+        }
         let editing = self.address.read(cx).focus_handle(cx).is_focused(window);
         if !editing && let Some(text) = self.address_text.take() {
             self.address.update(cx, |input, cx| input.set_value(text, window, cx));
@@ -547,8 +618,24 @@ impl Render for Browser {
         let zh = self.zh;
         let secure = self.url.as_deref().is_some_and(|u| u.starts_with("https://"));
         let has_page = self.url.is_some();
+        let header = div()
+            .h(px(43.))
+            .flex_none()
+            .pt(px(10.))
+            .pl(px(14.))
+            .pr(px(6.))
+            .flex()
+            .items_center()
+            .border_b_1()
+            .border_color(p.border)
+            .bg(p.raised)
+            .child(div().flex_1().min_w_0().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(if zh { "浏览器" } else { "Browser" }))
+            .child(
+                self.panel_close_tool(cx)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Close))),
+            );
         let toolbar = div()
-            .h(px(42.))
+            .h(px(38.))
             .flex_none()
             .px(px(6.))
             .flex()
@@ -556,52 +643,71 @@ impl Render for Browser {
             .gap(px(2.))
             .border_b_1()
             .border_color(p.border)
-            .child(
-                self.tool("back", "arrow-left", if zh { "后退" } else { "Back" }, self.can_back)
-                    .on_click(cx.listener(|this, _, _, cx| this.go(Step::Back, cx))),
-            )
-            .child(
-                self.tool("forward", "arrow-right", if zh { "前进" } else { "Forward" }, self.can_forward)
-                    .on_click(cx.listener(|this, _, _, cx| this.go(Step::Forward, cx))),
-            )
-            .child(
-                self.tool("reload", "rotate-cw", if zh { "刷新" } else { "Reload" }, has_page)
-                    .on_click(cx.listener(|this, _, _, cx| this.go(Step::Reload, cx))),
-            )
+            .when(has_page, |this| {
+                this.child(
+                    self.tool("back", "arrow-left", if zh { "后退" } else { "Back" }, self.can_back, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.go(Step::Back, cx))),
+                )
+                .child(
+                    self.tool("forward", "arrow-right", if zh { "前进" } else { "Forward" }, self.can_forward, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.go(Step::Forward, cx))),
+                )
+                .child(
+                    self.tool("reload", "rotate-cw", if zh { "刷新" } else { "Reload" }, true, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.go(Step::Reload, cx))),
+                )
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(px(28.))
+                    .h(px(26.))
                     .mx(px(4.))
-                    .pl(px(9.))
+                    .pl(px(4.))
                     .pr(px(4.))
                     .rounded(px(7.))
                     .bg(p.soft)
+                    .when(editing, |field| field.border_2().border_color(p.primary).bg(p.bg))
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .child(icon(if secure { "lock" } else { "globe" }, 12., p.faint))
-                    .child(div().flex_1().min_w_0().text_size(px(12.)).child(Input::new(&self.address).appearance(false))),
+                    .child(div().flex_1().min_w_0().text_size(px(12.)).child(Input::new(&self.address).appearance(false).bordered(false).focus_bordered(false).px_0().aria_label(if zh {"地址"} else {"Address"}))),
             )
-            .child(
-                self.tool("devtools", "code-xml", if zh { "开发者工具" } else { "Developer tools" }, has_page)
-                    .on_click(cx.listener(|this, _, _, cx| this.go(Step::DevTools, cx))),
-            )
-            .child({
-                let url = self.url.clone();
-                self.tool("external", "external-link", if zh { "在默认浏览器中打开" } else { "Open in the default browser" }, has_page)
-                    .on_click(move |_, _, cx| {
-                        if let Some(url) = &url {
-                            cx.open_url(url);
-                        }
-                    })
-            })
-            .child(
-                self.tool("close", "x", if zh { "关闭侧栏" } else { "Close side bar" }, true)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Close))),
-            );
+            .when(has_page, |this| {
+                this.child(
+                    self.tool("devtools", "code-xml", if zh { "开发者工具" } else { "Developer tools" }, true, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.go(Step::DevTools, cx))),
+                )
+                .child({
+                    let url = self.url.clone();
+                    self.tool("external", "external-link", if zh { "在浏览器中打开" } else { "Open in browser" }, true, cx)
+                        .on_click(move |_, _, cx| {
+                            if let Some(url) = &url {
+                                cx.open_url(url);
+                            }
+                        })
+                })
+            });
         let progress = div().h(px(2.)).flex_none().when(self.loading && has_page, |this| this.bg(p.primary.opacity(0.7)));
+        // The WebView2 page is a child HWND and would cover a normal GPUI tooltip. Reserving this
+        // row keeps the delayed tip below the chrome and outside the page's canvas bounds.
+        let tooltip = self.tooltip_visible.map(|text| {
+            div()
+                .id("browser-tooltip")
+                .accessibility_id("browser-tooltip")
+                .role(Role::Tooltip)
+                .aria_label(text)
+                .h(px(28.))
+                .flex_none()
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .border_b_1()
+                .border_color(p.border)
+                .bg(p.bg)
+                .child(crate::tooltip(text, window, cx))
+        });
         let body: AnyElement = if let Some(error) = self.error.clone() {
             div()
                 .size_full()
@@ -669,8 +775,10 @@ impl Render for Browser {
             .flex_col()
             .bg(p.bg)
             .text_color(p.text)
+            .child(header)
             .child(toolbar)
             .child(progress)
+            .when_some(tooltip, |this, tooltip| this.child(tooltip))
             .child(div().flex_1().min_h_0().child(body))
     }
 }
@@ -703,7 +811,9 @@ pub fn normalize(text: &str) -> Option<String> {
 }
 
 fn placeholder(zh: bool) -> &'static str {
-    if zh { "输入网址，如 localhost:5173" } else { "Enter an address, e.g. localhost:5173" }
+    // The desktop omnibox is intentionally unlabeled in its empty state. Its accessible name is “地址”.
+    let _ = zh;
+    ""
 }
 
 fn host(url: &str) -> String {

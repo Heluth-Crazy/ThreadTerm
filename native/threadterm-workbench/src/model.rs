@@ -102,6 +102,7 @@ pub(crate) const GROUPS: [Group; 4] = [
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Change {
     pub path: String,
+    pub original_path: Option<String>,
     pub index_status: String,
     pub worktree_status: String,
     pub untracked: bool,
@@ -136,8 +137,15 @@ impl Change {
     }
 }
 #[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Status {
     pub branch: Option<String>,
+    pub upstream: Option<String>,
+    #[serde(default)]
+    pub ahead: usize,
+    #[serde(default)]
+    pub behind: usize,
+    pub selected_commit: Option<Value>,
     pub changes: Vec<Change>,
 }
 #[derive(Deserialize)]
