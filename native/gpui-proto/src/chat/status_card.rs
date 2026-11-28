@@ -152,6 +152,8 @@ impl ChatView {
             _ => unavailable.into(),
         };
         let mut card = div()
+            .w_full()
+            .max_w(px(665.))
             .mt(px(16.))
             .px(px(16.))
             .py(px(14.))
@@ -284,12 +286,14 @@ impl ChatView {
                     .child(
                         div()
                             .flex()
+                            .h(px(19.))
+                            .items_center()
                             .justify_between()
-                            .child(text(
+                            .child(div().text_size(px(12.)).font_weight(FontWeight::BOLD).child(text(
                                 rate.get("limitName").or_else(|| rate.get("limitId")),
                                 if self.zh { "限制" } else { "Limit" },
-                            ))
-                            .child(plan_name(rate.get("planType"), unavailable)),
+                            )))
+                            .child(div().text_size(px(11.)).text_color(p.muted).child(plan_name(rate.get("planType"), unavailable))),
                     );
                 for key in ["primary", "secondary"] {
                     if let Some(window) = rate.get(key)
@@ -297,6 +301,7 @@ impl ChatView {
                     {
                         rate_row = rate_row.child(
                             div()
+                                .h(px(16.))
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
@@ -312,7 +317,7 @@ impl ChatView {
                                             .bg(p.primary),
                                     ),
                                 )
-                                .child(div().text_size(px(11.)).text_color(p.muted).child(format!(
+                                .child(div().text_size(px(10.)).text_color(p.muted).child(format!(
                                     "{}% · {}",
                                     percent.round(),
                                     reset_text(window, self.zh)

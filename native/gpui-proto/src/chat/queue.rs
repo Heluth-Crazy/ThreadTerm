@@ -186,7 +186,6 @@ impl ChatView {
         id: String,
         label: &str,
         enabled: bool,
-        danger: bool,
         cx: &mut Context<Self>,
         click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
@@ -207,7 +206,7 @@ impl ChatView {
             .border_color(p.border)
             .bg(p.control)
             .text_size(px(12.))
-            .text_color(if danger { p.danger } else { p.text })
+            .text_color(p.text)
             .when(!enabled, |s| s.opacity(0.45))
             .when(enabled, |s| {
                 s.cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(move |s, _, w, cx| click(s, w, cx)))
@@ -241,7 +240,6 @@ impl ChatView {
                 "queue-pause-resume".into(),
                 if paused { say("Resume queue", "恢复队列") } else { say("Pause queue", "暂停队列") },
                 enabled && (!paused || self.queue.blocked.as_deref() != Some("unavailable")),
-                false,
                 cx,
                 move |s, _, cx| s.change_queue(if paused { "resume" } else { "pause" }, String::new(), json!({}), cx),
             ));
@@ -255,7 +253,6 @@ impl ChatView {
                     format!("save-{id}"),
                     say("Save", "保存"),
                     enabled && !editor.read(cx).value().trim().is_empty(),
-                    false,
                     cx,
                     move |s, _, cx| {
                         let text = save_editor.read(cx).value().trim().to_owned();
@@ -263,7 +260,7 @@ impl ChatView {
                     },
                 );
                 let cancel =
-                    self.queue_button(format!("cancel-{}", item.id), say("Cancel", "取消"), enabled, false, cx, |s, _, cx| {
+                    self.queue_button(format!("cancel-{}", item.id), say("Cancel", "取消"), enabled, cx, |s, _, cx| {
                         s.queue_controls.edit = None;
                         cx.notify()
                     });
@@ -284,7 +281,6 @@ impl ChatView {
                 format!("edit-{}", item.id),
                 say("Edit", "编辑"),
                 can_change,
-                false,
                 cx,
                 move |s, w, cx| {
                     let editor = cx.new(|cx| TextareaState::new(w, cx).auto_grow(3, 6));
@@ -304,7 +300,7 @@ impl ChatView {
             } else {
                 say("Delete", "删除")
             };
-            actions = actions.child(self.queue_button(format!("unqueue-{id}"), label, can_change, true, cx, move |s, _, cx| {
+            actions = actions.child(self.queue_button(format!("unqueue-{id}"), label, can_change, cx, move |s, _, cx| {
                 s.change_queue("remove", id.clone(), json!({}), cx)
             }));
             for (key, label, index) in [
@@ -316,7 +312,6 @@ impl ChatView {
                     format!("{key}-{id}"),
                     label,
                     can_change && index.is_some(),
-                    false,
                     cx,
                     move |s, _, cx| s.change_queue("move", id.clone(), json!({"toIndex":index}), cx),
                 ));
@@ -327,7 +322,6 @@ impl ChatView {
                     format!("dispatch-{id}"),
                     say("Send now", "立即发送"),
                     can_change,
-                    false,
                     cx,
                     move |s, _, cx| s.change_queue("send", id.clone(), json!({}), cx),
                 ));

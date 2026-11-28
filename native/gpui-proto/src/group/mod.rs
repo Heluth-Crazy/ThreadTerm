@@ -395,6 +395,7 @@ impl Room {
         let add = enabled && !g.archived && g.summary.members.len() < 6;
         let archived = g.archived;
         let mut bar = line()
+            .gap(px(8.))
             .flex_none()
             .mt(px(10.))
             .h(px(38.))
@@ -454,11 +455,11 @@ impl Room {
             }))
             .when(archived, |b| b.child(tr(zh, "Archived", "已归档")))
             .child(
-                button("add-agent", tr(zh, "+ Add agent", "＋ 添加智能体"), p, add).when(add, |b| {
+                button("add-agent", tr(zh, "+ Add agent", "＋ 添加智能体"), p, add).min_w(px(98.)).h(px(22.)).justify_center().when(add, |b| {
                     b.on_click(cx.listener(|s, _, w, cx| s.edit(None, String::new(), w, cx)))
                 }),
             )
-            .child(button("group-more", "···", p, true).on_click(cx.listener(|s, _, _, cx| {
+            .child(button("group-more", "···", p, true).size(px(26.)).justify_center().on_click(cx.listener(|s, _, _, cx| {
                 s.more = !s.more;
                 cx.notify();
             })))

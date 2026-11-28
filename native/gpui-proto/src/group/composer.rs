@@ -130,10 +130,10 @@ impl Room {
         }
     }
 
-    pub(super) fn quote(&mut self, reference: Value, _to: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
-        // A reply is context for the draft, never a replacement for it. In particular,
-        // retaining `manual` preserves recipients selected from the recipient menu.
-        append_reference(&mut self.extra, reference);
+    pub(super) fn quote(&mut self, reference: Value, to: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
+        let handoff = to.zip(self.group.as_ref()).map(|(handle, group)| (self.composition(group, cx).mentions.leading, handle));
+        apply_quote(&mut self.extra, &mut self.manual, reference, handoff);
+        self.handoff = None;
         self.composer.update(cx, |s, cx| s.focus_handle(cx).focus(w, cx));
         cx.notify();
     }
@@ -173,17 +173,18 @@ impl Room {
         let c = self.composition(g, cx);
         let key = c.mentions.leading.clone();
         let to = c.mentions.to.clone();
-        let mut chips = line().flex_wrap().child(tr(zh, "To:", "发送给："));
+        let mut chips = line().flex_wrap().child(div().text_size(px(12.)).text_color(p.muted).child(tr(zh, "To:", "发送给：")));
         for handle in &to {
             let remaining = to.iter().filter(|h| *h != handle).cloned().collect::<Vec<_>>();
             let key = key.clone();
             chips = chips.child(
                 button(
                     format!("to-{handle}"),
-                    format!("@{} ×", if handle == "all" { "All" } else { handle }),
+                    format!("@{}", if handle == "all" { "All" } else { handle }),
                     p,
                     active,
                 )
+                .child(icon("x", 12., p.text))
                 .min_w(px(66.)).h(px(26.)).rounded_full().justify_center().bg(p.bg).border_1().border_color(p.border)
                 .when(active, |b| {
                     b.on_click(cx.listener(move |s, _, _, cx| {
@@ -194,7 +195,8 @@ impl Room {
             );
         }
         chips = chips.child(
-            button("add-recipient", tr(zh, "Add recipient ⌄", "添加接收者 ⌄"), p, active)
+            button("add-recipient", tr(zh, "Add recipient", "添加接收者"), p, active)
+                .child(icon("chevron-down", 13., p.text))
                 .min_w(px(104.)).h(px(26.)).rounded_full().justify_center().bg(p.bg).border_1().border_color(p.border)
                 .when(active, |b| {
                 b.on_click(cx.listener(|s, _, _, cx| {
@@ -369,7 +371,7 @@ impl Room {
                 .aria_label(tr(zh, "Message the group", "发送群聊消息"))
                 .appearance(false)
                 .bordered(false)
-                .text_size(px(13.5)).min_h(px(34.))
+                .px(px(0.)).text_size(px(13.5)).min_h(px(34.))
                 .disabled(!active),
         )
         .child(
@@ -426,12 +428,19 @@ impl Room {
     }
 }
 
-fn append_reference(references: &mut Vec<Value>, reference: Value) -> bool {
-    if references.contains(&reference) {
-        false
-    } else {
+/// Quoting only appends context. An explicit handoff also changes the recipient
+/// for the current leading mentions. Both leave the editor and its caret alone.
+fn apply_quote(
+    references: &mut Vec<Value>,
+    recipients: &mut Option<(Vec<String>, Vec<String>)>,
+    reference: Value,
+    handoff: Option<(Vec<String>, String)>,
+) {
+    if !references.contains(&reference) {
         references.push(reference);
-        true
+    }
+    if let Some((leading, handle)) = handoff {
+        *recipients = Some((leading, vec![handle]));
     }
 }
 
@@ -464,7 +473,7 @@ fn dropped_file_notice(added: &[String], skipped: &[String], zh: bool) -> String
 
 #[cfg(test)]
 mod tests {
-    use super::{append_reference, dropped_file_notice};
+    use super::{apply_quote, dropped_file_notice};
     use serde_json::json;
 
     #[test]
@@ -472,9 +481,22 @@ mod tests {
         let first = json!({"kind":"reply","messageId":"first"});
         let second = json!({"kind":"reply","messageId":"second"});
         let mut references = vec![first.clone()];
-        assert!(append_reference(&mut references, second.clone()));
-        assert!(!append_reference(&mut references, first));
-        assert_eq!(references, vec![json!({"kind":"reply","messageId":"first"}), second]);
+        let chosen = Some((vec!["all".to_owned()], vec!["pi".to_owned(), "codex".to_owned()]));
+        let mut recipients = chosen.clone();
+        apply_quote(&mut references, &mut recipients, second.clone(), None);
+        apply_quote(&mut references, &mut recipients, first.clone(), None);
+        assert_eq!(references, vec![first, second]);
+        assert_eq!(recipients, chosen);
+    }
+
+    #[test]
+    fn explicit_handoff_selects_the_named_member_even_for_an_existing_reference() {
+        let quoted = json!({"kind":"reply","messageId":"first"});
+        let mut references = vec![quoted.clone()];
+        let mut recipients = None;
+        apply_quote(&mut references, &mut recipients, quoted, Some((vec!["pi".into()], "codex".into())));
+        assert_eq!(references.len(), 1);
+        assert_eq!(recipients, Some((vec!["pi".into()], vec!["codex".into()])));
     }
 
     #[test]

@@ -56,6 +56,7 @@ impl Room {
         let zh = store.zh();
         let enabled = !self.busy && !g.archived && store.client().is_some();
         line()
+            .gap(px(8.))
             .flex_wrap()
             .px(px(24.))
             .py(px(12.))
@@ -89,13 +90,13 @@ impl Room {
                                 let _ = shell.update(cx, |s, cx| s.open_session(id.clone(), w, cx));
                             }),
                     )
-                    .child(status(state, zh, p))
+                    .child(status(state, zh, p).min_w(px(60.)).h(px(20.)).flex().items_center().justify_center())
                     .when(m.mode.as_deref() == Some("read_only"), |b| {
-                        b.child(icon("shield", 12., p.muted))
+                        b.child(div().w(px(28.)).h(px(20.)).rounded_full().bg(p.soft).flex().items_center().justify_center().child(icon("shield", 12., p.muted)))
                     })
                     .child(
                         button(format!("edit-{}", m.session_id), "⋯", p, enabled)
-                            .size(px(26.))
+                            .w(px(26.)).h(px(22.))
                             .px(px(0.))
                             .justify_center()
                             .aria_label(tr(zh, "More member actions", "更多成员操作"))
