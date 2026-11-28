@@ -8,8 +8,9 @@ pub(super) fn button(
     label: impl Into<SharedString>,
     p: Palette,
 ) -> Stateful<Div> {
+    let id = id.into();
     div()
-        .id(id.into())
+        .id(id.clone()).accessibility_id(id.to_string()).role(Role::Button)
         .flex_none()
         .rounded(px(6.))
         .bg(p.control)
@@ -78,22 +79,11 @@ impl Render for Computers {
         };
         let mut content = div()
             .w_full()
-            .max_w(px(668.))
-            .px(px(16.))
-            .py(px(24.))
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .text_size(px(20.))
-                    .font_weight(FontWeight::BOLD)
-                    .child(t("Computers", "电脑")),
-            )
-            .child(section(t("Preview", "预览"), p))
+            .flex().flex_col().gap(px(12.))
             .child(
                 card(p).child(
                     row(p)
-                        .id("machine-preview-setting")
+                        .id("machine-preview-setting").accessibility_id("machine-preview-setting").role(Role::Switch)
                         .cursor_pointer()
                         .on_click(cx.listener(move |s, _, _, cx| s.set_enabled(!enabled, cx)))
                         .child(labels(
@@ -388,11 +378,7 @@ impl Render for Computers {
                 v.child(div().text_color(rgb(0xf06565)).child(e))
             })
             .when_some(self.notice.clone(), |v, s| v.child(hint(&s)));
-        div()
-            .id("computers-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .child(div().w_full().flex().justify_center().child(content))
+        content
     }
 }
 fn t_static(zh: bool, en: &'static str, cn: &'static str) -> &'static str {

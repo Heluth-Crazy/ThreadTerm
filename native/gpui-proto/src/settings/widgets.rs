@@ -1,0 +1,209 @@
+use super::*;
+
+pub(super) fn column() -> Div {
+    div().flex().flex_col().gap(px(12.)).min_w_0()
+}
+pub(super) fn card(p: Palette) -> Div {
+    column()
+        .flex_none()
+        .w_full()
+        .p(px(16.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.bg)
+}
+pub(super) fn row() -> Div {
+    div()
+        .w_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+}
+pub(super) fn labels(
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    p: Palette,
+) -> Div {
+    let detail = detail.into();
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+        .when(!detail.is_empty(), |v| v.child(hint(detail, p)))
+}
+pub(super) fn hint(s: impl Into<SharedString>, p: Palette) -> Div {
+    div()
+        .text_size(px(13.))
+        .line_height(px(19.))
+        .text_color(p.muted)
+        .child(s.into())
+}
+pub(super) fn button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    p: Palette,
+) -> Stateful<Div> {
+    let (id, label) = (id.into(), label.into());
+    div()
+        .id(id.clone())
+        .accessibility_id(id.to_string())
+        .role(Role::Button)
+        .aria_label(label.to_string())
+        .flex_none()
+        .cursor_pointer()
+        .bg(p.control)
+        .border_1()
+        .border_color(p.border)
+        .rounded(px(6.))
+        .px(px(10.))
+        .min_h(px(26.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.))
+        .hover(move |s| s.bg(p.fill_hover))
+        .child(label)
+}
+pub(super) fn toggle(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    on: bool,
+    p: Palette,
+) -> Stateful<Div> {
+    let (id, label) = (id.into(), label.into());
+    div()
+        .id(id.clone())
+        .accessibility_id(id.to_string())
+        .role(Role::Switch)
+        .aria_label(label.to_string())
+        .flex_none()
+        .w(px(32.))
+        .h(px(19.))
+        .p(px(2.))
+        .rounded_full()
+        .cursor_pointer()
+        .flex()
+        .bg(if on { p.primary } else { p.faint })
+        .when(on, |d| d.justify_end())
+        .child(div().size(px(15.)).rounded_full().bg(white()))
+}
+
+impl Dialog {
+    pub(super) fn settings_toggle(
+        &self,
+        id: &str,
+        label: &str,
+        on: bool,
+        patch: Value,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        toggle(id.to_owned(), label.to_owned(), on, self.p)
+            .when(!enabled || self.saving, |d| d.opacity(0.45))
+            .when(enabled && !self.saving, |d| {
+                d.on_click(cx.listener(move |s, _, _, cx| s.patch(patch.clone(), cx)))
+            })
+    }
+
+    pub(super) fn select(
+        &self,
+        id: impl Into<String>,
+        options: Vec<(String, String)>,
+        value: &str,
+        on_pick: impl Fn(&mut Dialog, &str, &mut Window, &mut Context<Dialog>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = self.p;
+        let active = options
+            .iter()
+            .find(|(k, _)| k == value)
+            .map(|(_, l)| l.clone())
+            .unwrap_or_else(|| value.to_owned());
+        let id = id.into();
+        let opened = self.popup.as_ref() == Some(&id);
+        let trigger = id.clone();
+        let pick = std::rc::Rc::new(on_pick);
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                button(id.clone(), active, p)
+                    .w(px(192.))
+                    .justify_between()
+                    .child(icon("chevrons-up-down", 12., p.muted))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.popup = (!opened).then(|| trigger.clone());
+                        cx.notify()
+                    })),
+            )
+            .when(opened, |d| {
+                d.child(
+                    deferred(
+                        div()
+                            .id(SharedString::from(format!("{id}-options")))
+                            .occlude()
+                            .absolute()
+                            .top(px(27.))
+                            .right_0()
+                            .min_w(px(192.))
+                            .max_h(px(244.))
+                            .overflow_y_scroll()
+                            .p(px(4.))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.control)
+                            .shadow_md()
+                            .children(options.into_iter().map(|(key, label)| {
+                                let pick = pick.clone();
+                                button(format!("{id}-{key}"), label, p)
+                                    .w_full()
+                                    .justify_start()
+                                    .border_0()
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.popup = None;
+                                        pick(s, &key, w, cx);
+                                        cx.notify()
+                                    }))
+                            })),
+                    )
+                    .with_priority(2),
+                )
+            })
+    }
+    pub(super) fn field(
+        &mut self,
+        id: &str,
+        initial: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        self.fields
+            .entry(id.to_owned())
+            .or_insert_with(|| {
+                cx.new(|cx| {
+                    let mut field = InputState::new(w, cx);
+                    field.set_value(initial.to_owned(), w, cx);
+                    field
+                })
+            })
+            .clone()
+    }
+    pub(super) fn value(&self, id: &str, cx: &App) -> String {
+        self.fields
+            .get(id)
+            .map(|f| f.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+}

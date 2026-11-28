@@ -4,7 +4,7 @@
 //! - the shell hides it while one of its popovers, menus or dialogs is open (`Shell::covered`);
 //! - a click on GPUI takes the keyboard back from it (`Browser::take_keyboard`).
 //!
-//! It is made for the first page, kept while the panel is closed, and released after [`RELEASE_AFTER`] closed; the
+//! It is made for the first page, kept while the panel is closed, and released after the configured inactivity period; the
 //! next open loads the page again. Making it runs WebView2's own message loop, so it happens from a timer callback
 //! of the main loop ([`outside_app`]), where GPUI is between updates, never inside one.
 
@@ -24,7 +24,20 @@ use crate::icon;
 use crate::palette::Palette;
 
 /// How long a closed panel keeps its page (and the 150–250 MB of WebView2 processes behind it).
-const RELEASE_AFTER: Duration = Duration::from_secs(180);
+#[derive(Clone,serde::Serialize,serde::Deserialize)]
+#[serde(default,rename_all="camelCase")]
+pub(crate) struct Preferences {pub unload_after_minutes:u32,pub link_target:String}
+impl Default for Preferences {fn default()->Self{Self{unload_after_minutes:10,link_target:"builtin".into()}}}
+impl Preferences {
+    pub fn load()->Self{native_root().and_then(|p|std::fs::read(p.join("browser-preferences.json")).ok()).and_then(|v|serde_json::from_slice(&v).ok()).unwrap_or_default()}
+    pub fn save(&self)->anyhow::Result<()>{
+        use std::io::Write;
+        let root=native_root().ok_or_else(||anyhow::anyhow!("Browser profile unavailable"))?;
+        std::fs::create_dir_all(&root)?;
+        let mut file=tempfile::NamedTempFile::new_in(&root)?;
+        file.write_all(&serde_json::to_vec(self)?)?;file.persist(root.join("browser-preferences.json"))?;Ok(())
+    }
+}
 const RECENT: usize = 8;
 /// Ports dev servers usually listen on; the start view offers the ones that answer on 127.0.0.1.
 const DEV_PORTS: &[u16] = &[3000, 3001, 4173, 4200, 4321, 5000, 5173, 5174, 8000, 8080, 8081, 8888, 9000];
@@ -161,9 +174,9 @@ impl Browser {
         if !open || covered {
             self.hide_page();
         }
-        if was_open && !open {
+        if was_open && !open && let minutes=Preferences::load().unload_after_minutes && minutes>0 {
             self.release = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(RELEASE_AFTER).await;
+                cx.background_executor().timer(Duration::from_secs(u64::from(minutes)*60)).await;
                 let _ = this.update(cx, |this, cx| this.release_page(cx));
             }));
         }
@@ -226,7 +239,7 @@ impl Browser {
         {
             let page = self.page.borrow_mut().take();
             if page.is_some() {
-                eprintln!("browser: page released after {} s closed", RELEASE_AFTER.as_secs());
+                eprintln!("browser: inactive page released");
             }
             drop(page);
         }

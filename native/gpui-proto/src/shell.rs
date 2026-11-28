@@ -42,7 +42,7 @@ impl TerminalHost for TermHost {
 }
 use crate::desktop::{self, DesktopEvent};
 use crate::new_session::NewSession;
-use crate::pages::{InboxPage, SettingsPage, TerminalsPage};
+use crate::pages::{InboxPage, TerminalsPage};
 
 /// One command the 运行 menu offers: a saved command (`commandId`) or a detected one (`detectedKey`).
 #[derive(Clone, Debug)]
@@ -59,13 +59,11 @@ pub enum Page {
     Session,
     Inbox,
     Terminals,
-    Settings,
-    Computers,
 }
 use crate::palette::Palette;
 use crate::sidebar::{self, ProjectRow, Row};
 use crate::store::{Link, Store, StoreEvent};
-use crate::{apply_theme, icon, icon_button, stress, tile, tip};
+use crate::{apply_theme, icon, icon_button, stress, tip};
 
 #[derive(Default)]
 pub struct Options {
@@ -122,7 +120,7 @@ pub struct Shell {
     shortcuts: String,
     island: Option<AnyWindowHandle>,
     page: Page,
-    settings_page: Option<Entity<SettingsPage>>,
+    settings_dialog: Option<Entity<crate::settings::Dialog>>,
     inbox_page: Option<Entity<InboxPage>>,
     terminals_page: Option<Entity<TerminalsPage>>,
     /// A right-click menu (`shell/menus.rs`): a session's, project's or branch's, and where it opened.
@@ -258,7 +256,7 @@ impl Shell {
             shortcuts: String::new(),
             island: None,
             page: Page::Session,
-            settings_page: None,
+            settings_dialog: None,
             inbox_page: None,
             terminals_page: None,
             menu: None,
@@ -485,18 +483,15 @@ impl Shell {
         self.inbox = store.inbox;
         let zh = store.zh();
         if !store.is_peer() { desktop::ZH.store(zh, std::sync::atomic::Ordering::Relaxed); }
-        let theme = store.settings.theme.clone();
+        let palette = crate::settings::theme::resolve(&store.settings, matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark));
         let loaded = store.loaded;
         if loaded && !self.fixture {
             self.zh = zh;
             if let Some((browser, _)) = &self.browser {
                 browser.update(cx, |browser, cx| browser.set_language(zh, cx));
             }
-            if !self.theme_forced {
-                let dark = theme.as_deref() != Some("light");
-                if dark != self.p.dark {
-                    self.set_palette(if dark { Palette::dark() } else { Palette::light() }, cx);
-                }
+            if !self.theme_forced && palette != self.p {
+                self.set_palette(palette, cx);
             }
         }
         // A session that is gone closes its tab.
@@ -528,8 +523,8 @@ impl Shell {
             self.open_session(id, window, cx);
         }
         match self.options.page.as_deref() {
-            Some("computers") if self.computers.is_some() => self.show_page(Page::Computers, window, cx),
-            Some("settings") => self.show_page(Page::Settings, window, cx),
+            Some("computers") if self.computers.is_some() => self.open_settings("computers", window, cx),
+            Some("settings") => self.open_settings("appearance", window, cx),
             Some("inbox") => self.show_page(Page::Inbox, window, cx),
             Some("terminals") => self.show_page(Page::Terminals, window, cx),
             _ => {}
@@ -559,7 +554,7 @@ impl Shell {
         if let Some((browser, _)) = &self.browser {
             browser.update(cx, |browser, cx| browser.set_theme(p, cx));
         }
-        if let Some(page) = &self.settings_page {
+        if let Some(page) = &self.settings_dialog {
             page.update(cx, |page, cx| {
                 page.p = p;
                 cx.notify();
@@ -588,10 +583,34 @@ impl Shell {
         self.active.as_ref().and_then(|id| self.views.get(id)).cloned()
     }
 
-    pub(crate) fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_settings(&mut self, tab: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = cx.weak_entity();
+        let store = self.store.clone();
+        let computers = self.computers.clone();
+        self.settings_dialog = Some(cx.new(|cx| crate::settings::Dialog::new(store, shell, computers, self.p, tab, window, cx)));
+        cx.notify();
+    }
+
+    pub(crate) fn present_settings_session(&mut self, id: String, cx:&mut Context<Self>) {
+        self.settings_dialog = None;
+        self.pending_open = Some(id);
+        self.store.update(cx, |s,cx|s.reload(false,cx));
+        cx.notify();
+    }
+
+    pub(crate) fn test_notification(&self, title:&str, body:&str) {
+        #[cfg(windows)]
+        if let Some(desktop)=&self.desktop { desktop.notify(title,body,false,None); }
+    }
+    pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_dialog = None;
+        window.focus(&self.focus,cx);
+        cx.notify();
+    }
+
+    pub(crate) fn show_page(&mut self, page: Page, _window: &mut Window, cx: &mut Context<Self>) {
         let (store, p, shell) = (self.store.clone(), self.p, cx.weak_entity());
         match page {
-            Page::Settings if self.settings_page.is_none() => self.settings_page = Some(cx.new(|cx| SettingsPage::new(store, shell, p, window, cx))),
             Page::Inbox if self.inbox_page.is_none() => self.inbox_page = Some(cx.new(|cx| InboxPage::new(store, shell, p, cx))),
             Page::Terminals if self.terminals_page.is_none() => self.terminals_page = Some(cx.new(|cx| TerminalsPage::new(store, shell, p, cx))),
             _ => {}
@@ -944,6 +963,7 @@ impl Shell {
 
     /// A web link clicked in a chat: shown in the panel's browser.
     pub fn open_link(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::browser::Preferences::load().link_target == "system" { cx.open_url(&url); return; }
         let browser = self.ensure_browser(window, cx);
         if !self.browser_open {
             self.toggle_browser(window, cx);
@@ -972,7 +992,7 @@ impl Shell {
     /// One of the shell's popovers, menus or dialogs is open. The browser's page (a child window, drawn above GPUI)
     /// hides meanwhile, or it would cover them.
     fn covered(&self) -> bool {
-        self.menu.is_some()
+        self.settings_dialog.is_some() || self.menu.is_some()
             || self.dialog.is_some()
             || self.notifications_open
             || self.command.is_some()
@@ -1200,7 +1220,7 @@ impl Shell {
                     .justify_center()
                     .when(attention == "running", |this| this.border_1().border_color(p.running))
                     .when(ended, |this| this.opacity(0.55))
-                    .child(tile(&provider, 16., &p)),
+                    .child(crate::settings::terminal_icons::mark(&provider,16.,p,&self.store.read(cx).settings)),
             )
             .child(
                 div()
@@ -1525,7 +1545,7 @@ impl Shell {
                     .items_center()
                     .gap(px(6.))
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| this.open_command(window, cx)))
+                    .on_click(cx.listener(|this, _, window, cx| { if this.settings_dialog.is_none() { this.open_command(window, cx); } }))
                     .child(icon("search", 14., p.faint))
                     .child(div().flex_1().text_color(p.faint).child(if zh { "搜索" } else { "Search" }))
                     .child(div().text_size(px(11.)).text_color(p.faint).child("Ctrl K")),
@@ -1589,9 +1609,9 @@ impl Shell {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .when(current == Page::Settings, |this| this.bg(p.fill_selected))
+                            .when(self.settings_dialog.is_some(), |this| this.bg(p.fill_selected))
                             .hover(move |s| s.bg(p.fill_hover))
-                            .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::Settings, window, cx)))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_settings("appearance", window, cx)))
                             .child(icon("settings", 15., p.muted)),
                     ),
             )
@@ -1780,7 +1800,7 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, window, cx| this.open_session(open.clone(), window, cx)))
                     .child(provider.map_or_else(
                         || icon("users", 14., p.muted).into_any_element(),
-                        |p_id| tile(&p_id, 14., &p).into_any_element(),
+                        |p_id| crate::settings::terminal_icons::mark(&p_id,14.,p,&self.store.read(cx).settings).into_any_element(),
                     ))
                     .child(
                         div()
@@ -1874,8 +1894,6 @@ impl Render for Shell {
                 .as_ref()
                 .and_then(|id| self.rooms.get(id))
                 .map(|room| room.clone().into_any_element()),
-            Page::Computers => self.computers.clone().map(|v| v.into_any_element()),
-            Page::Settings => self.settings_page.clone().map(|v| v.into_any_element()),
             Page::Inbox => self.inbox_page.clone().map(|v| v.into_any_element()),
             Page::Terminals => self.terminals_page.clone().map(|v| v.into_any_element()),
         };
@@ -2000,7 +2018,7 @@ impl Render for Shell {
             .font(crate::ui_font())
             .text_color(p.text)
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &OpenCommand, window, cx| this.open_command(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenCommand, window, cx| { if this.settings_dialog.is_none() { this.open_command(window, cx); } }))
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| {
                 if let Some((browser, _)) = &this.browser {
                     browser.read(cx).take_keyboard();
@@ -2093,5 +2111,6 @@ impl Render for Shell {
                         .child(div().id("picker").on_click(|_, _, cx| cx.stop_propagation()).child(picker)),
                 )
             })
+            .when_some(self.settings_dialog.clone(), |root, dialog| root.child(dialog))
     }
 }

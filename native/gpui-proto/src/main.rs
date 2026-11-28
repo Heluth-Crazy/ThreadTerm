@@ -15,6 +15,7 @@ mod island;
 mod machines;
 mod new_session;
 mod pages;
+mod settings;
 mod palette;
 mod group;
 mod shell;

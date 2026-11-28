@@ -1,0 +1,226 @@
+use super::*;
+const RATES: [(&str, &str, &str); 5] = [
+    ("input", "输入", "Input"),
+    ("output", "输出", "Output"),
+    ("cacheRead", "缓存读取", "Cache read"),
+    ("cacheWrite5m", "写入 5m", "Write 5m"),
+    ("cacheWrite1h", "写入 1h", "Write 1h"),
+];
+impl Dialog {
+    fn save_usage(&mut self, patch: Value, cx: &mut Context<Self>) {
+        let key = "usage.ledger.settings";
+        let rev = self.resource(key)["revision"].clone();
+        self.run(
+            "usage.ledger.settings.update",
+            json!({"value":patch,"expectedRevision":rev,"operationId":operation_id()}),
+            key,
+            move |s, v, _| {
+                s.resources.insert(key, v);
+            },
+            cx,
+        )
+    }
+    pub(super) fn usage(&mut self, zh: bool, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = self.p;
+        let response = self.resource("usage.ledger.settings").clone();
+        let val = &response["value"];
+        if val.is_null() {
+            return card(p).child(labels(
+                tr(zh, "用量", "Usage"),
+                tr(zh, "正在加载…", "Loading…"),
+                p,
+            ));
+        }
+        let incl = val["includeOutside"] == true;
+        let name = tr(
+            zh,
+            "统计 ThreadTerm 外的用量",
+            "Include usage from outside ThreadTerm",
+        );
+        let outside=card(p).child(row().child(labels(name,tr(zh,"读取各提供商本机的历史记录（只读，不会上传）。关闭后只统计 ThreadTerm 会话。","Reads each provider’s local history files (read-only, never uploaded). Turning this off counts ThreadTerm sessions only."),p))
+            .child(toggle("usage-outside",name,incl,p).on_click(cx.listener(move|s,_,_,cx|s.save_usage(json!({"includeOutside":!incl}),cx)))));
+        let mut providers = card(p).child(labels(tr(zh, "各提供商", "Providers"), "", p));
+        let mut ids: Vec<_> = self
+            .store
+            .read(cx)
+            .providers
+            .iter()
+            .filter(|a| a.id != "shell" && a.id != "custom")
+            .map(|a| (a.id.clone(), a.name.clone(), a.installed))
+            .collect();
+        if let Some(map) = val["providers"].as_object() {
+            for k in map.keys() {
+                if !ids.iter().any(|(id, _, _)| id == k) {
+                    ids.push((k.clone(), k.clone(), true))
+                }
+            }
+        }
+        for (id, name, installed) in ids {
+            let mut values = val["providers"].clone();
+            let on = values[&id] != false;
+            values[&id] = json!(!on);
+            let hint = if zh {
+                format!(
+                    "{}{} {name} 历史",
+                    if installed { "" } else { "未安装 · " },
+                    if incl && on { "读取" } else { "不读取" }
+                )
+            } else {
+                format!(
+                    "{} {name} history",
+                    if incl && on { "Read" } else { "Skip" }
+                )
+            };
+            providers = providers.child(
+                row()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .py(px(6.))
+                    .child(labels(name.clone(), hint, p))
+                    .child(
+                        toggle(format!("usage-{id}"), name, on, p)
+                            .when(incl, |d| {
+                                d.on_click(cx.listener(move |s, _, _, cx| {
+                                    s.save_usage(json!({"providers":values}), cx)
+                                }))
+                            })
+                            .when(!incl, |d| d.opacity(0.4)),
+                    ),
+            );
+        }
+        let week = card(p).child(
+            row()
+                .child(labels(
+                    tr(zh, "每周起始日", "Week starts on"),
+                    tr(
+                        zh,
+                        "周汇总与日历行从这个日期开始。",
+                        "Weekly totals and the calendar rows start on this day.",
+                    ),
+                    p,
+                ))
+                .child(
+                    self.select(
+                        "usage-week",
+                        [
+                            ("auto", "自动", "Auto"),
+                            ("monday", "星期一", "Monday"),
+                            ("sunday", "星期日", "Sunday"),
+                        ]
+                        .map(|(v, c, e)| (v.into(), tr(zh, c, e).into()))
+                        .to_vec(),
+                        string(val, "weekStart"),
+                        |s, v, _, cx| s.save_usage(json!({"weekStart":v}), cx),
+                        cx,
+                    ),
+                ),
+        );
+        if self.draft["prices"].is_null() {
+            self.draft["prices"] = val["priceOverrides"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+                .into()
+        }
+        let models = self.draft["prices"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let model_input = self.field("usage-model", "", w, cx);
+        let mut prices=card(p).child(labels(tr(zh,"模型单价","Model prices"),tr(zh,"每百万 token 的美元单价，覆盖内置价格表；留空表示使用内置价格。","USD per million tokens, overriding the bundled price list. An empty field keeps the bundled price."),p));
+        for (model, rates) in &models {
+            prices = prices.child(
+                row().child(model.clone()).child(
+                    button(format!("price-remove-{model}"), "×", p)
+                        .aria_label(tr(zh, "删除", "Remove"))
+                        .on_click(cx.listener({
+                            let model = model.clone();
+                            move |s, _, _, cx| {
+                                if let Some(map) = s.draft["prices"].as_object_mut() {
+                                    map.remove(&model);
+                                }
+                                cx.notify()
+                            }
+                        })),
+                ),
+            );
+            let mut line = row();
+            for (k, cn, en) in RATES {
+                let key = format!("price-{model}-{k}");
+                let field = self.field(
+                    &key,
+                    &rates[k].as_f64().map(|x| x.to_string()).unwrap_or_default(),
+                    w,
+                    cx,
+                );
+                line = line.child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(hint(tr(zh, cn, en), p))
+                        .child(Input::new(&field).accessibility_id(key)),
+                )
+            }
+            prices = prices.child(line)
+        }
+        prices = prices
+            .child(
+                row()
+                    .child(Input::new(&model_input).accessibility_id("usage-model"))
+                    .child(
+                        button("add-price", tr(zh, "添加模型", "Add model"), p).on_click(
+                            cx.listener(|s, _, w, cx| {
+                                let key = s.value("usage-model", cx);
+                                let key = key.trim();
+                                if key.is_empty()
+                                    || key.len() > 128
+                                    || key.contains(char::is_whitespace)
+                                {
+                                    s.issue = Some(
+                                        tr(
+                                            s.store.read(cx).zh(),
+                                            "请输入有效的模型名称。",
+                                            "Enter a valid model name.",
+                                        )
+                                        .into(),
+                                    )
+                                } else {
+                                    if s.draft["prices"][key].is_null() {
+                                        s.draft["prices"][key] = json!({})
+                                    }
+                                    s.fields["usage-model"]
+                                        .update(cx, |v, cx| v.set_value("", w, cx));
+                                }
+                                cx.notify()
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                button("save-prices", tr(zh, "保存", "Save"), p).on_click(cx.listener(
+                    move |s, _, _, cx| {
+                        let mut overrides = json!({});
+                        for model in models.keys() {
+                            for (k, _, _) in RATES {
+                                if let Ok(rate) = s
+                                    .value(&format!("price-{model}-{k}"), cx)
+                                    .trim()
+                                    .parse::<f64>()
+                                    && rate.is_finite()
+                                    && rate >= 0.
+                                {
+                                    overrides[model][k] = json!(rate)
+                                }
+                            }
+                        }
+                        s.save_usage(json!({"priceOverrides":overrides}), cx)
+                    },
+                )),
+            );
+        column()
+            .child(outside)
+            .child(providers)
+            .child(week)
+            .child(prices)
+    }
+}

@@ -8,6 +8,17 @@ use gpui_kit::{AssetSource, Result, SharedString};
 pub struct Assets;
 
 const TILES: &[(&str, &[u8])] = &[
+    ("settings/appearance.svg", include_bytes!("../assets/settings/appearance.svg")),
+    ("settings/controls.svg", include_bytes!("../assets/settings/controls.svg")),
+    ("settings/terminal.svg", include_bytes!("../assets/settings/terminal.svg")),
+    ("settings/browser.svg", include_bytes!("../assets/settings/browser.svg")),
+    ("settings/agents.svg", include_bytes!("../assets/settings/agents.svg")),
+    ("settings/tools.svg", include_bytes!("../assets/settings/tools.svg")),
+    ("settings/plugins.svg", include_bytes!("../assets/settings/plugins.svg")),
+    ("settings/computers.svg", include_bytes!("../assets/settings/computers.svg")),
+    ("settings/mobile.svg", include_bytes!("../assets/settings/mobile.svg")),
+    ("settings/data.svg", include_bytes!("../assets/settings/data.svg")),
+    ("settings/usage.svg", include_bytes!("../assets/settings/usage.svg")),
     ("tiles/claude-0.svg", include_bytes!("../assets/tiles/claude-0.svg")),
     ("tiles/codex-0.svg", include_bytes!("../assets/tiles/codex-0.svg")),
     ("tiles/gemini.svg", include_bytes!("../assets/tiles/gemini.svg")),

@@ -196,6 +196,8 @@ pub struct Settings {
     pub lightweight_mode: bool,
     #[serde(default)]
     pub remote_machines: Value,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 /// One 待处理 entry: a session that needs the user or finished (`kind`: approval, waiting, reply, error, quiet,

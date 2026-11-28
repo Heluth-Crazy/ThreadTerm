@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
     icon,
-    shell::Page,
     sidebar::{self, ProjectRow},
     tile,
 };
@@ -551,7 +550,7 @@ pub fn rows(
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, w, cx| {
                     w.activate_window();
-                    let _ = owner.update(cx, |s, cx| s.show_page(Page::Computers, w, cx));
+                    let _ = owner.update(cx, |s, cx| s.open_settings("computers", w, cx));
                 });
             });
         })

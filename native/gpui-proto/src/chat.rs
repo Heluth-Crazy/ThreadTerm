@@ -1625,6 +1625,16 @@ impl ChatView {
         let row = |id: SharedString| {
             div().id(id).min_h(px(30.)).px(px(10.)).py(px(4.)).rounded(px(7.)).flex().items_center().gap(px(10.)).cursor_pointer().hover(move |s| s.bg(p.fill_hover))
         };
+        if self.choosing.as_deref()==Some("quick-messages") && self.writable(cx){
+            let snippets=crate::settings::quick::messages(self.store.read(cx).settings.extra.get("quickMessages"));
+            return Some(panel().id("composer-add-menu").max_h(px(240.)).overflow_y_scroll()
+                .child(row("attach-image".into()).accessibility_id("attach-image").on_click(cx.listener(|s,_,_,cx|{s.choosing=None;s.attach(cx);cx.notify()})).child(if zh{"添加图片"}else{"Attach image"}))
+                .children(snippets.into_iter().map(|m|{
+                    let id=format!("insert-{}",m.id);row(id.clone().into()).accessibility_id(id).child(m.title).on_click(cx.listener(move|s,_,w,cx|{
+                        s.composer.update(cx,|v,cx|{v.replace_text_in_range(None,&m.text,w,cx);v.focus(w,cx)});s.choosing=None;cx.notify()
+                    }))
+                })).into_any_element());
+        }
         let mentions = self.mention_matches_cached.clone();
         if !mentions.is_empty() {
             return Some(
@@ -1830,6 +1840,9 @@ impl ChatView {
                     .pt(px(10.))
                     .text_size(px(13.5))
                     .line_height(px(20.25))
+                    .on_mouse_down(MouseButton::Right,cx.listener(|s,_,_,cx|{
+                        if s.writable(cx) && !crate::settings::quick::messages(s.store.read(cx).settings.extra.get("quickMessages")).is_empty(){s.choosing=Some("quick-messages".into());cx.notify()}
+                    }))
                     .child(Textarea::new(&self.composer).appearance(false).bordered(false).text_size(px(13.5))),
             )
             .child(
@@ -1846,7 +1859,7 @@ impl ChatView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(writable, |this| this.cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(|this, _, _, cx| this.attach(cx))))
+                            .when(writable, |this| this.cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(|this, _, _, cx| {if crate::settings::quick::messages(this.store.read(cx).settings.extra.get("quickMessages")).is_empty(){this.attach(cx)}else{this.choosing=if this.choosing.as_deref()==Some("quick-messages"){None}else{Some("quick-messages".into())};cx.notify()}})))
                             .child(icon("plus", 15., p.muted)),
                     )
                     .children(chip_order.into_iter().map(|at| {

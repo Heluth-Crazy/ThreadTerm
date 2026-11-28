@@ -42,7 +42,7 @@ impl Shell {
 
     pub fn group_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.close_picker(cx);
-        self.show_page(Page::Settings, w, cx);
+        self.open_settings("agents", w, cx);
     }
 
     pub fn open_group(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {

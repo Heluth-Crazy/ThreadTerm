@@ -7082,6 +7082,7 @@ dependencies = [
  "threadterm-client",
  "threadterm-terminal",
  "threadterm-workbench",
+ "url",
  "uuid",
  "windows-sys 0.61.2",
  "wry",

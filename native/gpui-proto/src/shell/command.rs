@@ -16,7 +16,7 @@ use threadterm_client::protocol::Session;
 use threadterm_workbench::View as WbView;
 
 use super::{Page, Shell};
-use crate::{icon, sidebar, tile};
+use crate::{icon, sidebar};
 
 actions!(threadterm, [OpenCommand]);
 
@@ -228,7 +228,7 @@ impl Shell {
             Action::Group(id) => self.open_group(&id, window, cx),
             Action::Terminals => self.show_page(Page::Terminals, window, cx),
             Action::Inbox => self.show_page(Page::Inbox, window, cx),
-            Action::Settings => self.show_page(Page::Settings, window, cx),
+            Action::Settings => self.open_settings("appearance", window, cx),
             Action::Panel(view) => {
                 if self.panel_view(cx) != Some(view) {
                     self.toggle_panel(view, window, cx);
@@ -308,7 +308,7 @@ impl Shell {
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| this.run_action(action.clone(), window, cx)))
                     .map(|this| match &entry.provider {
-                        Some(provider) => this.child(tile(provider, 18., &p)),
+                        Some(provider) => this.child(crate::settings::terminal_icons::mark(provider,18.,p,&self.store.read(cx).settings)),
                         None => this.child(div().size(px(18.)).flex().items_center().justify_center().child(icon(entry.glyph, 14., p.muted))),
                     })
                     .child(div().flex_none().max_w(px(300.)).truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(SharedString::from(entry.label)))

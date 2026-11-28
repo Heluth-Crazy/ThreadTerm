@@ -1,0 +1,281 @@
+use super::*;
+impl Dialog {
+    fn phone_offer(&mut self, permission: String, cx: &mut Context<Self>) {
+        if self.busy.contains("phone-offer") {
+            return;
+        }
+        if let Some(id) = self.resource("phone-offer")["id"].as_str() {
+            self.run(
+                "device.pairing.cancel",
+                json!({"pairingId":id,"operationId":operation_id()}),
+                "phone-offer",
+                move |s, _, cx| {
+                    s.resources.remove("phone-offer");
+                    s.phone_offer(permission, cx)
+                },
+                cx,
+            );
+            return;
+        }
+        self.run(
+            "device.pairing.create",
+            json!({"permission":permission,"operationId":operation_id()}),
+            "phone-offer",
+            |s, v, cx| {
+                if let Some(expiry) = v["expiresAt"]
+                    .as_str()
+                    .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                {
+                    let delay = (expiry.to_utc() - chrono::Utc::now())
+                        .to_std()
+                        .unwrap_or_default();
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(delay).await;
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    })
+                    .detach();
+                }
+                s.resources.insert("phone-offer", v);
+            },
+            cx,
+        );
+    }
+    fn phone_enable(&mut self, enable: bool, cx: &mut Context<Self>) {
+        self.run(
+            if enable {
+                "device.enable"
+            } else {
+                "device.disable"
+            },
+            json!({"operationId":operation_id()}),
+            "device.status",
+            move |s, status, cx| {
+                let enabled = status["enabled"] == true;
+                s.resources.insert("device.status", status);
+                if enabled {
+                    s.phone_offer(
+                        s.draft["permission"].as_str().unwrap_or("readonly").into(),
+                        cx,
+                    )
+                } else if let Some(id) = s
+                    .resources
+                    .remove("phone-offer")
+                    .and_then(|v| v["id"].as_str().map(str::to_owned))
+                {
+                    s.call(
+                        "device.pairing.cancel",
+                        json!({"pairingId":id,"operationId":operation_id()}),
+                        "phone-cancel",
+                        cx,
+                    )
+                }
+                s.load("device.list", cx);
+            },
+            cx,
+        )
+    }
+    pub(super) fn mobile(&mut self, zh: bool, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = self.p;
+        let st = self.resource("device.status").clone();
+        let enabled = st["enabled"] == true;
+        let tail = st["tailscaleOnly"] == true;
+        let label = tr(zh, "启用移动访问", "Enable mobile access");
+        let policy = tr(
+            zh,
+            "仅接受我的 Tailscale 网络中的设备",
+            "Only accept devices on my Tailscale network",
+        );
+        let ready = !st.is_null() && !self.busy.contains("device.status");
+        let mut c = card(p)
+            .child(labels(
+                tr(zh, "桌面移动连接", "Desktop mobile access"),
+                "",
+                p,
+            ))
+            .child(row().child(label).child(
+                toggle("phone-enable", label, enabled, p).when(ready, |d| {
+                    d.on_click(cx.listener(move |s, _, _, cx| s.phone_enable(!enabled, cx)))
+                }),
+            ))
+            .child(
+                row()
+                    .child(policy)
+                    .child(toggle("phone-tailscale", policy, tail, p).when(ready, |d| {
+                        d.on_click(cx.listener(move |s, _, _, cx| {
+                            s.call(
+                                "device.tailscaleOnly.set",
+                                json!({"enabled":!tail,"operationId":operation_id()}),
+                                "device.status",
+                                cx,
+                            )
+                        }))
+                    })),
+            );
+        if enabled {
+            let offer = self.resource("phone-offer");
+            let permission = self.draft["permission"].as_str().unwrap_or("readonly");
+            let perm = permission.to_owned();
+            let active = offer["expiresAt"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|dt| dt > chrono::Utc::now());
+            c=c.child(row().when(!offer.is_null(),|r|r.child(labels(format!("{}  {}",tr(zh,"配对码","Pairing code"),string(offer,"code")),if active{string(offer,"expiresAt").to_owned()}else{tr(zh,"已过期","Expired").into()},p)))
+                .child(button("phone-create",if offer.is_null(){tr(zh,"创建 5 分钟配对码","Create a 5-minute pairing code")}else{tr(zh,"续期","Renew")},p).on_click(cx.listener(move|s,_,_,cx|s.phone_offer(perm.clone(),cx))))
+                .when(active,|r|r.child(button("phone-expire",tr(zh,"立即使配对码过期","Expire pairing code"),p).on_click(cx.listener(|s,_,_,cx|{
+                    s.run("device.pairing.cancel",json!({"pairingId":s.resource("phone-offer")["id"],"operationId":operation_id()}),"phone-offer",|s,_,_|{s.resources.remove("phone-offer");},cx)
+                })))));
+            if active && let Ok(qr) = qrcode::QrCode::new(string(offer, "qrPayload").as_bytes()) {
+                let data = qr.render::<qrcode::render::svg::Color>().build();
+                c = c.child(
+                    img(std::sync::Arc::new(Image::from_bytes(
+                        ImageFormat::Svg,
+                        data.into_bytes(),
+                    )))
+                    .size(px(196.)),
+                );
+                for (id, cn, en) in [
+                    ("code", "复制配对码", "Copy code"),
+                    ("qrPayload", "复制配对链接", "Copy pairing link"),
+                ] {
+                    let v = string(offer, id).to_owned();
+                    c = c.child(
+                        button(format!("phone-copy-{id}"), tr(zh, cn, en), p).on_click(
+                            move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(v.clone()))
+                            },
+                        ),
+                    )
+                }
+            }
+            c = c
+                .child(
+                    row()
+                        .child(tr(zh, "新设备权限", "New device access"))
+                        .child(self.select(
+                            "phone-permission",
+                            vec![
+                                ("readonly".into(), tr(zh, "只读", "Read-only").into()),
+                                (
+                                    "fullcontrol".into(),
+                                    tr(zh, "完全控制", "Full control").into(),
+                                ),
+                            ],
+                            permission,
+                            |s, v, _, cx| {
+                                s.draft["permission"] = json!(v);
+                                if !s.resource("phone-offer").is_null() {
+                                    s.phone_offer(v.into(), cx)
+                                }
+                            },
+                            cx,
+                        )),
+                )
+                .child(
+                    row()
+                        .child(
+                            button(
+                                "phone-disconnect",
+                                tr(zh, "断开所有设备", "Disconnect all devices"),
+                                p,
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| s.phone_enable(false, cx))),
+                        )
+                        .child(
+                            button(
+                                "phone-refresh",
+                                tr(zh, "刷新设备状态", "Refresh device status"),
+                                p,
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.load("device.status", cx);
+                                s.load("device.list", cx)
+                            })),
+                        ),
+                )
+                .child(
+                    button(
+                        "phone-certificate",
+                        tr(zh, "连接地址与证书", "Connection address & certificate"),
+                        p,
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.draft["certificate"] = json!(s.draft["certificate"] != true);
+                        cx.notify()
+                    })),
+                )
+                .when(self.draft["certificate"] == true, |v| {
+                    v.child(hint(
+                        format!("{}\n{}", string(&st, "url"), string(&st, "tlsFingerprint")),
+                        p,
+                    ))
+                });
+        } else {
+            c = c.child(hint(
+                tr(
+                    zh,
+                    "启用后生成二维码和短期配对码。",
+                    "Enable access to generate a QR code and short-lived pairing code.",
+                ),
+                p,
+            ))
+        }
+        if let Some(err) = st["identityError"].as_str().or(st["error"].as_str()) {
+            c = c.child(hint(err.to_owned(), p))
+        }
+        let devices: Vec<_> = items(self.resource("device.list"))
+            .filter(|a| a["profile"].as_str().unwrap_or("phone") == "phone")
+            .cloned()
+            .collect();
+        if devices.is_empty() {
+            c = c.child(hint(tr(zh, "没有已配对设备", "No paired devices"), p))
+        }
+        for device in devices {
+            let id = string(&device, "id");
+            let mut r = row().child(labels(
+                string(&device, "name").to_owned(),
+                format!(
+                    "{} · {}",
+                    string(&device, "permission"),
+                    string(&device, "expiresAt")
+                ),
+                p,
+            ));
+            for (method, cn, en) in [
+                ("device.rename", "改名", "Rename"),
+                ("device.renew", "续期授权", "Renew access"),
+                ("device.revoke", "撤销", "Revoke"),
+            ] {
+                let dev = id.to_owned();
+                r = r.child(button(format!("{method}-{dev}"), tr(zh, cn, en), p).when(
+                    method == "device.rename" || device["revokedAt"].is_null(),
+                    |v| {
+                        v.on_click(cx.listener(move |s, _, _, cx| {
+                            if method == "device.rename" {
+                                s.draft["renamePhone"] = json!(dev);
+                                cx.notify()
+                            } else {
+                                s.run(
+                                    method,
+                                    json!({"deviceId":dev,"operationId":operation_id()}),
+                                    "phone-device",
+                                    |s, _, cx| s.load("device.list", cx),
+                                    cx,
+                                )
+                            }
+                        }))
+                    },
+                ));
+            }
+            c = c.child(r);
+            if self.draft["renamePhone"] == id {
+                let key = format!("phone-name-{id}");
+                let input = self.field(&key, string(&device, "name"), w, cx);
+                let id = id.to_owned();
+                c=c.child(row().child(Input::new(&input)).child(button("phone-rename-save",tr(zh,"保存","Save"),p).on_click(cx.listener(move|s,_,_,cx|{
+                    let name=s.value(&key,cx);if !name.trim().is_empty(){s.run("device.rename",json!({"deviceId":id,"name":name.trim(),"operationId":operation_id()}),"phone-device",|s,_,cx|{s.draft["renamePhone"]=Value::Null;s.load("device.list",cx)},cx)}
+                }))));
+            }
+        }
+        c
+    }
+}

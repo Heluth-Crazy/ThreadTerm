@@ -3,7 +3,7 @@
 
 use gpui_kit::{Hsla, rgb, rgba};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Palette {
     pub dark: bool,
     pub bg: Hsla,
