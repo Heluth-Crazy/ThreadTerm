@@ -120,6 +120,7 @@ pub struct Session {
     /// `terminal` or `chat`.
     pub mode: String,
     pub status: String,
+    pub cols: Option<u16>, pub rows: Option<u16>, // parity-p3: recorded PTY grid for archived replay
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub created_at: String,

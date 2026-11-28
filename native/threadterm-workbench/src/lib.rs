@@ -1,9 +1,19 @@
 //! A scoped native workbench. Initialize gpui-kit in the host and forward runtime events to the entity.
+mod file_comments;
+mod file_context;
 mod files;
 mod git;
 mod model;
+pub mod panel_size;
+mod scm_actions;
+mod scm_compare;
+mod scm_rows;
+mod scm_ui;
+mod search;
+pub mod switcher;
 mod ui;
 
+pub use file_context::FileContext;
 use gpui_kit::{
     component::input::{EditorState, InputEvent, InputState, Position, TextareaState},
     *,
@@ -73,7 +83,23 @@ pub enum View {
 #[derive(Clone, PartialEq, Eq)]
 enum Target {
     File(String),
+    External {
+        id: String,
+        path: String,
+    },
     Git(String, bool),
+    Compare {
+        path: String,
+        original_path: Option<String>,
+        base: Value,
+        merge_base: String,
+        committed_only: bool,
+    },
+    Commit {
+        path: String,
+        original_path: Option<String>,
+        commit: String,
+    },
     Review {
         path: String,
         from: String,
@@ -83,7 +109,12 @@ enum Target {
 impl Target {
     fn path(&self) -> &str {
         match self {
-            Self::File(p) | Self::Git(p, _) | Self::Review { path: p, .. } => p,
+            Self::Compare { path: p, .. }
+            | Self::Commit { path: p, .. }
+            | Self::External { path: p, .. }
+            | Self::File(p)
+            | Self::Git(p, _)
+            | Self::Review { path: p, .. } => p,
         }
     }
 }
@@ -113,10 +144,19 @@ struct Confirmation {
 }
 
 /// What the panel tells its host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkbenchEvent {
     /// The user closed the side bar (its close button, or the open view's switcher button).
     Closed,
+    Compose {
+        session_id: String,
+        text: String,
+    },
+    AttachFileContext {
+        session_id: String,
+        context: FileContext,
+    },
+    PreviewAddress(String),
 }
 
 pub struct Workbench {
@@ -145,7 +185,14 @@ pub struct Workbench {
     clear_message: bool,
     filters: bool,
     options: [bool; 3],
-    search: Option<SearchResult>,
+    search: search::SearchState,
+    search_menu: Option<search::ResultMenu>,
+    project_root: Option<std::path::PathBuf>,
+    file_workspace: files::FileWorkspaceState,
+    file_comments: file_comments::FileCommentsState,
+    scm: scm_ui::ScmState,
+    session_names: HashMap<String, String>,
+    active_session: Option<String>,
     closed_files: HashSet<String>,
     debounce: Option<Task<()>>,
     refresh_task: Option<Task<()>>,
@@ -180,6 +227,7 @@ impl Workbench {
         let include = input(tr("e.g. src, *.ts", "例如 src, *.ts"));
         let exclude = input(tr("e.g. dist, *.min.js", "例如 dist, *.min.js"));
         let page_percent = input("0–100");
+        let stash_message = input(tr("Message (optional)", "说明（可选）"));
         let message = cx.new(|cx| {
             TextareaState::new(window, cx).rows(2).placeholder(tr(
                 "Message (Ctrl+Enter to commit)",
@@ -244,7 +292,14 @@ impl Workbench {
             clear_message: false,
             filters: false,
             options: [false; 3],
-            search: None,
+            search: Default::default(),
+            search_menu: None,
+            project_root: None,
+            file_workspace: Default::default(),
+            file_comments: Default::default(),
+            scm: Default::default(),
+            session_names: Default::default(),
+            active_session: None,
             closed_files: HashSet::new(),
             debounce: None,
             refresh_task: None,
@@ -261,6 +316,7 @@ impl Workbench {
             tickets: HashMap::new(),
             _subscriptions: subs,
         };
+        this.init_scm_actions(stash_message);
         this.refresh(cx);
         this
     }
@@ -278,6 +334,15 @@ impl Workbench {
         }
         self.leave_detail(cx);
         self.scope = scope;
+        self.file_workspace = Default::default();
+        self.file_comments = Default::default();
+        let stash_message = self.scm.actions.stash_message.clone();
+        self.scm = Default::default();
+        if let Some(stash_message) = stash_message {
+            self.init_scm_actions(stash_message);
+        }
+        self.session_names.clear();
+        self.active_session = None;
         self.session = None;
         self.sessions.clear();
         self.review = None;
@@ -286,7 +351,9 @@ impl Workbench {
         self.tree = Tree::default();
         self.status = None;
         self.branches = None;
-        self.search = None;
+        self.search.clear();
+        self.search_menu = None;
+        self.project_root = None;
         self.tickets.clear();
         self.busy = false;
         self.confirm = None;
@@ -306,7 +373,9 @@ impl Workbench {
     /// Close the side bar (the host's switcher pressed the open view again).
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         if self.visible {
-            self.leave_detail(cx);
+            if !self.file_is_active() {
+                self.leave_detail(cx);
+            }
             self.visible = false;
             cx.notify();
         }
@@ -319,6 +388,86 @@ impl Workbench {
     pub fn open_view(&self) -> Option<View> {
         self.visible.then_some(self.view)
     }
+    pub fn file_is_active(&self) -> bool {
+        matches!(
+            self.target,
+            Some(Target::File(_) | Target::External { .. } | Target::Commit { .. })
+        )
+    }
+
+    pub fn show_session(&mut self, cx: &mut Context<Self>) {
+        if self.file_is_active() {
+            self.leave_detail(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn set_host_sessions(
+        &mut self,
+        sessions: &[threadterm_client::protocol::Session],
+        members: &[String],
+        active: Option<String>,
+        providers: &[threadterm_client::protocol::ProviderCapability],
+        cx: &mut Context<Self>,
+    ) {
+        let scoped = sessions.iter().filter(|s| members.contains(&s.id));
+        self.set_session_names(
+            scoped
+                .clone()
+                .map(|s| (s.id.clone(), s.title.clone()))
+                .collect(),
+        );
+        let recipients = scoped
+            .filter(|s| s.mode == "chat" && !s.archived)
+            .map(|s| (s.id.clone(), s.title.clone()))
+            .collect::<Vec<_>>();
+        let active_chat = active.filter(|id| recipients.iter().any(|(s, _)| s == id));
+        self.set_compose_recipients(recipients, active_chat, cx);
+        self.set_reviewers(
+            providers
+                .iter()
+                .filter(|p| p.installed && p.chat)
+                .map(|p| (p.id.clone(), p.name.clone()))
+                .collect(),
+            cx,
+        );
+    }
+
+    pub fn append_draft(
+        composer: &Entity<TextareaState>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        composer.update(cx, |draft, cx| {
+            let old = draft.value();
+            let next = if old.is_empty() {
+                text.to_owned()
+            } else {
+                format!("{old}\n{text}")
+            };
+            draft.set_value(next, window, cx);
+            draft.focus(window, cx);
+        });
+    }
+
+    pub fn set_session_names(&mut self, names: HashMap<String, String>) {
+        self.session_names = names;
+    }
+
+    /// Chat-capable recipients are owned by Shell; the Files workspace only
+    /// chooses one and never treats a terminal as a message destination.
+    pub fn set_compose_recipients(
+        &mut self,
+        recipients: Vec<(String, String)>,
+        active_chat: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_workspace
+            .set_compose_recipients(recipients, active_chat);
+        cx.notify();
+    }
+
     pub fn scope(&self) -> &Scope {
         &self.scope
     }
@@ -337,7 +486,19 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.sessions = members.into_iter().collect();
-        let next = active.filter(|s| self.sessions.contains(s));
+        let active = active.filter(|s| self.sessions.contains(s));
+        let next = if active == self.active_session {
+            self.session
+                .clone()
+                .filter(|s| self.sessions.contains(s))
+                .or_else(|| active.clone())
+        } else {
+            active.clone()
+        };
+        if self.active_session != active {
+            self.active_session = active;
+            self.load_session_documents(cx);
+        }
         if self.session != next {
             if self.view == View::AgentChanges {
                 self.leave_detail(cx);
@@ -355,6 +516,9 @@ impl Workbench {
     }
     pub fn on_runtime_event(&mut self, event: &RuntimeEvent, cx: &mut Context<Self>) {
         if self.visible && self.scope.touched(event, &self.sessions) {
+            if self.view != View::SourceControl {
+                self.status = None;
+            }
             self.queue_refresh(cx)
         }
     }
@@ -374,8 +538,15 @@ impl Workbench {
     }
     pub fn select_view(&mut self, view: View, cx: &mut Context<Self>) {
         self.debounce = None;
-        self.tickets.retain(|key, _| key == "mutation");
-        self.leave_detail(cx);
+        let file_active = self.file_is_active();
+        self.tickets.retain(|key, _| {
+            matches!(key.as_str(), "mutation" | "status-badge") || (file_active && key == "detail")
+        });
+        if !file_active {
+            self.leave_detail(cx);
+        }
+        self.search_menu = None;
+        self.issue = None;
         self.view = view;
         self.visible = true;
         self.confirm = None;
@@ -432,13 +603,34 @@ impl Workbench {
         if !self.visible {
             return;
         }
+        if !self.strip
+            && self.view != View::SourceControl
+            && self.status.is_none()
+            && !self.tickets.contains_key("status-badge")
+        {
+            let request = self
+                .client
+                .call::<Status>("git.status", self.scope.params(json!({})));
+            self.request(
+                "status-badge",
+                async move { Ok::<_, String>(request.await.ok()) },
+                |this, status, _| {
+                    if this.view != View::SourceControl {
+                        this.status = status;
+                    }
+                },
+                cx,
+            );
+        }
         if let Some(target) = self.target.clone() {
             match target {
                 Target::File(_) if self.dirty(cx) || self.busy => {}
                 Target::File(p) => self.read_file(p, cx),
+                Target::External { id, .. } if !self.busy => self.read_external_file(id, cx),
                 other => self.read_diff(other, cx),
             }
-        } else {
+        }
+        if self.target.is_none() || self.file_is_active() {
             match self.view {
                 View::Files => {
                     let dirs = self.tree.expanded.clone();
@@ -459,42 +651,8 @@ impl Workbench {
         }
         cx.notify()
     }
-    fn queue_search(&mut self, cx: &mut Context<Self>) {
-        self.debounce = None;
-        self.tickets.remove("search");
-        self.search = None;
-        let query = self.query.read(cx).value();
-        if query.trim().is_empty() {
-            cx.notify();
-            return;
-        }
-        let mut args = json!({"query":query.to_string(),"caseSensitive":self.options[0],"wholeWord":self.options[1],"regex":self.options[2]});
-        for (key, field) in [("include", &self.include), ("exclude", &self.exclude)] {
-            let value = field.read(cx).value();
-            if !value.trim().is_empty() {
-                args[key] = json!(value.to_string())
-            }
-        }
-        let params = self.scope.params(args);
-        self.debounce = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(300))
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                this.request(
-                    "search",
-                    this.client.call("filesystem.search", params),
-                    |this, result, cx| {
-                        this.search = Some(result);
-                        this.closed_files.clear();
-                        this.issue = None;
-                        cx.notify()
-                    },
-                    cx,
-                )
-            });
-        }));
-        cx.notify()
+    pub fn set_project_root(&mut self, root: Option<std::path::PathBuf>) {
+        self.project_root = root;
     }
 }
 

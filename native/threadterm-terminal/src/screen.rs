@@ -376,4 +376,49 @@ mod tests {
         assert_ne!(ink[1].style.fg, ink[0].style.fg);
         assert_eq!(ink[2].style.fg, ink[2].style.bg);
     }
+
+    #[test]
+    fn archived_cmd_replay_keeps_its_recorded_grid() {
+        fn replay(cols: usize, rows: usize) -> Vec<String> {
+            let mut term = Term::new(Config::default(), &TermSize::new(cols, rows), VoidListener);
+            let mut parser: Processor = Processor::new();
+            parser.advance(
+                &mut term,
+                concat!(
+                    "Microsoft Windows [Version 10.0.19045.6332]\r\n",
+                    "(c) Microsoft Corporation. All rights reserved.\r\n\r\n",
+                    "D:\\project\\ThreadTerm\\ThreadTerm-v3>echo GPUI-TERMINAL-OKecho MERGED-TERMINAL-OK\r\n",
+                    "GPUI-TERMINAL-OKecho MERGED-TERMINAL-OK\r\n\r\n",
+                    "D:\\project\\ThreadTerm\\ThreadTerm-v3>"
+                )
+                .as_bytes(),
+            );
+            Screen::capture(&term, TerminalTheme::Light, 0, None, true)
+                .rows
+                .into_iter()
+                .map(|row| row.text.trim_end().to_owned())
+                .collect()
+        }
+
+        let recorded = replay(152, 44);
+        assert!(
+            recorded
+                .iter()
+                .any(|line| line.starts_with("Microsoft Windows"))
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|line| line.contains("echo GPUI-TERMINAL-OKecho MERGED-TERMINAL-OK"))
+        );
+
+        // A short viewport both wraps the command and evicts the banner, which is
+        // exactly what happened when saved sessions replayed at the canvas-fit grid.
+        let viewport_fit = replay(40, 4);
+        assert!(
+            !viewport_fit
+                .iter()
+                .any(|line| line.starts_with("Microsoft Windows"))
+        );
+    }
 }

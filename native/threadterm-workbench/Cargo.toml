@@ -8,11 +8,13 @@ description = "Native ThreadTerm workbench panel for files, search, source contr
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+chrono = "0.4"
 gpui-kit = { version = "=0.11.0", features = ["tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-html", "tree-sitter-css", "tree-sitter-python", "tree-sitter-toml", "tree-sitter-bash"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 similar = "2.7"
 threadterm-client = { path = "../threadterm-client" }
+url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

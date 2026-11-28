@@ -39,6 +39,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
 use threadterm_client::protocol::{ChatItem, ChatItemEvent, ChatSnapshot, RuntimeEvent};
+use threadterm_workbench::FileContext; // parity-p3
 
 use crate::palette::Palette;
 use crate::store::{LeaseState, Store, StoreEvent, operation_id};
@@ -203,6 +204,7 @@ pub struct ChatView {
     /// Images to send with the next message (data URL, decoded).
     attachments: Vec<(String, Arc<Image>)>,
     failed_send: Option<(String, Vec<(String, Arc<Image>)>)>,
+    file_contexts: Vec<FileContext>, // parity-p3
     ui: Ui,
     /// The session's project files for `@` (`filesystem.files`), read the first time `@` is typed.
     files: Option<Vec<String>>,
@@ -251,6 +253,7 @@ impl ChatView {
         list.set_follow_mode(FollowMode::Tail);
         let placeholder = if zh { "发送消息，或输入 / 命令" } else { "Send a message" };
         let composer = cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder).auto_grow(1, 8).submit_on_enter(true));
+        let stored_file_contexts = FileContext::load(&session_id); // parity-p3
         let mut subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
@@ -322,6 +325,7 @@ impl ChatView {
             images_pending: HashSet::new(),
             attachments: Vec::new(),
             failed_send: None,
+            file_contexts: stored_file_contexts, // parity-p3
             ui: Ui::default(),
             picks: HashMap::new(),
             files: None,
@@ -399,6 +403,10 @@ impl ChatView {
 
     pub fn composer(&self) -> &Entity<TextareaState> {
         &self.composer
+    }
+    pub fn attach_file_context(&mut self, context: FileContext, cx: &mut Context<Self>) { // parity-p3
+        if let Err(message) = FileContext::attach_to_draft(&self.session_id, &mut self.file_contexts, context, self.zh) { self.notice = Some(message); } // parity-p3
+        cx.notify();
     }
 
     pub fn set_palette(&mut self, p: Palette, cx: &mut Context<Self>) {
@@ -1008,8 +1016,16 @@ impl ChatView {
     /// Enter: sends the composer text, or queues it while a turn runs. A released chat is resumed first.
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw_text = self.composer.read(cx).value().trim().to_owned();
-        let text = mention_context::serialize_submission(&raw_text, &self.mention_context);
-        if (raw_text.is_empty() && self.attachments.is_empty() && !mention_context::copied(&self.mention_context))
+        let serialized = mention_context::serialize_submission(&raw_text, &self.mention_context);
+        let Some(text) = FileContext::envelope(&self.file_contexts, &serialized) else { // parity-p3
+            self.notice = Some(if self.zh { "上下文和消息不能超过 128 KiB。".into() } else { "Context attachments and message must not exceed 128 KiB.".into() });
+            cx.notify();
+            return;
+        };
+        if (raw_text.is_empty()
+            && self.attachments.is_empty()
+            && !mention_context::copied(&self.mention_context)
+            && self.file_contexts.is_empty())
             || self.busy.is_some()
             || self.failed_send.is_some()
             || !self.draft_loaded
@@ -1038,6 +1054,9 @@ impl ChatView {
         let resume = self.stopped(cx);
         self.busy = Some("send".into());
         self.notice = None;
+        // Snapshot the tray, not the mutable view state: a file attached while
+        // this request is in flight belongs to the following message.
+        let sent_context_ids = self.file_contexts.iter().map(|context| context.id.clone()).collect::<HashSet<_>>(); // parity-p3
         let session = self.session_id.clone();
         let store = self.store.clone();
         let method = if queue { "chat.queue.add" } else { "chat.send" };
@@ -1069,7 +1088,7 @@ impl ChatView {
             }
             .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_send_receipt(outcome, sent_text, sent_images, sent_mentions, window, cx);
+                this.finish_send_receipt(outcome, sent_text, sent_images, sent_mentions, sent_context_ids, window, cx);
             });
         })
         .detach();
@@ -1082,6 +1101,7 @@ impl ChatView {
         sent_text: String,
         sent_images: Vec<(String, Arc<Image>)>,
         sent_mentions: Vec<mention_context::Entry>,
+        sent_context_ids: HashSet<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1089,6 +1109,7 @@ impl ChatView {
         match outcome {
             Ok(_) => {
                 self.resume = false;
+                FileContext::complete_send(&self.session_id, &mut self.file_contexts, &sent_context_ids); // parity-p3
                 self.save_draft(cx);
             }
             Err(error) => {
@@ -2107,7 +2128,8 @@ impl ChatView {
         let stopped = writable && self.stopped(cx);
         let empty = self.composer.read(cx).value().trim().is_empty()
             && self.attachments.is_empty()
-            && !mention_context::copied(&self.mention_context);
+            && !mention_context::copied(&self.mention_context)
+            && self.file_contexts.is_empty();
         let groups = options::partition(&self.ui.options);
         let chip_order: Vec<usize> = groups.mode.into_iter().chain(groups.extras.iter().copied()).collect();
         let model_chip = groups.model.map(|at| options::chip_text(&self.ui.options[at], zh));
@@ -2289,6 +2311,7 @@ impl ChatView {
                     },
                 )))
             })
+            .children(FileContext::tray(&self.file_contexts, zh, p.soft, p.muted, |chat: &mut ChatView| (&chat.session_id, &mut chat.file_contexts), cx)) // parity-p3
             .child(
                 div()
                     .min_h(px(54.))

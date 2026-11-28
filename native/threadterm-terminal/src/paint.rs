@@ -6,7 +6,10 @@ pub(crate) fn text_run(len: usize, color: u32) -> TextRun {
         len,
         // Chinese and other wide text: name the fallback (`gpui-proto` `CJK_FONT`), or DirectWrite picks one by
         // the per-user locale, which can be en-US.
-        font: Font { fallbacks: Some(FontFallbacks::from_fonts(vec![CJK_FAMILY.into()])), ..font(FAMILY) },
+        font: Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec![CJK_FAMILY.into()])),
+            ..font(FAMILY)
+        },
         color: rgb(color).into(),
         background_color: None,
         underline: None,
@@ -43,7 +46,9 @@ impl TerminalView {
         let h = px(HEIGHT);
         let color = rgb(s.cursor_color);
         let caret = self.caret_bounds();
-        let shape = if s.caret.2 != CursorShape::Hidden && !focused {
+        let shape = if self.ended {
+            CursorShape::Hidden
+        } else if s.caret.2 != CursorShape::Hidden && !focused {
             CursorShape::HollowBlock
         } else {
             s.caret.2

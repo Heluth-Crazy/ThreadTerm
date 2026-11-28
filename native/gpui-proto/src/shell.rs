@@ -163,8 +163,7 @@ pub struct Shell {
     browser: Option<(Entity<Browser>, Subscription)>,
     browser_open: bool,
     /// The panel's width for the workbench and for the browser, and whether its edge is being dragged.
-    panel_width: (f32, f32),
-    resizing: bool,
+    panel_width: threadterm_workbench::panel_size::PanelWidths, // parity-p3
     /// The window was closed to the tray (the browser's page counts as closed meanwhile).
     window_hidden: bool,
     /// Sessions opened before the current one, for the header's back button.
@@ -288,8 +287,7 @@ impl Shell {
             workbench: None,
             browser: None,
             browser_open: false,
-            panel_width: (440., 600.),
-            resizing: false,
+            panel_width: Default::default(), // parity-p3
             window_hidden: false,
             back: Vec::new(),
             going_back: false,
@@ -817,6 +815,7 @@ impl Shell {
             self.open_group(group_id, window, cx);
             return;
         }
+        if let Some(wb) = self.wb() { wb.update(cx, |wb, cx| wb.show_session(cx)); } // parity-p3
         self.visible_room(Some(&id), cx);
         self.page = Page::Session;
         if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
@@ -887,7 +886,7 @@ impl Shell {
     pub(crate) fn panel_theme(p: &Palette) -> WorkbenchTheme {
         WorkbenchTheme {
             background: p.editor,
-            panel: p.bg,
+            panel: if p.dark && p.bg == Palette::dark().bg { rgb(0x232325).into() } else if !p.dark && p.bg == Palette::light().bg { rgb(0xf6f6f8).into() } else { p.bg }, // parity-p3
             text: p.text,
             muted: p.muted,
             faint: p.faint,
@@ -926,9 +925,12 @@ impl Shell {
             .filter(|s| s.project_id.as_deref() == Some(scope.project_id.as_str()) && same(&s.worktree_path, &scope.worktree_path))
             .map(|s| s.id.clone())
             .collect();
+        let project_root = self.projects.iter().find(|p| p.id == scope.project_id).map(|p| p.path.clone().into()); // parity-p3
         let active = self.active.clone();
         workbench.update(cx, |workbench, cx| {
             workbench.set_scope(scope, cx);
+            workbench.set_project_root(project_root); // parity-p3
+            workbench.set_host_sessions(&self.sessions, &members, active.clone(), &self.store.read(cx).providers.clone(), cx); // parity-p3
             workbench.set_sessions(members, active, cx);
         });
     }
@@ -966,8 +968,18 @@ impl Shell {
             }
             workbench
         });
-        let subscription = cx.subscribe(&workbench, |_, _, event: &WorkbenchEvent, cx| match event {
+        cx.observe(&workbench, |_, _, cx| cx.notify()).detach(); // parity-p3
+        let subscription = cx.subscribe_in(&workbench, window, |s, _, event: &WorkbenchEvent, window, cx| match event { // parity-p3
             WorkbenchEvent::Closed => cx.notify(),
+            WorkbenchEvent::Compose { session_id, text } => { // parity-p3
+                s.open_session(session_id.clone(), window, cx); // parity-p3
+                if let Some(chat) = s.views.get(session_id) { Workbench::append_draft(&chat.read(cx).composer().clone(), text, window, cx); } // parity-p3
+            },
+            WorkbenchEvent::AttachFileContext { session_id, context } => { // parity-p3
+                s.open_session(session_id.clone(), window, cx);
+                if let Some(chat) = s.views.get(session_id) { chat.update(cx, |chat, cx| chat.attach_file_context(context.clone(), cx)); }
+            },
+            WorkbenchEvent::PreviewAddress(url) => s.preview_web(url.clone(), window, cx), // parity-p3
         });
         self.workbench = Some((workbench, self.zh, subscription));
         self.sync_panel(cx);
@@ -1071,55 +1083,30 @@ impl Shell {
             || self.project_form.is_some()
     }
 
-    /// The header's tool group: the panel's views and the browser, then (after a rule) the session details. The open
-    /// one is tinted and shows its name; the others are icons with a tip.
-    fn tool_group(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Workbench tools and session details in the session header.
+    fn tool_group(&self, _compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let open = self.open_tool(cx);
-        let tint = p.primary.opacity(if p.dark { 0.2 } else { 0.1 });
+        let badge = self.wb().and_then(|wb| wb.read(cx).changed_files_badge()); // parity-p3
         let tools = [
-            ("files", "folder", Tool::View(WbView::Files), "文件", "Files"),
+            ("files", "file", Tool::View(WbView::Files), "文件", "Files"), // parity-p3
             ("find", "search", Tool::View(WbView::Search), "搜索", "Search"),
             ("git", "git-branch", Tool::View(WbView::SourceControl), "源代码管理", "Source Control"),
-            ("diff", "file-diff", Tool::View(WbView::AgentChanges), "Agent 改动", "Agent changes"),
+            ("diff", "diff", Tool::View(WbView::AgentChanges), "Agent 改动", "Agent changes"), // parity-p3
             ("browser", "globe", Tool::Browser, "浏览器", "Browser"),
             ("info", "info", Tool::Details, "会话详情", "Session details"),
         ];
-        let buttons: Vec<AnyElement> = tools
-            .into_iter()
-            .flat_map(|(id, glyph, tool, zh_name, en_name)| {
-                let active = open == Some(tool);
-                let name = if self.zh { zh_name } else { en_name };
-                let rule = (tool == Tool::Details).then(|| div().w(px(1.)).h(px(16.)).mx(px(6.)).bg(p.border).into_any_element());
-                let button = div()
-                    .id(id)
-                    .accessibility_id(format!("tool-{id}"))
-                    .role(Role::Button)
-                    .aria_label(name)
-                    .h(px(30.))
-                    .min_w(px(30.))
-                    .px(px(if active && !compact { 9. } else { 7. }))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .when(active, |this| this.bg(tint))
-                    .when(!active, |this| {
-                        this.hover(move |s| s.bg(p.fill_hover))
-                            .tooltip(move |window, cx| crate::tooltip(name, window, cx))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| this.toggle_tool(tool, window, cx)))
-                    .child(icon(glyph, 16., if active { p.primary } else { p.muted }))
-                    .when(active && !compact, |this| {
-                        this.child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(p.primary).child(name))
-                    })
-                    .into_any_element();
-                rule.into_iter().chain(std::iter::once(button))
-            })
-            .collect();
-        div().flex_none().flex().items_center().gap(px(2.)).children(buttons)
+        let mut buttons: Vec<AnyElement> = tools.into_iter().map(|(id, glyph, tool, zh_name, en_name)| {
+            let active = open == Some(tool);
+            let name = if self.zh { zh_name } else { en_name };
+            let label = (tool == Tool::View(WbView::SourceControl)).then(|| badge.clone()).flatten();
+            threadterm_workbench::switcher::button(id, name, tool == Tool::Details, active, label, &Self::panel_theme(&p), icon(glyph, 16., if active { p.text } else { p.muted }).into_any_element()) // parity-p3
+                .on_click(cx.listener(move |this, _, window, cx| this.toggle_tool(tool, window, cx)))
+                .tooltip(move |window, cx| crate::tooltip(name, window, cx))
+                .into_any_element()
+        }).collect();
+        let details = buttons.pop();
+        threadterm_workbench::switcher::group(buttons, details, p.soft) // parity-p3
     }
 
     fn wb(&self) -> Option<Entity<Workbench>> {
@@ -1145,6 +1132,8 @@ impl Shell {
         cx.subscribe_in(&view,window,|s,_,event:&threadterm_terminal::TerminalEvent,w,cx|match event {
             threadterm_terminal::TerminalEvent::OpenLink(url)=>s.open_link(url.clone(),w,cx),
             threadterm_terminal::TerminalEvent::PreviewServer(url)=>s.preview_web(url.clone(),w,cx),
+            threadterm_terminal::TerminalEvent::Resumed(live) => { s.store.update(cx, |store, cx| { if let Some(old) = store.sessions.iter_mut().find(|old| old.id == live.id) { *old = live.clone(); } store.reload_soon(cx); }); cx.notify(); } // parity-p3
+            threadterm_terminal::TerminalEvent::Reran(new) => { s.store.update(cx, |store, cx| { if store.session(&new.id).is_none() { store.sessions.push(new.clone()); } store.reload_soon(cx); }); s.created(new.id.clone(), cx); } // parity-p3
         }).detach();
         let store = self.store.clone();
         let task = cx.spawn(async move |_, cx| {
@@ -1689,7 +1678,7 @@ impl Shell {
             )
     }
 
-    fn header(&self, session: Option<&Session>, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn header(&self, session: Option<&Session>, compact: bool, inset: bool, cx: &mut Context<Self>) -> impl IntoElement { // parity-p3
         let p = self.p;
         let control = |id: &'static str, glyph: &'static str, area: WindowControlArea, danger: bool| {
             div()
@@ -1715,7 +1704,7 @@ impl Shell {
         // 运行 needs the session's project; without one it would be a box that does nothing.
         let runnable = session.is_some() && self.run_scope().is_some();
         div()
-            .h(px(46.))
+            .h(px(if inset { 57. } else { 46. })).when(inset, |header| header.pt(px(11.))) // parity-p3
             .flex_none()
             .pl(px(10.))
             .flex()
@@ -1827,7 +1816,7 @@ impl Shell {
             )
     }
 
-    fn tab_bar(&self, room: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tab_bar(&self, room: f32, inset: bool, cx: &mut Context<Self>) -> impl IntoElement { // parity-p3
         let p = self.p;
         let overview = self.active_chat().filter(|_| self.page == Page::Session).and_then(|view| view.update(cx, |view, cx| view.header_overview(cx)));
         // The width each tab would get: the bar less its padding, ＋ and the overview chip.
@@ -1849,7 +1838,7 @@ impl Shell {
                 Some((id, session.title.clone(), Some(provider)))
             })
             .map(|(id, title, provider)| {
-                let active = self.active.as_deref() == Some(id.as_str());
+                let active = self.active.as_deref() == Some(id.as_str()) && !self.wb().is_some_and(|wb| wb.read(cx).file_is_active()); // parity-p3
                 let quiet_close = narrow && !active;
                 let (open, close) = (id.clone(), id.clone());
                 div()
@@ -1903,7 +1892,7 @@ impl Shell {
             })
             .collect();
         div()
-            .h(px(44.))
+            .h(px(if inset { 43. } else { 44. })) // parity-p3
             .flex_none()
             .overflow_hidden()
             .bg(p.tabbar)
@@ -1913,6 +1902,7 @@ impl Shell {
             .items_end()
             .gap(px(2.))
             .children(tabs)
+            .children(self.wb().and_then(|wb| wb.update(cx, |wb, cx| wb.workspace_tabs(cx)))) // parity-p3
             .child(
                 div()
                     .id("new-tab")
@@ -1969,6 +1959,7 @@ impl Render for Shell {
             Page::Inbox => self.inbox_page.clone().map(|v| v.into_any_element()),
             Page::Terminals => self.terminals_page.clone().map(|v| v.into_any_element()),
         };
+        let page = if self.page == Page::Session { self.wb().and_then(|wb| wb.update(cx, |wb,cx| wb.workspace_body(window,cx))).or(page) } else { page }; // parity-p3
         let terminal = self.active.as_ref().and_then(|id| self.terminals.get(id)).map(|(view, _)| view.clone());
         // 待处理, 所有终端, 设置 and 电脑 replace the session area (`App.tsx` routes): no tabs, tools or side panel.
         let on_session = self.page == Page::Session;
@@ -1985,32 +1976,23 @@ impl Render for Shell {
             let open = self.browser_open && !self.window_hidden && on_session;
             browser.update(cx, |browser, cx| browser.show(open, covered, cx));
         }
+        let main_width = viewport - if self.sidebar_collapsed || self.fullscreen { 0. } else { 244. }; // parity-p3
+        let workspace_width = main_width - 22.; // parity-p3
+        let panel_view = if self.browser_open { None } else { self.panel_view(cx) }; // parity-p3
+        let width = self.panel_width.width(panel_view, workspace_width); // parity-p3
         let side: Option<(AnyElement, f32)> = match browser.filter(|_| self.browser_open && on_session) {
-            Some(browser) => Some((browser.into_any_element(), self.panel_width.1)),
-            None => panel.map(|panel| (panel.into_any_element(), self.panel_width.0)),
+            Some(browser) => Some((browser.into_any_element(), width)), // parity-p3
+            None => panel.map(|panel| (panel.into_any_element(), width)), // parity-p3
         };
-        // A narrow window keeps the chat usable: the panel gives way down to 320 px before the chat goes under 420.
-        let main_width = viewport - if self.sidebar_collapsed || self.fullscreen { 0. } else { 244. };
-        let side = side.map(|(side, width)| (side, width.min((main_width - 420.).max(320.))));
-        let tab_room = main_width - side.as_ref().map_or(0., |(_, width)| *width) - if self.details_open && session.is_some() { 320. } else { 0. };
-        // The panel's left edge: dragged to resize (the root follows the mouse while `resizing`).
-        let edge = div()
-            .id("panel-edge")
-            .absolute()
-            .left(px(-5.))
-            .top_0()
-            .bottom_0()
-            .w(px(6.))
-            .cursor(CursorStyle::ResizeLeftRight)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.resizing = true;
-                cx.stop_propagation();
-                cx.notify();
-            }));
+        let tab_room = workspace_width - side.as_ref().map_or(0., |(_, width)| *width) - if self.details_open && session.is_some() { 320. } else { 0. }; // parity-p3
+        let edge = self.panel_width.divider(panel_view, workspace_width, p.primary, window, self.zh, |s: &mut Shell| &mut s.panel_width, cx); // parity-p3
+        let inset_workspace = on_session && !self.fullscreen && (terminal.is_some() || side.is_some()); // parity-p3
         let details = if on_session && session.is_some() && !self.fullscreen { self.render_details(cx) } else { None };
         let body: AnyElement = if let Some(page) = page { page } else if let Some(terminal) = terminal {
             let id = self.active.clone().unwrap_or_default();
-            let busy = matches!(self.store.read(cx).lease(&id), Some(crate::store::LeaseState::Busy | crate::store::LeaseState::Lost(_)));
+            let ended = session.as_ref().is_some_and(|s| s.read_only || !matches!(s.status.as_str(), "starting" | "running" | "idle" | "waiting")); // parity-p3
+            if let Some(current) = &session { terminal.update(cx, |view, cx| view.update_session(current, self.zh, cx)); } // parity-p3
+            let busy = !ended && matches!(self.store.read(cx).lease(&id), Some(crate::store::LeaseState::Busy | crate::store::LeaseState::Lost(_)));
             let zh = self.zh;
             div()
                 .size_full()
@@ -2045,7 +2027,7 @@ impl Render for Shell {
                             ),
                     )
                 })
-                .child(div().flex_1().min_h_0().pl(px(12.)).pt(px(8.)).child(terminal))
+                .child(div().flex_1().min_h_0().child(terminal)) // parity-p3
                 .into_any_element()
         } else { match (self.active_chat(), &session) {
             (Some(chat), _) => chat.into_any_element(),
@@ -2078,7 +2060,7 @@ impl Render for Shell {
         let menu = self.render_menu(cx);
         let dialog = self.render_dialog(cx);
         let issue = self.render_issue();
-        div()
+        self.panel_width.track(div(), workspace_width, |s: &mut Shell| &mut s.panel_width, cx) // parity-p3
             .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && (s.group_overlay.is_some() || s.picker.is_some()) {
                     s.close_picker(cx);
@@ -2096,31 +2078,6 @@ impl Render for Shell {
                     browser.read(cx).take_keyboard();
                 }
             }))
-            .when(self.resizing, |this| this.cursor(CursorStyle::ResizeLeftRight))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                if !this.resizing {
-                    return;
-                }
-                if event.pressed_button != Some(MouseButton::Left) {
-                    this.resizing = false;
-                    cx.notify();
-                    return;
-                }
-                let total = f32::from(window.viewport_size().width);
-                let width = (total - f32::from(event.position.x)).clamp(320., (total - 640.).max(320.));
-                if this.browser_open {
-                    this.panel_width.1 = width;
-                } else {
-                    this.panel_width.0 = width;
-                }
-                cx.notify();
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if this.resizing {
-                    this.resizing = false;
-                    cx.notify();
-                }
-            }))
             .when(!self.sidebar_collapsed && !self.fullscreen, |this| this.child(self.sidebar(cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if this.fullscreen && event.keystroke.key == "escape" {
@@ -2135,12 +2092,13 @@ impl Render for Shell {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .when(!self.fullscreen, |this| this.child(self.header(session.as_ref(), compact, cx)))
+                    .when(!self.fullscreen, |this| this.child(self.header(session.as_ref(), compact, inset_workspace, cx)))
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
                             .flex()
+                            .when(inset_workspace, |row| row.px(px(11.)).pb(px(11.))) // parity-p3
                             .child(
                                 div()
                                     .flex_1()
@@ -2148,11 +2106,11 @@ impl Render for Shell {
                                     .h_full()
                                     .flex()
                                     .flex_col()
-                                    .when(!self.fullscreen && on_session, |this| this.child(self.tab_bar(tab_room, cx)))
+                                    .when(!self.fullscreen && on_session, |this| this.child(self.tab_bar(tab_room, inset_workspace, cx))) // parity-p3
                                     .child(div().flex_1().min_h_0().child(body)),
                             )
                             .when_some(side, |this, (side, width)| {
-                                this.child(div().relative().w(px(width)).flex_none().h_full().border_l_1().border_color(p.border).child(side).child(edge))
+                                this.child(div().relative().w(px(width)).flex_none().h_full().child(side).child(edge)) // parity-p3
                             })
                             .when_some(details, |this, details| {
                                 this.child(div().w(px(320.)).flex_none().h_full().border_l_1().border_color(p.border).child(details))

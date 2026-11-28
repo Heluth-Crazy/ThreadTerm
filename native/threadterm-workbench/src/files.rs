@@ -1,8 +1,1583 @@
 use super::*;
+use crate::file_comments::CommentAnchor;
+use crate::ui::{column, glyph, line};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use gpui_kit::component::input::{InputEvent, RopeExt};
+use gpui_kit::{
+    assets::IconName as Glyph,
+    component::{
+        Disableable, Selectable, Sizable,
+        input::{Input, InputEvent, RopeExt, Textarea},
+        text::{TextView, TextViewState, TextViewStyle},
+    },
+    prelude::FluentBuilder,
+};
+
+pub(crate) struct FileWorkspaceState {
+    pub preview_mode: bool,
+    tabs: Vec<FileTab>,
+    pub pinned: HashSet<String>,
+    create: Option<CreateDraft>,
+    comment: Option<Entity<TextareaState>>,
+    comment_path: Option<String>,
+    comment_anchor: Option<CommentAnchor>,
+    history: Vec<HistoryEntry>,
+    preview: Option<(String, String, Entity<TextViewState>)>,
+    preview_address: Option<Entity<InputState>>,
+    compose_recipients: Vec<(String, String)>,
+    active_chat: Option<String>,
+    pending_compose: Option<String>,
+    pending_file_context: Option<FileContext>,
+    pending_comment_ids: Vec<String>,
+    compose_recipient: Option<String>,
+    tree_scroll: UniformListScrollHandle,
+    pending_reveal: Option<String>,
+}
+
+#[derive(Clone)]
+struct FileTab {
+    id: String,
+    path: String,
+    external_id: Option<String>,
+}
+
+#[derive(Clone)]
+struct HistoryEntry {
+    hash: String,
+    subject: String,
+}
+
+struct CreateDraft {
+    parent: String,
+    directory: bool,
+    name: Entity<InputState>,
+}
+
+impl Default for FileWorkspaceState {
+    fn default() -> Self {
+        Self {
+            preview_mode: false,
+            tabs: Vec::new(),
+            pinned: HashSet::new(),
+            create: None,
+            comment: None,
+            comment_path: None,
+            comment_anchor: None,
+            history: Vec::new(),
+            preview: None,
+            preview_address: None,
+            compose_recipients: Vec::new(),
+            active_chat: None,
+            pending_compose: None,
+            pending_file_context: None,
+            pending_comment_ids: Vec::new(),
+            compose_recipient: None,
+            tree_scroll: UniformListScrollHandle::new(),
+            pending_reveal: None,
+        }
+    }
+}
+
+impl FileWorkspaceState {
+    pub(crate) fn set_compose_recipients(
+        &mut self,
+        mut recipients: Vec<(String, String)>,
+        active_chat: Option<String>,
+    ) {
+        recipients.sort_by(|left, right| left.1.cmp(&right.1));
+        self.compose_recipients = recipients;
+        self.active_chat = active_chat.filter(|id| {
+            self.compose_recipients
+                .iter()
+                .any(|(candidate, _)| candidate == id)
+        });
+        self.compose_recipient = self
+            .active_chat
+            .clone()
+            .or_else(|| self.compose_recipients.first().map(|(id, _)| id.clone()));
+        if self.pending_compose.is_some() && self.compose_recipients.is_empty() {
+            self.pending_compose = None;
+        }
+    }
+}
+
+/// The file surface only offers rendered previews for formats the desktop can
+/// render without an external viewer. Keeping this decision pure makes it
+/// possible for callers to avoid presenting a Preview control that cannot act.
+pub(crate) fn supports_preview(path: &str) -> bool {
+    matches!(
+        path.rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "md" | "mdx" | "htm" | "html"
+    )
+}
+
+/// Match the desktop preview address field, which requires an absolute HTTP(S) URL.
+pub(crate) fn development_preview_url(address: &str) -> Option<String> {
+    let url = url::Url::parse(address.trim()).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.has_host()).then(|| url.to_string())
+}
+
+/// Match ExplorerView's path rule without letting an empty or rooted name
+/// escape the workspace. Nested names deliberately remain valid because the
+/// runtime creates their intermediate folders.
+pub(crate) fn new_workspace_path(parent: &str, name: &str) -> Option<String> {
+    let name = name.trim().replace('\\', "/");
+    if name.contains(':')
+        || name
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return None;
+    }
+    Some(if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}/{name}")
+    })
+}
 
 impl Workbench {
+    pub(super) fn clear_comment_input(&mut self) {
+        self.file_workspace.comment = None;
+        self.file_workspace.comment_path = None;
+        self.file_workspace.comment_anchor = None;
+    }
+
+    /// The Files header mirrors the desktop's compact 26px actions. The host
+    /// provides the open-file event because it owns platform path picking and
+    /// decides how an outside-workspace document is represented.
+    pub(super) fn files_header(&self, header: Div, cx: &mut Context<Self>) -> Div {
+        let selected = self.tree.selected.clone().unwrap_or_default();
+        let new_file_parent = selected.clone();
+        let new_folder_parent = selected;
+        header
+            .child(
+                self.icon(
+                    "open-external-file",
+                    Glyph::ExternalLink,
+                    self.t("Open file outside workspace…", "打开工作区外的文件…"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.pick_external_file(window, cx))),
+            )
+            .child(
+                self.icon("new-file", Glyph::FilePlus, self.t("New file", "新建文件"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.begin_create(new_file_parent.clone(), false, window, cx)
+                    })),
+            )
+            .child(
+                self.icon(
+                    "new-folder",
+                    Glyph::FolderPlus,
+                    self.t("New folder", "新建文件夹"),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.begin_create(new_folder_parent.clone(), true, window, cx)
+                })),
+            )
+            .child(
+                self.icon("refresh-files", Glyph::RotateCw, self.t("Refresh", "刷新"))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_tree(cx))),
+            )
+            .child(
+                self.icon(
+                    "collapse-all",
+                    Glyph::ChevronsUpDown,
+                    self.t("Collapse all", "全部折叠"),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.collapse_all_dirs(cx))),
+            )
+    }
+
+    pub(super) fn files_tree_ui(&self, cx: &mut Context<Self>) -> AnyElement {
+        let rows = self.tree.rows();
+        let create = self.file_workspace.create.as_ref();
+        if rows.is_empty() && create.is_none() {
+            return self
+                .note(if self.tree.children.contains_key("") {
+                    self.t("This folder is empty.", "此文件夹为空。")
+                } else {
+                    self.t("Loading…", "正在加载…")
+                })
+                .into_any_element();
+        }
+        let entity = cx.entity();
+        // `uniform_list` owns the scrolling viewport. Giving its parent a
+        // competing scrollbar prevents it from receiving a usable height.
+        let mut tree = column().flex_1().min_h_0().p(px(6.));
+        if let Some(draft) = create {
+            tree = tree.child(self.create_row(draft, cx));
+        }
+        tree.id("files-tree")
+            .role(Role::Tree)
+            .aria_label(self.t("Files", "文件"))
+            .child(
+                uniform_list("explorer-tree", rows.len(), move |range, _, cx| {
+                    let this = entity.read(cx);
+                    range
+                        .map(|n| {
+                            let (depth, entry) = &rows[n];
+                            let dir = entry.directory();
+                            let path = entry.path.clone();
+                            let icon = if !dir {
+                                Glyph::File
+                            } else if this.tree.expanded.contains(&path) {
+                                Glyph::FolderOpen
+                            } else {
+                                Glyph::Folder
+                            };
+                            let chevron = if this.tree.expanded.contains(&path) {
+                                Glyph::ChevronDown
+                            } else {
+                                Glyph::ChevronRight
+                            };
+                            let owner = entity.clone();
+                            this.row(format!("entry/{path}"))
+                                .role(Role::TreeItem)
+                                .aria_label(if dir {
+                                    format!(
+                                        "{} {}",
+                                        entry.name,
+                                        if this.tree.expanded.contains(&path) {
+                                            this.t("expanded", "已展开")
+                                        } else {
+                                            this.t("collapsed", "已折叠")
+                                        }
+                                    )
+                                } else {
+                                    entry.name.clone()
+                                })
+                                .aria_level(*depth + 1)
+                                .when(dir, |row| {
+                                    row.aria_expanded(this.tree.expanded.contains(&path))
+                                })
+                                .when(this.tree.selected.as_deref() == Some(&path), |row| {
+                                    row.bg(this.theme.selected)
+                                })
+                                .pl(px(8. + *depth as f32 * 14.))
+                                .child(
+                                    div()
+                                        .w(px(12.))
+                                        .when(dir, |cell| cell.child(glyph(chevron))),
+                                )
+                                .child(glyph(icon))
+                                .child(div().min_w_0().truncate().child(entry.name.clone()))
+                                .when(
+                                    this.drafts
+                                        .contains_key(&(this.scope.clone(), path.clone())),
+                                    |row| row.child("●"),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    owner.update(cx, |this, cx| {
+                                        if dir {
+                                            this.toggle_dir(path.clone(), cx)
+                                        } else {
+                                            this.open_file(path.clone(), None, cx)
+                                        }
+                                    })
+                                })
+                        })
+                        .collect()
+                })
+                .track_scroll(&self.file_workspace.tree_scroll)
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
+    /// The workspace toolbar is intentionally separate from the persistent
+    /// explorer header. A file therefore closes as a document, never as the
+    /// Files side bar itself.
+    pub(super) fn file_workspace_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(target) = &self.target else {
+            return div().into_any_element();
+        };
+        let path = target.path().to_owned();
+        let previewable = supports_preview(&path);
+        let tab_path = path.clone();
+        line()
+            .h(px(38.))
+            .flex_shrink_0()
+            .pl(px(12.))
+            .pr(px(6.))
+            .gap(px(2.))
+            .border_b_1()
+            .border_color(self.theme.border)
+            .bg(self.theme.background)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(self.theme.mono_font.clone())
+                    .child(path.clone()),
+            )
+            .when(previewable, |bar| {
+                bar.child(
+                    line()
+                        .bg(self.theme.hover)
+                        .rounded(px(6.))
+                        .gap(px(0.))
+                        .child(
+                            self.text_button("file-source", self.t("Source", "源代码"))
+                                .w(px(52.))
+                                .h(px(28.))
+                                .selected(!self.file_workspace.preview_mode)
+                                .when(!self.file_workspace.preview_mode, |b| {
+                                    b.bg(self.theme.background)
+                                        .border_1()
+                                        .border_color(self.theme.border)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.file_workspace.preview_mode = false;
+                                    cx.notify()
+                                })),
+                        )
+                        .child(
+                            self.text_button("file-preview", self.t("Preview", "预览"))
+                                .w(px(41.))
+                                .h(px(28.))
+                                .selected(self.file_workspace.preview_mode)
+                                .when(self.file_workspace.preview_mode, |b| {
+                                    b.bg(self.theme.background)
+                                        .border_1()
+                                        .border_color(self.theme.border)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.file_workspace.preview_mode = true;
+                                    cx.notify()
+                                })),
+                        ),
+                )
+            })
+            .when(matches!(self.target, Some(Target::File(_))), |bar| {
+                bar.child(
+                    self.icon(
+                        "file-history",
+                        Glyph::Clock,
+                        self.t("File history", "文件历史"),
+                    )
+                    .h(px(26.))
+                    .on_click(cx.listener(|this, _, _, cx| this.load_file_history(cx))),
+                )
+                .child(
+                    self.icon(
+                        "pin-document",
+                        Glyph::Bookmark,
+                        if self.file_workspace.pinned.contains(&tab_path) {
+                            self.t("Remove from Plans & docs", "从计划与文档中移除")
+                        } else {
+                            self.t(
+                                "Add to Plans & docs (Session details)",
+                                "添加到计划与文档（会话详情）",
+                            )
+                        },
+                    )
+                    .h(px(26.))
+                    .selected(self.file_workspace.pinned.contains(&tab_path))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_document_pin(tab_path.clone(), cx)
+                    })),
+                )
+            })
+            .child(
+                self.icon(
+                    "comment-file",
+                    Glyph::MessageSquareText,
+                    self.t("Comment…", "评论…"),
+                )
+                .tooltip(self.t(
+                    "Comment on the selection, or on the whole file if nothing is selected",
+                    "评论：选中了内容就评论选区，否则评论整个文件",
+                ))
+                .h(px(26.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.file_workspace.comment_path =
+                        this.target.as_ref().map(|target| target.path().to_owned());
+                    this.file_workspace.comment_anchor = if this.file_workspace.preview_mode {
+                        this.file_workspace
+                            .preview
+                            .as_ref()
+                            .map(|(_, _, view)| view.read(cx).selected_text())
+                            .filter(|text| !text.is_empty())
+                            .map(CommentAnchor::Selection)
+                    } else {
+                        this.selected_file_anchor(cx)
+                            .map(|(text, from, to)| CommentAnchor::Lines(text, from, to))
+                    };
+                    cx.notify()
+                })),
+            )
+            .child(
+                self.icon(
+                    "send-file-agent",
+                    Glyph::Send,
+                    self.t("Send to Agent", "发送给 Agent"),
+                )
+                .tooltip(self.t(
+                    "Send to Agent (Ctrl+L sends selected lines)",
+                    "发送给 Agent（Ctrl+L 发送选中行）",
+                ))
+                .h(px(26.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.begin_file_context(cx);
+                })),
+            )
+            .child(div().w(px(48.)).flex_none())
+            .child(
+                self.icon(
+                    "reveal-source-control",
+                    Glyph::Folder,
+                    self.t("Reveal in Windows Explorer", "在资源管理器中显示"),
+                )
+                .h(px(26.))
+                .on_click(cx.listener(|this, _, _, cx| this.reveal_file_in_system(cx))),
+            )
+            .when(
+                matches!(&self.detail, Detail::Text(buffer) if !buffer.readonly && self.dirty(cx)),
+                |bar| {
+                    bar.child(
+                        self.text_button("save-file", self.t("Save", "保存"))
+                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                    )
+                },
+            )
+            .into_any_element()
+    }
+
+    /// A full editor projection for the session workspace. Shell places this
+    /// beside chat while the narrow panel keeps navigation and other tools.
+    pub fn workspace_body(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !matches!(
+            self.target,
+            Some(Target::File(_) | Target::External { .. } | Target::Commit { .. })
+        ) {
+            return None;
+        }
+        self.prepare_editor(window, cx);
+        self.ensure_file_tab();
+        Some(
+            column()
+                .size_full()
+                .bg(self.theme.background)
+                .child(self.file_workspace_toolbar(cx))
+                .child(self.file_comment_form(window, cx))
+                .child(self.pending_file_comments(cx))
+                .child(self.file_recipient_picker(cx))
+                .child(self.file_history_ui(cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(self.file_workspace_body(cx)),
+                )
+                .child(self.preview_address_footer(window, cx))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    let key = &event.keystroke;
+                    if key.modifiers.control
+                        && key.key == "s"
+                        && matches!(this.detail, Detail::Text(_))
+                    {
+                        this.save(cx);
+                        cx.stop_propagation();
+                    } else if key.modifiers.control
+                        && key.key == "l"
+                        && this.file_workspace.comment_path.is_none()
+                    {
+                        this.begin_file_context(cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn file_workspace_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.file_workspace.preview_mode {
+            if let Detail::Text(buffer) = &self.detail {
+                let path = self.target.as_ref().map(Target::path).unwrap_or_default();
+                if supports_preview(path) {
+                    let content = buffer.state.read(cx).text().to_string();
+                    let fresh = self.file_workspace.preview.as_ref().map_or(
+                        true,
+                        |(cached_path, cached_content, _)| {
+                            cached_path != path || cached_content != &content
+                        },
+                    );
+                    if fresh {
+                        self.file_workspace.preview = Some((
+                            path.to_owned(),
+                            content.clone(),
+                            cx.new(|cx| {
+                                let html = path.rsplit('.').next().is_some_and(|ext| {
+                                    ext.eq_ignore_ascii_case("htm")
+                                        || ext.eq_ignore_ascii_case("html")
+                                });
+                                if html {
+                                    TextViewState::html(&content, cx)
+                                } else {
+                                    TextViewState::markdown(&content, cx)
+                                }
+                                .selectable(true)
+                            }),
+                        ));
+                    }
+                    let markdown = self.file_workspace.preview.as_ref().unwrap().2.clone();
+                    return div()
+                        .id("file-markdown-preview")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p(px(24.))
+                        // Document previews use the editor surface. The panel
+                        // surface is intentionally tinted in light mode, but
+                        // the desktop preview remains white.
+                        .bg(self.theme.background)
+                        .text_color(self.theme.text)
+                        .text_size(px(13.))
+                        .line_height(px(21.))
+                        .child(
+                            TextView::new(&markdown)
+                                .style(
+                                    TextViewStyle::default()
+                                        .paragraph_gap(rems(0.65))
+                                        .code_block(
+                                            StyleRefinement::default()
+                                                .rounded(px(6.))
+                                                .border_0()
+                                                .bg(self.theme.hover)
+                                                .p(px(12.))
+                                                .font_family(self.theme.mono_font.clone())
+                                                .text_size(px(13.))
+                                                .line_height(px(21.)),
+                                        )
+                                        .inline_code(HighlightStyle {
+                                            background_color: Some(self.theme.hover),
+                                            ..Default::default()
+                                        })
+                                        .table({
+                                            let mut style =
+                                                StyleRefinement::default().rounded(px(0.));
+                                            style.overflow.x = Some(Overflow::Scroll);
+                                            style
+                                        })
+                                        .table_head(
+                                            StyleRefinement::default()
+                                                .bg(self.theme.background)
+                                                .font_weight(FontWeight::BOLD),
+                                        )
+                                        .table_cell(
+                                            StyleRefinement::default()
+                                                .px(px(10.))
+                                                .py(px(6.))
+                                                .text_size(px(13.)),
+                                        )
+                                        .heading_font_size(|level, _| {
+                                            px(match level {
+                                                1 => 26.,
+                                                2 => 19.5,
+                                                3 => 15.25,
+                                                _ => 13.,
+                                            })
+                                        }),
+                                )
+                                .selectable(true)
+                                .code_block_actions(|_, _, _| div()),
+                        )
+                        .into_any_element();
+                }
+            }
+            // A document can reach this projection before its asynchronous
+            // buffer. Keep the requested README preview mode until a loaded
+            // text buffer proves the format cannot be previewed.
+            if matches!(self.detail, Detail::Text(_)) {
+                self.file_workspace.preview_mode = false;
+            }
+        }
+        self.detail_ui(cx)
+    }
+
+    fn preview_address_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let eligible = self.file_workspace.preview_mode
+            && matches!(self.target, Some(Target::File(_)))
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|target| supports_preview(target.path()));
+        if !eligible {
+            return div().into_any_element();
+        }
+        if self.file_workspace.preview_address.is_none() {
+            self.file_workspace.preview_address =
+                Some(cx.new(|cx| InputState::new(window, cx).placeholder("http://localhost:3000")));
+        }
+        let address = self
+            .file_workspace
+            .preview_address
+            .as_ref()
+            .unwrap()
+            .clone();
+        line()
+            .h(px(38.))
+            .flex_shrink_0()
+            .p(px(6.))
+            .gap(px(6.))
+            .border_t_1()
+            .border_color(self.theme.border)
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&address)
+                        .aria_label(self.t("Development preview address", "开发服务地址")),
+                ),
+            )
+            .child(
+                self.text_button("preview-address", self.t("Preview address", "预览地址"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(url) = development_preview_url(&address.read(cx).value()) {
+                            this.issue = None;
+                            cx.emit(WorkbenchEvent::PreviewAddress(url));
+                        } else {
+                            this.issue = Some(
+                                this.t(
+                                    "Use an HTTP or HTTPS address.",
+                                    "请输入 HTTP 或 HTTPS 地址。",
+                                )
+                                .to_owned(),
+                            );
+                            cx.notify();
+                        }
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn ensure_file_tab(&mut self) {
+        let Some((id, path, external_id)) = self.target.as_ref().and_then(|target| match target {
+            Target::File(path) => Some((path.clone(), path.clone(), None)),
+            Target::External { id, path } => Some((id.clone(), path.clone(), Some(id.clone()))),
+            _ => None,
+        }) else {
+            return;
+        };
+        if !self.file_workspace.tabs.iter().any(|tab| tab.id == id) {
+            self.file_workspace.tabs.push(FileTab {
+                id,
+                path,
+                external_id,
+            });
+        }
+    }
+
+    pub fn workspace_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.file_workspace.tabs.is_empty() {
+            return None;
+        }
+        let active_id = self.target.as_ref().and_then(|target| match target {
+            Target::File(path) => Some(path.as_str()),
+            Target::External { id, .. } => Some(id.as_str()),
+            _ => None,
+        });
+        let mut tabs = line()
+            .h(px(34.))
+            .flex_shrink_0()
+            .px(px(8.))
+            .gap(px(2.))
+            .border_b_1()
+            .border_color(self.theme.border)
+            .bg(self.theme.panel);
+        for tab in &self.file_workspace.tabs {
+            let tab = tab.clone();
+            let label = tab.path.rsplit('/').next().unwrap_or(&tab.path).to_owned();
+            let close_id = tab.id.clone();
+            tabs = tabs.child(
+                line()
+                    .gap(px(0.))
+                    .child(
+                        self.text_button(format!("file-tab/{}", tab.id), label)
+                            .h(px(28.))
+                            .selected(active_id == Some(tab.id.as_str()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(id) = tab.external_id.clone() {
+                                    this.open_external_id(id, tab.path.clone(), cx)
+                                } else {
+                                    this.open_file(tab.path.clone(), None, cx)
+                                }
+                            })),
+                    )
+                    .child(
+                        self.icon(
+                            format!("file-tab-close/{close_id}"),
+                            Glyph::X,
+                            self.t("Close file", "关闭文件"),
+                        )
+                        .w(px(28.))
+                        .h(px(28.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_file_tab(close_id.clone(), cx)
+                        })),
+                    ),
+            );
+        }
+        Some(tabs.into_any_element())
+    }
+
+    fn file_comment_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(_path) = self.file_workspace.comment_path.clone() else {
+            return div().into_any_element();
+        };
+        if self.file_workspace.comment.is_none() {
+            let comment = cx.new(|cx| {
+                TextareaState::new(window, cx).rows(2).placeholder(self.t(
+                    "What should the agent do here?",
+                    "希望 Agent 在这里怎么改？",
+                ))
+            });
+            let subscription = cx.subscribe(&comment, |this, _, event: &InputEvent, cx| {
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: true,
+                        ..
+                    }
+                ) {
+                    this.send_file_comment(cx);
+                }
+            });
+            self._subscriptions.push(subscription);
+            comment.update(cx, |input, cx| input.focus(window, cx));
+            self.file_workspace.comment = Some(comment);
+        }
+        let comment = self.file_workspace.comment.as_ref().unwrap().clone();
+        line()
+            .p(px(8.))
+            .gap(px(6.))
+            .border_b_1()
+            .border_color(self.theme.border)
+            .child(
+                div().flex_1().min_w_0().child(
+                    Textarea::new(&comment)
+                        .aria_label(self.t("Comment for the agent", "给 Agent 的评论"))
+                        .appearance(false)
+                        .bordered(true)
+                        .text_size(px(13.)),
+                ),
+            )
+            .child(
+                self.text_button("save-file-comment", self.t("Add comment", "添加评论"))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.send_file_comment(cx))),
+            )
+            .child(
+                self.icon("cancel-file-comment", Glyph::X, self.t("Cancel", "取消"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_comment_input();
+                        cx.notify()
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn send_file_comment(&mut self, cx: &mut Context<Self>) {
+        let (Some(path), Some(comment)) = (
+            self.file_workspace.comment_path.clone(),
+            self.file_workspace.comment.clone(),
+        ) else {
+            return;
+        };
+        let body = comment.read(cx).value().trim().to_owned();
+        self.save_file_comment(path, body, self.file_workspace.comment_anchor.clone(), cx);
+    }
+
+    fn selected_file_anchor(&self, cx: &App) -> Option<(String, u32, u32)> {
+        if self.file_workspace.preview_mode {
+            let (_, source, view) = self.file_workspace.preview.as_ref()?;
+            let view = view.read(cx);
+            let range = view.selected_source_range()?;
+            let selected = source.get(range.clone())?;
+            if selected.is_empty() {
+                return None;
+            }
+            let start = 1 + source[..range.start]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count() as u32;
+            let end = start
+                + selected
+                    .strip_suffix('\n')
+                    .unwrap_or(selected)
+                    .bytes()
+                    .filter(|byte| *byte == b'\n')
+                    .count() as u32;
+            return Some((view.selected_text(), start, end));
+        }
+        match &self.detail {
+            Detail::Text(buffer) => {
+                let state = buffer.state.read(cx);
+                let range = state.selected_range();
+                (!range.is_empty()).then(|| {
+                    let text = state.text();
+                    let selected = text.slice(range.clone()).to_string();
+                    let before = text.slice(0..range.start).to_string();
+                    let start_line =
+                        before.bytes().filter(|byte| *byte == b'\n').count() as u32 + 1;
+                    let selected_breaks =
+                        selected.bytes().filter(|byte| *byte == b'\n').count() as u32;
+                    let end_line = start_line
+                        + selected_breaks.saturating_sub(selected.ends_with('\n') as u32);
+                    (selected, start_line, end_line)
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn pending_file_comments(&self, cx: &mut Context<Self>) -> AnyElement {
+        let comments = self.file_comments.comments.clone();
+        if comments.is_empty() {
+            return div().into_any_element();
+        }
+        let ids = comments
+            .iter()
+            .map(|comment| comment.id.clone())
+            .collect::<Vec<_>>();
+        let mut list = column()
+            .p(px(8.))
+            .gap(px(5.))
+            .border_b_1()
+            .border_color(self.theme.border)
+            .bg(self.theme.panel)
+            .child(
+                line()
+                    .child(div().flex_1().child(if self.lang == Language::Chinese {
+                        format!("{} 条待发送评论", comments.len())
+                    } else {
+                        format!(
+                            "{} pending comment{}",
+                            comments.len(),
+                            if comments.len() == 1 { "" } else { "s" }
+                        )
+                    }))
+                    .child(
+                        self.text_button(
+                            "send-pending-comments",
+                            self.t("Add to message", "加入消息"),
+                        )
+                        .disabled(self.busy || self.file_workspace.compose_recipients.is_empty())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.begin_pending_comments_compose(ids.clone(), cx)
+                        })),
+                    ),
+            );
+        for comment in comments {
+            let id = comment.id.clone();
+            let target = if let (Some(start), Some(end)) = (comment.start_line, comment.end_line) {
+                if start == end {
+                    format!("line {start}")
+                } else {
+                    format!("lines {start}-{end}")
+                }
+            } else if comment.excerpt.is_empty() {
+                self.t("whole file", "整个文件").to_owned()
+            } else {
+                self.t("selection", "选中内容").to_owned()
+            };
+            list = list.child(
+                line()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(format!("{} · {} — {}", comment.path, target, comment.body)),
+                    )
+                    .child(
+                        self.icon(
+                            SharedString::from(format!("delete-file-comment/{}", comment.id)),
+                            Glyph::X,
+                            self.t("Delete comment", "删除评论"),
+                        )
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.delete_file_comment(id.clone(), cx)
+                        })),
+                    ),
+            );
+        }
+        list.into_any_element()
+    }
+
+    fn begin_pending_comments_compose(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let comments = self
+            .file_comments
+            .comments
+            .iter()
+            .filter(|comment| ids.contains(&comment.id))
+            .collect::<Vec<_>>();
+        if comments.is_empty() {
+            return;
+        }
+        if self.file_workspace.compose_recipients.is_empty() {
+            self.issue = Some(
+                self.t(
+                    "No chat session is available to receive these comments.",
+                    "没有可接收这些评论的聊天会话。",
+                )
+                .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        let heading = self.t("Review comments:", "审查意见：");
+        let text = comments
+            .iter()
+            .map(|comment| {
+                let target =
+                    if let (Some(start), Some(end)) = (comment.start_line, comment.end_line) {
+                        if start == end {
+                            format!("line {start}")
+                        } else {
+                            format!("lines {start}-{end}")
+                        }
+                    } else if comment.excerpt.is_empty() {
+                        self.t("whole file", "整个文件").to_owned()
+                    } else {
+                        self.t("selection", "选中内容").to_owned()
+                    };
+                let quote =
+                    (!comment.excerpt.is_empty()).then(|| format!("\n  > {}", comment.excerpt));
+                format!(
+                    "- `{}` ({target}) — {}{}",
+                    comment.path,
+                    comment.body,
+                    quote.unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.file_workspace.pending_comment_ids = ids;
+        self.file_workspace.pending_compose = Some(format!("{heading}\n{text}"));
+        cx.notify();
+    }
+
+    fn file_recipient_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(_text) = self.file_workspace.pending_compose.as_ref() else {
+            return div().into_any_element();
+        };
+        let selected = self
+            .file_workspace
+            .compose_recipient
+            .clone()
+            .unwrap_or_default();
+        let label = self
+            .file_workspace
+            .compose_recipients
+            .iter()
+            .find(|(id, _)| id == &selected)
+            .map(|(_, label)| label.clone())
+            .unwrap_or_default();
+        let options = self.file_workspace.compose_recipients.clone();
+        let owner = cx.weak_entity();
+        column()
+            .p(px(8.))
+            .gap(px(4.))
+            .border_b_1()
+            .border_color(self.theme.border)
+            .bg(self.theme.panel)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(self.theme.muted)
+                    .child(self.t("Send file context to", "将文件上下文发送到")),
+            )
+            .child({
+                use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+                self.text_button("file-recipient", label)
+                    .w_full()
+                    .h(px(24.))
+                    .justify_between()
+                    .border_1()
+                    .border_color(self.theme.border)
+                    .rounded(px(6.))
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (id, name) in &options {
+                            let id = id.clone();
+                            let owner = owner.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(name.clone())
+                                    .checked(id == selected)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = owner.update(cx, |this, cx| {
+                                            this.file_workspace.compose_recipient =
+                                                Some(id.clone());
+                                            cx.notify()
+                                        });
+                                    }),
+                            );
+                        }
+                        menu.scrollable(true)
+                    })
+            })
+            .child(
+                line()
+                    .gap(px(6.))
+                    .child(
+                        self.text_button(
+                            "confirm-file-context",
+                            self.t("Add context", "添加上下文"),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(id) = this.file_workspace.compose_recipient.clone() {
+                                this.confirm_file_compose(id, cx)
+                            }
+                        })),
+                    )
+                    .child(
+                        self.icon("cancel-file-recipient", Glyph::X, self.t("Cancel", "取消"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.file_workspace.pending_compose = None;
+                                this.file_workspace.pending_file_context = None;
+                                cx.notify()
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn confirm_file_compose(&mut self, session_id: String, cx: &mut Context<Self>) {
+        let Some(text) = self.file_workspace.pending_compose.take() else {
+            return;
+        };
+        if let Some(context) = self.file_workspace.pending_file_context.take() {
+            cx.emit(WorkbenchEvent::AttachFileContext {
+                session_id,
+                context,
+            });
+            cx.notify();
+            return;
+        }
+        let comment_ids = std::mem::take(&mut self.file_workspace.pending_comment_ids);
+        self.file_workspace.comment = None;
+        self.file_workspace.comment_path = None;
+        cx.emit(WorkbenchEvent::Compose { session_id, text });
+        for id in comment_ids {
+            self.delete_file_comment(id, cx);
+        }
+        cx.notify();
+    }
+
+    fn begin_file_context(&mut self, cx: &mut Context<Self>) {
+        if self.file_workspace.compose_recipients.is_empty() {
+            self.issue = Some(
+                self.t(
+                    "No chat session is available to receive this file.",
+                    "没有可接收此文件的聊天会话。",
+                )
+                .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        let selection = self.selected_file_anchor(cx);
+        let (start_line, end_line) = selection
+            .as_ref()
+            .map(|(_, start, end)| (Some(*start), Some(*end)))
+            .unwrap_or((None, None));
+        let external = matches!(target, Target::External { .. });
+        let quote = external
+            .then(|| {
+                if self.file_workspace.preview_mode {
+                    self.file_workspace
+                        .preview
+                        .as_ref()
+                        .map(|(_, _, view)| view.read(cx).selected_text())
+                } else {
+                    selection.as_ref().map(|(text, _, _)| text.clone())
+                }
+            })
+            .flatten();
+        let Some(context) = FileContext::new(
+            target.path().to_owned(),
+            start_line,
+            end_line,
+            external,
+            quote,
+        ) else {
+            return;
+        };
+        self.file_workspace.pending_comment_ids.clear();
+        self.file_workspace.pending_file_context = Some(context);
+        self.file_workspace.pending_compose = Some(String::new());
+        cx.notify();
+    }
+
+    fn reveal_file_in_system(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        let location = match target {
+            Target::External { path, .. } => {
+                let path = std::path::Path::new(path);
+                path.is_absolute()
+                    .then(|| path.canonicalize().ok())
+                    .flatten()
+            }
+            _ => {
+                let root = self
+                    .scope
+                    .worktree_path
+                    .as_deref()
+                    .map(std::path::Path::new)
+                    .or(self.project_root.as_deref());
+                root.and_then(|root| {
+                    let root = root.canonicalize().ok()?;
+                    let file = root.join(target.path()).canonicalize().ok()?;
+                    file.starts_with(&root).then_some(file)
+                })
+            }
+        };
+        if let Some(location) = location {
+            cx.reveal_path(&location);
+        } else {
+            self.issue = Some(
+                self.t(
+                    "This file cannot be revealed outside its workspace.",
+                    "无法在工作区外显示此文件。",
+                )
+                .to_owned(),
+            );
+            cx.notify();
+        }
+    }
+
+    fn load_file_history(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.target.as_ref().map(Target::path).map(str::to_owned) else {
+            return;
+        };
+        let args = self.scope.params(json!({"path": path}));
+        self.request(
+            "file-history",
+            self.client.call::<serde_json::Value>("git.log", args),
+            |this, value, cx| {
+                this.file_workspace.history = value
+                    .get("commits")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|commit| {
+                        Some(HistoryEntry {
+                            hash: commit.get("hash")?.as_str()?.to_owned(),
+                            subject: commit.get("subject")?.as_str()?.to_owned(),
+                        })
+                    })
+                    .collect();
+                if this.file_workspace.history.is_empty() {
+                    this.issue = Some(this.t("No file history.", "没有文件历史。").to_owned());
+                }
+                cx.notify();
+            },
+            cx,
+        );
+    }
+
+    fn toggle_document_pin(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session.clone() else {
+            self.issue = Some(
+                self.t(
+                    "Open a session to pin a document.",
+                    "请先打开会话再固定文档。",
+                )
+                .to_owned(),
+            );
+            cx.notify();
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        let pinned = self.file_workspace.pinned.contains(&path);
+        let expected_session_id = session_id.clone();
+        let args = json!({
+            "sessionId": session_id,
+            "path": path.clone(),
+            "operationId": uuid::Uuid::new_v4().to_string(),
+        });
+        self.busy = true;
+        self.request(
+            "mutation",
+            self.client.call::<serde_json::Value>(
+                if pinned {
+                    "session.documents.unpin"
+                } else {
+                    "session.documents.pin"
+                },
+                args,
+            ),
+            move |this, documents, cx| {
+                if this.active_session.as_deref() != Some(expected_session_id.as_str()) {
+                    return;
+                }
+                this.file_workspace.pinned = documents
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|document| document.get("path")?.as_str().map(str::to_owned))
+                    .collect();
+                cx.notify();
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn load_session_documents(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session.clone() else {
+            self.file_workspace.pinned.clear();
+            return;
+        };
+        let expected_session_id = session_id.clone();
+        self.request(
+            "session-documents",
+            self.client.call::<serde_json::Value>(
+                "session.documents.list",
+                json!({"sessionId": session_id}),
+            ),
+            move |this, documents, cx| {
+                if this.active_session.as_deref() != Some(expected_session_id.as_str()) {
+                    return;
+                }
+                this.file_workspace.pinned = documents
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|document| document.get("path")?.as_str().map(str::to_owned))
+                    .collect();
+                cx.notify();
+            },
+            cx,
+        );
+    }
+
+    fn file_history_ui(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.file_workspace.history.is_empty() {
+            return div().into_any_element();
+        }
+        column()
+            .id("file-history-list")
+            .max_h(px(130.))
+            .overflow_y_scroll()
+            .p(px(8.))
+            .gap(px(3.))
+            .border_b_1()
+            .border_color(self.theme.border)
+            .children(self.file_workspace.history.iter().map(|entry| {
+                let entry = entry.clone();
+                self.text_button(
+                    format!("file-history-entry/{}", entry.hash),
+                    format!(
+                        "{}  {}",
+                        &entry.hash[..entry.hash.len().min(8)],
+                        entry.subject
+                    ),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_history_revision(entry.hash.clone(), cx)
+                }))
+            }))
+            .into_any_element()
+    }
+
+    fn open_history_revision(&mut self, commit: String, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .target
+            .as_ref()
+            .and_then(|target| matches!(target, Target::File(_)).then(|| target.path().to_owned()))
+        else {
+            return;
+        };
+        self.open_diff(
+            Target::Commit {
+                path,
+                original_path: None,
+                commit,
+            },
+            cx,
+        );
+    }
+
+    fn create_row(&self, draft: &CreateDraft, cx: &mut Context<Self>) -> AnyElement {
+        let owner = cx.entity();
+        line()
+            .h(px(28.))
+            .px(px(4.))
+            .gap(px(6.))
+            .child(glyph(if draft.directory {
+                Glyph::Folder
+            } else {
+                Glyph::File
+            }))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&draft.name)
+                        .small()
+                        .aria_label(self.t("New name", "新名称")),
+                ),
+            )
+            .child(
+                self.icon("cancel-create", Glyph::X, self.t("Cancel", "取消"))
+                    .on_click(move |_, _, cx| {
+                        owner.update(cx, |this, cx| {
+                            this.file_workspace.create = None;
+                            cx.notify()
+                        })
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn begin_create(
+        &mut self,
+        selected: String,
+        directory: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let parent = if self
+            .tree
+            .children
+            .values()
+            .flatten()
+            .any(|entry| entry.path == selected && entry.directory())
+        {
+            selected
+        } else {
+            selected
+                .rsplit_once('/')
+                .map_or(String::new(), |(parent, _)| parent.to_owned())
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(self.t("Name", "名称")));
+        let subscription = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let Some(draft) = this.file_workspace.create.take() else {
+                    return;
+                };
+                let name = draft.name.read(cx).value().to_string();
+                this.create_tree_entry(&draft.parent, &name, draft.directory, cx);
+            }
+        });
+        self._subscriptions.push(subscription);
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.file_workspace.create = Some(CreateDraft {
+            parent,
+            directory,
+            name: input,
+        });
+        cx.notify();
+    }
+
+    fn refresh_tree(&mut self, cx: &mut Context<Self>) {
+        let dirs = self.tree.expanded.clone();
+        self.list(String::new(), cx);
+        for dir in dirs {
+            self.list(dir, cx);
+        }
+    }
+
+    fn pick_external_file(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                self.t("Open file outside workspace", "打开工作区外的文件")
+                    .into(),
+            ),
+        });
+        cx.spawn(async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                this.open_external_path(path.to_string_lossy().into_owned(), cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_external_path(&mut self, path: String, cx: &mut Context<Self>) {
+        self.leave_detail(cx);
+        self.visible = true;
+        self.issue = None;
+        let session_id = self.active_session.clone();
+        self.request(
+            "external-open",
+            self.client.call::<serde_json::Value>(
+                "filesystem.external.open",
+                json!({"path": path, "source": "dialog", "sessionId": session_id}),
+            ),
+            |this, opened, cx| {
+                if let Some(scope) = opened.get("inWorkspace") {
+                    if let Some(path) = scope.get("path").and_then(serde_json::Value::as_str) {
+                        this.open_file(path.to_owned(), None, cx);
+                        return;
+                    }
+                }
+                let Some(file) = opened.get("file") else {
+                    this.issue = Some(
+                        this.t(
+                            "The selected file could not be opened.",
+                            "无法打开所选文件。",
+                        )
+                        .to_owned(),
+                    );
+                    return;
+                };
+                let (Some(id), Some(path)) = (
+                    file.get("id").and_then(serde_json::Value::as_str),
+                    file.get("path").and_then(serde_json::Value::as_str),
+                ) else {
+                    this.issue = Some(
+                        this.t(
+                            "The selected file could not be opened.",
+                            "无法打开所选文件。",
+                        )
+                        .to_owned(),
+                    );
+                    return;
+                };
+                let id = id.to_owned();
+                let path = path.to_owned();
+                this.target = Some(Target::External {
+                    id: id.clone(),
+                    path: path.clone(),
+                });
+                this.file_workspace.preview_mode = path
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("readme.md"));
+                if !this.file_workspace.tabs.iter().any(|tab| tab.id == id) {
+                    this.file_workspace.tabs.push(FileTab {
+                        id: id.clone(),
+                        path,
+                        external_id: Some(id.clone()),
+                    });
+                }
+                this.read_external_file(id, cx);
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn read_external_file(&mut self, id: String, cx: &mut Context<Self>) {
+        let image = self.target.as_ref().is_some_and(|target| {
+            matches!(
+                target
+                    .path()
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif"
+            )
+        });
+        if image {
+            let read = self
+                .client
+                .call::<model::Asset>("filesystem.external.image", json!({"id": id}));
+            let decode = cx.background_spawn(async move {
+                let asset = read.await?;
+                let format = match asset.mime.as_str() {
+                    "image/png" => ImageFormat::Png,
+                    "image/jpeg" => ImageFormat::Jpeg,
+                    "image/gif" => ImageFormat::Gif,
+                    "image/webp" => ImageFormat::Webp,
+                    other => anyhow::bail!("Unsupported image format {other}"),
+                };
+                Ok::<_, anyhow::Error>(Arc::new(Image::from_bytes(
+                    format,
+                    STANDARD.decode(asset.data)?,
+                )))
+            });
+            self.request(
+                "detail",
+                decode,
+                |this, image, _| this.detail = Detail::Image(image),
+                cx,
+            );
+            return;
+        }
+        self.detail = Detail::Loading;
+        let client = self.client.clone();
+        let read = async move {
+            match client
+                .call::<Document>("filesystem.external.read", json!({"id": id}))
+                .await
+            {
+                Ok(document) => Ok(Loaded::Text(document)),
+                Err(error) if error.to_string().contains("file_too_large") => Ok(Loaded::Page(
+                    client
+                        .call(
+                            "filesystem.external.readWindow",
+                            json!({"id": id, "offset": 0, "maxBytes": PAGE_SIZE}),
+                        )
+                        .await?,
+                )),
+                Err(error) => Err(error),
+            }
+        };
+        self.request(
+            "detail",
+            read,
+            |this, loaded, _| this.loaded = Some(loaded),
+            cx,
+        );
+    }
+
+    fn open_external_id(&mut self, id: String, path: String, cx: &mut Context<Self>) {
+        self.leave_detail(cx);
+        self.visible = true;
+        if !self.file_workspace.tabs.iter().any(|tab| tab.id == id) {
+            self.file_workspace.tabs.push(FileTab {
+                id: id.clone(),
+                path: path.clone(),
+                external_id: Some(id.clone()),
+            });
+        }
+        self.file_workspace.preview_mode = path
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("readme.md"));
+        self.target = Some(Target::External {
+            id: id.clone(),
+            path,
+        });
+        self.file_workspace.history.clear();
+        self.file_workspace.comment = None;
+        self.file_workspace.comment_path = None;
+        self.file_workspace.preview = None;
+        self.load_file_comments(cx);
+        self.read_external_file(id, cx);
+        cx.notify();
+    }
     pub(super) fn list(&mut self, dir: String, cx: &mut Context<Self>) {
         let params = self.scope.params(json!({"path":dir}));
         self.request(
@@ -10,6 +1585,7 @@ impl Workbench {
             self.client.call("filesystem.list", params),
             move |this, entries, cx| {
                 this.tree.insert(dir, entries);
+                this.finish_tree_reveal();
                 cx.notify()
             },
             cx,
@@ -22,6 +1598,131 @@ impl Workbench {
             self.list(path, cx)
         }
         cx.notify()
+    }
+    /// Select and expand a file in the explorer after an asynchronous search
+    /// result becomes available. The list is virtualized, so the next render
+    /// realizes the selected row without relying on stale row coordinates.
+    pub fn reveal_tree_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.select_view(View::Files, cx);
+        self.tree.selected = Some(path.to_owned());
+        self.file_workspace.pending_reveal = Some(path.to_owned());
+        for (end, _) in path.match_indices('/') {
+            let dir = path[..end].to_owned();
+            self.tree.expanded.insert(dir.clone());
+            self.list(dir, cx);
+        }
+        self.finish_tree_reveal();
+        cx.notify();
+    }
+
+    fn finish_tree_reveal(&mut self) {
+        let Some(path) = self.file_workspace.pending_reveal.as_deref() else {
+            return;
+        };
+        if let Some(index) = self
+            .tree
+            .rows()
+            .iter()
+            .position(|(_, entry)| entry.path == path)
+        {
+            self.file_workspace
+                .tree_scroll
+                .scroll_to_item(index, ScrollStrategy::Center);
+            self.file_workspace.pending_reveal = None;
+        }
+    }
+    /// Collapse descendants while retaining the root response. The desktop's
+    /// Collapse all control leaves the top-level files ready for one-click use.
+    pub(super) fn collapse_all_dirs(&mut self, cx: &mut Context<Self>) {
+        self.tree.expanded.clear();
+        cx.notify()
+    }
+    /// Create a tree entry through the runtime's mutation API. The input is
+    /// intentionally normalized here so all future creation affordances share
+    /// the same workspace-boundary behaviour.
+    pub(super) fn create_tree_entry(
+        &mut self,
+        parent: &str,
+        name: &str,
+        directory: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = new_workspace_path(parent, name) else {
+            self.issue = Some(
+                self.t("Enter a file or folder name.", "请输入文件或文件夹名称。")
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        let parent = parent.to_owned();
+        let args = self.scope.params(json!({
+            "path": path,
+            "kind": if directory { "directory" } else { "file" },
+            "operationId": uuid::Uuid::new_v4().to_string(),
+        }));
+        self.busy = true;
+        self.issue = None;
+        self.request(
+            "mutation",
+            self.client.call::<Entry>("filesystem.create", args),
+            move |this, entry, cx| {
+                this.tree.selected = Some(entry.path.clone());
+                this.tree.expanded.insert(parent);
+                this.list(String::new(), cx);
+                if !entry.directory() {
+                    this.open_file(entry.path, None, cx);
+                }
+            },
+            cx,
+        );
+    }
+    /// Close the editor surface while retaining the selected tree row and any
+    /// unsaved draft. This is the desktop tab-close semantic, not panel close.
+    pub(super) fn close_open_file(&mut self, cx: &mut Context<Self>) {
+        let tab_id = match &self.target {
+            Some(Target::External { id, .. }) => Some(id.as_str()),
+            Some(Target::File(path)) => Some(path.as_str()),
+            _ => None,
+        };
+        if let Some(tab_id) = tab_id {
+            self.file_workspace.tabs.retain(|tab| tab.id != tab_id);
+        }
+        // Closing a document selects the adjacent remaining tab. `open_file`
+        // and `open_external_id` save the departing draft before loading it.
+        if let Some(tab) = self.file_workspace.tabs.last().cloned() {
+            if let Some(id) = tab.external_id {
+                self.open_external_id(id, tab.path, cx);
+            } else {
+                self.open_file(tab.path, None, cx);
+            }
+            return;
+        }
+        self.leave_detail(cx);
+        self.view = View::Files;
+        self.visible = true;
+        self.refresh(cx);
+    }
+
+    /// Closing an inactive document must not disturb the visible editor.
+    /// Closing the active tab follows the normal draft-preserving transition.
+    fn close_file_tab(&mut self, id: String, cx: &mut Context<Self>) {
+        let active = match &self.target {
+            Some(Target::File(path)) => path == &id,
+            Some(Target::External {
+                id: external_id, ..
+            }) => external_id == &id,
+            _ => false,
+        };
+        if active {
+            self.close_open_file(cx);
+        } else {
+            self.file_workspace.tabs.retain(|tab| tab.id != id);
+            cx.notify();
+        }
     }
     pub(super) fn dirty(&self, cx: &App) -> bool {
         matches!(&self.detail, Detail::Text(b) if b.state.read(cx).text() != b.saved.as_str())
@@ -46,6 +1747,7 @@ impl Workbench {
         location: Option<(u32, u32)>,
         cx: &mut Context<Self>,
     ) {
+        let changed = self.target.as_ref().map(Target::path) != Some(path.as_str());
         self.leave_detail(cx);
         self.visible = true;
         self.tree.selected = Some(path.clone());
@@ -53,6 +1755,24 @@ impl Workbench {
             self.tree.expanded.insert(path[..slash].to_owned());
         }
         self.target = Some(Target::File(path.clone()));
+        if !self.file_workspace.tabs.iter().any(|tab| tab.id == path) {
+            self.file_workspace.tabs.push(FileTab {
+                id: path.clone(),
+                path: path.clone(),
+                external_id: None,
+            });
+        }
+        if changed {
+            self.file_workspace.preview_mode = path
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("readme.md"));
+            self.file_workspace.history.clear();
+            self.file_workspace.comment = None;
+            self.file_workspace.comment_path = None;
+            self.file_workspace.preview = None;
+        }
+        self.load_file_comments(cx);
         self.jump = location
             .map(|(line, col)| Position::new(line.saturating_sub(1), col.saturating_sub(1)));
         if let Some(b) = self.drafts.remove(&(self.scope.clone(), path.clone())) {
@@ -141,15 +1861,19 @@ impl Workbench {
         let (Some(target), Detail::Page(page, _)) = (&self.target, &self.detail) else {
             return;
         };
-        let args = self.scope.params(json!({
-            "path": target.path(),
-            "offset": offset,
-            "changeToken": page.change_token,
-            "maxBytes": PAGE_SIZE
-        }));
+        let (method, args) = match target {
+            Target::External { id, .. } => (
+                "filesystem.external.readWindow",
+                json!({"id": id, "offset": offset, "changeToken": page.change_token, "maxBytes": PAGE_SIZE}),
+            ),
+            _ => (
+                "filesystem.readWindow",
+                self.scope.params(json!({"path": target.path(), "offset": offset, "changeToken": page.change_token, "maxBytes": PAGE_SIZE})),
+            ),
+        };
         self.request(
             "detail",
-            self.client.call("filesystem.readWindow", args),
+            self.client.call(method, args),
             |this, page, _| this.loaded = Some(Loaded::Page(page)),
             cx,
         )

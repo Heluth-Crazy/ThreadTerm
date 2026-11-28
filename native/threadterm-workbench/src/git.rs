@@ -1,13 +1,105 @@
 use super::*;
+use crate::scm_ui::ScmSurface;
+
+fn selected_commit_payload(
+    status: &Status,
+    selected_staged: &HashSet<String>,
+    message: &str,
+) -> Option<Value> {
+    let snapshot = status.selected_commit.as_ref()?;
+    let index_fingerprint = snapshot["indexFingerprint"].as_str()?;
+    if !snapshot["supported"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    let selected = status
+        .changes
+        .iter()
+        .filter(|change| {
+            selected_staged.contains(&change.path) && change.groups().contains(&Group::Staged)
+        })
+        .map(|change| {
+            let mut entry = json!({"path": change.path, "indexStatus": change.index_status});
+            if let Some(original_path) = change.original_path.as_ref() {
+                entry["originalPath"] = json!(original_path);
+            }
+            entry
+        })
+        .collect::<Vec<_>>();
+    (!selected.is_empty()).then(|| {
+        json!({
+            "message": message,
+            "selected": selected,
+            "expectedHead": snapshot["head"],
+            "expectedIndexFingerprint": index_fingerprint,
+        })
+    })
+}
+
+fn compare_files_params(compare: &crate::scm_compare::CompareState) -> Value {
+    let mut params = json!({});
+    if let Some(base) = compare.base.as_ref() {
+        params["base"] = json!(base);
+    }
+    if compare.committed_only {
+        params["committedOnly"] = json!(true);
+    }
+    params
+}
+
+fn compare_diff_params(
+    path: String,
+    original_path: Option<String>,
+    base: Value,
+    merge_base: String,
+    committed_only: bool,
+) -> Value {
+    let mut params = json!({
+        "path": path,
+        "base": base,
+        "mergeBase": merge_base,
+    });
+    if let Some(original_path) = original_path {
+        params["originalPath"] = json!(original_path);
+    }
+    if committed_only {
+        params["committedOnly"] = json!(true);
+    }
+    params
+}
+
+fn commit_diff_params(path: String, original_path: Option<String>, commit: String) -> Value {
+    let mut params = json!({"path": path, "commit": commit});
+    if let Some(original_path) = original_path {
+        params["originalPath"] = json!(original_path);
+    }
+    params
+}
 
 impl Workbench {
+    pub(super) fn reset_message(&mut self, cx: &mut Context<Self>) {
+        self.clear_message = true;
+        cx.notify();
+    }
     pub(super) fn load_status(&mut self, cx: &mut Context<Self>) {
         self.request(
             "status",
             self.client.call("git.status", self.scope.params(json!({}))),
-            |this, status, _| this.status = Some(status),
+            |this, status, _| {
+                let (staged, changes, untracked) = status_selection_paths(&status);
+                this.scm
+                    .selected_staged
+                    .retain(|path| staged.contains(path));
+                this.scm
+                    .selected_changes
+                    .retain(|path| changes.contains(path));
+                this.scm
+                    .selected_untracked
+                    .retain(|path| untracked.contains(path));
+                this.status = Some(status);
+            },
             cx,
-        )
+        );
+        self.load_stash_list(cx);
     }
     pub(super) fn load_branches(&mut self, cx: &mut Context<Self>) {
         self.request(
@@ -22,6 +114,222 @@ impl Workbench {
             cx,
         )
     }
+    pub(super) fn show_scm_history(&mut self, cx: &mut Context<Self>) {
+        self.scm.surface = ScmSurface::History;
+        self.scm.history = None;
+        self.scm.history_detail = None;
+        self.request(
+            "scm-history",
+            self.client
+                .call("git.log", self.scope.params(json!({"limit": 50}))),
+            |this, history, _| this.scm.history = Some(history),
+            cx,
+        );
+    }
+    pub(super) fn show_commit(&mut self, commit: String, cx: &mut Context<Self>) {
+        self.scm.history_detail = None;
+        self.request(
+            "commit-detail",
+            self.client.call(
+                "git.commit.show",
+                self.scope.params(json!({"commit": commit})),
+            ),
+            |this, detail, _| this.scm.history_detail = Some(detail),
+            cx,
+        );
+    }
+    pub(super) fn show_scm_stashes(&mut self, cx: &mut Context<Self>) {
+        self.scm.surface = ScmSurface::Stashes;
+        self.scm.stashes = None;
+        self.load_stash_list(cx);
+    }
+    pub(super) fn show_scm_changes(&mut self, cx: &mut Context<Self>) {
+        self.scm.surface = ScmSurface::Changes;
+        self.scm.branch_menu_open = false;
+        self.scm.push_preview = None;
+        self.scm.branch_mode = false;
+        cx.notify();
+    }
+    pub(super) fn show_branch_comparison(&mut self, cx: &mut Context<Self>) {
+        self.scm.branch_menu_open = false;
+        self.scm.branch_mode = true;
+        self.scm.branch_compare = None;
+        if self.branches.is_none() {
+            self.load_branches(cx);
+        }
+        let params = compare_files_params(&self.scm.compare);
+        self.request(
+            "branch-compare",
+            self.client
+                .call("git.compare.files", self.scope.params(params)),
+            |this, comparison, _| this.scm.branch_compare = Some(comparison),
+            cx,
+        );
+    }
+    pub(super) fn prepare_push(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.scm.push_preview = None;
+        self.request(
+            "push-preview",
+            self.client
+                .call("git.push.preview", self.scope.params(json!({}))),
+            |this, preview, _| this.scm.push_preview = Some(preview),
+            cx,
+        );
+    }
+    pub(super) fn confirm_push(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = self.scm.push_preview.as_ref() else {
+            return;
+        };
+        self.mutation("git.push", json!({"setUpstream": preview.set_upstream}), cx);
+        self.scm.push_preview = None;
+    }
+    pub(super) fn save_stash(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let message = self
+            .scm
+            .actions
+            .stash_message
+            .as_ref()
+            .map(|input| {
+                input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .replace(['\r', '\n', '\t'], "")
+            })
+            .filter(|message| !message.is_empty());
+        let mut args = json!({"includeUntracked": self.scm.actions.stash_include_untracked});
+        if let Some(message) = message {
+            args["message"] = json!(message);
+        }
+        args["operationId"] = json!(uuid::Uuid::new_v4().to_string());
+        self.busy = true;
+        self.issue = None;
+        self.request(
+            "mutation",
+            self.client
+                .request("git.stash.push", self.scope.params(args)),
+            |this, _: Value, cx| {
+                this.scm.actions.clear_stash = true;
+                this.scm.actions.stash_dialog = false;
+                this.refresh(cx);
+                this.load_stash_list(cx);
+            },
+            cx,
+        );
+    }
+    fn commit_with_options(&mut self, amend: bool, push: bool, cx: &mut Context<Self>) {
+        if self.busy || self.confirm.is_some() {
+            return;
+        }
+        let msg = self.message.read(cx).value().trim().to_owned();
+        if msg.is_empty() {
+            self.issue = Some(self.t("Enter a commit message.", "请输入提交说明。").into());
+            cx.notify();
+            return;
+        }
+        let has_staged = self.status.as_ref().is_some_and(|status| {
+            status
+                .changes
+                .iter()
+                .any(|change| change.groups().contains(&Group::Staged))
+        });
+        if !amend && !has_staged {
+            return;
+        }
+        self.busy = true;
+        self.issue = None;
+        self.request(
+            "mutation",
+            self.client.request("git.commit", self.scope.params(json!({"message": msg, "amend": amend, "operationId": uuid::Uuid::new_v4().to_string()}))),
+            move |this, _: Value, cx| {
+                this.reset_message(cx);
+                this.branches = None;
+                this.scm.branch_menu_open = false;
+                this.refresh(cx);
+                if push {
+                    this.prepare_push(cx);
+                }
+            },
+            cx,
+        );
+    }
+    pub(super) fn commit_then_push(&mut self, cx: &mut Context<Self>) {
+        self.commit_with_options(false, true, cx);
+    }
+    pub(super) fn commit_amend(&mut self, cx: &mut Context<Self>) {
+        self.commit_with_options(true, false, cx);
+    }
+    pub(super) fn commit(&mut self, cx: &mut Context<Self>) {
+        if self.commit_selected(cx) {
+            return;
+        }
+        if self.busy
+            || self.confirm.is_some()
+            || !self.status.as_ref().is_some_and(|status| {
+                status
+                    .changes
+                    .iter()
+                    .any(|change| change.groups().contains(&Group::Staged))
+            })
+        {
+            return;
+        }
+        let message = self.message.read(cx).value().trim().to_owned();
+        if message.is_empty() {
+            self.issue = Some(self.t("Enter a commit message.", "请输入提交说明。").into());
+            cx.notify();
+            return;
+        }
+        self.mutation("git.commit", json!({"message": message}), cx);
+    }
+    pub(super) fn commit_selected(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.scm.selected_staged.is_empty() || self.busy || self.confirm.is_some() {
+            return false;
+        }
+        let message = self.message.read(cx).value().trim().to_owned();
+        if message.is_empty() {
+            self.issue = Some(self.t("Enter a commit message.", "请输入提交说明。").into());
+            cx.notify();
+            return true;
+        };
+        let Some(status) = &self.status else {
+            return true;
+        };
+        let Some(mut payload) =
+            selected_commit_payload(status, &self.scm.selected_staged, &message)
+        else {
+            self.issue = Some(
+                self.t(
+                    "Selected commits are not available for this repository.",
+                    "此仓库无法进行所选提交。",
+                )
+                .into(),
+            );
+            cx.notify();
+            return true;
+        };
+        self.busy = true;
+        self.issue = None;
+        payload["operationId"] = json!(uuid::Uuid::new_v4().to_string());
+        self.request(
+            "mutation",
+            self.client
+                .request("git.commit.selected", self.scope.params(payload)),
+            |this, _: Value, cx| {
+                this.scm.selected_staged.clear();
+                this.reset_message(cx);
+                this.refresh(cx);
+            },
+            cx,
+        );
+        true
+    }
     pub(super) fn open_diff(&mut self, target: Target, cx: &mut Context<Self>) {
         self.leave_detail(cx);
         self.target = Some(target.clone());
@@ -32,6 +340,31 @@ impl Workbench {
             Target::Git(path, staged) => (
                 "git.diff",
                 self.scope.params(json!({"path":path,"staged":staged})),
+            ),
+            Target::Compare {
+                path,
+                original_path,
+                base,
+                merge_base,
+                committed_only,
+            } => (
+                "git.compare.diff",
+                self.scope.params(compare_diff_params(
+                    path,
+                    original_path,
+                    base,
+                    merge_base,
+                    committed_only,
+                )),
+            ),
+            Target::Commit {
+                path,
+                original_path,
+                commit,
+            } => (
+                "git.commit.diff",
+                self.scope
+                    .params(commit_diff_params(path, original_path, commit)),
             ),
             Target::Review { path, from, to } => {
                 let mut args = json!({"path":path,"from":from,"sessionId":self.session});
@@ -80,6 +413,7 @@ impl Workbench {
                     this.reset_message(cx)
                 }
                 this.branches = None;
+                this.scm.branch_menu_open = false;
                 this.refresh(cx);
                 if let Some(w) = result["warning"].as_str() {
                     this.issue = Some(w.to_owned());
@@ -240,4 +574,117 @@ impl Workbench {
             cx,
         )
     }
+    pub(super) fn select_review_session(&mut self, session: String, cx: &mut Context<Self>) {
+        if self.session.as_deref() == Some(&session) || !self.sessions.contains(&session) {
+            return;
+        }
+        self.leave_detail(cx);
+        self.session = Some(session);
+        self.review = None;
+        self.review_files = None;
+        self.checkpoint = None;
+        self.tickets.remove("review");
+        self.tickets.remove("review-files");
+        self.load_review(cx);
+        cx.notify();
+    }
+    pub(super) fn create_review_checkpoint(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.issue = None;
+        self.request(
+            "mutation",
+            self.client.request(
+                "review.checkpoint",
+                json!({"sessionId": session, "kind": "manual", "operationId": uuid::Uuid::new_v4().to_string()}),
+            ),
+            |this, _: Value, cx| this.load_review(cx),
+            cx,
+        );
+    }
+    pub fn set_reviewers(&mut self, reviewers: Vec<(String, String)>, cx: &mut Context<Self>) {
+        if self.scm.reviewers == reviewers {
+            return;
+        }
+        if !reviewers
+            .iter()
+            .any(|(id, _)| Some(id) == self.scm.review_agent.as_ref())
+        {
+            self.scm.review_agent = reviewers.first().map(|(id, _)| id.clone());
+        }
+        self.scm.reviewers = reviewers;
+        cx.notify();
+    }
+    pub(super) fn start_agent_review(&mut self, cx: &mut Context<Self>) {
+        let (Some(session), Some(agent)) = (self.session.clone(), self.scm.review_agent.clone())
+        else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        use crate::scm_ui::ReviewScope;
+        let Some(review) = &self.review else { return };
+        let scope = match self.scm.review_scope {
+            ReviewScope::Uncommitted if review.available => json!({"kind":"uncommitted"}),
+            ReviewScope::Turn => {
+                let Some(from) = &self.checkpoint else { return };
+                let mut scope = json!({"kind":"checkpoints","from":from});
+                if let Some(to) = review.end_of(from) {
+                    scope["to"] = json!(to);
+                }
+                scope
+            }
+            ReviewScope::Session => {
+                let Some(first) = review
+                    .checkpoints
+                    .iter()
+                    .rev()
+                    .find(|c| c.status == "ready")
+                else {
+                    return;
+                };
+                json!({"kind":"checkpoints","from":first.id})
+            }
+            _ => return,
+        };
+        self.busy = true;
+        self.issue = None;
+        self.request(
+            "mutation",
+            self.client.request(
+                "agentReview.start",
+                json!({"sessionId": session, "agent": agent, "scope": scope, "operationId": uuid::Uuid::new_v4().to_string()}),
+            ),
+            |this, _: Value, cx| {this.scm.review_start_pending = false; this.load_review(cx)},
+            cx,
+        );
+    }
 }
+
+fn status_selection_paths(status: &Status) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
+    let mut staged = HashSet::new();
+    let mut changes = HashSet::new();
+    let mut untracked = HashSet::new();
+    for change in &status.changes {
+        let groups = change.groups();
+        if groups.contains(&Group::Staged) {
+            staged.insert(change.path.clone());
+        }
+        if groups.contains(&Group::Changes) {
+            changes.insert(change.path.clone());
+        }
+        if groups.contains(&Group::Untracked) {
+            untracked.insert(change.path.clone());
+        }
+    }
+    (staged, changes, untracked)
+}
+
+#[cfg(test)]
+mod scm_tests;

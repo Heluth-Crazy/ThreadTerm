@@ -7112,6 +7112,7 @@ dependencies = [
  "serde_json",
  "threadterm-client",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -7120,12 +7121,14 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "futures",
  "gpui-kit",
  "serde",
  "serde_json",
  "similar",
  "threadterm-client",
+ "url",
  "uuid",
 ]
 

@@ -4,29 +4,29 @@ use gpui_kit::{
     component::{
         Disableable, Icon, Selectable, Sizable,
         button::{Button, ButtonVariants},
-        input::{Editor, Input, Textarea},
+        input::{Editor, Input},
     },
     prelude::FluentBuilder,
 };
 use similar::ChangeTag;
 
-fn glyph(name: Glyph) -> Icon {
+pub(super) fn glyph(name: Glyph) -> Icon {
     Icon::new(name).with_size(px(15.))
 }
-fn line() -> Div {
+pub(super) fn line() -> Div {
     div().flex().items_center().gap(px(6.))
 }
-fn column() -> Div {
+pub(super) fn column() -> Div {
     div().flex().flex_col().min_h_0().min_w_0()
 }
-fn toggle<T: std::hash::Hash + Eq + Clone>(set: &mut HashSet<T>, key: &T) {
+pub(super) fn toggle<T: std::hash::Hash + Eq + Clone>(set: &mut HashSet<T>, key: &T) {
     if !set.remove(key) {
         set.insert(key.clone());
     }
 }
 
 impl Workbench {
-    fn title(&self, view: View) -> &'static str {
+    pub(super) fn title(&self, view: View) -> &'static str {
         match view {
             View::Files => self.t("Files", "文件"),
             View::Search => self.t("Search", "搜索"),
@@ -34,21 +34,42 @@ impl Workbench {
             View::AgentChanges => self.t("Agent changes", "Agent 改动"),
         }
     }
-    fn icon(&self, id: impl Into<ElementId>, name: Glyph, label: &'static str) -> Button {
+    pub(super) fn icon(
+        &self,
+        id: impl Into<ElementId>,
+        name: Glyph,
+        label: &'static str,
+    ) -> Button {
         Button::new(id)
             .ghost()
             .small()
             .w(px(26.))
-            .h(px(26.))
+            .h(px(24.))
             .p_0()
-            .child(Icon::new(name).with_size(px(16.)))
+            .child(
+                Icon::new(name)
+                    .with_size(px(15.))
+                    .text_color(self.theme.muted),
+            )
             .tooltip(label)
             .accessibility_label(label)
     }
-    fn text_button(&self, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    pub(super) fn refresh_button(&self, cx: &mut Context<Self>) -> Button {
+        self.icon("refresh", Glyph::RotateCw, self.t("Refresh", "刷新"))
+            .disabled(self.busy)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.issue = None;
+                this.refresh(cx);
+            }))
+    }
+    pub(super) fn text_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+    ) -> Button {
         Button::new(id).ghost().small().label(label)
     }
-    fn row(&self, id: String) -> Stateful<Div> {
+    pub(super) fn row(&self, id: String) -> Stateful<Div> {
         let hover = self.theme.hover;
         let accent = self.theme.accent;
         line()
@@ -66,7 +87,7 @@ impl Workbench {
             .hover(move |s| s.bg(hover))
             .focus_visible(move |s| s.border_1().border_color(accent))
     }
-    fn note(&self, text: impl Into<SharedString>) -> Div {
+    pub(super) fn note(&self, text: impl Into<SharedString>) -> Div {
         div()
             .mx(px(14.))
             .my(px(10.))
@@ -74,498 +95,7 @@ impl Workbench {
             .text_color(self.theme.muted)
             .child(text.into())
     }
-    fn files_ui(&self, cx: &mut Context<Self>) -> AnyElement {
-        let rows = self.tree.rows();
-        if rows.is_empty() {
-            return self
-                .note(if self.tree.children.contains_key("") {
-                    self.t("This folder is empty.", "此文件夹为空。")
-                } else {
-                    self.t("Loading…", "正在加载…")
-                })
-                .into_any_element();
-        }
-        let entity = cx.entity();
-        uniform_list("explorer-tree", rows.len(), move |range, _, cx| {
-            let this = entity.read(cx);
-            range
-                .map(|n| {
-                    let (depth, e) = &rows[n];
-                    let dir = e.directory();
-                    let path = e.path.clone();
-                    let icon = if !dir {
-                        Glyph::File
-                    } else if this.tree.expanded.contains(&path) {
-                        Glyph::FolderOpen
-                    } else {
-                        Glyph::Folder
-                    };
-                    let chevron = if this.tree.expanded.contains(&path) {
-                        Glyph::ChevronDown
-                    } else {
-                        Glyph::ChevronRight
-                    };
-                    let owner = entity.clone();
-                    this.row(format!("entry/{path}"))
-                        .aria_label(path.clone())
-                        .when(this.tree.selected.as_deref() == Some(&path), |r| {
-                            r.bg(this.theme.selected)
-                        })
-                        .pl(px(8. + *depth as f32 * 14.))
-                        .child(div().w(px(12.)).when(dir, |d| d.child(glyph(chevron))))
-                        .child(glyph(icon))
-                        .child(e.name.clone())
-                        .when(
-                            this.drafts
-                                .contains_key(&(this.scope.clone(), path.clone())),
-                            |r| r.child("●"),
-                        )
-                        .on_click(move |_, _, cx| {
-                            owner.update(cx, |this, cx| {
-                                if dir {
-                                    this.toggle_dir(path.clone(), cx)
-                                } else {
-                                    this.open_file(path.clone(), None, cx)
-                                }
-                            })
-                        })
-                })
-                .collect()
-        })
-        .size_full()
-        .into_any_element()
-    }
-    fn search_ui(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut field = line().child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(Input::new(&self.query).small()),
-        );
-        for (i, (label, tip)) in [
-            ("Aa", self.t("Match case", "区分大小写")),
-            ("ab", self.t("Match whole word", "全字匹配")),
-            (".*", self.t("Use regular expression", "使用正则表达式")),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            field = field.child(
-                self.text_button(("option", i), label)
-                    .tooltip(tip)
-                    .selected(self.options[i])
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.options[i] = !this.options[i];
-                        this.queue_search(cx)
-                    })),
-            )
-        }
-        let mut controls = column().p(px(8.)).gap(px(4.)).child(field).child(
-            line().child(
-                self.text_button(
-                    "filters",
-                    self.t("Files to include / exclude", "包含 / 排除的文件"),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.filters = !this.filters;
-                    cx.notify()
-                })),
-            ),
-        );
-        if self.filters {
-            controls = controls
-                .child(Input::new(&self.include).small())
-                .child(Input::new(&self.exclude).small())
-        }
-        let mut body = column().id("search-results").flex_1().overflow_y_scroll();
-        if let Some(result) = &self.search {
-            let total = result.count();
-            let files = result.files.len();
-            let mut summary = if total == 0 {
-                self.t("No results.", "没有结果。").into()
-            } else if self.lang == Language::Chinese {
-                format!("{files} 个文件中 {total} 个结果")
-            } else {
-                format!(
-                    "{total} {} in {files} {}",
-                    if total == 1 { "result" } else { "results" },
-                    if files == 1 { "file" } else { "files" }
-                )
-            };
-            if result.truncated {
-                summary += self.t(
-                    " · Results truncated; refine the search.",
-                    " · 结果已截断，请缩小搜索范围。",
-                )
-            }
-            body = body.child(self.note(summary));
-            for file in &result.files {
-                let path = file.path.clone();
-                let closed = self.closed_files.contains(&path);
-                body = body.child(
-                    self.row(format!("result/{path}"))
-                        .child(glyph(if closed {
-                            Glyph::ChevronRight
-                        } else {
-                            Glyph::ChevronDown
-                        }))
-                        .child(glyph(Glyph::File))
-                        .child(path.clone())
-                        .child(file.matches.len().to_string())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            toggle(&mut this.closed_files, &path);
-                            cx.notify()
-                        })),
-                );
-                if closed {
-                    continue;
-                }
-                for (i, hit) in file.matches.iter().enumerate() {
-                    let path = file.path.clone();
-                    let pos = (hit.line, hit.column);
-                    let (before, hit, after) = hit.fragments();
-                    let preview = format!("{before}{hit}{after}");
-                    let text = StyledText::new(preview).with_highlights([(
-                        before.len()..before.len() + hit.len(),
-                        HighlightStyle {
-                            background_color: Some(self.theme.warning.opacity(0.25)),
-                            ..Default::default()
-                        },
-                    )]);
-                    body = body.child(
-                        self.row(format!("hit/{path}/{i}"))
-                            .pl(px(32.))
-                            .child(div().text_color(self.theme.faint).child(pos.0.to_string()))
-                            .child(div().whitespace_nowrap().overflow_hidden().child(text))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_file(path.clone(), Some(pos), cx)
-                            })),
-                    )
-                }
-            }
-        } else if self.query.read(cx).value().trim().is_empty() {
-            body = body.child(self.note(self.t(
-                "Search is gitignore-aware and skips binary files and files over 1 MB.",
-                "搜索会遵循 .gitignore，并跳过二进制文件和超过 1 MB 的文件。",
-            )))
-        } else if self.issue.is_none() {
-            body = body.child(self.note(self.t("Searching…", "正在搜索…")))
-        }
-        column()
-            .size_full()
-            .child(controls)
-            .child(body)
-            .into_any_element()
-    }
-    fn scm_ui(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut body = column()
-            .id("source-control")
-            .size_full()
-            .overflow_y_scroll()
-            .px(px(6.));
-        if let Some(confirm) = &self.confirm {
-            return body
-                .child(self.note(self.t("Discard changes?", "丢弃更改？")))
-                .child(self.note(confirm.path.clone()))
-                .child(self.note(if confirm.untracked {
-                    self.t(
-                        "Untracked files go to the Recycle Bin.",
-                        "未跟踪文件将移到回收站。",
-                    )
-                } else {
-                    self.t(
-                        "Tracked files return to their staged version.",
-                        "已跟踪文件将恢复为暂存区版本。",
-                    )
-                }))
-                .child(
-                    line()
-                        .child(
-                            self.text_button("cancel", self.t("Cancel", "取消"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm = None;
-                                    cx.notify()
-                                })),
-                        )
-                        .child(
-                            self.text_button(
-                                "discard-confirm",
-                                self.t("Discard changes", "丢弃更改"),
-                            )
-                            .danger()
-                            .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
-                        ),
-                )
-                .into_any_element();
-        }
-        let Some(status) = &self.status else {
-            return body
-                .child(self.note(if self.issue.is_none() {
-                    self.t("Loading…", "正在加载…")
-                } else {
-                    ""
-                }))
-                .into_any_element();
-        };
-        let branch = status.branch.as_deref().unwrap_or("HEAD").to_owned();
-        body = body.child(
-            line().py(px(5.)).child(
-                self.text_button("branch", branch)
-                    .icon(glyph(Glyph::GitBranch))
-                    .tooltip(self.t("Switch branch", "切换分支"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.branches.take().is_none() {
-                            this.load_branches(cx)
-                        }
-                        cx.notify()
-                    })),
-            ),
-        );
-        if let Some(list) = &self.branches {
-            for b in &list.branches {
-                let name = b.name.clone();
-                body = body.child(
-                    self.text_button(SharedString::from(format!("branch/{name}")), name.clone())
-                        .icon(glyph(if b.current {
-                            Glyph::Check
-                        } else if b.remote {
-                            Glyph::Globe
-                        } else {
-                            Glyph::GitBranch
-                        }))
-                        .disabled(self.busy || b.current || b.worktree_path.is_some())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.mutation("git.checkout", json!({"branch":name}), cx)
-                        })),
-                )
-            }
-            return body.into_any_element();
-        }
-        let staged = status
-            .changes
-            .iter()
-            .any(|c| c.groups().contains(&Group::Staged));
-        body = body
-            .child(
-                Textarea::new(&self.message)
-                    .h(px(56.))
-                    .accessibility_id("commit-message")
-                    .aria_label(self.t("Commit message", "提交说明"))
-                    .small()
-                    .disabled(self.busy),
-            )
-            .child(
-                line().mt(px(6.)).mb(px(6.)).w_full().child(
-                    self.text_button("commit", self.t("Commit all staged", "提交全部暂存"))
-                        .primary()
-                        .when(staged && !self.busy, |button| {
-                            button.bg(self.theme.accent).text_color(rgb(0xffffff))
-                        })
-                        .w_full()
-                        .h(px(32.))
-                        .disabled(self.busy || !staged)
-                        .on_click(cx.listener(|this, _, _, cx| this.commit(cx))),
-                ),
-            );
-        for group in GROUPS {
-            let changes: Vec<_> = status
-                .changes
-                .iter()
-                .filter(|c| c.groups().contains(&group))
-                .collect();
-            if changes.is_empty() {
-                continue;
-            }
-            let label = match group {
-                Group::Conflicts => self.t("Merge conflicts", "合并冲突"),
-                Group::Staged => self.t("Staged changes", "已暂存的更改"),
-                Group::Changes => self.t("Changes", "更改"),
-                Group::Untracked => self.t("Untracked", "未跟踪"),
-            };
-            let closed = self.closed_groups.contains(&group);
-            body = body.child(
-                self.row(format!("group/{group:?}"))
-                    .mt(px(6.))
-                    .child(glyph(if closed {
-                        Glyph::ChevronRight
-                    } else {
-                        Glyph::ChevronDown
-                    }))
-                    .child(label)
-                    .child(changes.len().to_string())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        toggle(&mut this.closed_groups, &group);
-                        cx.notify()
-                    })),
-            );
-            if closed {
-                continue;
-            }
-            for change in changes {
-                let path = change.path.clone();
-                let staged = group == Group::Staged;
-                let color = match change.letter(group) {
-                    "!" | "D" => self.theme.danger,
-                    "A" | "U" => self.theme.success,
-                    _ => self.theme.warning,
-                };
-                let open = path.clone();
-                let discard = path.clone();
-                let name = self
-                    .row(format!("diff/{group:?}/{path}"))
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_color(color)
-                    .child(glyph(Glyph::File))
-                    .child(div().flex_1().min_w_0().truncate().child(path.clone()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_diff(Target::Git(open.clone(), staged), cx)
-                    }));
-                let mut actions = line().invisible().group_hover("scm-row", |s| s.visible());
-                actions = actions.child(
-                    self.icon(
-                        SharedString::from(format!("stage/{group:?}/{path}")),
-                        if staged { Glyph::Minus } else { Glyph::Plus },
-                        if staged {
-                            self.t("Unstage", "取消暂存")
-                        } else {
-                            self.t("Stage", "暂存")
-                        },
-                    )
-                    .disabled(self.busy)
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.stage(path.clone(), group, cx)),
-                    ),
-                );
-                if !staged && group != Group::Conflicts {
-                    actions = actions.child(
-                        self.icon(
-                            SharedString::from(format!("discard/{discard}")),
-                            Glyph::Undo2,
-                            self.t("Discard changes", "丢弃更改"),
-                        )
-                        .disabled(self.busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.begin_discard(discard.clone(), cx)
-                        })),
-                    )
-                }
-                let row = line()
-                    .group("scm-row")
-                    .pl(px(16.))
-                    .child(name)
-                    .child(actions)
-                    .child(div().w(px(14.)).flex_none().text_color(color).child(change.letter(group).to_owned()));
-                body = body.child(row)
-            }
-        }
-        if status.changes.is_empty() {
-            body = body.child(self.note(self.t("No changes.", "没有更改。")))
-        }
-        body.into_any_element()
-    }
-    pub(super) fn commit(&mut self, cx: &mut Context<Self>) {
-        if self.busy
-            || self.confirm.is_some()
-            || !self.status.as_ref().is_some_and(|s| {
-                s.changes
-                    .iter()
-                    .any(|c| c.groups().contains(&Group::Staged))
-            })
-        {
-            return;
-        }
-        let msg = self.message.read(cx).value().trim().to_owned();
-        if msg.is_empty() {
-            self.issue = Some(self.t("Enter a commit message.", "请输入提交说明。").into());
-            cx.notify();
-            return;
-        }
-        self.mutation("git.commit", json!({"message":msg}), cx)
-    }
-    pub(super) fn reset_message(&mut self, cx: &mut Context<Self>) {
-        self.clear_message = true;
-        cx.notify()
-    }
-    fn review_ui(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut body = column()
-            .id("agent-changes")
-            .size_full()
-            .overflow_y_scroll()
-            .p(px(6.));
-        if self.session.is_none() {
-            return body
-                .child(self.note(self.t("No sessions in this workspace", "此工作区没有会话")))
-                .into_any_element();
-        }
-        if let Some(review) = &self.review {
-            if !review.available || review.checkpoints.is_empty() {
-                body = body.child(
-                    self.note(
-                        review
-                            .reason
-                            .clone()
-                            .unwrap_or_else(|| self.t("No checkpoint yet", "暂无检查点").into()),
-                    ),
-                )
-            }
-            for (index, c) in review
-                .checkpoints
-                .iter()
-                .filter(|c| c.status == "ready")
-                .enumerate()
-            {
-                let id = c.id.clone();
-                let label = if index == 0 {
-                    self.t("Since latest checkpoint", "最新检查点以来")
-                        .to_owned()
-                } else {
-                    c.label.clone().unwrap_or_else(|| c.kind.clone())
-                };
-                body = body.child(
-                    self.text_button(SharedString::from(format!("checkpoint/{id}")), label)
-                        .selected(self.checkpoint.as_ref() == Some(&id))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.review_checkpoint(id.clone(), cx)
-                        })),
-                )
-            }
-        }
-        if let (Some(list), Some(id)) = (&self.review_files, &self.checkpoint) {
-            if list.files.is_empty() {
-                body = body.child(self.note(self.t("No file changes.", "没有文件更改。")))
-            }
-            for f in &list.files {
-                let target = Target::Review {
-                    path: f.path.clone(),
-                    from: id.clone(),
-                    to: self
-                        .review
-                        .as_ref()
-                        .and_then(|r| r.end_of(id))
-                        .map(str::to_owned),
-                };
-                let counts = if f.binary == Some(true) {
-                    self.t("Binary", "二进制").into()
-                } else {
-                    format!("+{}  −{}", f.added.unwrap_or(0), f.removed.unwrap_or(0))
-                };
-                body = body.child(
-                    self.row(format!("review/{}", f.path))
-                        .child(glyph(Glyph::File))
-                        .child(div().flex_1().child(f.path.clone()))
-                        .child(counts)
-                        .child(f.status.clone())
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.open_diff(target.clone(), cx)),
-                        ),
-                )
-            }
-        }
-        body.into_any_element()
-    }
-    fn detail_ui(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn detail_ui(&self, cx: &mut Context<Self>) -> AnyElement {
         match &self.detail {
             Detail::Loading => self
                 .note(self.t("Loading…", "正在加载…"))
@@ -719,6 +249,11 @@ impl Workbench {
 }
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.scm.actions.clear_stash)
+            && let Some(input) = &self.scm.actions.stash_message
+        {
+            input.update(cx, |field, cx| field.set_value("", window, cx));
+        }
         if self.clear_message {
             self.clear_message = false;
             self.message.update(cx, |s, cx| s.set_value("", window, cx));
@@ -764,15 +299,18 @@ impl Render for Workbench {
             .text_color(self.theme.text)
             .bg(self.theme.background)
             .when(self.strip, |this| this.child(strip));
+        let inline_detail = self.target.is_some() && !self.file_is_active();
         if self.visible {
             let mut header = line()
-                .h(px(44.))
+                .h(px(43.))
+                .pt(px(10.))
                 .flex_shrink_0()
                 .pl(px(14.))
                 .pr(px(6.))
+                .gap(px(2.))
                 .border_b_1()
                 .border_color(self.theme.border);
-            if self.target.is_some() {
+            if inline_detail {
                 header = header.child(
                     self.icon("back", Glyph::ArrowLeft, self.t("Back", "返回"))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -781,11 +319,11 @@ impl Render for Workbench {
                         })),
                 )
             }
-            let title = self
-                .target
-                .as_ref()
-                .map(|t| t.path())
-                .unwrap_or_else(|| self.title(self.view));
+            let title = if inline_detail {
+                self.target.as_ref().unwrap().path()
+            } else {
+                self.title(self.view)
+            };
             header = header.child(
                 div()
                     .flex_1()
@@ -794,50 +332,41 @@ impl Render for Workbench {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title.to_owned()),
             );
-            if let Detail::Text(b) = &self.detail {
-                header = header.child(
-                    self.text_button("save", self.t("Save", "保存"))
-                        .disabled(b.readonly || self.busy || !self.dirty(cx))
-                        .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                );
+            if !inline_detail && self.view == View::Files {
+                header = self.files_header(header, cx);
+            } else {
+                if !inline_detail {
+                    header = match self.view {
+                        View::SourceControl => self.scm_header(header, cx),
+                        View::AgentChanges => self.review_header(header, cx),
+                        _ => header,
+                    };
+                }
+                if inline_detail || !matches!(self.view, View::SourceControl | View::Search) {
+                    header = header.child(self.refresh_button(cx));
+                }
             }
-            header = header
-                .child(
-                    self.icon("refresh", Glyph::RotateCw, self.t("Refresh", "刷新"))
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.dirty(cx) {
-                                this.confirm_reload = true;
-                                cx.notify();
-                                return;
-                            }
-                            this.issue = None;
-                            this.refresh(cx)
-                        })),
-                )
-                .child(
-                    self.icon("close", Glyph::X, self.t("Close side bar", "关闭侧栏"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.visible = false;
-                            cx.emit(WorkbenchEvent::Closed);
-                            cx.notify()
-                        })),
-                );
-            let body = if self.target.is_some() {
+            header = header.child(
+                self.icon("close", Glyph::X, self.t("Close side bar", "关闭侧栏"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hide(cx);
+                        cx.emit(WorkbenchEvent::Closed);
+                    })),
+            );
+            let body = if inline_detail {
                 self.detail_ui(cx)
             } else {
                 match self.view {
-                    View::Files => self.files_ui(cx),
-                    View::Search => self.search_ui(cx),
-                    View::SourceControl => self.scm_ui(cx),
-                    View::AgentChanges => self.review_ui(cx),
+                    View::Files => self.files_tree_ui(cx),
+                    View::Search => self.search_ui(window, cx),
+                    View::SourceControl => self.parity_scm_ui(cx),
+                    View::AgentChanges => self.parity_review_ui(cx),
                 }
             };
             let mut card = column()
                 .flex_1()
                 .overflow_hidden()
-                .rounded(px(8.))
-                .border_1()
+                .border_l_1()
                 .border_color(self.theme.border)
                 .bg(self.theme.panel)
                 .child(header);
@@ -880,6 +409,17 @@ impl Render for Workbench {
             }
             base = base.child(card.child(column().flex_1().overflow_hidden().child(body)))
         }
+        let base = if self.strip
+            && let Some(doc) = self.workspace_body(window, cx)
+        {
+            div()
+                .flex()
+                .size_full()
+                .child(div().flex_1().min_w_0().child(doc))
+                .child(div().w(px(304.)).flex_none().child(base))
+        } else {
+            base
+        };
         base.on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
             let k = &event.keystroke;
             if k.modifiers.control && k.key == "s" && matches!(this.detail, Detail::Text(_)) {
