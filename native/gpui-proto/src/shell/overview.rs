@@ -3,6 +3,8 @@ use super::*;
 impl Shell {
     pub(super) fn open_catalogue(&mut self, scope: WbScope, cx: &mut Context<Self>) {
         if self.projects.iter().any(|p| p.id == scope.project_id) {
+            self.draft_visit += 1; // ux-w3
+            self.picker = None;
             self.visible_room(None, cx);
             self.page = Page::Session;
             self.menu = None;

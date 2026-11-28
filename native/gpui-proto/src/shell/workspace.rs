@@ -448,9 +448,9 @@ impl Shell {
                     .id("new-tab")
                     .accessibility_id("new-tab")
                     .role(Role::Button)
-                    .aria_label(if self.zh { "打开会话" } else { "Open session" })
+                    .aria_label(if self.zh { "新会话" } else { "New session" }) // ux-w3
                     .tooltip({
-                        let text = if self.zh { "打开会话" } else { "Open session" };
+                        let text = if self.zh { "新会话" } else { "New session" };
                         move |window, cx| crate::tooltip(text, window, cx)
                     })
                     .flex_none()
@@ -462,7 +462,7 @@ impl Shell {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| this.pick_session(window, cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx))) // ux-w3
                     .child(icon("plus", 15., p.muted)),
             )
             .child(div().flex_1())
@@ -1104,6 +1104,7 @@ impl Shell {
             return;
         };
         self.panes.menu = None;
+        let visit = self.draft_visit; // ux-w3: a late fork stays a notification after navigation.
         let request = self.store.read(cx).request(
             "chat.fork",
             serde_json::json!({
@@ -1126,7 +1127,11 @@ impl Shell {
                         if !this.sessions.iter().any(|session| session.id == id) {
                             this.sessions.push(child);
                         }
-                        this.pending_open = Some(id);
+                        if this.draft_visit == visit && this.page == Page::Session && !this.covered() {
+                            this.pending_open = Some(id);
+                        } else {
+                            this.created_notices.push((id, None));
+                        }
                     }
                     cx.notify();
                 });

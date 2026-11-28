@@ -381,10 +381,12 @@ impl Shell {
             .invisible()
             .group_hover("catalog-row", |s| s.visible())
             .child(
-                button("terminal", if zh { "新建终端" } else { "New terminal" })
-                    .on_click(cx.listener(move |s, _, _, cx| {
+                button("terminal", if zh { "新会话" } else { "New session" }) // ux-w3
+                    .on_click(cx.listener(move |s, _, w, cx| {
                         cx.stop_propagation();
-                        s.new_terminal(project.clone(), path.clone(), cx);
+                        s.open_new_draft(crate::new_session::DraftScope {
+                            project_id: Some(project.clone()), worktree_path: path.clone(), ..Default::default()
+                        }, w, cx);
                     }))
                     .child(icon("plus", 13., p.muted)),
             )

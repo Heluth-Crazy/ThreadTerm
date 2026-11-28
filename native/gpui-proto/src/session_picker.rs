@@ -8,6 +8,7 @@ use super::Shell;
 use crate::{icon, sidebar};
 
 pub(super) struct SessionPicker {
+    all_projects: bool,
     input: Entity<InputState>,
     project: Option<String>,
     folder: String,
@@ -94,7 +95,8 @@ impl Shell {
         )
     }
 
-    pub(super) fn pick_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn pick_session(&mut self, window: &mut Window, cx: &mut Context<Self>) { // ux-w3
+        let all_projects = self.visible_draft(cx).is_some();
         let scope = self.panel_scope(cx);
         let project = scope.as_ref().map(|s| s.project_id.clone());
         let root = self.projects.iter().find(|p| Some(&p.id) == project.as_ref())
@@ -138,6 +140,7 @@ impl Shell {
         );
         input.update(cx, |input, cx| input.focus(window, cx));
         self.session_picker = Some(SessionPicker {
+            all_projects,
             input,
             project,
             folder,
@@ -159,14 +162,17 @@ impl Shell {
             .iter()
             .filter(|s| {
                 self.store.read(cx).page_visibility(s) == "active"
-                    && available(
+                    && if picker.all_projects {
+                        !s.archived && s.code_review.is_none()
+                            && format!("{} {}", s.title, s.provider).to_lowercase().contains(&query)
+                    } else { available(
                         s,
                         picker.project.as_deref(),
                         &picker.folder,
                         &picker.project_root,
                         &self.tabs,
                         &query,
-                    )
+                    ) }
             })
             .collect()
     }

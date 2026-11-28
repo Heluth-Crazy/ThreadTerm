@@ -176,6 +176,7 @@ pub struct ProviderCapability {
     pub install: Option<Value>,
     #[serde(rename = "signIn")]
     pub sign_in: Option<Value>,
+    pub remote_sign_in: Option<Value>, // ux-w3: prefer the remote command on paired computers.
     pub homepage: Option<String>,
 }
 

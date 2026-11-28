@@ -1292,9 +1292,8 @@ impl Shell {
                             false,
                             false,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.menu = None;
-                            this.new_terminal(terminal_project.clone(), None, cx);
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.new_terminal(terminal_project.clone(), None, w, cx); // ux-w3
                         })),
                     )
                     .child(note(t("Local catalogue only; files and Agent CLI history are retained.", "仅本应用归档，不影响磁盘或 Agent CLI"), p))
@@ -1454,9 +1453,8 @@ impl Shell {
                             false,
                             false,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.menu = None;
-                            this.new_terminal(project_id.clone(), Some(terminal_path.clone()), cx);
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.new_terminal(project_id.clone(), Some(terminal_path.clone()), w, cx); // ux-w3
                         })),
                     )
                     .child(note(
@@ -1521,22 +1519,13 @@ impl Shell {
         &mut self,
         project_id: String,
         path: Option<String>,
+        window: &mut Window, // ux-w3
         cx: &mut Context<Self>,
     ) {
-        let Some(project) = self.projects.iter().find(|p| p.id == project_id) else {
-            return;
-        };
-        let mut form = crate::new_session::NewSession::new(
-            self.store.clone(),
-            cx.weak_entity(),
-            self.p,
-            self.zh,
-            Some(project_id),
-        );
-        form.cwd = Some(path.unwrap_or_else(|| project.path.clone()));
         self.menu = None;
-        self.picker = Some(cx.new(|_| form));
-        cx.notify();
+        self.open_new_draft(crate::new_session::DraftScope {
+            project_id: Some(project_id), worktree_path: path, agent: Some("shell".into()), ..Default::default()
+        }, window, cx);
     }
 
     pub(super) fn render_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
