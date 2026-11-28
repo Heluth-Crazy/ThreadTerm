@@ -1,5 +1,59 @@
 use super::*;
 
+const DEFAULT_MODELS_FILE: &str = "agent-default-models.json";
+const DEFAULT_MODELS_LOCK: &str = "agent-default-models.lock";
+static DEFAULT_MODELS_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn read_default_models(root: &std::path::Path) -> Value {
+    std::fs::read(root.join(DEFAULT_MODELS_FILE))
+        .ok()
+        .and_then(|contents| serde_json::from_slice::<Value>(&contents).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+fn persist_default_model(
+    root: &std::path::Path,
+    agent_id: &str,
+    model: &str,
+) -> anyhow::Result<Value> {
+    use std::io::Write as _;
+    std::fs::create_dir_all(root)?;
+    // Detached native windows share this process lock. The file lock also
+    // protects a second process during an upgrade/relaunch overlap.
+    let _guard = DEFAULT_MODELS_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let file_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(DEFAULT_MODELS_LOCK))?;
+    file_lock.lock()?;
+    let mut models = read_default_models(root);
+    if !models[agent_id].is_object() {
+        models[agent_id] = json!({});
+    }
+    models[agent_id]["model"] = json!(model);
+    let mut file = tempfile::NamedTempFile::new_in(root)?;
+    file.write_all(&serde_json::to_vec_pretty(&models)?)?;
+    file.flush()?;
+    file.persist(root.join(DEFAULT_MODELS_FILE))?;
+    Ok(models)
+}
+
+pub(crate) fn default_model(
+    profile_root: Option<std::path::PathBuf>,
+    agent_id: &str,
+) -> Option<String> {
+    let root = profile_root?;
+    read_default_models(&root)[agent_id]["model"]
+        .as_str()
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
+}
+
 fn agents_from(list: &Value) -> Vec<&Value> {
     let order = [
         "codex", "claude", "kimi", "gemini", "opencode", "grok", "pi",
@@ -29,7 +83,132 @@ fn run_settled(agent: &Value, kind: &str, exit: Option<i64>) -> bool {
             _ => agent["installed"] == true,
         }
 }
+fn sign_in_status(installed: bool, auth: Option<&str>, zh: bool) -> &'static str {
+    match (installed, auth) {
+        (false, _) => tr(zh, "未安装", "Not installed"),
+        (_, Some("authenticated")) => tr(zh, "已登录", "Signed in"),
+        (_, Some("unauthenticated")) => tr(zh, "未登录", "Not signed in"),
+        _ => tr(zh, "登录状态未知", "Sign-in status unknown"),
+    }
+}
+
+fn sign_in_command(agent: &Value, peer: bool) -> &Value {
+    let (preferred, fallback) = if peer {
+        (&agent["remoteSignIn"], &agent["signIn"])
+    } else {
+        (&agent["signIn"], &agent["remoteSignIn"])
+    };
+    if preferred.is_object() {
+        preferred
+    } else {
+        fallback
+    }
+}
+fn model_choices(state: &Value) -> Option<Value> {
+    state["options"].as_array().and_then(|options| {
+        options
+            .iter()
+            .find(|option| {
+                option["category"] == "model"
+                    || option["id"]
+                        .as_str()
+                        .is_some_and(|id| id.to_ascii_lowercase().contains("model"))
+            })
+            .map(|option| option["choices"].clone())
+    })
+}
+fn display_arguments(agent: &Value) -> String {
+    for key in ["arguments", "args"] {
+        if let Some(value) = agent[key].as_str().filter(|value| !value.is_empty()) {
+            return value.to_owned();
+        }
+        if let Some(values) = agent[key].as_array() {
+            let rendered = values
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !rendered.is_empty() {
+                return rendered;
+            }
+        }
+    }
+    "—".into()
+}
 impl Dialog {
+    fn ensure_agent_models(&mut self, provider: &str, cx: &mut Context<Self>) {
+        if self.draft["modelOptionsProvider"] == provider
+            && !self.draft["modelOptionsGeneration"].is_null()
+        {
+            return;
+        }
+        let session = self
+            .store
+            .read(cx)
+            .sessions
+            .iter()
+            .find(|session| {
+                session.provider == provider && session.mode == "chat" && !session.archived
+            })
+            .cloned();
+        self.draft["modelOptionsProvider"] = json!(provider);
+        let generation = self.draft["modelOptionsGeneration"].as_u64().unwrap_or(0) + 1;
+        self.draft["modelOptionsGeneration"] = json!(generation);
+        let Some(session) = session else {
+            self.resources.insert(
+                "agent-model-options",
+                json!({"provider":provider,"generation":generation,"state":"no-session"}),
+            );
+            return;
+        };
+        self.resources.insert(
+            "agent-model-options",
+            json!({"provider":provider,"generation":generation,"state":"loading"}),
+        );
+        let request = self
+            .store
+            .read(cx)
+            .request("chat.options", json!({"sessionId":session.id}));
+        let provider = provider.to_owned();
+        cx.spawn(async move |this, cx| {
+            let response = request.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.draft["modelOptionsProvider"] != provider || s.draft["modelOptionsGeneration"].as_u64() != Some(generation) { return; }
+                let (state, models) = match response {
+                    Ok(state) => {
+                        let models = model_choices(&state).unwrap_or(Value::Null);
+                        (if models.is_array() { "ready" } else { "unsupported" }, models)
+                    }
+                    Err(_) => ("unavailable", Value::Null),
+                };
+                s.resources.insert("agent-model-options", json!({"provider":provider,"generation":generation,"state":state,"models":models}));
+                cx.notify();
+            });
+        }).detach();
+    }
+    fn default_models(&mut self, cx: &App) -> Value {
+        if self.draft["agentDefaults"].is_null() {
+            self.draft["agentDefaults"] = self
+                .store
+                .read(cx)
+                .browser_profile_root()
+                .map_or_else(|| json!({}), |root| read_default_models(&root));
+        }
+        self.draft["agentDefaults"].clone()
+    }
+
+    fn save_default_model(&mut self, agent_id: &str, model: &str, cx: &App) {
+        let Some(root) = self.store.read(cx).browser_profile_root() else {
+            return;
+        };
+        match persist_default_model(&root, agent_id, model) {
+            Ok(defaults) => {
+                self.draft["agentDefaults"] = defaults;
+                self.issue = None;
+            }
+            Err(error) => self.issue = Some(error.to_string()),
+        }
+    }
     pub(super) fn load_install_runs(&mut self, cx: &App) {
         if self.draft["installRuns"].is_null() {
             self.draft["installRuns"] = self
@@ -170,6 +349,11 @@ impl Dialog {
         let p = self.p;
         let list = self.resource("provider.list").clone();
         let agents = agents_from(&list);
+        if let Some(selected) = self.detail.clone()
+            && let Some(agent) = agents.iter().find(|agent| string(agent, "id") == selected)
+        {
+            return self.agent_settings_page(agent, zh, w, cx);
+        }
         let installed = agents
             .iter()
             .filter(|v| v["installed"] == true && v["auth"] != "unauthenticated")
@@ -234,14 +418,9 @@ impl Dialog {
             } else if failed && run["kind"] != "update" {
                 tr(zh, "安装失败", "Install failed")
             } else {
-                match (installed, agent["auth"].as_str()) {
-                    (false, _) => tr(zh, "未安装", "Not installed"),
-                    (_, Some("authenticated")) => tr(zh, "已登录", "Signed in"),
-                    (_, Some("unauthenticated")) => tr(zh, "未登录", "Not signed in"),
-                    _ => tr(zh, "登录状态未知", "Sign-in status unknown"),
-                }
+                sign_in_status(installed, agent["auth"].as_str(), zh)
             };
-            let expanded = self.detail.as_deref() == Some(id);
+            let expanded = false;
             let details_id = id.to_owned();
             let active_sessions = self
                 .store
@@ -272,7 +451,8 @@ impl Dialog {
                             .aria_label(name.to_owned())
                             .cursor_pointer()
                             .on_click(cx.listener(move |s, _, _, cx| {
-                                s.detail = (!expanded).then(|| details_id.clone());
+                                s.agent_list_offset = Some(s.body_scroll.offset());
+                                s.detail = Some(details_id.clone());
                                 cx.notify();
                             }))
                             .flex_1()
@@ -304,11 +484,7 @@ impl Dialog {
                             ))
                             .child(div().text_size(px(12.)).text_color(p.muted).child(state)),
                     );
-            let signin = if self.store.read(cx).is_peer() {
-                agent.get("remoteSignIn").unwrap_or(&agent["signIn"])
-            } else {
-                &agent["signIn"]
-            };
+            let signin = sign_in_command(agent, self.store.read(cx).is_peer());
             let primary = if running || failed {
                 None
             } else if !installed
@@ -482,7 +658,8 @@ impl Dialog {
                                     "update" => s.confirmation = Some((kind.into(), a.clone())),
                                     "homepage" => cx.open_url(string(&a, kind)),
                                     "details" => {
-                                        s.detail = (!expanded).then(|| string(&a, "id").to_owned())
+                                        s.agent_list_offset = Some(s.body_scroll.offset());
+                                        s.detail = Some(string(&a, "id").to_owned())
                                     }
                                     _ => cx.write_to_clipboard(ClipboardItem::new_string(
                                         string(&a[&kind[5..]], "display").into(),
@@ -565,16 +742,255 @@ impl Dialog {
                         .child(button("agent-confirm-run",tr(zh,"运行","Run"),p).on_click(cx.listener(move|s,_,_,cx|s.agent_command(a.clone(),&kind,cx))))));
             }
         }
-        column()
-            .child(rows)
-            .children(self.provider_auth(zh, w, cx))
-            .child(self.proxy(zh, w, cx))
+        column().child(rows)
+    }
+
+    fn agent_settings_page(
+        &mut self,
+        agent: &Value,
+        zh: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = self.p;
+        let id = string(agent, "id").to_owned();
+        let name = string(agent, "name").to_owned();
+        let installed = agent["installed"] == true;
+        let signed_in = agent["auth"] == "authenticated";
+        let signin = sign_in_command(agent, self.store.read(cx).is_peer());
+        let detail_menu = format!("agent-detail-menu-{id}");
+        let detail_menu_action = detail_menu.clone();
+        let mut status_actions = row().w_auto();
+        if installed && signin.is_object() {
+            let sign_in_agent = agent.clone();
+            status_actions = status_actions.child(
+                button(
+                    format!("agent-detail-signin-{id}"),
+                    if signed_in {
+                        tr(zh, "重新登录", "Sign in again")
+                    } else {
+                        tr(zh, "登录", "Sign in")
+                    },
+                    p,
+                )
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.agent_command(sign_in_agent.clone(), "signIn", cx)
+                })),
+            );
+        }
+        status_actions = status_actions.child(
+            button(detail_menu.clone(), "⋯", p)
+                .aria_label(tr(zh, "更多操作", "More actions"))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.popup = Some(detail_menu_action.clone());
+                    cx.notify()
+                })),
+        );
+        let version = string(agent, "version");
+        let path = string(agent, "executablePath");
+        let state = sign_in_status(installed, agent["auth"].as_str(), zh);
+        let mut status = card(p).child(
+            row()
+                .gap(px(10.))
+                .child(crate::tile(&id, 28., &p))
+                .child(
+                    column()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+                                .child(hint(if version.is_empty() { "—".into() } else { version.to_owned() }, p).min_w_0().truncate()),
+                        )
+                        .child(hint(
+                            format!("{state} · {}", if path.is_empty() { "—" } else { path }),
+                            p,
+                        ).min_w_0().truncate()),
+                )
+                .child(status_actions),
+        );
+        if self.popup.as_deref() == Some(detail_menu.as_str()) {
+            let diagnostics = format!(
+                "{}\n{}\n{}",
+                string(agent, "version"),
+                string(agent, "executablePath"),
+                string(agent, "reason")
+            );
+            status = status.child(
+                row()
+                    .child(
+                        button("agent-detail-refresh", tr(zh, "重新检测", "Check again"), p)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.popup = None;
+                                s.load("provider.refresh", cx);
+                                s.load("provider.list", cx);
+                            })),
+                    )
+                    .child(
+                        button(
+                            "agent-detail-copy-diagnostics",
+                            tr(zh, "复制诊断", "Copy diagnostics"),
+                            p,
+                        )
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                diagnostics.clone().into(),
+                            ))
+                        }),
+                    ),
+            );
+        }
+        let status = self.indexed_card(&format!("agent-status-{id}"), status);
+        let mut page = column().child(status);
+        if id == "grok" {
+            page = page.child(self.proxy(zh, w, cx));
+        }
+        if id == "antigravity" {
+            page = page.children(self.provider_auth(zh, w, cx));
+        }
+        self.ensure_agent_models(&id, cx);
+        let defaults = self.default_models(cx);
+        let stored_model = defaults[&id]["model"]
+            .as_str()
+            .unwrap_or(string(agent, "defaultModel"));
+        let discovered = self.resource("agent-model-options").clone();
+        let mut models: Vec<(String, String)> =
+            if discovered["provider"] == id && discovered["state"] == "ready" {
+                items(&discovered["models"])
+                    .filter_map(|model| {
+                        let value = string(model, "value");
+                        (!value.is_empty()).then(|| {
+                            let name = string(model, "name");
+                            (
+                                value.to_owned(),
+                                if name.is_empty() {
+                                    value.to_owned()
+                                } else {
+                                    name.to_owned()
+                                },
+                            )
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        if !stored_model.is_empty() && !models.iter().any(|(model, _)| model == stored_model) {
+            models.insert(0, (stored_model.into(), stored_model.into()));
+        }
+        let model_card = if discovered["provider"] == id && discovered["state"] == "loading" {
+            card(p).child(labels(
+                tr(zh, "新会话默认模型", "Default model for new sessions"),
+                tr(
+                    zh,
+                    "正在从该智能体的现有聊天读取可用模型…",
+                    "Reading available models from an existing chat…",
+                ),
+                p,
+            ))
+        } else if discovered["provider"] == id && discovered["state"] == "no-session" {
+            card(p).child(labels(
+                tr(zh, "新会话默认模型", "Default model for new sessions"),
+                tr(
+                    zh,
+                    "先打开此智能体的任一聊天，以读取它提供的模型。",
+                    "Open any chat for this agent first to read its available models.",
+                ),
+                p,
+            ))
+        } else if discovered["provider"] == id && discovered["state"] == "unsupported" {
+            card(p).child(labels(
+                tr(zh, "新会话默认模型", "Default model for new sessions"),
+                tr(
+                    zh,
+                    "该智能体未提供可选择的模型。",
+                    "This agent did not provide selectable models.",
+                ),
+                p,
+            ))
+        } else if discovered["provider"] == id && discovered["state"] == "unavailable" {
+            card(p).child(labels(
+                tr(zh, "新会话默认模型", "Default model for new sessions"),
+                tr(
+                    zh,
+                    "暂时无法读取此智能体的模型。",
+                    "The agent's models cannot be read right now.",
+                ),
+                p,
+            ))
+        } else if models.is_empty() {
+            card(p).child(labels(
+                tr(zh, "新会话默认模型", "Default model for new sessions"),
+                tr(
+                    zh,
+                    "此智能体不提供可选择的模型。",
+                    "This agent does not provide selectable models.",
+                ),
+                p,
+            ))
+        } else {
+            let agent_id = id.clone();
+            card(p).child(
+                row()
+                    .child(labels(
+                        tr(zh, "新会话默认模型", "Default model for new sessions"),
+                        tr(
+                            zh,
+                            "只影响之后创建的会话。",
+                            "Only affects sessions created after this change.",
+                        ),
+                        p,
+                    ))
+                    .child(self.select(
+                        format!("agent-default-model-picker-{id}"),
+                        models,
+                        stored_model,
+                        move |s, model, _, cx| {
+                            s.save_default_model(&agent_id, model, cx);
+                            cx.notify()
+                        },
+                        cx,
+                    )),
+            )
+        };
+        let model_card = self.indexed_card(&format!("agent-default-model-{id}"), model_card);
+        let arguments = display_arguments(agent);
+        let advanced = card(p)
+                .child(labels(
+                    tr(zh, "高级", "Advanced"),
+                    tr(
+                        zh,
+                        "可执行文件、参数和版本诊断。",
+                        "Executable, arguments, and version diagnostics.",
+                    ),
+                    p,
+                ))
+                .child(
+                    row()
+                        .child(tr(zh, "可执行文件", "Executable"))
+                        .child(hint(string(agent, "executablePath").to_owned(), p)),
+                )
+                .child(
+                    row()
+                        .child(tr(zh, "参数", "Arguments"))
+                        .child(hint(arguments, p)),
+                )
+                .child(
+                    row()
+                        .child(tr(zh, "版本诊断", "Version diagnostics"))
+                        .child(hint(string(agent, "reason").to_owned(), p)),
+                );
+        let advanced = self.indexed_card(&format!("agent-advanced-{id}"), advanced);
+        page.child(model_card).child(advanced)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{json, run_settled};
+    use super::{default_model, display_arguments, json, model_choices, persist_default_model, run_settled};
     #[test]
     fn failed_updates_remain_actionable_and_installs_follow_detection() {
         let cap = json!({"installed":true});
@@ -586,5 +1002,38 @@ mod tests {
             "nodeInstall",
             Some(0)
         ));
+    }
+    #[test]
+    fn an_unreported_sign_in_state_stays_unknown() {
+        assert_eq!(super::sign_in_status(true, Some("unknown"), true), "登录状态未知");
+        assert_eq!(super::sign_in_status(true, None, false), "Sign-in status unknown");
+        assert_eq!(super::sign_in_status(true, Some("unauthenticated"), true), "未登录");
+    }
+
+    #[test]
+    fn model_choices_uses_the_runtime_model_category() {
+        let state = json!({"options":[
+            {"id":"thinking","category":"thinking","choices":[{"value":"high"}]},
+            {"id":"model","category":"model","choices":[{"value":"gpt-5","name":"GPT-5"}]}
+        ]});
+        assert_eq!(model_choices(&state).unwrap()[0]["value"], "gpt-5");
+        assert!(model_choices(&json!({"options":[]})).is_none());
+    }
+    #[test]
+    fn default_model_updates_merge_concurrent_agent_choices() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().to_owned();
+        let second = first.clone();
+        let a = std::thread::spawn(move || persist_default_model(&first, "grok", "grok-4"));
+        let b = std::thread::spawn(move || persist_default_model(&second, "codex", "gpt-5"));
+        a.join().unwrap().unwrap();
+        b.join().unwrap().unwrap();
+        assert_eq!(default_model(Some(root.path().to_owned()), "grok").as_deref(), Some("grok-4"));
+        assert_eq!(default_model(Some(root.path().to_owned()), "codex").as_deref(), Some("gpt-5"));
+    }
+    #[test]
+    fn advanced_arguments_do_not_mislabel_sign_in_commands() {
+        assert_eq!(display_arguments(&json!({"arguments":["--foo","bar"]})), "--foo bar");
+        assert_eq!(display_arguments(&json!({"signIn":{"display":"login"}})), "—");
     }
 }

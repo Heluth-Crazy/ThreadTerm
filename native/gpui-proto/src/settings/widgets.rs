@@ -111,7 +111,7 @@ pub(crate) fn toggle(
 
 impl Dialog {
     pub(super) fn settings_toggle(
-        &self,
+        &mut self,
         id: &str,
         label: &str,
         on: bool,
@@ -119,11 +119,19 @@ impl Dialog {
         enabled: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let highlighted = self.target_is(id);
+        let anchor = self.scroll_anchor(id);
         toggle(id.to_owned(), label.to_owned(), on, self.p)
+            .anchor_scroll(Some(anchor))
             // The desktop switch control is 24 px tall. Together with the
             // card's 12 px rhythm, this preserves its 36 px row cadence.
             .h(px(24.))
             .items_center()
+            .when(highlighted, |d| {
+                d.bg(self.p.primary.opacity(0.28))
+                    .border_2()
+                    .border_color(self.p.primary)
+            })
             .when(!enabled || self.saving, |d| d.opacity(0.45))
             .when(enabled && !self.saving, |d| {
                 d.on_click(cx.listener(move |s, _, _, cx| s.patch(patch.clone(), cx)))
@@ -131,7 +139,7 @@ impl Dialog {
     }
 
     pub(super) fn select(
-        &self,
+        &mut self,
         id: impl Into<String>,
         options: Vec<(String, String)>,
         value: &str,
@@ -148,6 +156,8 @@ impl Dialog {
         let opened = self.popup.as_ref() == Some(&id);
         let upwards = self.draft["menuUpwards"] == true;
         let height = (options.len() as f32 * 26. + 8.).min(244.);
+        let highlighted = self.target_is(&id);
+        let anchor = self.scroll_anchor(&id);
         let trigger = id.clone();
         let pick = std::rc::Rc::new(on_pick);
         div()
@@ -155,10 +165,16 @@ impl Dialog {
             .flex_none()
             .child(
                 button(id.clone(), active, p)
+                    .anchor_scroll(Some(anchor))
                     .gap(px(8.))
                     .min_w(px(if id == "default-shell" { 192. } else { 52. }))
                     .justify_between()
                     .child(icon("chevrons-up-down", 12., p.muted))
+                    .when(highlighted, |d| {
+                        d.bg(p.primary.opacity(0.22))
+                            .border_2()
+                            .border_color(p.primary)
+                    })
                     .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
                         let bottom = (f32::from(w.viewport_size().height)
                             + (f32::from(w.viewport_size().height) * 0.9).min(610.))
@@ -212,7 +228,8 @@ impl Dialog {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        self.fields
+        let field = self
+            .fields
             .entry(id.to_owned())
             .or_insert_with(|| {
                 cx.new(|cx| {
@@ -221,7 +238,11 @@ impl Dialog {
                     field
                 })
             })
-            .clone()
+            .clone();
+        if self.target_is(id) {
+            field.update(cx, |field, cx| field.focus(w, cx));
+        }
+        field
     }
     pub(super) fn value(&self, id: &str, cx: &App) -> String {
         self.fields

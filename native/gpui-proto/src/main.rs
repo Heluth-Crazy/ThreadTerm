@@ -11,6 +11,7 @@ mod assets;
 mod browser;
 mod chat;
 mod desktop;
+mod desktop_preferences; // ux-w4
 mod island;
 mod machines;
 mod new_session;
@@ -190,7 +191,11 @@ fn main() {
     let flag = |name: &str| args.iter().any(|a| a == name);
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let theme = if flag("--light") { Some(false) } else if flag("--dark") { Some(true) } else { None };
+    // ux-w4: a manual launch always opens the main window.
+    let start_in_tray = cfg!(windows) && !flag("--fixture") && flag("--login-start")
+        && desktop_preferences::Preferences::load(browser::native_root().as_deref()).start_in_tray;
     let options = Options {
+        start_in_tray,
         fixture: flag("--fixture"),
         detached: false,
         theme,
@@ -213,8 +218,8 @@ fn main() {
             .chars()
             .filter(char::is_ascii_alphanumeric)
             .collect();
-        if !desktop::first_instance(&key) {
-            eprintln!("ThreadTerm is already running; brought it forward");
+        if !desktop::first_instance(&key, !flag("--login-start")) {
+            eprintln!("ThreadTerm is already running");
             return;
         }
     }
@@ -241,6 +246,7 @@ fn main() {
             return;
         }
         let window_options = WindowOptions {
+            show: !start_in_tray, focus: !start_in_tray, // ux-w4
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1420.), px(880.)), cx))),
             titlebar: Some(TitlebarOptions { title: Some("ThreadTerm".into()), appears_transparent: true, traffic_light_position: None }),
             // The shell supplies the opaque, rounded application surface. Keeping the

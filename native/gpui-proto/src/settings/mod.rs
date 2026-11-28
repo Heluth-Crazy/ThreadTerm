@@ -1,5 +1,6 @@
 //! SettingsDialog.tsx, rendered as a GPUI overlay over the current workspace.
 mod agents;
+pub(crate) use agents::default_model;
 mod appearance;
 mod browser;
 mod colors;
@@ -31,7 +32,479 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use widgets::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettingFieldDef {
+    tab: &'static str,
+    target: &'static str,
+    agent: Option<&'static str>,
+    cn: &'static str,
+    en: &'static str,
+    description_cn: &'static str,
+    description_en: &'static str,
+    aliases: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SettingField {
+    tab: &'static str,
+    target: String,
+    agent: Option<String>,
+    cn: String,
+    en: String,
+    description_cn: String,
+    description_en: String,
+    aliases: String,
+}
+
+impl From<SettingFieldDef> for SettingField {
+    fn from(field: SettingFieldDef) -> Self {
+        Self {
+            tab: field.tab,
+            target: field.target.into(),
+            agent: field.agent.map(str::to_owned),
+            cn: field.cn.into(),
+            en: field.en.into(),
+            description_cn: field.description_cn.into(),
+            description_en: field.description_en.into(),
+            aliases: field.aliases.into(),
+        }
+    }
+}
+
+// User-visible settings fields. Action-only controls point at the card that
+// explains their effect. Provider status/default/advanced fields are derived
+// from provider.list by matching_fields, so plugin agents are searchable too.
+const FIELDS: &[SettingFieldDef] = &[
+    SettingFieldDef {
+        tab: "appearance", target: "settings-appearance-mode", agent: None,
+        cn: "外观模式", en: "Appearance mode",
+        description_cn: "跟随系统，或使用浅色、深色外观", description_en: "Follow the system or use light or dark appearance",
+        aliases: "外观 appearance 自动 auto 浅色 light 深色 dark",
+    },
+    SettingFieldDef {
+        tab: "appearance",
+        target: "settings-language",
+        agent: None,
+        cn: "显示语言",
+        en: "Display language",
+        description_cn: "切换所有窗口的界面语言",
+        description_en: "Change the interface language across all windows",
+        aliases: "语言 language 中文 english",
+    },
+    SettingFieldDef {
+        tab: "appearance",
+        target: "settings-theme",
+        agent: None,
+        cn: "主题",
+        en: "Theme",
+        description_cn: "选择、调整、导入或导出界面主题",
+        description_en: "Choose, customize, import or export an interface theme",
+        aliases: "外观 theme 颜色 color 配色 preset 主题包 theme pack 导入 export",
+    },
+    SettingFieldDef {
+        tab: "controls",
+        target: "showMainWindow",
+        agent: None,
+        cn: "命令面板快捷键",
+        en: "Command palette shortcut",
+        description_cn: "打开命令面板的全局组合键",
+        description_en: "Global shortcut that opens the command palette",
+        aliases: "快捷键 input hotkey 全局 global ctrl k",
+    },
+    SettingFieldDef {
+        tab: "controls", target: "floatLastSession", agent: None,
+        cn: "浮窗快捷键", en: "Floating window shortcut",
+        description_cn: "打开最近会话浮窗的全局组合键", description_en: "Global shortcut that opens the latest session in a floating window",
+        aliases: "快捷键 input hotkey 浮窗 floating window",
+    },
+    SettingFieldDef {
+        tab: "controls",
+        target: "quick-add",
+        agent: None,
+        cn: "常用消息",
+        en: "Quick messages",
+        description_cn: "添加、编辑或排序编写器中的常用内容",
+        description_en: "Add, edit or reorder reusable composer messages",
+        aliases: "常用消息 快捷消息 quick messages snippets 输入",
+    },
+    SettingFieldDef {
+        tab: "background",
+        target: "native",
+        agent: None,
+        cn: "系统通知",
+        en: "System notifications",
+        description_cn: "ThreadTerm 在后台时显示系统通知",
+        description_en: "Show system notifications while ThreadTerm is in the background",
+        aliases: "通知 notification toast 系统 native",
+    },
+    SettingFieldDef {
+        tab: "background", target: "attention", agent: None,
+        cn: "需要处理的通知", en: "Needs-attention notifications",
+        description_cn: "批准、等待或失败时通知", description_en: "Notify for approvals, waiting or failures",
+        aliases: "待处理 批准 approval waiting failure attention",
+    },
+    SettingFieldDef {
+        tab: "background", target: "completed", agent: None,
+        cn: "完成通知", en: "Completion notifications",
+        description_cn: "回复完成或终端结束时通知", description_en: "Notify when replies finish or terminals end",
+        aliases: "完成 回复 reply terminal ended completed",
+    },
+    SettingFieldDef {
+        tab: "background",
+        target: "sound",
+        agent: None,
+        cn: "播放提示音",
+        en: "Play a sound",
+        description_cn: "收到后台通知时播放提示音",
+        description_en: "Play a sound for background notifications",
+        aliases: "提示音 sound notification",
+    },
+    SettingFieldDef {
+        tab: "background", target: "login-start", agent: None,
+        cn: "登录时启动", en: "Start at sign-in",
+        description_cn: "登录 Windows 后自动启动 ThreadTerm", description_en: "Start ThreadTerm automatically after signing in to Windows",
+        aliases: "启动 startup login launch 开机 自启动 登录",
+    },
+    SettingFieldDef {
+        tab: "background", target: "start-in-tray", agent: None,
+        cn: "启动到托盘", en: "Start in tray",
+        description_cn: "登录启动时不打开主窗口", description_en: "Keep the main window hidden when starting at sign-in",
+        aliases: "托盘 tray 启动 startup 后台 background",
+    },
+    SettingFieldDef {
+        tab: "background", target: "close-to-tray", agent: None,
+        cn: "关闭到托盘", en: "Close to tray",
+        description_cn: "关闭主窗口后继续在托盘运行", description_en: "Keep ThreadTerm running in the tray after closing the main window",
+        aliases: "托盘 tray 关闭 close 后台 background 退出 quit",
+    },
+    SettingFieldDef {
+        tab: "background", target: "island", agent: None,
+        cn: "任务岛", en: "Task island",
+        description_cn: "在屏幕顶部显示后台任务", description_en: "Show background tasks at the top of the screen",
+        aliases: "任务岛 task island 后台 running",
+    },
+    SettingFieldDef {
+        tab: "background", target: "islandAlert", agent: None,
+        cn: "任务岛提醒", en: "Task island alert",
+        description_cn: "需要处理时展开任务岛", description_en: "Expand the task island when something needs attention",
+        aliases: "任务岛 提醒 alert expand 待处理",
+    },
+    SettingFieldDef {
+        tab: "background", target: "islandToasts", agent: None,
+        cn: "任务岛系统通知", en: "Task island system notifications",
+        description_cn: "任务岛显示时也弹出系统通知", description_en: "Also show system notifications while the task island is visible",
+        aliases: "任务岛 toast notification 系统通知",
+    },
+    SettingFieldDef {
+        tab: "background",
+        target: "taskbarBadge",
+        agent: None,
+        cn: "任务栏状态",
+        en: "Taskbar status",
+        description_cn: "在任务栏图标显示运行和待处理状态",
+        description_en: "Show running and needs-attention state on the taskbar icon",
+        aliases: "任务栏 taskbar badge",
+    },
+    SettingFieldDef {
+        tab: "background",
+        target: "lightweight",
+        agent: None,
+        cn: "轻量模式",
+        en: "Lightweight mode",
+        description_cn: "在主窗口打开会话，不使用独立浮窗",
+        description_en: "Open sessions in the main window instead of separate floating windows",
+        aliases: "轻量模式 后台 lightweight background 浮窗",
+    },
+    SettingFieldDef {
+        tab: "background", target: "completion-hints", agent: None,
+        cn: "AI 补全兼容性", en: "AI completion compatibility",
+        description_cn: "启用终端补全输入兼容启发式", description_en: "Enable the terminal completion input compatibility heuristic",
+        aliases: "补全 completion compatibility heuristic 兼容",
+    },
+    SettingFieldDef {
+        tab: "background", target: "conpty-host", agent: None,
+        cn: "终端控制台主机", en: "Terminal console host",
+        description_cn: "选择随附的 OpenConsole 或系统控制台主机", description_en: "Choose the bundled OpenConsole or the system console host",
+        aliases: "openconsole conpty 控制台 console host",
+    },
+    SettingFieldDef {
+        tab: "agents",
+        target: "grok-proxy-mode",
+        agent: Some("grok"),
+        cn: "网络与代理",
+        en: "Network & proxy",
+        description_cn: "为 Grok 选择环境变量或自定义代理",
+        description_en: "Choose inherited environment variables or a custom proxy for Grok",
+        aliases: "grok 代理 proxy 网络 network http https",
+    },
+    SettingFieldDef {
+        tab: "agents", target: "grok-proxy-url", agent: Some("grok"),
+        cn: "Grok 代理地址", en: "Grok proxy URL",
+        description_cn: "设置新 Grok 会话使用的 HTTP 或 HTTPS 代理", description_en: "Set the HTTP or HTTPS proxy used by new Grok sessions",
+        aliases: "grok 代理地址 proxy url http https",
+    },
+    SettingFieldDef {
+        tab: "agents", target: "grok-no-proxy", agent: Some("grok"),
+        cn: "Grok 绕过主机", en: "Grok bypass hosts",
+        description_cn: "设置不经过代理的主机", description_en: "Set hosts that bypass the proxy",
+        aliases: "grok no_proxy no proxy 绕过主机 bypass hosts",
+    },
+    SettingFieldDef {
+        tab: "agents",
+        target: "auth-method",
+        agent: Some("antigravity"),
+        cn: "登录方式与密钥",
+        en: "Sign-in method & keys",
+        description_cn: "选择 Antigravity 登录方式",
+        description_en: "Choose how Antigravity signs in",
+        aliases: "antigravity 登录 sign in auth oauth agent platform gemini api key 密钥",
+    },
+    SettingFieldDef {
+        tab: "agents", target: "auth-project", agent: Some("antigravity"),
+        cn: "Google Cloud 项目", en: "Google Cloud project",
+        description_cn: "设置 Antigravity Agent Platform 项目", description_en: "Set the Antigravity Agent Platform project",
+        aliases: "antigravity project 项目 google cloud vertex agent platform",
+    },
+    SettingFieldDef {
+        tab: "agents", target: "auth-location", agent: Some("antigravity"),
+        cn: "Google Cloud 位置", en: "Google Cloud location",
+        description_cn: "设置 Antigravity Agent Platform 位置", description_en: "Set the Antigravity Agent Platform location",
+        aliases: "antigravity location region 位置 区域 google cloud",
+    },
+    SettingFieldDef {
+        tab: "agents", target: "auth-secret", agent: Some("antigravity"),
+        cn: "Antigravity API 密钥", en: "Antigravity API key",
+        description_cn: "保存或移除 Antigravity API 密钥", description_en: "Save or remove the Antigravity API key",
+        aliases: "antigravity api key 密钥 gemini google",
+    },
+    SettingFieldDef {
+        tab: "terminal",
+        target: "default-shell",
+        agent: None,
+        cn: "默认 Shell",
+        en: "Default shell",
+        description_cn: "新建终端使用的 Shell",
+        description_en: "Choose the shell used by new terminals",
+        aliases: "终端 terminal shell",
+    },
+    SettingFieldDef {
+        tab: "terminal",
+        target: "terminal-icons",
+        agent: None,
+        cn: "终端图标",
+        en: "Terminal icons",
+        description_cn: "为终端程序添加、编辑或删除图标规则",
+        description_en: "Add, edit or remove icon rules for terminal programs",
+        aliases: "终端 图标 icons rule match 程序 executable",
+    },
+    SettingFieldDef {
+        tab: "browser",
+        target: "browser-eval",
+        agent: None,
+        cn: "浏览器页面代码",
+        en: "Browser page code",
+        description_cn: "允许智能体请求执行浏览器页面代码",
+        description_en: "Allow agents to request browser page code execution",
+        aliases: "浏览器 browser eval javascript 页面代码 执行",
+    },
+    SettingFieldDef {
+        tab: "browser", target: "unload-minutes", agent: None,
+        cn: "闲置页面卸载", en: "Unload inactive pages",
+        description_cn: "设置隐藏页面保持加载的分钟数", description_en: "Set how many minutes hidden pages stay loaded",
+        aliases: "浏览器 browser 闲置 inactive unload memory 分钟",
+    },
+    SettingFieldDef {
+        tab: "browser", target: "link-target", agent: None,
+        cn: "链接打开位置", en: "Open links in",
+        description_cn: "选择内置浏览器或系统浏览器", description_en: "Choose the built-in browser or the system browser",
+        aliases: "浏览器 browser 链接 links system builtin 默认",
+    },
+    SettingFieldDef {
+        tab: "browser", target: "dev-server-offers", agent: None,
+        cn: "开发服务器建议", en: "Development server suggestions",
+        description_cn: "识别本机开发服务器地址时提供浏览器操作", description_en: "Offer browser actions for detected local development servers",
+        aliases: "localhost 本机 开发服务器 dev server preview 预览",
+    },
+    SettingFieldDef {
+        tab: "browser", target: "clear-browser-data", agent: None,
+        cn: "清除浏览数据", en: "Clear browsing data",
+        description_cn: "清除内置浏览器 Cookie、网站存储和缓存", description_en: "Clear cookies, site storage and cache from the built-in browser",
+        aliases: "清除 clear cookie cache 缓存 网站存储 browser data",
+    },
+    SettingFieldDef {
+        tab: "devices",
+        target: "phone-enable",
+        agent: None,
+        cn: "设备与连接",
+        en: "Devices & connections",
+        description_cn: "启用电脑和手机的远程连接",
+        description_en: "Enable remote connections for computers and phones",
+        aliases: "电脑 computer 手机 phone network 设备 connection mobile access",
+    },
+    SettingFieldDef {
+        tab: "devices", target: "phone-tailscale", agent: None,
+        cn: "Tailscale 网络限制", en: "Tailscale network restriction",
+        description_cn: "只接受 Tailscale 网络中的设备", description_en: "Accept only devices on the Tailscale network",
+        aliases: "网络 network tailscale vpn 设备 connection",
+    },
+    SettingFieldDef {
+        tab: "devices", target: "phone-permission", agent: None,
+        cn: "新设备权限", en: "New device access",
+        description_cn: "选择新配对设备的只读或完全控制权限", description_en: "Choose read-only or full-control access for newly paired devices",
+        aliases: "手机 phone pairing 配对 权限 permission readonly full control",
+    },
+    SettingFieldDef {
+        tab: "usage",
+        target: "usage-outside",
+        agent: None,
+        cn: "数据与用量",
+        en: "Data & usage",
+        description_cn: "统计 ThreadTerm 外的提供商用量",
+        description_en: "Include provider usage from outside ThreadTerm",
+        aliases: "数据 data 用量 usage 历史 history outside provider",
+    },
+    SettingFieldDef {
+        tab: "usage", target: "usage-providers", agent: None,
+        cn: "用量提供商", en: "Usage providers",
+        description_cn: "选择要读取本机历史的提供商", description_en: "Choose which providers' local history is read",
+        aliases: "用量 usage providers history 历史 codex claude kimi grok",
+    },
+    SettingFieldDef {
+        tab: "usage", target: "usage-week", agent: None,
+        cn: "每周起始日", en: "Week starts on",
+        description_cn: "设置用量周汇总起始日", description_en: "Set the first day used by weekly usage totals",
+        aliases: "用量 usage 周 week monday sunday 星期一 星期日",
+    },
+    SettingFieldDef {
+        tab: "usage", target: "usage-prices", agent: None,
+        cn: "模型单价", en: "Model prices",
+        description_cn: "覆盖每百万 token 的内置美元单价", description_en: "Override bundled USD prices per million tokens",
+        aliases: "用量 usage 模型 model price pricing token 单价 价格",
+    },
+    SettingFieldDef {
+        tab: "usage",
+        target: "settings-auto-archive",
+        agent: None,
+        cn: "自动归档",
+        en: "Automatic archiving",
+        description_cn: "设置完成会话自动归档的等待时间",
+        description_en: "Set how long completed sessions wait before archiving",
+        aliases: "收尾 归档 archive 自动归档",
+    },
+    SettingFieldDef {
+        tab: "usage", target: "idle-release", agent: None,
+        cn: "空闲会话释放", en: "Release idle sessions",
+        description_cn: "设置空闲智能体进程自动停止的时间", description_en: "Set when idle agent processes are stopped automatically",
+        aliases: "空闲 idle release stop process 释放 停止 进程",
+    },
+    SettingFieldDef {
+        tab: "usage", target: "data-storage", agent: None,
+        cn: "存储", en: "Storage",
+        description_cn: "查看会话、项目、草稿和偏好所占存储", description_en: "Review storage used by sessions, projects, drafts and preferences",
+        aliases: "存储 storage size 大小 database 数据库 cache 缓存",
+    },
+    SettingFieldDef {
+        tab: "usage",
+        target: "settings-export",
+        agent: None,
+        cn: "设置导入与导出",
+        en: "Import & export settings",
+        description_cn: "下载、验证或导入设置 JSON",
+        description_en: "Download, validate or import settings JSON",
+        aliases: "导入 import 导出 export",
+    },
+    SettingFieldDef {
+        tab: "usage",
+        target: "backup-diagnostics",
+        agent: None,
+        cn: "备份与诊断",
+        en: "Backup & diagnostics",
+        description_cn: "备份数据、导出诊断或校验备份",
+        description_en: "Back up data, export diagnostics or verify a backup",
+        aliases: "备份 backup diagnostics 诊断 verify 校验 restore 恢复",
+    },
+    SettingFieldDef {
+        tab: "tools",
+        target: "settings-tools",
+        agent: None,
+        cn: "工具",
+        en: "Tools",
+        description_cn: "配置会话内工具和权限",
+        description_en: "Configure in-conversation tools and permissions",
+        aliases: "工具 tools 文件 read write shell browser git web",
+    },
+    SettingFieldDef {
+        tab: "tools", target: "tool-project", agent: None,
+        cn: "外部工具项目", en: "External tool project",
+        description_cn: "选择资源管理器和本地 Git 使用的项目", description_en: "Choose the project used by Explorer and local Git",
+        aliases: "外部工具 external tools project 项目 explorer git",
+    },
+    SettingFieldDef {
+        tab: "tools",
+        target: "plugin-list",
+        agent: None,
+        cn: "插件",
+        en: "Plugins",
+        description_cn: "管理、重新加载或打开已安装插件目录",
+        description_en: "Manage, reload or open the installed plugin directory",
+        aliases: "插件 plugins",
+    },
+];
+
+fn dynamic_agent_fields(agents: &Value) -> Vec<SettingField> {
+    agents_from_value(agents)
+        .into_iter()
+        .filter(|agent| agent["chat"] == true)
+        .flat_map(|agent| {
+            let id = string(agent, "id");
+            let name = string(agent, "name");
+            [
+                SettingField { tab: "agents", target: format!("agent-status-{id}"), agent: Some(id.into()), cn: format!("{name} 状态"), en: format!("{name} status"), description_cn: "查看版本、登录状态和可执行文件路径".into(), description_en: "Review version, sign-in status and executable path".into(), aliases: format!("{id} {name} 状态 status version 版本 path 路径 login 登录") },
+                SettingField { tab: "agents", target: format!("agent-default-model-{id}"), agent: Some(id.into()), cn: format!("{name} 新会话默认模型"), en: format!("{name} default model for new sessions"), description_cn: "选择之后创建的聊天使用的模型".into(), description_en: "Choose the model used by chats created later".into(), aliases: format!("{id} {name} 默认模型 default model 新会话") },
+                SettingField { tab: "agents", target: format!("agent-advanced-{id}"), agent: Some(id.into()), cn: format!("{name} 高级"), en: format!("{name} advanced"), description_cn: "查看可执行文件、参数和版本诊断".into(), description_en: "Review executable, arguments and version diagnostics".into(), aliases: format!("{id} {name} 高级 advanced executable arguments 参数 diagnostics 诊断") },
+            ]
+        })
+        .collect()
+}
+
+fn agents_from_value(list: &Value) -> Vec<&Value> {
+    items(list)
+        .filter(|agent| !matches!(string(agent, "id"), "shell" | "custom"))
+        .collect()
+}
+
+fn field_matches(field: &SettingField, query: &str) -> bool {
+    format!("{} {} {} {} {} {}", field.cn, field.en, field.description_cn, field.description_en, field.aliases, field.target)
+        .to_lowercase()
+        .contains(query)
+}
+
+fn matching_fields(query: &str, agents: &Value, peer: bool, windows: bool) -> Vec<SettingField> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut fields: Vec<_> = FIELDS
+        .iter()
+        .copied()
+        .map(SettingField::from)
+        .chain(dynamic_agent_fields(agents))
+        // A field result must never lead to a page that this peer or platform
+        // cannot open.  Search is a field finder, not an escape hatch around
+        // the original tab access restrictions.
+        .filter(|field| tab_available(field.tab, peer, windows))
+        .filter(|field| field_matches(field, &query))
+        .collect();
+    fields.sort_by(|a, b| {
+        let a_exact = a.cn.to_lowercase() == query || a.en.to_lowercase() == query;
+        let b_exact = b.cn.to_lowercase() == query || b.en.to_lowercase() == query;
+        b_exact.cmp(&a_exact).then_with(|| a.cn.cmp(&b.cn))
+    });
+    fields
+}
 
 #[derive(Clone, Copy)]
 struct Tab {
@@ -40,35 +513,34 @@ struct Tab {
     cn: &'static str,
     tint: u32,
     group: u8,
+    /// Field names and common Chinese/English terms. Settings search is a
+    /// field finder, so this deliberately includes terms users see in cards.
+    aliases: &'static str,
 }
-const TABS: [Tab; 11] = [
+const TABS: [Tab; 9] = [
     Tab {
         id: "appearance",
-        en: "Appearance",
-        cn: "外观",
+        en: "Appearance & language",
+        cn: "外观与语言",
         tint: 0x1c1c1e,
         group: 0,
+        aliases: "主题 theme 语言 language 外观",
     },
     Tab {
         id: "controls",
-        en: "Shortcuts",
-        cn: "快捷键",
+        en: "Shortcuts & input",
+        cn: "快捷键与输入",
         tint: 0x8e8e93,
         group: 0,
+        aliases: "快捷键 input 常用消息 quick messages 输入",
     },
     Tab {
-        id: "terminal",
-        en: "Terminal",
-        cn: "终端",
-        tint: 0x3a3a3c,
+        id: "background",
+        en: "Notifications & background",
+        cn: "通知与后台",
+        tint: 0xff3b30,
         group: 0,
-    },
-    Tab {
-        id: "browser",
-        en: "Browser",
-        cn: "浏览器",
-        tint: 0x007aff,
-        group: 0,
+        aliases: "通知 notifications 提示音 sound 托盘 tray 启动 startup 后台 任务岛 taskbar 轻量",
     },
     Tab {
         id: "agents",
@@ -76,59 +548,66 @@ const TABS: [Tab; 11] = [
         cn: "智能体",
         tint: 0x5856d6,
         group: 1,
+        aliases: "智能体 agents 代理 proxy api key 密钥 模型 model 登录",
     },
     Tab {
         id: "tools",
-        en: "Tools",
-        cn: "工具",
-        tint: 0x8e8e93,
-        group: 1,
-    },
-    Tab {
-        id: "plugins",
-        en: "Plugins",
-        cn: "插件",
+        en: "Tools & plugins",
+        cn: "工具与插件",
         tint: 0xaf52de,
         group: 1,
+        aliases: "工具 tools 插件 plugins skills",
     },
     Tab {
-        id: "computers",
-        en: "Computers",
-        cn: "电脑",
+        id: "terminal",
+        en: "Terminal",
+        cn: "终端",
+        tint: 0x3a3a3c,
+        group: 2,
+        aliases: "终端 terminal shell 图标 icons",
+    },
+    Tab {
+        id: "browser",
+        en: "Browser",
+        cn: "浏览器",
+        tint: 0x007aff,
+        group: 2,
+        aliases: "浏览器 browser 页面代码",
+    },
+    Tab {
+        id: "devices",
+        en: "Devices & connections",
+        cn: "设备与连接",
         tint: 0x0a84ff,
         group: 2,
-    },
-    Tab {
-        id: "mobile",
-        en: "Phones",
-        cn: "手机",
-        tint: 0x34c759,
-        group: 2,
-    },
-    Tab {
-        id: "data",
-        en: "Data",
-        cn: "数据",
-        tint: 0x30b0c7,
-        group: 3,
+        aliases: "电脑 computer 手机 phone 网络 network 设备 connection",
     },
     Tab {
         id: "usage",
-        en: "Usage",
-        cn: "用量",
-        tint: 0xff9500,
+        en: "Data & usage",
+        cn: "数据与用量",
+        tint: 0x30b0c7,
         group: 3,
+        aliases: "数据 data 用量 usage 导入 export 隐私",
     },
 ];
 fn tr<'a>(zh: bool, cn: &'a str, en: &'a str) -> &'a str {
     if zh { cn } else { en }
 }
 fn visible(t: Tab, peer: bool, windows: bool, zh: bool, query: &str) -> bool {
-    !(peer && matches!(t.id, "data" | "mobile" | "computers"))
+    !(peer && t.id == "devices")
         && (windows || t.id != "terminal")
-        && format!("{} {}", tr(zh, t.cn, t.en), t.id)
+        && format!("{} {} {}", tr(zh, t.cn, t.en), t.id, t.aliases)
             .to_lowercase()
             .contains(&query.trim().to_lowercase())
+}
+fn tab_available(id: &str, peer: bool, windows: bool) -> bool {
+    TABS.iter()
+        .find(|tab| tab.id == id)
+        .is_some_and(|tab| visible(*tab, peer, windows, true, ""))
+}
+fn usage_detail_target(field: &SettingField) -> bool {
+    field.tab == "usage" && field.target.starts_with("usage-")
 }
 fn items(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
@@ -161,9 +640,34 @@ pub struct Dialog {
     detail: Option<String>,
     confirmation: Option<(String, Value)>,
     draft: Value,
+    search_target: Option<String>,
+    search_flash: Option<Instant>,
+    search_index: usize,
+    body_scroll: ScrollHandle,
+    nav_scroll: ScrollHandle,
+    scroll_anchors: HashMap<String, ScrollAnchor>,
+    agent_list_offset: Option<Point<Pixels>>,
+    usage_detail: bool,
+    data_page_offset: Option<Point<Pixels>>,
 }
 
 impl Dialog {
+    fn setting_computer_name(&self, cx: &App) -> String {
+        self.shell
+            .upgrade()
+            .and_then(|shell| {
+                shell
+                    .read(cx)
+                    .machine
+                    .as_ref()
+                    .map(|machine| machine.name.clone())
+            })
+            .unwrap_or_else(|| {
+                std::env::var("COMPUTERNAME").unwrap_or_else(|_| {
+                    tr(self.store.read(cx).zh(), "本机", "This computer").into()
+                })
+            })
+    }
     pub fn new(
         store: Entity<Store>,
         shell: WeakEntity<Shell>,
@@ -176,7 +680,13 @@ impl Dialog {
         let focus = cx.focus_handle();
         w.focus(&focus, cx);
         let zh = store.read(cx).zh();
-        let search = cx.new(|cx| InputState::new(w, cx).placeholder(tr(zh, "搜索", "Search")));
+        let search = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(tr(
+                zh,
+                "搜索设置，例如“代理”",
+                "Search settings, for example “proxy”",
+            ))
+        });
         let subs = vec![
             cx.subscribe(&store, |s, store, e: &StoreEvent, cx| {
                 if let StoreEvent::Runtime(event) = e {
@@ -187,7 +697,7 @@ impl Dialog {
                         ("agents", "state.changed", Some("providers")) => {
                             s.load("provider.list", cx)
                         }
-                        ("mobile", "state.changed", Some(kind))
+                        ("devices", "state.changed", Some(kind))
                             if kind.starts_with("device") || kind.starts_with("remote") =>
                         {
                             s.load("device.status", cx);
@@ -198,7 +708,7 @@ impl Dialog {
                         {
                             s.load("usage.ledger.settings", cx)
                         }
-                        ("plugins", "state.changed", Some("plugins")) => s.load("plugin.list", cx),
+                        ("tools", "state.changed", Some("plugins")) => s.load("plugin.list", cx),
                         _ => {}
                     }
                 }
@@ -210,8 +720,10 @@ impl Dialog {
                     cx.notify()
                 }
             }),
-            cx.subscribe(&search, |_, _, e: &InputEvent, cx| {
+            cx.subscribe(&search, |s, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
+                    s.search_index = 0;
+                    s.search_target = None;
                     cx.notify()
                 }
             }),
@@ -241,24 +753,46 @@ impl Dialog {
             detail: None,
             confirmation: None,
             draft: json!({}),
+            search_target: None,
+            search_flash: None,
+            search_index: 0,
+            body_scroll: ScrollHandle::new(),
+            nav_scroll: ScrollHandle::new(),
+            scroll_anchors: HashMap::new(),
+            agent_list_offset: None,
+            usage_detail: false,
+            data_page_offset: None,
         };
         s.activate(initial, cx);
+        // Field search spans every page, including per-agent status/default/
+        // advanced fields, before the user has opened the Agents page.
+        s.load("provider.list", cx);
         s
     }
     fn activate(&mut self, id: &'static str, cx: &mut Context<Self>) {
         if id != self.tab {
             self.end_colors(cx);
         }
+        let id = match id {
+            "plugins" => "tools",
+            "computers" | "mobile" => "devices",
+            "data" => "usage",
+            other => other,
+        };
         self.tab = TABS
             .iter()
             .find(|t| {
                 t.id == id && visible(**t, self.store.read(cx).is_peer(), cfg!(windows), true, "")
             })
             .map_or("appearance", |t| t.id);
+        if self.tab != "usage" {
+            self.usage_detail = false;
+            self.data_page_offset = None;
+        }
         self.issue = None;
         self.popup = None;
         self.confirmation = None;
-        self.data_poll = (self.tab == "data").then(|| {
+        self.data_poll = (self.tab == "usage").then(|| {
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
@@ -277,7 +811,7 @@ impl Dialog {
             self.load_install_runs(cx);
             self.check_installs(cx);
         }
-        if self.tab == "data" {
+        if self.tab == "usage" {
             self.run(
                 "runtime.snapshot",
                 json!({}),
@@ -292,17 +826,123 @@ impl Dialog {
             );
         }
         for &method in match self.tab {
-            "controls" | "terminal" => &["terminal.host"][..],
+            "controls" | "background" | "terminal" => &["terminal.host"][..],
             "agents" => &["provider.list"][..],
-            "plugins" => &["plugin.list"][..],
-            "data" => &["data.status", "session.processes"][..],
-            "usage" => &["usage.ledger.settings", "usage.ledger.sources"][..],
-            "mobile" => &["device.status", "device.list"][..],
+            "tools" => &["plugin.list"][..],
+            "usage" => &[
+                "data.status",
+                "session.processes",
+                "usage.ledger.settings",
+                "usage.ledger.sources",
+            ][..],
+            "devices" => &["device.status", "device.list"][..],
             _ => &[][..],
         } {
             self.load(method, cx)
         }
         cx.notify()
+    }
+    fn scroll_anchor(&mut self, target: &str) -> ScrollAnchor {
+        self.scroll_anchors
+            .entry(target.to_owned())
+            .or_insert_with(|| ScrollAnchor::for_handle(self.body_scroll.clone()))
+            .clone()
+    }
+
+    fn indexed_card(&mut self, target: &str, card: Div) -> Div {
+        let anchor = self.scroll_anchor(target);
+        let highlighted = self.target_is(target);
+        let primary = self.p.primary;
+        div().child(
+            card.id(SharedString::from(format!("settings-anchor-{target}")))
+                .anchor_scroll(Some(anchor))
+                .when(highlighted, |card| {
+                    card.border_2().border_color(primary)
+                }),
+        )
+    }
+
+    fn open_field(
+        &mut self,
+        field: SettingField,
+        result_index: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_target = Some(field.target.clone());
+        let flash_started = Instant::now();
+        self.search_flash = Some(flash_started);
+        self.search_index = result_index;
+        if let Some(agent) = field.agent.clone() {
+            if self.detail.as_deref() != Some(&agent) {
+                self.agent_list_offset = Some(self.body_scroll.offset());
+            }
+            self.detail = Some(agent);
+        }
+        self.usage_detail = usage_detail_target(&field);
+        if field.target.starts_with("grok-proxy-") && field.target != "grok-proxy-mode" {
+            self.draft["proxyMode"] = json!("custom");
+        }
+        match field.target.as_str() {
+            "auth-project" | "auth-location" => {
+                self.draft["authMethod"] = json!("agent-platform");
+            }
+            "auth-secret" => {
+                self.draft["authMethod"] = json!("gemini-api-key");
+            }
+            _ => {}
+        }
+        self.activate(field.tab, cx);
+        let anchor = self.scroll_anchor(&field.target);
+        anchor.scroll_to(w, cx);
+        let window = w.window_handle();
+        let rendered_anchor = anchor.clone();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(Duration::from_millis(16)).await;
+            let _ = window.update(cx, |_, window, cx| rendered_anchor.scroll_to(window, cx));
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1400)).await;
+            let _ = this.update(cx, |s, cx| {
+                if s.search_flash == Some(flash_started) {
+                    s.search_flash = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    fn target_is(&self, id: &str) -> bool {
+        self.search_target.as_deref() == Some(id)
+            && self
+                .search_flash
+                .is_some_and(|started| started.elapsed() < Duration::from_millis(1400))
+    }
+    fn archive_preferences(&mut self, zh: bool, cx: &mut Context<Self>) -> Div {
+        let current = self
+            .store
+            .read(cx)
+            .settings
+            .extra
+            .get("sessions.autoSettleDays")
+            .and_then(Value::as_i64)
+            .filter(|days| [0, 3, 7, 14, 30].contains(days))
+            .unwrap_or(7);
+        let card = card(self.p)
+            .child(row().child(labels(
+                tr(zh, "自动归档", "Automatic archiving"),
+                tr(zh, "会话完成后经过指定天数归档。选择“从不”可关闭。", "Archive completed sessions after the selected number of days. Choose Never to turn it off."),
+                self.p,
+            )).child(self.select(
+                "auto-archive-days",
+                [(0, "从不", "Never"), (3, "3 天", "3 days"), (7, "7 天", "7 days"), (14, "14 天", "14 days"), (30, "30 天", "30 days")]
+                    .into_iter().map(|(days, cn, en)| (days.to_string(), tr(zh, cn, en).into())).collect(),
+                &current.to_string(),
+                |s, value, _, cx| if let Ok(days) = value.parse::<i64>() { s.patch(json!({"sessions.autoSettleDays":days}), cx) },
+                cx,
+            )));
+        self.indexed_card("settings-auto-archive", card)
     }
     fn resource(&self, key: &str) -> &Value {
         self.resources.get(key).unwrap_or(&Value::Null)
@@ -411,13 +1051,72 @@ impl Dialog {
     fn close(&self, w: &mut Window, cx: &mut Context<Self>) {
         let _ = self.shell.update(cx, |s, cx| s.close_settings(w, cx));
     }
+    fn back_to_agent_list(&mut self, cx: &mut Context<Self>) {
+        if self.detail.take().is_none() {
+            return;
+        }
+        if let Some(offset) = self.agent_list_offset.take() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let _ = this.update(cx, |settings, _| settings.body_scroll.set_offset(offset));
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+    fn open_usage_page(&mut self, cx: &mut Context<Self>) {
+        if self.tab != "usage" || self.usage_detail {
+            return;
+        }
+        self.data_page_offset = Some(self.body_scroll.offset());
+        self.usage_detail = true;
+        self.search_target = None;
+        self.search_flash = None;
+        cx.notify();
+    }
+    fn back_to_data_page(&mut self, cx: &mut Context<Self>) {
+        if self.tab != "usage" || !self.usage_detail {
+            return;
+        }
+        self.usage_detail = false;
+        if let Some(offset) = self.data_page_offset.take() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let _ = this.update(cx, |settings, _| settings.body_scroll.set_offset(offset));
+            })
+            .detach();
+        }
+        cx.notify();
+    }
 }
+
 impl Render for Dialog {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let zh = self.store.read(cx).zh();
+        let computer_name = self.setting_computer_name(cx);
         let peer = self.store.read(cx).is_peer();
+        let machine_context = format!(
+            "{}{}{}",
+            if peer {
+                tr(zh, "正在设置：远程电脑（", "Setting up: remote computer (")
+            } else {
+                tr(zh, "正在设置：本机（", "Setting up: this computer (")
+            },
+            computer_name,
+            tr(zh, "）", ")")
+        );
         let query = self.search.read(cx).value();
+        let field_results = matching_fields(
+            &query,
+            self.resource("provider.list"),
+            peer,
+            cfg!(windows),
+        );
         let tabs: Vec<_> = TABS
             .into_iter()
             .filter(|t| visible(*t, peer, cfg!(windows), zh, &query))
@@ -427,17 +1126,70 @@ impl Render for Dialog {
             .find(|t| t.id == self.tab)
             .map(|t| tr(zh, t.cn, t.en))
             .unwrap_or("");
+        let agent_header = (self.tab == "agents")
+            .then(|| self.detail.as_deref())
+            .flatten()
+            .and_then(|id| {
+                items(self.resource("provider.list"))
+                    .find(|agent| string(agent, "id") == id)
+                    .map(|agent| (id.to_owned(), string(agent, "name").to_owned()))
+            });
         let body = match self.tab {
             "controls" => self.controls(zh, w, cx),
-            "terminal" => self.terminal(zh, cx),
+            "background" => self.controls(zh, w, cx),
+            "terminal" => self.terminal(zh, w, cx),
             "browser" => self.browser(zh, w, cx),
             "agents" => self.agents(zh, w, cx),
-            "tools" => self.tools(zh, w, cx),
-            "plugins" => self.plugins(zh, cx),
-            "computers" => self.computers_tab(),
-            "mobile" => self.mobile(zh, w, cx),
-            "data" => self.data(zh, w, cx),
-            "usage" => self.usage(zh, w, cx),
+            "tools" => column()
+                .child(self.tools(zh, w, cx))
+                .child(self.plugins(zh, cx)),
+            "devices" => column()
+                .child(self.computers_tab())
+                .child(self.mobile(zh, w, cx)),
+            "usage" if self.usage_detail => column().child(self.usage(zh, w, cx)),
+            "usage" => {
+                let p = self.p;
+                column()
+                    .child(self.archive_preferences(zh, cx))
+                    .child(
+                        div()
+                            .id("settings-usage-open")
+                            .accessibility_id("settings-usage-open")
+                            .role(Role::Button)
+                            .tab_stop(true)
+                            .cursor_pointer()
+                            .rounded(px(8.))
+                            .p(px(12.))
+                            .bg(p.control)
+                            .border_1()
+                            .border_color(p.border)
+                            .hover(move |row| row.bg(p.fill_hover))
+                            .active(move |row| row.bg(p.fill_selected))
+                            .focus_visible(move |row| row.border_2().border_color(p.primary))
+                            .on_click(cx.listener(|settings, _, _, cx| {
+                                settings.open_usage_page(cx)
+                            }))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(tr(zh, "用量", "Usage")))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.muted)
+                                            .child(tr(
+                                                zh,
+                                                "提供商历史、周汇总和模型单价",
+                                                "Provider history, weekly totals and model prices",
+                                            )),
+                                    ),
+                            )
+                            .child(icon("chevron-right", 15., p.muted)),
+                    )
+                    .child(self.data(zh, w, cx))
+            }
             _ => self.appearance(zh, w, cx),
         };
         let nav = div()
@@ -445,7 +1197,58 @@ impl Render for Dialog {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.nav_scroll)
             .px(px(10.))
+            .when(!field_results.is_empty(), |nav| {
+                nav.child(hint(
+                    tr(zh, "匹配的设置字段", "Matching settings fields"),
+                    p,
+                ))
+                .children(field_results.iter().enumerate().map(|(index, field)| {
+                    let field = field.clone();
+                    let active = self.search_target.as_deref() == Some(field.target.as_str())
+                        || (self.search_target.is_none() && index == self.search_index);
+                    let target = field.target.clone();
+                    let name = if zh { field.cn.clone() } else { field.en.clone() };
+                    let description = if zh {
+                        field.description_cn.clone()
+                    } else {
+                        field.description_en.clone()
+                    };
+                    div()
+                        .id(format!("settings-field-{target}"))
+                        .accessibility_id(format!("settings-field-{target}"))
+                        .role(Role::Button)
+                        .tab_stop(true)
+                        .aria_label(name.clone())
+                        .cursor_pointer()
+                        .rounded(px(6.))
+                        .p(px(7.))
+                        .mb(px(3.))
+                        .when(active, |d| {
+                            d.bg(p.fill_selected).border_l_2().border_color(p.primary)
+                        })
+                        .when(!active, |d| d.hover(move |d| d.bg(p.fill_hover)))
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.open_field(field.clone(), index, w, cx)
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.muted)
+                                .child(description),
+                        )
+                }))
+            })
+            .when(!field_results.is_empty(), |nav| {
+                nav.child(div().h(px(1.)).bg(p.border).my(px(7.)))
+            })
             .children(tabs.iter().enumerate().map(|(i, t)| {
                 let t = *t;
                 let active = t.id == self.tab;
@@ -470,6 +1273,10 @@ impl Render for Dialog {
                     .when(!active, |v| v.hover(move |s| s.bg(p.fill_hover)))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         w.focus(&s.focus, cx);
+                        if t.id == "usage" {
+                            s.usage_detail = false;
+                            s.data_page_offset = None;
+                        }
                         s.activate(t.id, cx)
                     }))
                     .child(
@@ -482,14 +1289,18 @@ impl Render for Dialog {
                             .justify_center()
                             .child(
                                 svg()
-                                    .path(format!("settings/{}.svg", t.id))
+                                    .path(match t.id {
+                                        "background" => "settings/controls.svg".into(),
+                                        "devices" => "settings/computers.svg".into(),
+                                        _ => format!("settings/{}.svg", t.id),
+                                    })
                                     .size(px(13.))
                                     .text_color(white()),
                             ),
                     )
                     .child(name)
             }))
-            .when(tabs.is_empty(), |d| {
+            .when(tabs.is_empty() && field_results.is_empty(), |d| {
                 d.child(hint(tr(zh, "没有匹配的设置", "No matching settings"), p))
             });
         let side = div()
@@ -529,45 +1340,88 @@ impl Render for Dialog {
             )
             .child(
                 div()
+                    .id("settings-machine-context")
+                    .accessibility_id("settings-machine-context")
+                    .aria_label(machine_context.clone())
                     .mx(px(10.))
                     .mt(px(2.))
                     .mb(px(8.))
-                    .p(px(8.))
+                    .px(px(8.))
+                    .min_h(px(24.))
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(6.))
+                    .text_size(px(11.))
+                    .text_color(p.muted)
+                    .child(div().flex_none().child(icon("monitor", 13., p.muted)))
                     .child(
                         div()
-                            .size(px(32.))
-                            .rounded_full()
-                            .bg(rgb(0x8e8e93))
-                            .text_color(white())
-                            .text_size(px(12.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child("LU"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .line_height(px(16.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(tr(zh, "本地用户", "Local user")),
-                            )
-                            .child(
-                                div()
-                                    .line_height(px(14.))
-                                    .text_size(px(11.))
-                                    .text_color(p.muted)
-                                    .child(tr(zh, "本地配置", "Local profile")),
-                            ),
+                            .flex_1()
+                            .min_w_0()
+                            .line_height(px(15.))
+                            .child(machine_context),
                     ),
             )
             .child(nav);
+        let mut header_title = div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(15.));
+        if let Some((agent_id, agent_name)) = agent_header {
+            header_title = header_title
+                .child(
+                    div()
+                        .id("settings-agent-back")
+                        .accessibility_id("settings-agent-back")
+                        .role(Role::Button)
+                        .tab_stop(true)
+                        .aria_label(tr(zh, "返回智能体列表", "Back to agents"))
+                        .cursor_pointer()
+                        .rounded(px(5.))
+                        .px(px(4.))
+                        .text_color(p.muted)
+                        .hover(move |button| button.bg(p.fill_hover))
+                        .on_click(cx.listener(|settings, _, _, cx| {
+                            settings.back_to_agent_list(cx)
+                        }))
+                        .child(tr(zh, "智能体", "Agents")),
+                )
+                .child(icon("chevron-right", 13., p.faint))
+                .child(crate::tile(&agent_id, 18., &p))
+                .child(div().min_w_0().truncate().child(agent_name));
+        } else if self.tab == "usage" && self.usage_detail {
+            header_title = header_title
+                .child(
+                    div()
+                        .id("settings-usage-back")
+                        .accessibility_id("settings-usage-back")
+                        .role(Role::Button)
+                        .tab_stop(true)
+                        .aria_label(tr(zh, "返回数据与用量", "Back to Data & usage"))
+                        .cursor_pointer()
+                        .rounded(px(5.))
+                        .px(px(4.))
+                        .text_color(p.muted)
+                        .hover(move |button| button.bg(p.fill_hover))
+                        .on_click(cx.listener(|settings, _, _, cx| {
+                            settings.back_to_data_page(cx)
+                        }))
+                        .child(tr(zh, "数据与用量", "Data & usage")),
+                )
+                .child(icon("chevron-right", 13., p.faint))
+                .child(
+                    div()
+                        .id("settings-usage-breadcrumb")
+                        .accessibility_id("settings-usage-breadcrumb")
+                        .child(tr(zh, "用量", "Usage")),
+                );
+        } else {
+            header_title = header_title.child(title);
+        }
         let viewport = w.viewport_size();
         div()
             .id("settings-scrim")
@@ -597,6 +1451,16 @@ impl Render for Dialog {
                                 || s.confirmation.take().is_some()
                             {
                                 cx.notify()
+                            } else if s.tab == "agents" && s.detail.is_some() {
+                                s.back_to_agent_list(cx)
+                            } else if s.tab == "usage" && s.usage_detail {
+                                s.back_to_data_page(cx)
+                            } else if !s.search.read(cx).value().is_empty() {
+                                s.search
+                                    .update(cx, |search, cx| search.set_value("", w, cx));
+                                s.search_index = 0;
+                                s.search_target = None;
+                                cx.notify()
                             } else {
                                 s.close(w, cx)
                             }
@@ -609,6 +1473,35 @@ impl Render for Dialog {
                             .filter(|k| matches!(k.as_str(), "showMainWindow" | "floatLastSession"))
                         {
                             s.capture_shortcut(&k, &e.keystroke, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if !field_results.is_empty()
+                            && s.search.read(cx).focus_handle(cx).is_focused(w)
+                        {
+                            match key {
+                                "down" => {
+                                    s.search_index = (s.search_index + 1) % field_results.len();
+                                    s.search_target = None;
+                                    s.search_flash = None;
+                                    s.nav_scroll.scroll_to_item(s.search_index + 1);
+                                }
+                                "up" => {
+                                    s.search_index = (s.search_index + field_results.len() - 1)
+                                        % field_results.len();
+                                    s.search_target = None;
+                                    s.search_flash = None;
+                                    s.nav_scroll.scroll_to_item(s.search_index + 1);
+                                }
+                                "enter" => s.open_field(
+                                    field_results[s.search_index].clone(),
+                                    s.search_index,
+                                    w,
+                                    cx,
+                                ),
+                                _ => return,
+                            }
+                            cx.notify();
                             cx.stop_propagation();
                             return;
                         }
@@ -652,12 +1545,7 @@ impl Render for Dialog {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_size(px(15.))
-                                            .child(title),
-                                    )
+                                    .child(header_title)
                                     .child(crate::tip(
                                         div()
                                             .id("settings-close")
@@ -681,6 +1569,7 @@ impl Render for Dialog {
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_y_scroll()
+                                    .track_scroll(&self.body_scroll)
                                     .px(px(28.))
                                     .pt(px(4.))
                                     .pb(px(28.))
@@ -726,21 +1615,57 @@ impl Render for Dialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{TABS, visible};
+    use super::{SettingField, TABS, json, matching_fields, usage_detail_target, visible};
     #[test]
-    fn nav_matches_the_active_locale_and_wire_ids() {
-        assert!(visible(TABS[1], false, true, true, "  CONTRO  "));
+    fn nav_matches_localized_names_wire_ids_and_bilingual_aliases() {
+        assert!(visible(TABS[1], false, true, true, "  INPUT  "));
         assert!(visible(TABS[1], false, true, true, "快捷"));
-        assert!(!visible(TABS[1], false, true, false, "快捷"));
+        assert!(visible(TABS[1], false, true, false, "快捷"));
+        assert!(!visible(TABS[1], false, true, false, "代理"));
+        assert!(visible(TABS[3], false, true, true, "代理"));
+        assert!(visible(TABS[2], false, true, true, "提示音"));
     }
     #[test]
     fn machine_visibility() {
         for t in TABS {
-            assert_eq!(
-                visible(t, true, true, true, ""),
-                !matches!(t.id, "mobile" | "data" | "computers")
-            );
+            assert_eq!(visible(t, true, true, true, ""), t.id != "devices");
             assert_eq!(visible(t, false, false, true, ""), t.id != "terminal");
         }
+    }
+    #[test]
+    fn field_search_uses_descriptions_and_aliases() {
+        let agents = json!([]);
+        assert_eq!(matching_fields("代理", &agents, false, true)[0].target, "grok-proxy-url");
+        assert_eq!(matching_fields("api key", &agents, false, true)[0].target, "auth-secret");
+        assert_eq!(matching_fields("提示音", &agents, false, true)[0].target, "sound");
+        assert!(matching_fields("not-a-setting", &agents, false, true).is_empty());
+        assert!(matching_fields("托盘", &agents, false, true).iter().any(|field| field.target == "close-to-tray"));
+        assert_eq!(matching_fields("收尾", &agents, false, true)[0].target, "settings-auto-archive");
+    }
+    #[test]
+    fn field_search_keeps_platform_and_peer_tabs_hidden() {
+        let agents = json!([]);
+        assert!(matching_fields("终端", &agents, false, false)
+            .iter()
+            .all(|field| field.tab != "terminal"));
+        assert!(matching_fields("手机", &agents, true, true)
+            .iter()
+            .all(|field| field.tab != "devices"));
+    }
+    #[test]
+    fn usage_controls_route_to_the_usage_subpage() {
+        let usage = SettingField {
+            tab: "usage",
+            target: "usage-week".into(),
+            agent: None,
+            cn: "每周起始日".into(),
+            en: "Week starts on".into(),
+            description_cn: String::new(),
+            description_en: String::new(),
+            aliases: String::new(),
+        };
+        let data = SettingField { target: "data-storage".into(), ..usage.clone() };
+        assert!(usage_detail_target(&usage));
+        assert!(!usage_detail_target(&data));
     }
 }

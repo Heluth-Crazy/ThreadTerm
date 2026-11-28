@@ -171,7 +171,8 @@ impl Dialog {
             )
         }));
         options.push(("upload".into(), tr(zh, "上传图标…", "Upload icon…").into()));
-        let mut c=card(p).child(labels(tr(zh,"终端图标","Terminal icons"),tr(zh,"终端运行这些程序时显示对应图标。Claude、Codex、Gemini、Kimi、OpenCode、Grok 和 Pi 无需规则。","A terminal running one of these programs shows its icon. Claude, Codex, Gemini, Kimi, OpenCode, Grok and Pi need no rule."),p));
+        let icon_card=card(p).child(labels(tr(zh,"终端图标","Terminal icons"),tr(zh,"终端运行这些程序时显示对应图标。Claude、Codex、Gemini、Kimi、OpenCode、Grok 和 Pi 无需规则。","A terminal running one of these programs shows its icon. Claude, Codex, Gemini, Kimi, OpenCode, Grok and Pi need no rule."),p));
+        let mut c=self.indexed_card("terminal-icons",icon_card);
         for rule in items(&saved["rules"]).chain(std::iter::once(&Value::Null)) {
             let id = string(rule, "id").to_owned();
             let new = rule.is_null();

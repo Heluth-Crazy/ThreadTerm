@@ -73,6 +73,7 @@ use crate::{apply_theme, icon, icon_button, stress, tip};
 
 #[derive(Default)]
 pub struct Options {
+    pub start_in_tray: bool, // ux-w4
     pub fixture: bool,
     pub detached: bool,
     pub theme: Option<bool>,
@@ -384,9 +385,24 @@ impl Shell {
         {
             self.desktop = desktop::Desktop::start(events_tx);
         }
-        // Closing the main window keeps ThreadTerm in the tray; 退出 in the tray menu quits.
+        // ux-w4: a background launch needs a working tray icon to reopen the window.
+        #[cfg(windows)]
+        let tray_available = self.desktop.as_ref().is_some_and(|d| d.tray_available);
+        #[cfg(not(windows))]
+        let tray_available = false;
+        self.window_hidden = self.options.start_in_tray && tray_available;
+        #[cfg(windows)]
+        if self.options.start_in_tray && !tray_available {
+            desktop::show_window(window);
+        }
         let shell = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
+            // ux-w4: preserve the tray by default. A user who disabled it can
+            // quit directly by closing the main window.
+            if !tray_available || !crate::desktop_preferences::Preferences::load(crate::browser::native_root().as_deref()).close_to_tray {
+                cx.quit();
+                return true;
+            }
             #[cfg(windows)]
             desktop::hide_window(window);
             // A hidden window may not draw, so the browser hears it here (its page is released after a while).

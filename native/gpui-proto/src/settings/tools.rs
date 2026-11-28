@@ -235,14 +235,14 @@ impl Dialog {
         let peer = store.is_peer();
         let settings = store.settings.clone();
         let mut chat = card(p).child(labels(
-            tr(zh, "会话内工具", "In-conversation tools"),
-            tr(
-                zh,
-                "设置适用于之后连接的会话。",
-                "Applies to chats connected afterwards.",
-            ),
-            p,
-        ));
+                tr(zh, "会话内工具", "In-conversation tools"),
+                tr(
+                    zh,
+                    "设置适用于之后连接的会话。",
+                    "Applies to chats connected afterwards.",
+                ),
+                p,
+            ));
         for (id, cn, en, hcn, hen) in TOOLS {
             let key = format!("chatTools.{id}");
             let on = settings.extra.get(&key).and_then(Value::as_bool) != Some(false);
@@ -252,6 +252,7 @@ impl Dialog {
                     self.settings_toggle(&key, name, on, json!({(key.clone()):!on}), true, cx),
                 ))
         }
+        let chat = self.indexed_card("settings-tools", chat);
 
         let selected = projects
             .iter()

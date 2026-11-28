@@ -132,6 +132,8 @@ impl Dialog {
         } else {
             4
         };
+        let appearance_anchor = self.scroll_anchor("settings-appearance-mode");
+        let appearance_highlighted = self.target_is("settings-appearance-mode");
         let mut gallery = card(p);
         for (group, cn, en) in [("light", "浅色", "Light"), ("dark", "深色", "Dark")] {
             let mut grid = column().gap(px(8.));
@@ -252,10 +254,17 @@ impl Dialog {
         }
         column()
             .child(
-                card(p).child(
+                div().child(card(p)
+                    .id("settings-anchor-appearance-mode")
+                    .anchor_scroll(Some(appearance_anchor))
+                    .when(appearance_highlighted, |card| {
+                        card.border_2().border_color(p.primary)
+                    })
+                    .child(
                     row()
                         .child(labels(tr(zh, "外观", "Appearance"), "", p))
                         .child(modes),
+                    ),
                 ),
             )
             .child(
@@ -306,6 +315,5 @@ impl Dialog {
                         )),
                 ),
             )
-            .child(self.terminal_icons(zh, w, cx))
     }
 }

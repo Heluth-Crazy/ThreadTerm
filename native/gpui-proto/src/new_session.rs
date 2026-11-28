@@ -220,6 +220,10 @@ impl NewSession {
         let mut params =
             json!({"projectId": project.id, "cwd": cwd, "provider": provider, "mode": mode});
         let draft = (mode == "chat").then(|| self.draft.clone()).flatten();
+        // ux-w4: the preference belongs to the computer where this chat is created.
+        let default_model = (mode == "chat")
+            .then(|| crate::settings::default_model(store.browser_profile_root(), &provider))
+            .flatten();
         if let Some(title) = command
             .as_ref()
             .and_then(|value| value.get("title"))
@@ -289,10 +293,9 @@ impl NewSession {
                         cx.notify();
                     });
                     // The landing composer carries a draft. Claim briefly, write it with a receipt, then release before opening the chat.
-                    let saved = match draft {
-                        Some(draft) => save_draft(&store, &id, &draft, zh, cx).await,
-                        None => Ok(()),
-                    };
+                    let saved = if draft.is_some() || default_model.is_some() {
+                        prepare_created_chat(&store, &id, draft.as_deref(), default_model.as_deref(), zh, cx).await
+                    } else { Ok(()) }; // ux-w4
                     match saved {
                         Ok(()) => {
                             let _ = shell
@@ -419,15 +422,15 @@ fn localize_create_error(message: &str, zh: bool) -> String {
     }
 }
 
-async fn save_draft(
+async fn prepare_created_chat(
     store: &Entity<Store>,
     session_id: &str,
-    draft: &str,
+    draft: Option<&str>,
+    model: Option<&str>,
     zh: bool,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
     let session_id = session_id.to_owned();
-    let draft = draft.to_owned();
     let client = store
         .read_with(cx, |store, _| store.client())
         .ok_or_else(|| draft_error(DraftError::Disconnected, zh))?;
@@ -443,6 +446,10 @@ async fn save_draft(
         .and_then(Value::as_i64)
         .ok_or_else(|| draft_error(DraftError::Claim, zh))?;
     let outcome = async {
+        if let Some(model) = model {
+            apply_default_model(&client, &session_id, epoch, model, zh, cx).await?;
+        }
+        let Some(draft) = draft else { return Ok(()) };
         let read = store
             .read_with(cx, |store, _| store.request("chat.draft.read", json!({"sessionId": session_id})))
             .await
@@ -469,6 +476,45 @@ async fn save_draft(
         return Err(draft_error(DraftError::Release, zh));
     }
     outcome
+}
+
+// ux-w4: only set an option actually advertised by this new agent connection.
+fn advertised_model<'a>(options: &'a Value, wanted: &str) -> Option<(&'a str, bool)> {
+    options["options"].as_array()?.iter().find_map(|row| {
+        let id = row["id"].as_str()?;
+        let category = row["category"].as_str().unwrap_or_default();
+        let model = category == "model" || (category.is_empty() && id.to_ascii_lowercase().contains("model"));
+        let available = row["choices"].as_array()?.iter().any(|choice| choice["value"].as_str() == Some(wanted));
+        (model && available).then(|| (id, row["value"].as_str() == Some(wanted)))
+    })
+}
+
+async fn apply_default_model(
+    client: &threadterm_client::Client,
+    session: &str,
+    epoch: i64,
+    model: &str,
+    zh: bool,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    client.request("chat.connect", json!({"sessionId":session,"leaseEpoch":epoch,"resume":false,"operationId":operation_id()}))
+        .await.map_err(|error| localize_create_error(&error.message, zh))?;
+    for _ in 0..20 {
+        let state = client.request("chat.options", json!({"sessionId":session})).await
+            .map_err(|error| localize_create_error(&error.message, zh))?;
+        if let Some((id, already_selected)) = advertised_model(&state, model) {
+            if !already_selected {
+                client.request("chat.option.set", json!({"sessionId":session,"leaseEpoch":epoch,"optionId":id,"value":model,"operationId":operation_id()}))
+                    .await.map_err(|error| localize_create_error(&error.message, zh))?;
+            }
+            return Ok(());
+        }
+        if matches!(state["loadState"].as_str(), Some("ready" | "loaded" | "error" | "failed")) { break; }
+        cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+    }
+    // Sign-in changes and provider upgrades can retire a model between sessions.
+    // The agent's current default remains usable in this newly created chat.
+    Ok(())
 }
 
 enum DraftError {
@@ -1071,6 +1117,17 @@ mod tests {
     };
     use serde_json::json;
     use threadterm_client::protocol::ProviderCapability;
+
+    #[test]
+    fn saved_model_must_be_advertised_for_this_connection() {
+        let state = json!({"options":[
+            {"id":"level","category":"thinking","choices":[{"value":"quick"}]},
+            {"id":"model_id","category":"model","value":"default","choices":[{"value":"default"},{"value":"quick"}]}
+        ]});
+        assert_eq!(super::advertised_model(&state, "quick"), Some(("model_id", false)));
+        assert_eq!(super::advertised_model(&state, "default"), Some(("model_id", true)));
+        assert_eq!(super::advertised_model(&state, "retired"), None);
+    }
 
     fn capability(value: serde_json::Value) -> ProviderCapability {
         serde_json::from_value(value).expect("provider capability fixture")

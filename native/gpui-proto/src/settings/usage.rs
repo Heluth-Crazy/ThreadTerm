@@ -117,6 +117,7 @@ impl Dialog {
         );
         let outside=card(p).child(row().child(labels(name,tr(zh,"读取各提供商本机的历史记录（只读，不会上传）。关闭后只统计 ThreadTerm 会话。","Reads each provider’s local history files (read-only, never uploaded). Turning this off counts ThreadTerm sessions only."),p))
             .child(toggle("usage-outside",name,incl,p).on_click(cx.listener(move|s,_,_,cx|s.save_usage(json!({"includeOutside":!incl}),cx)))));
+        let outside = self.indexed_card("usage-outside", outside);
         let mut providers = card(p).child(labels(tr(zh, "各提供商", "Providers"), "", p));
         let mut ids: Vec<_> = self
             .store
@@ -169,6 +170,7 @@ impl Dialog {
                     ),
             );
         }
+        let providers = self.indexed_card("usage-providers", providers);
         let week = card(p).child(
             row()
                 .child(labels(
@@ -320,6 +322,7 @@ impl Dialog {
                     },
                 )),
             );
+        let prices = self.indexed_card("usage-prices", prices);
         let conflict = self.draft["ledgerConflict"] == true;
         column()
             .when(conflict,|v|v.child(card(p).child(hint(tr(zh,"设置已在其他地方更改。保留你的修改，或使用已保存的值。","These settings changed elsewhere. Keep your edits, or use the saved values."),p))

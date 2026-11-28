@@ -55,8 +55,9 @@ impl Dialog {
                 },
             ));
         }
-        view=view.child(card(p).child(row().child(labels(tr(zh,"闲置页面卸载","Unload inactive pages"),tr(zh,"隐藏的页面会在指定分钟数后卸载。设置为 0 可一直保留。","Hidden pages unload after this many minutes. Set 0 to keep them loaded."),p))
-            .child(div().w(px(85.)).child(Input::new(&self.fields["unload-minutes"]).accessibility_id("unload-minutes")))))
+        let unload = card(p).child(row().child(labels(tr(zh,"闲置页面卸载","Unload inactive pages"),tr(zh,"隐藏的页面会在指定分钟数后卸载。设置为 0 可一直保留。","Hidden pages unload after this many minutes. Set 0 to keep them loaded."),p))
+            .child(div().w(px(85.)).child(Input::new(&self.fields["unload-minutes"]).accessibility_id("unload-minutes"))));
+        view=view.child(self.indexed_card("unload-minutes", unload))
             .child(card(p).child(row().child(labels(tr(zh,"链接打开位置","Open links in"),tr(zh,"终端和聊天中的 HTTP(S) 链接默认在内置浏览器中打开。","HTTP(S) links from terminals and Chat open here by default."),p))
                 .child(self.select("link-target",vec![("builtin".into(),tr(zh,"内置浏览器","Built-in browser").into()),("system".into(),tr(zh,"系统浏览器","System browser").into())],&prefs.link_target,|s,v,_,cx|{
                     let root=s.store.read(cx).browser_profile_root();let mut prefs=Preferences::load(root.as_deref());prefs.link_target=v.into();match prefs.save(root.as_deref()){Err(e)=>s.issue=Some(e.to_string()),Ok(())=>s.browser_prefs=Some(prefs)} cx.notify()
@@ -64,17 +65,18 @@ impl Dialog {
         if !self.store.read(cx).is_peer() {
             let name = tr(zh, "本地开发服务器提示", "Local development server offers");
             let enabled = prefs.dev_server_offers;
-            view=view.child(card(p).child(row().child(labels(name,tr(zh,"在终端输出本机开发服务器地址时显示可选的浏览器标签页操作。","Offer a browser-tab action when terminal output shows a loopback development server."),p))
+            let offers=card(p).child(row().child(labels(name,tr(zh,"在终端输出本机开发服务器地址时显示可选的浏览器标签页操作。","Offer a browser-tab action when terminal output shows a loopback development server."),p))
                 .child(toggle("dev-server-offers",name,enabled,p).on_click(cx.listener(move|s,_,_,cx|{
                     let root=s.store.read(cx).browser_profile_root();
                     let mut prefs=Preferences::load(root.as_deref());prefs.dev_server_offers=!enabled;
                     match prefs.save(root.as_deref()) {Ok(())=>{s.browser_prefs=Some(prefs);let _=s.shell.update(cx,|sh,cx|sh.set_terminal_offers(!enabled,cx));},Err(e)=>s.issue=Some(e.to_string())}
                     cx.notify()
-                })))));
+                }))));
+            view=view.child(self.indexed_card("dev-server-offers",offers));
         }
         #[cfg(windows)]
         {
-            view = view.child(card(p).child(row().child(labels(tr(zh,"清除浏览数据","Clear browsing data"),tr(zh,"清除内置浏览器的 Cookie、网站存储和缓存。","Clear cookies, site storage, and cache from the built-in browser profile."),p))
+            let clear = card(p).child(row().child(labels(tr(zh,"清除浏览数据","Clear browsing data"),tr(zh,"清除内置浏览器的 Cookie、网站存储和缓存。","Clear cookies, site storage, and cache from the built-in browser profile."),p))
                 .child(button("clear-browser-data",tr(zh,"清除数据","Clear data"),p).on_click(cx.listener(|s,_,w,cx| {
                     if !s.busy.insert("clear-browser") { return; }
                     let Ok(rx)=s.shell.update(cx,|sh,cx|sh.clear_browser_profile(w,cx)) else { s.busy.remove("clear-browser");return; };
@@ -82,7 +84,8 @@ impl Dialog {
                         let result=rx.await.unwrap_or_else(|e|Err(e.to_string()));
                         let _=this.update(cx,|s,cx|{s.busy.remove("clear-browser");s.issue=result.err();cx.notify()});
                     }).detach();
-                })))));
+                }))));
+            view = view.child(self.indexed_card("clear-browser-data",clear));
         }
         view
     }

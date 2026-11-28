@@ -1,6 +1,6 @@
 use super::*;
 impl Dialog {
-    pub(super) fn terminal(&self, zh: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn terminal(&mut self, zh: bool, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let s = self.store.read(cx).settings.clone();
         let current = s
             .extra
@@ -15,36 +15,40 @@ impl Dialog {
         if current == "pwsh" || available == Some(true) {
             shells.push(("pwsh".into(), "PowerShell 7".into()))
         }
-        card(self.p)
-            .gap(px(6.))
+        column()
             .child(
-                row()
-                    .child(tr(zh, "默认 Shell", "Default shell"))
-                    .child(self.select(
-                        "default-shell",
-                        shells,
-                        current,
-                        |s, v, _, cx| s.patch(json!({"defaultShell":v}), cx),
-                        cx,
-                    )),
+                card(self.p)
+                    .gap(px(6.))
+                    .child(
+                        row()
+                            .child(tr(zh, "默认 Shell", "Default shell"))
+                            .child(self.select(
+                                "default-shell",
+                                shells,
+                                current,
+                                |s, v, _, cx| s.patch(json!({"defaultShell":v}), cx),
+                                cx,
+                            )),
+                    )
+                    .child(hint(
+                        tr(
+                            zh,
+                            "用于新建 Shell 终端。已有终端保留原来的 Shell。",
+                            "Used for new Shell terminals. Existing terminals keep their shell.",
+                        ),
+                        self.p,
+                    ))
+                    .when(current == "pwsh" && available == Some(false), |d| {
+                        d.child(hint(
+                            tr(
+                                zh,
+                                "未找到 PowerShell 7，将使用 Windows PowerShell。",
+                                "PowerShell 7 was not found. Using Windows PowerShell.",
+                            ),
+                            self.p,
+                        ))
+                    }),
             )
-            .child(hint(
-                tr(
-                    zh,
-                    "用于新建 Shell 终端。已有终端保留原来的 Shell。",
-                    "Used for new Shell terminals. Existing terminals keep their shell.",
-                ),
-                self.p,
-            ))
-            .when(current == "pwsh" && available == Some(false), |d| {
-                d.child(hint(
-                    tr(
-                        zh,
-                        "未找到 PowerShell 7，将使用 Windows PowerShell。",
-                        "PowerShell 7 was not found. Using Windows PowerShell.",
-                    ),
-                    self.p,
-                ))
-            })
+            .child(self.terminal_icons(zh, w, cx))
     }
 }

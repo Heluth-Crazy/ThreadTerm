@@ -169,6 +169,7 @@ mod imp {
     pub struct Desktop {
         hwnd: HWND,
         shortcuts: Vec<i32>,
+        pub tray_available: bool, // ux-w4: Explorer can decline a tray icon.
     }
 
     impl Drop for Desktop {
@@ -184,7 +185,7 @@ mod imp {
     }
 
     /// True when this is the only instance. Otherwise the running one is asked to show its window.
-    pub fn first_instance(key: &str) -> bool {
+    pub fn first_instance(key: &str, show_existing: bool) -> bool { // ux-w4
         unsafe {
             let name = wide(&format!("Local\\ThreadTerm-GPUI-{key}"));
             let mutex = CreateMutexW(null(), 1, name.as_ptr());
@@ -194,7 +195,7 @@ mod imp {
             }
             let class = wide(CLASS);
             let other = FindWindowExW(HWND_MESSAGE, null_mut(), class.as_ptr(), null());
-            if !other.is_null() {
+            if show_existing && !other.is_null() {
                 PostMessageW(other, SHOW_MESSAGE, 0, 0);
             }
             false
@@ -224,10 +225,10 @@ mod imp {
                 data.uCallbackMessage = TRAY_MESSAGE;
                 data.hIcon = tray_icon();
                 copy_into(&mut data.szTip, "ThreadTerm");
-                Shell_NotifyIconW(NIM_ADD, &data);
+                let tray_available = Shell_NotifyIconW(NIM_ADD, &data) != 0;
                 data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
                 Shell_NotifyIconW(NIM_SETVERSION, &data);
-                Some(Self { hwnd, shortcuts: Vec::new() })
+                Some(Self { hwnd, shortcuts: Vec::new(), tray_available })
             }
         }
 
