@@ -53,10 +53,40 @@ pub fn ui_font() -> Font {
     Font { fallbacks: Some(FontFallbacks::from_fonts(vec![CJK_FONT.into()])), ..font(UI_FONT) }
 }
 
-/// Every tooltip goes through here, so its text gets the Chinese fallback too.
-pub fn tooltip(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> AnyView {
-    let text: SharedString = text.into();
-    gpui_kit::component::tooltip::Tooltip::new(text).font(ui_font()).build(window, cx)
+/// Standard menu material, including the UI font's CJK fallback.
+struct HoverTip {
+    text: SharedString,
+    anchor: Option<Bounds<Pixels>>,
+}
+
+impl Render for HoverTip {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::global(cx);
+        let dark = theme.mode.is_dark();
+        let p = if dark { Palette::dark() } else { Palette::light() };
+        let fill = if dark { rgba(0x303032eb) } else { rgba(0xf4f4f6eb) };
+        let card = div().font(ui_font()).h(px(26.)).px(px(8.)).flex().items_center().whitespace_nowrap()
+            .text_size(px(12.)).line_height(px(16.)).text_color(theme.colors.foreground)
+            .bg(fill).border_1().border_color(if dark {rgba(0xffffff24)} else {rgba(0x00000024)})
+            .rounded(px(6.)).shadow(vec![BoxShadow {color:hsla(0.,0.,0.,0.18), offset:point(px(0.),px(4.)),
+                blur_radius:px(12.),spread_radius:px(0.),inset:false}]).child(self.text.clone());
+        if let Some(anchor) = self.anchor {
+            let line = w.text_system().layout_line(self.text.clone(),px(12.),&[TextRun{len:self.text.len(),font:ui_font(),color:p.text,..Default::default()}],None);
+            let left = anchor.center().x - (line.width + px(18.)) / 2.;
+            anchored().position(point(left,anchor.bottom()+px(6.))).snap_to_window_with_margin(px(6.)).child(card).into_any_element()
+        } else {card.into_any_element()}
+    }
+}
+
+pub fn tooltip(text: impl Into<SharedString>, _window: &mut Window, cx: &mut App) -> AnyView {
+    cx.new(|_| HoverTip{text:text.into(),anchor:None}).into()
+}
+
+fn toolbar_tip(button: Stateful<Div>, text: &'static str, _p: Palette) -> Stateful<Div> {
+    let bounds = std::rc::Rc::new(std::cell::Cell::new(None));
+    let layout = bounds.clone();
+    button.relative().child(canvas(move |at,_,_|layout.set(Some(at)),|_,_,_,_|{}).absolute().inset_0())
+        .tooltip(move |_,cx|cx.new(|_|HoverTip{text:text.into(),anchor:bounds.get()}).into())
 }
 
 // ── Small building blocks ────────────────────────────────────────────────────────────────────────
@@ -137,6 +167,24 @@ pub fn apply_theme(p: &Palette, cx: &mut App) {
     Theme::sync_base(cx);
 }
 
+/// Component inputs, selections and overlays need a Base Root. Its default themed
+/// background would fill the clear pixels around our restored window.
+fn open_shell_window(
+    options: WindowOptions,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<Shell>,
+) -> anyhow::Result<AnyWindowHandle> {
+    let transparent = options.window_background == WindowBackgroundAppearance::Transparent;
+    let handle = cx.open_window(options, |window,cx| {
+        let shell = build(window,cx);
+        cx.new(|cx| {
+            let root = gpui_kit::base::Root::new(shell,window,cx);
+            if transparent {root.bg(hsla(0.,0.,0.,0.))} else {root}
+        })
+    })?;
+    Ok(handle.into())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
@@ -144,6 +192,7 @@ fn main() {
     let theme = if flag("--light") { Some(false) } else if flag("--dark") { Some(true) } else { None };
     let options = Options {
         fixture: flag("--fixture"),
+        detached: false,
         theme,
         session: value("--session"),
         stream_test: flag("--stream-test"),
@@ -152,6 +201,7 @@ fn main() {
         page: value("--page"),
     };
     let palette = if theme == Some(false) { Palette::light() } else { Palette::dark() };
+    let opaque_probe = options.scroll_test && flag("--qa-opaque-frame");
     let (island, island_demo) = (flag("--island") || flag("--island-demo"), flag("--island-demo"));
     let started = Instant::now();
     // One ThreadTerm per runtime: a second launch only brings the first one forward.
@@ -193,6 +243,9 @@ fn main() {
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1420.), px(880.)), cx))),
             titlebar: Some(TitlebarOptions { title: Some("ThreadTerm".into()), appears_transparent: true, traffic_light_position: None }),
+            // The shell supplies the opaque, rounded application surface. Keeping the
+            // host transparent exposes its 10 px desktop-style gutter around it.
+            window_background: if opaque_probe { WindowBackgroundAppearance::Opaque } else { WindowBackgroundAppearance::Transparent },
             ..Default::default()
         };
         let (store, items) = if options.fixture {
@@ -202,7 +255,7 @@ fn main() {
             (cx.new(Store::new), Vec::new())
         };
         let selection_probe = options.selection_probe;
-        gpui_kit::open_window(window_options, cx, |window, cx| {
+        open_shell_window(window_options, cx, |window, cx| {
             cx.new(|cx| {
                 if selection_probe {
                     stress::report_selection(window, cx);

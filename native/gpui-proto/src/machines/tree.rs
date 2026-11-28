@@ -229,7 +229,7 @@ impl RemoteRows<'_> {
             if ended > 0 {
                 self.out.push(
                     div()
-                        .pl(px(54.))
+                        .pl(px(52.))
                         .child(self.fold(
                             Fold::More,
                             key,
@@ -291,7 +291,7 @@ impl RemoteRows<'_> {
         };
         self.out.push(
             tap(format!("{id}-session-{sid}"), self.p)
-                .pl(px(if nested { 55. } else { 38. }))
+                .pl(px(if nested { 52. } else { 36. }))
                 .pr(px(10.))
                 .child(tile(&s.provider, 16., &self.p))
                 .child(div().size(px(5.)).rounded_full().bg(dot))

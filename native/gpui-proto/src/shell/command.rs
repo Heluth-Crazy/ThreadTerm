@@ -23,6 +23,7 @@ actions!(threadterm, [OpenCommand]);
 /// What a palette row does.
 #[derive(Clone)]
 enum Action {
+    DesignMode,
     NewSession,
     NewGroup,
     Group(String),
@@ -49,13 +50,18 @@ struct Entry {
 pub struct Command {
     input: Entity<InputState>,
     active: usize,
+    /// Keeps keyboard selection in the scrollable result viewport.
+    results_scroll: ScrollHandle,
     /// Session order captured on open (`paletteOrder`): live sessions by activity, then the rest newest first.
     order: HashMap<String, usize>,
     _sub: Subscription,
 }
 
 fn time(text: &str) -> u64 {
-    crate::island::parse_utc(text).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0)
+    crate::island::parse_utc(text)
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// `paletteOrder`: live sessions first (needing you, then working, then the rest, newest first), then ended ones.
@@ -65,11 +71,25 @@ fn order(sessions: &[Session]) -> HashMap<String, usize> {
         "running" => 1,
         _ => 2,
     };
-    let (mut live, mut rest): (Vec<&Session>, Vec<&Session>) =
-        sessions.iter().filter(|s| s.code_review.is_none()).partition(|s| !s.archived && !sidebar::ended(s));
-    live.sort_by(|a, b| rank(a).cmp(&rank(b)).then(time(&b.updated_at).cmp(&time(&a.updated_at))));
-    rest.sort_by(|a, b| time(&b.updated_at).cmp(&time(&a.updated_at)).then(a.id.cmp(&b.id)));
-    live.into_iter().chain(rest).enumerate().map(|(at, s)| (s.id.clone(), at)).collect()
+    let (mut live, mut rest): (Vec<&Session>, Vec<&Session>) = sessions
+        .iter()
+        .filter(|s| s.code_review.is_none())
+        .partition(|s| !s.archived && !sidebar::ended(s));
+    live.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then(time(&b.updated_at).cmp(&time(&a.updated_at)))
+    });
+    rest.sort_by(|a, b| {
+        time(&b.updated_at)
+            .cmp(&time(&a.updated_at))
+            .then(a.id.cmp(&b.id))
+    });
+    live.into_iter()
+        .chain(rest)
+        .enumerate()
+        .map(|(at, s)| (s.id.clone(), at))
+        .collect()
 }
 
 impl Shell {
@@ -78,19 +98,36 @@ impl Shell {
             return;
         }
         let zh = self.zh;
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(if zh { "搜索命令、项目、会话，或切换终端…" } else { "Search commands, projects, sessions, or switch terminals…" }));
-        input.update(cx, |input, cx| input.focus(window, cx));
-        let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
-            InputEvent::Change => {
-                if let Some(command) = this.command.as_mut() {
-                    command.active = 0;
-                }
-                cx.notify();
-            }
-            InputEvent::PressEnter { .. } => this.run_active(window, cx),
-            _ => {}
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if zh {
+                "搜索命令、项目、会话，或切换终端…"
+            } else {
+                "Search commands, projects, sessions, or switch terminals…"
+            })
         });
-        self.command = Some(Command { input, active: 0, order: order(&self.sessions), _sub: sub });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let sub =
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        if let Some(command) = this.command.as_mut() {
+                            command.active = 0;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => this.run_active(window, cx),
+                    _ => {}
+                },
+            );
+        self.command = Some(Command {
+            input,
+            active: 0,
+            results_scroll: ScrollHandle::new(),
+            order: order(&self.sessions),
+            _sub: sub,
+        });
         cx.notify();
     }
 
@@ -104,29 +141,112 @@ impl Shell {
         let t = |en: &'static str, cn: &'static str| if zh { cn } else { en };
         let unread = self.inbox;
         let mut out = vec![
-            Entry { key: "new".into(), group: t("Actions", "动作"), label: t("New terminal", "新建终端").into(), detail: t("Create a session", "创建后直达会话").into(), glyph: "plus", provider: None, tone: None, action: Action::NewSession },
-            Entry { key: "new-group".into(), group: t("Actions", "动作"), label: t("New group chat…", "新建群聊…").into(), detail: t("Work with several agents", "与多个智能体协作").into(), glyph: "users", provider: None, tone: None, action: Action::NewGroup },
-            Entry { key: "all".into(), group: t("Actions", "动作"), label: t("All terminals", "打开所有终端").into(), detail: t("Browse sessions", "查找会话与记录").into(), glyph: "square-terminal", provider: None, tone: None, action: Action::Terminals },
+            Entry {
+                key: "browser:design-mode".into(),
+                group: t("Browser", "浏览器"),
+                label: t("Toggle Design Mode", "切换设计模式").into(),
+                detail: "Ctrl+Shift+D".into(),
+                glyph: "pencil",
+                provider: None,
+                tone: None,
+                action: Action::DesignMode,
+            },
+            Entry {
+                key: "new".into(),
+                group: t("Actions", "动作"),
+                label: t("New terminal", "新建终端").into(),
+                detail: t("Create a session", "创建后直达会话").into(),
+                glyph: "plus",
+                provider: None,
+                tone: None,
+                action: Action::NewSession,
+            },
+            Entry {
+                key: "new-group".into(),
+                group: t("Actions", "动作"),
+                label: t("New group chat…", "新建群聊…").into(),
+                detail: t("Work with several agents", "与多个智能体协作").into(),
+                glyph: "users",
+                provider: None,
+                tone: None,
+                action: Action::NewGroup,
+            },
+            Entry {
+                key: "all".into(),
+                group: t("Actions", "动作"),
+                label: t("All terminals", "打开所有终端").into(),
+                detail: t("Browse sessions", "查找会话与记录").into(),
+                glyph: "square-terminal",
+                provider: None,
+                tone: None,
+                action: Action::Terminals,
+            },
             Entry {
                 key: "inbox".into(),
                 group: t("Actions", "动作"),
                 label: t("Open inbox", "打开待处理队列").into(),
-                detail: if zh { format!("{unread} 项") } else { format!("{unread} unread") },
+                detail: if zh {
+                    format!("{unread} 项")
+                } else {
+                    format!("{unread} unread")
+                },
                 glyph: "inbox",
                 provider: None,
                 tone: None,
                 action: Action::Inbox,
             },
-            Entry { key: "settings".into(), group: t("Actions", "动作"), label: t("Settings", "设置").into(), detail: t("Local preferences", "本地偏好").into(), glyph: "settings", provider: None, tone: None, action: Action::Settings },
+            Entry {
+                key: "settings".into(),
+                group: t("Actions", "动作"),
+                label: t("Settings", "设置").into(),
+                detail: t("Local preferences", "本地偏好").into(),
+                glyph: "settings",
+                provider: None,
+                tone: None,
+                action: Action::Settings,
+            },
         ];
         if self.active.is_some() {
             for (key, label, detail, glyph, view) in [
-                ("files", t("Files", "文件"), t("Browse the workspace", "浏览工作区文件"), "folder", WbView::Files),
-                ("search", t("Search in files", "在文件中搜索"), "", "search", WbView::Search),
-                ("scm", t("Source Control", "源代码管理"), "", "git-branch", WbView::SourceControl),
-                ("changes", t("Agent changes", "Agent 改动"), t("Review changes since checkpoints", "审查检查点以来的改动"), "file-diff", WbView::AgentChanges),
+                (
+                    "files",
+                    t("Files", "文件"),
+                    t("Browse the workspace", "浏览工作区文件"),
+                    "folder",
+                    WbView::Files,
+                ),
+                (
+                    "search",
+                    t("Search in files", "在文件中搜索"),
+                    "",
+                    "search",
+                    WbView::Search,
+                ),
+                (
+                    "scm",
+                    t("Source Control", "源代码管理"),
+                    "",
+                    "git-branch",
+                    WbView::SourceControl,
+                ),
+                (
+                    "changes",
+                    t("Agent changes", "Agent 改动"),
+                    t("Review changes since checkpoints", "审查检查点以来的改动"),
+                    "file-diff",
+                    WbView::AgentChanges,
+                ),
             ] {
-                out.push(Entry { key: format!("workbench:{key}"), group: t("Workspace", "工作区"), label: label.into(), detail: detail.into(), glyph, provider: None, tone: None, action: Action::Panel(view) });
+                out.push(Entry {
+                    key: format!("workbench:{key}"),
+                    group: t("Workspace", "工作区"),
+                    label: label.into(),
+                    detail: detail.into(),
+                    glyph,
+                    provider: None,
+                    tone: None,
+                    action: Action::Panel(view),
+                });
             }
         }
         out.push(Entry {
@@ -163,14 +283,28 @@ impl Shell {
                 action: Action::Group(group.id.clone()),
             });
         }
-        let Some(command) = self.command.as_ref() else { return out };
-        let mut sessions: Vec<&Session> = self.sessions.iter().filter(|s| s.code_review.is_none()).collect();
+        let Some(command) = self.command.as_ref() else {
+            return out;
+        };
+        let mut sessions: Vec<&Session> = self
+            .sessions
+            .iter()
+            .filter(|s| s.code_review.is_none())
+            .collect();
         let at = |s: &Session| command.order.get(&s.id).copied().unwrap_or(usize::MAX);
-        sessions.sort_by(|a, b| at(a).cmp(&at(b)).then(time(&b.created_at).cmp(&time(&a.created_at))));
+        sessions.sort_by(|a, b| {
+            at(a)
+                .cmp(&at(b))
+                .then(time(&b.created_at).cmp(&time(&a.created_at)))
+        });
         let providers = &self.store.read(cx).providers;
         let (needs, failed) = (Hsla::from(rgb(0xff9f0a)), Hsla::from(rgb(0xff453a)));
         for session in sessions {
-            let provider_name = providers.iter().find(|p| p.id == session.provider).map(|p| p.name.clone()).unwrap_or_else(|| session.provider.clone());
+            let provider_name = providers
+                .iter()
+                .find(|p| p.id == session.provider)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| session.provider.clone());
             let attention = sidebar::attention(session);
             let state = match attention {
                 "needs" => t("Needs you", "等待你处理"),
@@ -179,15 +313,30 @@ impl Shell {
                 _ if sidebar::ended(session) => t("Ended", "已结束"),
                 _ => t("Idle", "空闲"),
             };
-            let project = self.projects.iter().find(|p| Some(&p.id) == session.project_id.as_ref()).map(|p| p.name.clone());
-            let detail = [Some(provider_name), Some(state.to_owned()), project].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            let project = self
+                .projects
+                .iter()
+                .find(|p| Some(&p.id) == session.project_id.as_ref())
+                .map(|p| p.name.clone());
+            let detail = [Some(provider_name), Some(state.to_owned()), project]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
             let tone = match attention {
                 "needs" => Some(needs),
                 "running" => Some(self.p.running),
                 "failed" => Some(failed),
                 _ => None,
             };
-            let provider = if session.mode == "terminal" { session.terminal_agent.clone().unwrap_or_else(|| "shell".into()) } else { session.provider.clone() };
+            let provider = if session.mode == "terminal" {
+                session
+                    .terminal_agent
+                    .clone()
+                    .unwrap_or_else(|| "shell".into())
+            } else {
+                session.provider.clone()
+            };
             out.push(Entry {
                 key: format!("session:{}", session.id),
                 group: t("Sessions", "会话"),
@@ -199,17 +348,35 @@ impl Shell {
                 action: Action::Session(session.id.clone()),
             });
         }
+        // The desktop puts the contextual workspace commands before global
+        // navigation. It keeps keyboard selection stable because the command
+        // order is captured before filtering.
+        out.sort_by_key(|entry| match entry.group {
+            "工作区" | "Workspace" => 0,
+            "浏览器" | "Browser" => 1,
+            "动作" | "Actions" => 2,
+            "项目" | "Projects" => 3,
+            "群聊" | "Group chats" => 4,
+            "会话" | "Sessions" => 5,
+            _ => 6,
+        });
         out
     }
 
     /// The rows the query keeps; with no query only the first five sessions show (`CommandPalette.tsx`).
     fn visible(&self, cx: &App) -> Vec<Entry> {
-        let Some(command) = self.command.as_ref() else { return Vec::new() };
+        let Some(command) = self.command.as_ref() else {
+            return Vec::new();
+        };
         let query = command.input.read(cx).value().trim().to_lowercase();
         let mut sessions = 0;
         self.entries(cx)
             .into_iter()
-            .filter(|e| format!("{} {} {}", e.label, e.detail, e.group).to_lowercase().contains(&query))
+            .filter(|e| {
+                format!("{} {} {}", e.label, e.detail, e.group)
+                    .to_lowercase()
+                    .contains(&query)
+            })
             .filter(|e| {
                 if !query.is_empty() || !e.key.starts_with("session:") {
                     return true;
@@ -221,8 +388,14 @@ impl Shell {
     }
 
     fn run_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(action, Action::DesignMode) {
+            // Design Mode requires an annotation host. An embedded WebView2 page
+            // has no annotation host, just as an empty desktop browser has none.
+            return;
+        }
         self.command = None;
         match action {
+            Action::DesignMode => unreachable!(),
             Action::NewSession => self.new_chat(window, cx),
             Action::NewGroup => self.start_group(None, None, window, cx),
             Action::Group(id) => self.open_group(&id, window, cx),
@@ -242,7 +415,12 @@ impl Shell {
             // A project: show it in the sidebar and open its most recent session.
             Action::Project(id) => {
                 self.closed_projects.remove(&id);
-                let latest = self.sessions.iter().filter(|s| s.project_id.as_deref() == Some(id.as_str()) && !s.archived).max_by_key(|s| time(&s.updated_at)).map(|s| s.id.clone());
+                let latest = self
+                    .sessions
+                    .iter()
+                    .filter(|s| s.project_id.as_deref() == Some(id.as_str()) && !s.archived)
+                    .max_by_key(|s| time(&s.updated_at))
+                    .map(|s| s.id.clone());
                 if let Some(session) = latest {
                     self.open_session(session, window, cx);
                 }
@@ -260,29 +438,74 @@ impl Shell {
     }
 
     fn move_active(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = self.visible(cx).len();
+        let rows = self.visible(cx);
+        let count = rows.len();
         if let Some(command) = self.command.as_mut() {
-            command.active = (command.active as isize + delta).clamp(0, count.saturating_sub(1) as isize) as usize;
+            command.active = (command.active as isize + delta)
+                .clamp(0, count.saturating_sub(1) as isize) as usize;
+            // The scroll handle addresses direct children, which also include each
+            // group heading. Reveal the selected row rather than letting arrows
+            // walk past the visible results.
+            let heading_count = rows
+                .iter()
+                .take(command.active + 1)
+                .scan("", |previous, entry| {
+                    let changed = *previous != entry.group;
+                    *previous = entry.group;
+                    Some(usize::from(changed))
+                })
+                .sum::<usize>();
+            command
+                .results_scroll
+                .scroll_to_item(command.active + heading_count);
         }
         cx.notify();
     }
 
-    pub(super) fn render_command(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_command(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let command = self.command.as_ref()?;
         let p = self.p;
         let zh = self.zh;
         let rows = self.visible(cx);
         let active = command.active.min(rows.len().saturating_sub(1));
-        let mut list = div().id("command-results").max_h(px(420.)).overflow_y_scroll().flex().flex_col().p(px(6.));
+        let mut list = div()
+            .id("command-results")
+            .max_h(px(380.))
+            .overflow_y_scroll()
+            .track_scroll(&command.results_scroll)
+            .flex()
+            .flex_col()
+            .pt(px(4.))
+            .pl(px(8.))
+            // Reserve the desktop scrollbar gutter. GPUI's overlay scrollbar
+            // otherwise lets active rows extend 11px too far right.
+            .pr(px(19.))
+            .pb(px(8.));
         let mut last_group = "";
         let empty = rows.is_empty();
         for (at, entry) in rows.into_iter().enumerate() {
             if entry.group != last_group {
                 last_group = entry.group;
-                list = list.child(div().flex_none().px(px(10.)).pt(px(8.)).pb(px(4.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(p.faint).child(entry.group));
+                list = list.child(
+                    div()
+                        .flex_none()
+                        .px(px(10.))
+                        .h(px(22.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.faint)
+                        .child(entry.group),
+                );
             }
             let action = entry.action.clone();
             let selected = at == active;
+            let disabled = matches!(action, Action::DesignMode);
             // `cmd-<key>` for UI Automation (the group probe and screen readers find rows by it).
             let name = SharedString::from(format!("{} · {}", entry.label, entry.detail));
             list = list.child(
@@ -298,34 +521,99 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .cursor_pointer()
-                    .when(selected, |this| this.bg(p.fill_selected))
+                    .when(!disabled, |b| b.cursor_pointer())
+                    .when(disabled, |b| b.opacity(0.56))
+                    .when(selected, |this| {
+                        this.bg(p.primary).text_color(rgb(0xffffff))
+                    })
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        if *hovered && let Some(command) = this.command.as_mut() && command.active != at {
+                        if *hovered
+                            && let Some(command) = this.command.as_mut()
+                            && command.active != at
+                        {
                             command.active = at;
                             cx.notify();
                         }
                     }))
-                    .on_click(cx.listener(move |this, _, window, cx| this.run_action(action.clone(), window, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.run_action(action.clone(), window, cx)
+                    }))
                     .map(|this| match &entry.provider {
-                        Some(provider) => this.child(crate::settings::terminal_icons::mark(provider,18.,p,&self.store.read(cx).settings)),
-                        None => this.child(div().size(px(18.)).flex().items_center().justify_center().child(icon(entry.glyph, 14., p.muted))),
+                        Some(provider) => this.child(crate::settings::terminal_icons::mark(
+                            provider,
+                            18.,
+                            p,
+                            &self.store.read(cx).settings,
+                        )),
+                        None => this.child(
+                            div()
+                                .size(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(
+                                    entry.glyph,
+                                    14.,
+                                    if selected {
+                                        rgb(0xffffff).into()
+                                    } else {
+                                        p.muted
+                                    },
+                                )),
+                        ),
                     })
-                    .child(div().flex_none().max_w(px(300.)).truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(SharedString::from(entry.label)))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if selected {
+                                rgb(0xffffff).into()
+                            } else {
+                                p.text
+                            })
+                            .child(SharedString::from(entry.label)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(240.))
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .when_some(entry.tone, |this, tone| this.child(div().flex_none().size(px(6.)).rounded_full().bg(tone)))
-                            .child(div().min_w_0().truncate().text_size(px(12.)).text_color(p.muted).child(SharedString::from(entry.detail))),
+                            .when_some(entry.tone, |this, tone| {
+                                this.child(div().flex_none().size(px(6.)).rounded_full().bg(tone))
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(if selected {
+                                        hsla(0., 0., 1., 0.82)
+                                    } else {
+                                        p.muted
+                                    })
+                                    .child(SharedString::from(entry.detail)),
+                            ),
                     ),
             );
         }
         if empty {
-            list = list.child(div().px(px(10.)).py(px(14.)).text_size(px(12.5)).text_color(p.muted).child(if zh { "没有匹配命令。试试项目名或会话名。" } else { "No matching commands. Try a project or session name." }));
+            list = list.child(
+                div()
+                    .px(px(10.))
+                    .py(px(14.))
+                    .text_size(px(12.5))
+                    .text_color(p.muted)
+                    .child(if zh {
+                        "没有匹配命令。试试项目名或会话名。"
+                    } else {
+                        "No matching commands. Try a project or session name."
+                    }),
+            );
         }
         let foot = |text: &'static str| div().text_size(px(11.)).text_color(p.faint).child(text);
         Some(
@@ -333,50 +621,74 @@ impl Shell {
                 .id("command-scrim")
                 .absolute()
                 .inset_0()
-                .bg(hsla(0., 0., 0., 0.3))
+                .bg(hsla(0., 0., 0., 0.12))
                 .flex()
                 .justify_center()
                 .items_start()
-                .pt(px(90.))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_command(cx)))
+                // The desktop CSS anchors at 13% then translates the dialog in
+                // its overlay. Its measured 900px capture is y=225, which is
+                // the equivalent direct GPUI placement.
+                .pt(window.viewport_size().height * 0.25)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_command(cx)),
+                )
                 .child(
                     div()
                         .id("command")
-                        .w(px(640.))
-                        .rounded(px(12.))
-                        .bg(p.raised)
+                        .w(px(620.).min(window.viewport_size().width - px(32.)))
+                        .max_h(px(560.))
+                        .rounded(px(14.))
+                        .bg(if p.dark {
+                            rgba(0x303032eb)
+                        } else {
+                            rgba(0xf4f4f6eb)
+                        })
                         .border_1()
                         .border_color(p.border)
-                        .shadow(vec![BoxShadow { color: hsla(0., 0., 0., 0.3), offset: point(px(0.), px(12.)), blur_radius: px(40.), spread_radius: px(0.), inset: false }])
+                        .shadow(vec![BoxShadow {
+                            color: hsla(0., 0., 0., 0.3),
+                            offset: point(px(0.), px(12.)),
+                            blur_radius: px(40.),
+                            spread_radius: px(0.),
+                            inset: false,
+                        }])
                         .flex()
                         .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| match event.keystroke.key.as_str() {
-                            "down" => {
-                                this.move_active(1, cx);
-                                cx.stop_propagation();
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            match event.keystroke.key.as_str() {
+                                "down" => {
+                                    this.move_active(1, cx);
+                                    cx.stop_propagation();
+                                }
+                                "up" => {
+                                    this.move_active(-1, cx);
+                                    cx.stop_propagation();
+                                }
+                                "escape" => {
+                                    this.close_command(cx);
+                                    cx.stop_propagation();
+                                }
+                                _ => {}
                             }
-                            "up" => {
-                                this.move_active(-1, cx);
-                                cx.stop_propagation();
-                            }
-                            "escape" => {
-                                this.close_command(cx);
-                                cx.stop_propagation();
-                            }
-                            _ => {}
                         }))
                         .child(
                             div()
-                                .h(px(46.))
-                                .px(px(14.))
+                                .h(px(54.))
+                                .px(px(18.))
                                 .flex()
                                 .items_center()
-                                .gap(px(10.))
                                 .border_b_1()
                                 .border_color(p.border)
-                                .child(icon("search", 15., p.muted))
-                                .child(div().flex_1().min_w_0().child(Input::new(&command.input).appearance(false).accessibility_id("command-input"))),
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&command.input)
+                                            .appearance(false)
+                                            .text_size(px(20.))
+                                            .accessibility_id("command-input"),
+                                    ),
+                                ),
                         )
                         .child(list)
                         .child(
@@ -388,7 +700,11 @@ impl Shell {
                                 .flex()
                                 .items_center()
                                 .gap(px(16.))
-                                .child(foot(if zh { "↑ ↓ 选择" } else { "↑ ↓ Select" }))
+                                .child(foot(if zh {
+                                    "↑ ↓ 选择"
+                                } else {
+                                    "↑ ↓ Select"
+                                }))
                                 .child(foot(if zh { "Enter 打开" } else { "Enter Open" }))
                                 .child(foot(if zh { "Esc 关闭" } else { "Esc Close" })),
                         ),
@@ -407,7 +723,11 @@ impl Shell {
         let store = self.store.read(cx);
         let mut items = store.inbox_items.clone();
         items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        let unread: Vec<String> = items.iter().filter(|i| crate::store::actionable(i)).map(|i| i.id.clone()).collect();
+        let unread: Vec<String> = items
+            .iter()
+            .filter(|item| !item.read)
+            .map(|item| item.id.clone())
+            .collect();
         let kind = |kind: &str| -> String {
             match (kind, zh) {
                 ("approval", true) => "需要批准".into(),
@@ -421,8 +741,29 @@ impl Shell {
                 (other, _) => crate::pages::inbox_label(other, zh).0.to_owned(),
             }
         };
+        let local_time = |value: &str| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .map(|time| {
+                    time.with_timezone(&chrono::Local)
+                        .format("%Y/%m/%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|_| value.get(..16).unwrap_or(value).replace('T', " "))
+        };
         let foot = |id: &'static str, text: &'static str| {
-            div().id(id).h(px(28.)).px(px(10.)).rounded(px(6.)).flex().items_center().text_size(px(12.5)).text_color(p.text).cursor_pointer().hover(move |s| s.bg(p.fill_hover)).child(text)
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(24.))
+                .px(px(10.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .text_size(px(12.5))
+                .text_color(p.text)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.fill_hover))
+                .child(text)
         };
         let empty = items.is_empty();
         Some(
@@ -430,29 +771,40 @@ impl Shell {
                 .id("notifications-scrim")
                 .absolute()
                 .inset_0()
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    this.notifications_open = false;
-                    cx.notify();
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.notifications_open = false;
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
                         .id("notifications")
                         .absolute()
-                        .left(px(120.))
-                        .top(px(40.))
+                        .left(px(8.))
+                        .top(px(54.))
                         .w(px(340.))
-                        .rounded(px(10.))
-                        .bg(p.raised)
+                        .p(px(4.))
+                        .rounded(px(9.))
+                        .bg(p.raised.opacity(0.92))
                         .border_1()
                         .border_color(p.border)
-                        .shadow(vec![BoxShadow { color: hsla(0., 0., 0., 0.25), offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.), inset: false }])
+                        .shadow(vec![BoxShadow {
+                            color: hsla(0., 0., 0., 0.25),
+                            offset: point(px(0.), px(8.)),
+                            blur_radius: px(24.),
+                            spread_radius: px(0.),
+                            inset: false,
+                        }])
                         .flex()
                         .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
-                                .h(px(38.))
-                                .px(px(12.))
+                                .h(px(42.))
+                                .flex_none()
+                                .px(px(10.))
                                 .border_b_1()
                                 .border_color(p.border)
                                 .flex()
@@ -460,23 +812,58 @@ impl Shell {
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text)
-                                .child(if zh { "通知 · 需要你处理的事项" } else { "Notifications · needs your attention" }),
+                                .child(if zh {
+                                    "通知 · 需要你处理的事项"
+                                } else {
+                                    "Notifications · needs your attention"
+                                })
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .id("notifications-close")
+                                        .size(px(24.))
+                                        .rounded(px(5.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(p.fill_hover))
+                                        .child(icon("x", 12., p.muted))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.notifications_open = false;
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                         .child(
                             div()
                                 .id("notification-list")
-                                .max_h(px(400.))
+                                .max_h(px(360.))
                                 .overflow_y_scroll()
                                 .p(px(4.))
                                 .flex()
                                 .flex_col()
-                                .when(empty, |this| this.child(div().px(px(10.)).py(px(14.)).text_size(px(12.5)).text_color(p.muted).child(if zh { "暂时没有需要处理的事项。" } else { "No notifications." })))
+                                .when(empty, |this| {
+                                    this.child(
+                                        div()
+                                            .px(px(10.))
+                                            .py(px(14.))
+                                            .text_size(px(12.5))
+                                            .text_color(p.muted)
+                                            .child(if zh {
+                                                "暂时没有需要处理的事项。"
+                                            } else {
+                                                "No notifications."
+                                            }),
+                                    )
+                                })
                                 .children(items.into_iter().take(12).map(|item| {
-                                    let (id, session, read) = (item.id.clone(), item.session_id.clone(), item.read);
+                                    let (id, session, read) =
+                                        (item.id.clone(), item.session_id.clone(), item.read);
                                     div()
                                         .id(SharedString::from(format!("notification-{}", item.id)))
+                                        .h(px(55.))
                                         .px(px(10.))
-                                        .py(px(6.))
                                         .rounded(px(7.))
                                         .flex()
                                         .items_start()
@@ -486,46 +873,100 @@ impl Shell {
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.notifications_open = false;
                                             if !read {
-                                                this.store.update(cx, |store, cx| store.read_inbox(vec![id.clone()], cx));
+                                                this.store.update(cx, |store, cx| {
+                                                    store.read_inbox(vec![id.clone()], cx)
+                                                });
                                             }
                                             if !session.is_empty() {
                                                 this.open_session(session.clone(), window, cx);
                                             }
                                             cx.notify();
                                         }))
-                                        .child(div().mt(px(5.)).flex_none().size(px(7.)).rounded_full().bg(if read { p.faint.opacity(0.4) } else { p.primary }))
+                                        .child(
+                                            div()
+                                                .mt(px(6.))
+                                                .flex_none()
+                                                .size(px(7.))
+                                                .rounded_full()
+                                                .bg(if read {
+                                                    p.faint.opacity(0.4)
+                                                } else {
+                                                    Hsla::from(rgb(0xff9500))
+                                                }),
+                                        )
                                         .child(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
                                                 .flex()
                                                 .flex_col()
-                                                .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(SharedString::from(item.title.clone())))
-                                                .child(div().text_size(px(11.5)).text_color(p.muted).child(SharedString::from(format!(
-                                                    "{} · {}",
-                                                    kind(&item.kind),
-                                                    item.created_at.get(..16).unwrap_or(&item.created_at).replace('T', " ")
-                                                )))),
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(13.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.text)
+                                                        .child(SharedString::from(
+                                                            item.title.clone(),
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .text_color(p.muted)
+                                                        .child(SharedString::from(format!(
+                                                            "{} · {}",
+                                                            kind(&item.kind),
+                                                            local_time(&item.created_at)
+                                                        ))),
+                                                ),
                                         )
                                 })),
                         )
                         .child(
                             div()
-                                .p(px(4.))
+                                .h(px(37.))
+                                .flex_none()
+                                .p(px(6.))
+                                .gap(px(4.))
                                 .border_t_1()
                                 .border_color(p.border)
                                 .flex()
-                                .child(foot("notifications-read", if zh { "全部标为已读" } else { "Mark all read" }).on_click(cx.listener(move |this, _, _, cx| {
-                                    let ids = unread.clone();
-                                    this.store.update(cx, |store, cx| store.read_inbox(ids, cx));
-                                    this.notifications_open = false;
-                                    cx.notify();
-                                })))
-                                .child(div().flex_1())
-                                .child(foot("notifications-inbox", if zh { "查看全部待处理" } else { "Open inbox" }).on_click(cx.listener(|this, _, window, cx| {
-                                    this.notifications_open = false;
-                                    this.show_page(Page::Inbox, window, cx);
-                                }))),
+                                .child(
+                                    foot(
+                                        "notifications-read",
+                                        if zh {
+                                            "全部标为已读"
+                                        } else {
+                                            "Mark all read"
+                                        },
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            let ids = unread.clone();
+                                            this.store
+                                                .update(cx, |store, cx| store.read_inbox(ids, cx));
+                                            this.notifications_open = false;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    foot(
+                                        "notifications-inbox",
+                                        if zh {
+                                            "查看全部待处理"
+                                        } else {
+                                            "Open inbox"
+                                        },
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.notifications_open = false;
+                                            this.show_page(Page::Inbox, window, cx);
+                                        },
+                                    )),
+                                ),
                         ),
                 )
                 .into_any_element(),

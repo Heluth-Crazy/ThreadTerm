@@ -1,0 +1,130 @@
+//! Selection history is independent of the physical order of the tab strip.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct TabHistory {
+    order: Vec<String>,
+    cycle: Option<Vec<String>>,
+}
+
+impl TabHistory {
+    pub(super) fn visit(&mut self, id: &str) {
+        self.order.retain(|seen| seen != id);
+        self.order.insert(0, id.to_owned());
+    }
+
+    pub(super) fn retain(&mut self, tabs: &[String]) {
+        self.order.retain(|id| tabs.contains(id));
+        if let Some(cycle) = self.cycle.as_mut() {
+            cycle.retain(|id| tabs.contains(id));
+        }
+    }
+
+    pub(super) fn remove(&mut self, id: &str) {
+        self.order.retain(|seen| seen != id);
+        self.finish_cycle();
+    }
+
+    pub(super) fn latest(&self, tabs: &[String]) -> Option<String> {
+        self.order.iter().find(|s| tabs.contains(s)).or_else(|| tabs.last()).cloned()
+    }
+
+    fn next(&mut self, current: &str, reverse: bool) -> Option<String> {
+        let ring = self.cycle.get_or_insert_with(|| self.order.clone());
+        let i = ring.iter().position(|id| id == current)?;
+        let step = if reverse { ring.len() - 1 } else { 1 };
+        ring.get((i + step) % ring.len()).cloned()
+    }
+
+    pub(super) fn finish_cycle(&mut self) {
+        self.cycle = None;
+    }
+}
+
+impl Shell {
+    pub(super) fn cycle_tab(&mut self, reverse: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active.as_deref().and_then(|current| self.mru.next(current, reverse)) {
+            self.open_session(id, w, cx);
+        }
+    }
+
+    fn session_focus(&self, cx: &App) -> Option<FocusHandle> {
+        let id = self.active.as_ref()?;
+        if let Some(chat) = self.views.get(id) {
+            return Some(chat.read(cx).composer().read(cx).focus_handle(cx));
+        }
+        self.terminals.get(id).map(|(view, _)| view.read(cx).focus_handle(cx))
+    }
+
+    pub(super) fn should_focus_session(&self, w: &Window, cx: &App) -> bool {
+        self.covered()
+            || self.overlay_visible
+            || self.page != Page::Session
+            || self.catalogue_scope.is_some()
+            || w.focused(cx).is_none()
+            || self.focus.is_focused(w)
+            || self.session_focus(cx).is_some_and(|h| h.is_focused(w))
+    }
+
+    pub(super) fn focus_session(&self, w: &mut Window, cx: &mut Context<Self>) {
+        self.session_focus(cx).unwrap_or_else(|| self.focus.clone()).focus(w, cx);
+    }
+
+    pub(super) fn remember_focus(&mut self, w: &Window, cx: &App) {
+        if !self.covered() && !self.overlay_visible {
+            self.previous_focus = w.focused(cx).map(|h| h.downgrade());
+        }
+    }
+
+    pub(super) fn restore_focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.overlay_visible = false;
+        if let Some(target) = self.previous_focus.take().and_then(|h| h.upgrade()) {
+            target.focus(w, cx);
+        } else if self.page == Page::Session && self.catalogue_scope.is_none() {
+            self.focus_session(w, cx);
+        } else {
+            self.focus.focus(w, cx);
+        }
+    }
+
+    pub(super) fn update_overlay_focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.covered() {
+            self.overlay_visible = true;
+        } else if self.overlay_visible {
+            self.restore_focus(w, cx);
+        } else {
+            self.remember_focus(w, cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TabHistory;
+    #[test]
+    fn closing_uses_recency_even_after_closing_an_inactive_tab() {
+        let mut history = TabHistory::default();
+        for id in ["a", "b", "c", "d", "b", "a"] {
+            history.visit(id);
+        }
+        history.remove("c");
+        history.remove("a");
+        assert_eq!(history.latest(&["b".into(), "d".into()]).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn control_tab_keeps_one_order_until_control_is_released() {
+        let mut history = TabHistory::default();
+        for id in ["a", "b", "c"] {
+            history.visit(id);
+        }
+        assert_eq!(history.next("c", false).as_deref(), Some("b"));
+        history.visit("b");
+        assert_eq!(history.next("b", false).as_deref(), Some("a"));
+        history.visit("a");
+        assert_eq!(history.next("a", true).as_deref(), Some("b"));
+        history.visit("b");
+        history.finish_cycle();
+        assert_eq!(history.next("b", false).as_deref(), Some("a"));
+    }
+}
