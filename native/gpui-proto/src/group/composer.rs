@@ -173,7 +173,8 @@ impl Room {
         let c = self.composition(g, cx);
         let key = c.mentions.leading.clone();
         let to = c.mentions.to.clone();
-        let mut chips = line().flex_wrap().child(div().text_size(px(12.)).text_color(p.muted).child(tr(zh, "To:", "发送给：")));
+        // Keep the recipients visible at the point of composition.
+        let mut chips = line().flex_wrap().child(div().text_size(px(12.)).text_color(p.muted).child(tr(zh, "To", "发给")));
         for handle in &to {
             let remaining = to.iter().filter(|h| *h != handle).cloned().collect::<Vec<_>>();
             let key = key.clone();

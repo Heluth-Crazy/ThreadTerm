@@ -39,7 +39,7 @@ impl CatalogueState {
 }
 
 impl Shell {
-    fn session_row(&self, session: &Session, depth: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn session_row(&self, session: &Session, depth: usize, row_id: String, cx: &mut Context<Self>) -> AnyElement { // ux-w3
         let p = self.p;
         let active = self.active.as_deref() == Some(session.id.as_str());
         let show_actions =
@@ -92,8 +92,8 @@ impl Shell {
             .iter()
             .any(|child| sidebar::activity_state(child) == "running");
         div()
-            .id(SharedString::from(format!("session-{}", session.id)))
-            .accessibility_id(format!("session-{}", session.id))
+            .id(SharedString::from(row_id.clone()))
+            .accessibility_id(row_id)
             .role(Role::Button)
             .aria_label(session.title.clone())
             .group("session-row")
@@ -445,6 +445,9 @@ impl Shell {
                 .hover(move |s| s.bg(p.fill_hover))
         };
         let mut out = Vec::new();
+        // ux-w3: one delegate can also belong to a group. Both rows open the same
+        // session but must have distinct element subtrees in the accessibility tree.
+        let mut session_occurrences = HashMap::new();
         let scroll_target = self.catalogue_state.scroll_target.take();
         for entry in tree.rows() {
             // The spacer, two navigation links and catalogue heading precede the tree.
@@ -456,7 +459,12 @@ impl Shell {
                 Row::OlderSessions { key, .. } => format!("older-{key}"),
                 Row::DelegateFold { key, .. } => format!("delegate-{key}"),
                 Row::Group(group) => format!("group-row-{}", group.id),
-                Row::Session { session, .. } => format!("session-{}", session.id),
+                Row::Session { session, .. } => {
+                    let count = session_occurrences.entry(session.id.as_str()).or_insert(0usize);
+                    *count += 1;
+                    if *count == 1 { format!("session-{}", session.id) }
+                    else { format!("session-alias/{count}/{}", session.id) }
+                }
             };
             out.push(match entry {
                 Row::Project {
@@ -739,7 +747,7 @@ impl Shell {
                         .child(div().flex_1().truncate().child(g.title.clone()))
                         .into_any_element()
                 }
-                Row::Session { session, depth } => self.session_row(session, depth, cx),
+                Row::Session { session, depth } => self.session_row(session, depth, row_id.clone(), cx),
             });
             if scroll_target.as_deref() == Some(row_id.as_str()) {
                 self.catalogue_state.tree_scroll.scroll_to_item(row_index);
@@ -1187,7 +1195,7 @@ impl Shell {
                             sessions
                                 .into_iter()
                                 .take(12)
-                                .map(|session| self.session_row(session, 0, cx))
+                                .map(|session| self.session_row(session, 0, format!("session-{}", session.id), cx))
                                 .collect()
                         } else {
                             self.tree(cx)
