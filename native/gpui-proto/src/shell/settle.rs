@@ -245,7 +245,7 @@ impl Shell {
                                             .items_center()
                                             .justify_center()
                                             .hover(move |s| s.bg(p.fill_hover))
-                                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(if zh { "回到列表" } else { "Back to the list" }).build(window, cx))
+                                            .tooltip(move |window, cx| crate::tooltip(if zh { "回到列表" } else { "Back to the list" }, window, cx))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.unsettle(&restore_id, cx);

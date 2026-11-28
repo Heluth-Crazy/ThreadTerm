@@ -17,7 +17,6 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
@@ -697,7 +696,7 @@ impl ChatView {
             .gap(px(8.))
             .cursor_pointer()
             .hover(move |s| s.bg(p.fill_hover))
-            .tooltip(move |window, cx| Tooltip::new(SharedString::from(tip.clone())).build(window, cx))
+            .tooltip(move |window, cx| crate::tooltip(SharedString::from(tip.clone()), window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(on_open) = this.on_open.clone() {
                     on_open(open.clone(), window, cx);

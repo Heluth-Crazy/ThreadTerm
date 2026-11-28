@@ -1871,7 +1871,7 @@ impl ChatView {
                             .when(on, |this| this.bg(p.primary.opacity(0.1)))
                             .when(open, |this| this.bg(p.fill_selected))
                             .when(!writable || running, |this| this.opacity(0.55))
-                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(SharedString::from(tip.clone())).build(window, cx))
+                            .tooltip(move |window, cx| crate::tooltip(SharedString::from(tip.clone()), window, cx))
                             .when(writable && !running, |this| {
                                 this.cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(move |this, _, _, cx| {
                                     if boolean {

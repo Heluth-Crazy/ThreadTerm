@@ -4,7 +4,9 @@ use alacritty_terminal::{term::cell::Flags, vte::ansi::CursorShape};
 pub(crate) fn text_run(len: usize, color: u32) -> TextRun {
     TextRun {
         len,
-        font: font(FAMILY),
+        // Chinese and other wide text: name the fallback (`gpui-proto` `CJK_FONT`), or DirectWrite picks one by
+        // the per-user locale, which can be en-US.
+        font: Font { fallbacks: Some(FontFallbacks::from_fonts(vec![CJK_FAMILY.into()])), ..font(FAMILY) },
         color: rgb(color).into(),
         background_color: None,
         underline: None,

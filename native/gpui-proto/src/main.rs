@@ -41,6 +41,22 @@ use store::Store;
 const FIXTURE: &str = include_str!("../reference/fixture.json");
 pub const UI_FONT: &str = "Segoe UI";
 pub const MONO_FONT: &str = "Cascadia Mono";
+/// Chinese text. DirectWrite picks the fallback for Han characters by the per-user locale, which is often en-US on
+/// a Chinese Windows (English regional format); it then lands on a font that is not Microsoft YaHei, and the
+/// Chinese looks wrong. The desktop app's `--font` ends with "Microsoft YaHei UI", so name it as the fallback.
+pub const CJK_FONT: &str = "Microsoft YaHei UI";
+
+/// The UI font with the Chinese fallback. Set at each window root (`Shell`, the island) and on tooltips, which GPUI
+/// draws outside the element tree; everything else inherits it.
+pub fn ui_font() -> Font {
+    Font { fallbacks: Some(FontFallbacks::from_fonts(vec![CJK_FONT.into()])), ..font(UI_FONT) }
+}
+
+/// Every tooltip goes through here, so its text gets the Chinese fallback too.
+pub fn tooltip(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> AnyView {
+    let text: SharedString = text.into();
+    gpui_kit::component::tooltip::Tooltip::new(text).font(ui_font()).build(window, cx)
+}
 
 // ── Small building blocks ────────────────────────────────────────────────────────────────────────
 
@@ -56,7 +72,7 @@ use tiles::tile;
 
 /// A hover tip on an icon-only button (the desktop app's `HoverTip`: no icon-only button without one).
 fn tip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
-    button.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx))
+    button.tooltip(move |window, cx| tooltip(text, window, cx))
 }
 
 fn icon_button(id: impl Into<ElementId>, name: &str, p: &Palette) -> Stateful<Div> {

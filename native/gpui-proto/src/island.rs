@@ -634,7 +634,7 @@ impl Render for Island {
             .flex()
             .justify_center()
             .items_start()
-            .font_family(crate::UI_FONT)
+            .font(crate::ui_font())
             .child(div().flex_none().w(target.width).h(target.height).child(body))
     }
 }

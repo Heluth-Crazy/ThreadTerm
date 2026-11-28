@@ -27,6 +27,7 @@ pub trait TerminalHost: Send + Sync + 'static {
 const FONT_SIZE: f32 = 13.;
 const HEIGHT: f32 = FONT_SIZE * 1.35;
 const FAMILY: &str = "Cascadia Mono";
+const CJK_FAMILY: &str = "Microsoft YaHei UI";
 
 pub struct TerminalView {
     focus: FocusHandle,

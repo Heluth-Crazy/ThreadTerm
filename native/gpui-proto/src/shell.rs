@@ -1021,7 +1021,7 @@ impl Shell {
                     .when(active, |this| this.bg(tint))
                     .when(!active, |this| {
                         this.hover(move |s| s.bg(p.fill_hover))
-                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name).build(window, cx))
+                            .tooltip(move |window, cx| crate::tooltip(name, window, cx))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| this.toggle_tool(tool, window, cx)))
                     .child(icon(glyph, 16., if active { p.primary } else { p.muted }))
@@ -1252,7 +1252,7 @@ impl Shell {
                                 .invisible()
                                 .group_hover("session-row", |s| s.visible())
                                 .hover(move |s| s.bg(p.fill_hover))
-                                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+                                .tooltip(move |window, cx| crate::tooltip(tip, window, cx))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.settle(&id, cx);
@@ -1552,7 +1552,7 @@ impl Shell {
                             .justify_center()
                             .cursor_pointer()
                             .hover(move |s| s.bg(p.fill_hover))
-                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(if zh { "添加项目" } else { "Add project" }).build(window, cx))
+                            .tooltip(move |window, cx| crate::tooltip(if zh { "添加项目" } else { "Add project" }, window, cx))
                             .on_click(cx.listener(|this, _, window, cx| this.add_project(window, cx)))
                             .child(icon("plus", 13., p.muted)),
                     ),
@@ -1581,7 +1581,7 @@ impl Shell {
                             .id("open-settings")
                             .tooltip({
                                 let text = if self.zh { "设置" } else { "Settings" };
-                                move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+                                move |window, cx| crate::tooltip(text, window, cx)
                             })
                             .size(px(26.))
                             .rounded(px(6.))
@@ -1829,7 +1829,7 @@ impl Shell {
                     .aria_label(if self.zh { "新建" } else { "New session" })
                     .tooltip({
                         let text = if self.zh { "新建" } else { "New session" };
-                        move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+                        move |window, cx| crate::tooltip(text, window, cx)
                     })
                     .flex_none()
                     .h(px(34.))
@@ -1997,7 +1997,7 @@ impl Render for Shell {
             .size_full()
             .flex()
             .bg(p.bg)
-            .font_family(crate::UI_FONT)
+            .font(crate::ui_font())
             .text_color(p.text)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &OpenCommand, window, cx| this.open_command(window, cx)))
