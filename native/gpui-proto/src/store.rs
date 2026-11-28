@@ -15,7 +15,7 @@ use futures::StreamExt as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
 use threadterm_client::protocol::{
-    CatalogVisibility, ProjectCatalogItem, ProviderCapability, RuntimeEvent, Session, SessionActivity, Settings, Snapshot, Worktree,
+    ProjectCatalogItem, ProviderCapability, RuntimeEvent, Session, SessionActivity, Settings, Snapshot, Worktree,
 };
 use threadterm_client::{Client, Endpoint, Incoming, RequestError};
 
@@ -73,13 +73,17 @@ pub struct Store {
     pub sessions: Vec<Session>,
     pub settings: Settings,
     pub providers: Vec<ProviderCapability>,
+    pub(crate) provider_issue: Option<String>, // parity-p4
     pub groups: Vec<threadterm_client::protocol::group::GroupSummary>,
     /// Actionable inbox items (`inboxVisibility.ts`).
     pub inbox: usize,
+    pub(crate) inbox_receipts: crate::pages::InboxReceipts, // parity-p4
     pub inbox_items: Vec<threadterm_client::protocol::InboxItem>,
+    pub(crate) supervision: crate::pages::SupervisionMonitor, // parity-p4
     pub trees: HashMap<String, Vec<Worktree>>,
     /// `(kind, id)` → `archived` / `removed` for catalog entries that are not active.
     pub visibility: HashMap<(String, String), String>,
+    pub(crate) worktree_visibility: HashMap<(String, String), String>, // parity-p4
     leases: HashMap<String, Slot>,
     /// Bumped on every new connection, so work started for an old one is dropped.
     generation: u64,
@@ -174,11 +178,15 @@ impl Store {
             sessions: Vec::new(),
             settings: Settings::default(),
             providers: Vec::new(),
+            provider_issue: None, // parity-p4
             groups: Vec::new(),
             inbox: 0,
+            inbox_receipts: Default::default(), // parity-p4
             inbox_items: Vec::new(),
+            supervision: Default::default(), // parity-p4
             trees: HashMap::new(),
             visibility: HashMap::new(),
+            worktree_visibility: HashMap::new(), // parity-p4
             leases: HashMap::new(),
             generation: 0,
             started_runtime: false,
@@ -373,7 +381,11 @@ impl Store {
                 }
             }
             "state.changed" | "session.status" | "session.created" | "session.removed" | "runtime.cursor" | "inbox.created"
-            | "inbox.resolved" => self.reload_soon(cx),
+            => self.reload_soon(cx),
+            "inbox.resolved" => { // parity-p4
+                if let Some(id) = event.data["id"].as_str() { self.inbox_receipts.resolved(id); }
+                self.reload_soon(cx);
+            }
             _ => {}
         }
         cx.emit(StoreEvent::Runtime(Rc::new(event)));
@@ -395,9 +407,9 @@ impl Store {
         let generation = self.generation;
         let started = std::time::Instant::now();
         let groups = client.call("group.list", json!({}));
-        let snapshot = client.call::<Snapshot>("runtime.snapshot", json!({}));
+        let snapshot = crate::pages::page_snapshot(client.clone(), if first { Default::default() } else { self.inbox_receipts.clone() }); // parity-p4
         let catalog = client.call::<Vec<ProjectCatalogItem>>("project.catalog.list", json!({}));
-        let visibility = client.call::<Vec<CatalogVisibility>>("catalog.visibility.list", json!({}));
+        let visibility = client.call::<Vec<crate::pages::ScopedVisibility>>("catalog.visibility.list", json!({})); // parity-p4
         self.reload = Some(cx.spawn(async move |this, cx| {
             let (snapshot, catalog, visibility, groups) = futures::join!(snapshot, catalog, visibility, groups);
             let git: Vec<String> = catalog
@@ -414,10 +426,17 @@ impl Store {
                     this.groups = groups;
                 }
                 match snapshot {
-                    Ok(snapshot) => this.apply(snapshot, catalog.ok(), visibility.ok(), trees),
+                    Ok((snapshot, mut receipts)) => { // parity-p4
+                        if !first { receipts.preserve_resolved(&this.inbox_receipts); }
+                        this.inbox_receipts = receipts;
+                        this.apply(snapshot, catalog.ok(), visibility.ok(), trees);
+                        crate::pages::sync_supervision(this, cx);
+                    }
                     Err(error) => eprintln!("runtime.snapshot: {error:#}"),
                 }
                 if first {
+                    this.provider_issue = None; // parity-p4
+                    if this.providers.is_empty() { crate::new_session::await_provider_detection(client, cx); } // parity-p4
                     eprintln!("sidebar data in {} ms: {} projects, {} sessions", started.elapsed().as_millis(), this.projects.len(), this.sessions.len());
                     this.loaded = true;
                     cx.emit(StoreEvent::Ready);
@@ -428,15 +447,8 @@ impl Store {
         }));
     }
 
-    fn apply(&mut self, snapshot: Snapshot, catalog: Option<Vec<ProjectCatalogItem>>, visibility: Option<Vec<CatalogVisibility>>, trees: HashMap<String, Vec<Worktree>>) {
-        self.visibility = visibility
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|row| row.visibility != "active")
-            .map(|row| ((row.kind, row.id), row.visibility))
-            .collect();
-        // `inboxVisibility.ts::isActionableInboxItem`.
-        self.inbox = snapshot.inbox.iter().filter(|item| actionable(item)).count();
+    fn apply(&mut self, snapshot: Snapshot, catalog: Option<Vec<ProjectCatalogItem>>, visibility: Option<Vec<crate::pages::ScopedVisibility>>, trees: HashMap<String, Vec<Worktree>>) {
+        if let Some(rows) = visibility { self.apply_page_visibility(rows); } // parity-p4
         self.inbox_items = snapshot.inbox.clone();
         self.projects = match catalog {
             Some(catalog) => catalog
@@ -449,6 +461,7 @@ impl Store {
         self.settings = snapshot.settings;
         self.providers = snapshot.providers;
         self.sessions = snapshot.sessions;
+        self.inbox = self.pending_work_count(); // parity-p4
     }
 
     /// Commits exactly the revision the form displayed. The caller can preserve its draft on conflict.
