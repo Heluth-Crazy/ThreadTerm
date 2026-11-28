@@ -94,4 +94,26 @@ impl Shell {
             worktree_path: summary.worktree_path.clone(),
         })
     }
+
+    pub(super) fn group_header_session(&self, cx: &App) -> Option<&threadterm_client::protocol::Session> {
+        let key = self.active.as_ref()?;
+        let group_id = key.strip_prefix("group:")?;
+        let member_id = self
+            .rooms
+            .get(key)
+            .and_then(|room| room.read(cx).summary().and_then(|summary| summary.members.first()).map(|member| member.session_id.clone()))
+            .or_else(|| self.groups.iter().find(|group| group.id == group_id).and_then(|group| group.members.first()).map(|member| member.session_id.clone()))?;
+        self.sessions.iter().find(|session| session.id == member_id)
+    }
+
+    pub(super) fn group_run_scope(&self) -> Option<(String, String)> {
+        let id = self.active.as_deref()?.strip_prefix("group:")?;
+        let group = self.groups.iter().find(|group| group.id == id)?;
+        let project = group.project_id.clone()?;
+        let cwd = group
+            .worktree_path
+            .clone()
+            .or_else(|| self.projects.iter().find(|candidate| candidate.id == project).map(|candidate| candidate.path.clone()))?;
+        Some((project, cwd))
+    }
 }

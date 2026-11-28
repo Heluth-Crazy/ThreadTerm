@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 pub(super) struct Composition {
     text: String,
@@ -129,16 +130,11 @@ impl Room {
         }
     }
 
-    pub(super) fn quote(&mut self, reference: Value, to: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
-        self.extra = vec![reference];
-        self.excluded.clear();
-        self.handoff = None;
-        let text = to.map(|h| format!("@{h} ")).unwrap_or_default();
-        self.manual = None;
-        self.composer.update(cx, |s, cx| {
-            s.set_value(text, w, cx);
-            s.focus_handle(cx).focus(w, cx);
-        });
+    pub(super) fn quote(&mut self, reference: Value, _to: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
+        // A reply is context for the draft, never a replacement for it. In particular,
+        // retaining `manual` preserves recipients selected from the recipient menu.
+        append_reference(&mut self.extra, reference);
+        self.composer.update(cx, |s, cx| s.focus_handle(cx).focus(w, cx));
         cx.notify();
     }
 
@@ -188,6 +184,7 @@ impl Room {
                     p,
                     active,
                 )
+                .min_w(px(66.)).h(px(26.)).rounded_full().justify_center().bg(p.bg).border_1().border_color(p.border)
                 .when(active, |b| {
                     b.on_click(cx.listener(move |s, _, _, cx| {
                         s.manual = Some((key.clone(), remaining.clone()));
@@ -197,12 +194,14 @@ impl Room {
             );
         }
         chips = chips.child(
-            button("add-recipient", tr(zh, "Add recipient ⌄", "添加接收者 ⌄"), p, active).when(active, |b| {
+            button("add-recipient", tr(zh, "Add recipient ⌄", "添加接收者 ⌄"), p, active)
+                .min_w(px(104.)).h(px(26.)).rounded_full().justify_center().bg(p.bg).border_1().border_color(p.border)
+                .when(active, |b| {
                 b.on_click(cx.listener(|s, _, _, cx| {
                     s.recipients = !s.recipients;
                     cx.notify();
                 }))
-            }),
+                }),
         );
         if self.recipients {
             for handle in std::iter::once("all").chain(g.summary.members.iter().map(|m| m.handle.as_str())) {
@@ -245,38 +244,38 @@ impl Room {
                     let Some(g) = &s.group else {
                         return;
                     };
-                    let mut added = false;
+                    let mut added = Vec::new();
+                    let mut skipped = Vec::new();
                     for path in paths.paths() {
+                        let label = display_path(path);
                         if let Some(path) = model::file_in_folder(&g.cwd, &path.to_string_lossy()) {
                             let reference = json!({"kind":"file","path":path});
                             if !s.extra.contains(&reference) {
                                 s.extra.push(reference);
+                                added.push(label);
+                            } else {
+                                skipped.push(format!("{label} ({})", tr(s.store.read(cx).zh(), "already attached", "已附加")));
                             }
-                            added = true;
+                        } else {
+                            skipped.push(format!("{label} ({})", tr(s.store.read(cx).zh(), "outside the group folder", "不在群聊目录中")));
                         }
                     }
-                    if !added {
-                        s.issue = Some(
-                            tr(
-                                s.store.read(cx).zh(),
-                                "Choose a file inside the group folder.",
-                                "请选择群聊目录中的文件。",
-                            )
-                            .into(),
-                        );
+                    if !added.is_empty() || !skipped.is_empty() {
+                        s.issue = Some(dropped_file_notice(&added, &skipped, s.store.read(cx).zh()));
                     }
                     cx.notify();
                 }))
             })
             .flex_none()
             .w_full()
-            .mb(px(14.))
+            .mb(px(16.))
             .mt(px(8.))
-            .p(px(10.))
+            .px(px(12.)).pt(px(10.)).pb(px(8.))
             .border_1()
             .border_color(p.border)
-            .rounded(px(12.))
-            .bg(p.composer)
+            .rounded(px(18.))
+            .shadow(vec![BoxShadow { color: hsla(0.,0.,0.,if p.dark {0.32} else {0.09}), offset: point(px(0.),px(8.)), blur_radius:px(24.), spread_radius:px(0.), inset:false }])
+            .bg(p.bg)
             .child(chips);
         let mut includes = line().flex_wrap();
         for (i, r) in c.refs.iter().enumerate() {
@@ -367,16 +366,21 @@ impl Room {
         body.child(
             Textarea::new(&self.composer)
                 .accessibility_id("group-message")
-                .aria_label(tr(zh, "Message the group", "给群聊发送消息"))
+                .aria_label(tr(zh, "Message the group", "发送群聊消息"))
                 .appearance(false)
                 .bordered(false)
-                .text_size(px(13.5))
+                .text_size(px(13.5)).min_h(px(34.))
                 .disabled(!active),
         )
         .child(
             line()
                 .child(
-                    button("attachment", tr(zh, "＋ Attach", "＋ 附加"), p, active).when(active, |b| {
+                    button("attachment", "", p, active).bg(p.bg).rounded_full().child(icon("plus",14.,p.muted))
+                        .aria_label(tr(zh, "Attach reference", "附加引用"))
+                        .size(px(26.))
+                        .px(px(0.))
+                        .justify_center()
+                        .when(active, |b| {
                         b.on_click(cx.listener(move |s, _, w, cx| {
                             s.attachment = if s.attachment.is_some() {
                                 None
@@ -408,11 +412,78 @@ impl Room {
                         }),
                 )
                 .child(
-                    button("send", tr(zh, "Send ↑", "发送 ↑"), p, send)
-                        .bg(p.primary)
-                        .text_color(gpui_kit::white())
+                    button("send", "", p, send).child(icon("arrow-up",14.,p.bg))
+                        .aria_label(tr(zh, "Send", "发送"))
+                        .size(px(26.))
+                        .px(px(0.))
+                        .rounded(px(999.))
+                        .justify_center()
+                        .bg(p.text)
+                        .text_color(p.bg)
                         .when(send, |b| b.on_click(cx.listener(|s, _, w, cx| s.send(w, cx)))),
                 ),
         )
+    }
+}
+
+fn append_reference(references: &mut Vec<Value>, reference: Value) -> bool {
+    if references.contains(&reference) {
+        false
+    } else {
+        references.push(reference);
+        true
+    }
+}
+
+fn display_path(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+fn dropped_file_notice(added: &[String], skipped: &[String], zh: bool) -> String {
+    let mut notice = Vec::new();
+    if !added.is_empty() {
+        notice.push(if zh {
+            format!("已添加：{}。", added.join("、"))
+        } else {
+            format!("Added: {}.", added.join(", "))
+        });
+    }
+    if !skipped.is_empty() {
+        notice.push(if zh {
+            format!("已跳过：{}。", skipped.join("、"))
+        } else {
+            format!("Skipped: {}.", skipped.join(", "))
+        });
+    }
+    notice.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{append_reference, dropped_file_notice};
+    use serde_json::json;
+
+    #[test]
+    fn quote_references_accumulate_without_duplicates() {
+        let first = json!({"kind":"reply","messageId":"first"});
+        let second = json!({"kind":"reply","messageId":"second"});
+        let mut references = vec![first.clone()];
+        assert!(append_reference(&mut references, second.clone()));
+        assert!(!append_reference(&mut references, first));
+        assert_eq!(references, vec![json!({"kind":"reply","messageId":"first"}), second]);
+    }
+
+    #[test]
+    fn dropped_file_notice_names_added_and_skipped_files() {
+        let text = dropped_file_notice(
+            &["notes.md".into()],
+            &["secret.md (outside the group folder)".into()],
+            false,
+        );
+        assert_eq!(text, "Added: notes.md. Skipped: secret.md (outside the group folder).");
     }
 }

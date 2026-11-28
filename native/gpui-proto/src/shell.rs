@@ -665,6 +665,7 @@ impl Shell {
 
     /// Where 运行 runs: the open session's project and worktree (or project folder).
     fn run_scope(&self) -> Option<(String, String)> {
+        if let Some(scope) = self.group_run_scope() { return Some(scope); } // parity-p1
         let session = self.active.as_ref().and_then(|id| self.sessions.iter().find(|s| &s.id == id))?;
         let project = session.project_id.clone()?;
         let cwd = session.worktree_path.clone().or_else(|| self.projects.iter().find(|p| p.id == project).map(|p| p.path.clone()))?;
@@ -1704,7 +1705,7 @@ impl Shell {
         };
         let on_session = self.page == Page::Session;
         let room = self.active.as_ref().and_then(|id| self.rooms.get(id)).filter(|_| on_session);
-        let session = session.filter(|_| on_session);
+        let session = session.or_else(|| self.group_header_session(cx)).filter(|_| on_session); // parity-p1
         let title = session.map(|s| s.title.clone()).or_else(|| room.map(|r| r.read(cx).title.clone()));
         let project = session.and_then(|s| s.project_id.as_ref()).and_then(|id| self.projects.iter().find(|p| &p.id == id));
         let place = session.and_then(|s| s.worktree_path.clone()).or_else(|| project.map(|p| p.path.clone())).unwrap_or_default();

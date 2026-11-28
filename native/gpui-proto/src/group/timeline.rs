@@ -67,8 +67,8 @@ impl Room {
                 let member = m.clone();
                 let shell = self.shell.clone();
                 line()
-                    .px(px(6.))
-                    .w(px(260.))
+                    .px(px(4.))
+                    .flex_1().flex_basis(px(260.))
                     .max_w(px(300.))
                     .min_w(px(180.))
                     .h(px(36.))
@@ -77,7 +77,7 @@ impl Room {
                     .rounded(px(8.))
                     .child(
                         line()
-                            .flex_1()
+                            .flex_1().min_w_0().h(px(22.)).justify_center().rounded(px(6.)).border_1().border_color(p.border).bg(p.control)
                             .id(SharedString::from(format!("chat-{id}")))
                             .accessibility_id(format!("chat-{id}"))
                             .role(Role::Button)
@@ -94,9 +94,14 @@ impl Room {
                         b.child(icon("shield", 12., p.muted))
                     })
                     .child(
-                        button(format!("edit-{}", m.session_id), "···", p, enabled).when(enabled, |b| {
+                        button(format!("edit-{}", m.session_id), "⋯", p, enabled)
+                            .size(px(26.))
+                            .px(px(0.))
+                            .justify_center()
+                            .aria_label(tr(zh, "More member actions", "更多成员操作"))
+                            .when(enabled, |b| {
                             b.on_click(cx.listener(move |s, _, w, cx| s.edit(Some(member.clone()), String::new(), w, cx)))
-                        }),
+                            }),
                     )
             }))
     }
