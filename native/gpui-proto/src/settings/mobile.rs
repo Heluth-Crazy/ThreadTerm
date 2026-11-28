@@ -1,4 +1,19 @@
 use super::*;
+fn local_time(value: &Value, zh: bool) -> String {
+    value
+        .as_str()
+        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+        .map(|v| {
+            v.with_timezone(&chrono::Local)
+                .format(if zh {
+                    "%Y/%m/%d %H:%M"
+                } else {
+                    "%m/%d/%Y %I:%M %p"
+                })
+                .to_string()
+        })
+        .unwrap_or_else(|| "—".into())
+}
 impl Dialog {
     fn phone_offer(&mut self, permission: String, cx: &mut Context<Self>) {
         if self.busy.contains("phone-offer") {
@@ -111,6 +126,14 @@ impl Dialog {
                         }))
                     })),
             );
+        c = c.child(hint(
+            tr(
+                zh,
+                "同时适用于电脑和手机。",
+                "Applies to computers and phones.",
+            ),
+            p,
+        ));
         if enabled {
             let offer = self.resource("phone-offer");
             let permission = self.draft["permission"].as_str().unwrap_or("readonly");
@@ -119,7 +142,7 @@ impl Dialog {
                 .as_str()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .is_some_and(|dt| dt > chrono::Utc::now());
-            c=c.child(row().when(!offer.is_null(),|r|r.child(labels(format!("{}  {}",tr(zh,"配对码","Pairing code"),string(offer,"code")),if active{string(offer,"expiresAt").to_owned()}else{tr(zh,"已过期","Expired").into()},p)))
+            c=c.child(row().when(!offer.is_null(),|r|r.child(labels(format!("{}  {}",tr(zh,"配对码","Pairing code"),string(offer,"code")),if active{local_time(&offer["expiresAt"],zh)}else{tr(zh,"已过期","Expired").into()},p)))
                 .child(button("phone-create",if offer.is_null(){tr(zh,"创建 5 分钟配对码","Create a 5-minute pairing code")}else{tr(zh,"续期","Renew")},p).on_click(cx.listener(move|s,_,_,cx|s.phone_offer(perm.clone(),cx))))
                 .when(active,|r|r.child(button("phone-expire",tr(zh,"立即使配对码过期","Expire pairing code"),p).on_click(cx.listener(|s,_,_,cx|{
                     s.run("device.pairing.cancel",json!({"pairingId":s.resource("phone-offer")["id"],"operationId":operation_id()}),"phone-offer",|s,_,_|{s.resources.remove("phone-offer");},cx)
@@ -170,6 +193,22 @@ impl Dialog {
                             cx,
                         )),
                 )
+                .child(hint(
+                    if permission == "readonly" {
+                        tr(
+                            zh,
+                            "可查看会话和终端输出。",
+                            "Can view sessions and terminal output.",
+                        )
+                    } else {
+                        tr(
+                            zh,
+                            "可创建、输入、调整大小和停止终端会话。",
+                            "Can create, type into, resize and stop terminal sessions.",
+                        )
+                    },
+                    p,
+                ))
                 .child(
                     row()
                         .child(
@@ -205,7 +244,16 @@ impl Dialog {
                 )
                 .when(self.draft["certificate"] == true, |v| {
                     v.child(hint(
-                        format!("{}\n{}", string(&st, "url"), string(&st, "tlsFingerprint")),
+                        format!(
+                            "{}\n{}\n{}",
+                            string(&st, "url"),
+                            tr(
+                                zh,
+                                "在设备上核对此证书指纹。",
+                                "Verify this certificate fingerprint on your device."
+                            ),
+                            string(&st, "tlsFingerprint")
+                        ),
                         p,
                     ))
                 });
@@ -222,6 +270,30 @@ impl Dialog {
         if let Some(err) = st["identityError"].as_str().or(st["error"].as_str()) {
             c = c.child(hint(err.to_owned(), p))
         }
+        if st["identityError"].is_string() {
+            let confirm = self.draft["confirmIdentityReset"] == true;
+            if confirm {
+                c = c.child(hint(tr(zh,"将生成新的证书和密钥。所有已配对设备会立即失效，需要重新配对。","A new certificate and key will be generated. Every paired device is revoked and must pair again."),p))
+                    .child(row().child(button("cancel-phone-reset",tr(zh,"取消","Cancel"),p).on_click(cx.listener(|s,_,_,cx| {s.draft["confirmIdentityReset"] = json!(false);cx.notify()})))
+                    .child(button("confirm-phone-reset",tr(zh,"重置","Reset"),p).on_click(cx.listener(|s,_,_,cx| {
+                        s.run("device.identity.reset",json!({"operationId":operation_id()}),"reset-identity",|s,v,cx|{
+                            s.resources.insert("device.status",v); s.resources.remove("phone-offer"); s.draft["confirmIdentityReset"]=json!(false); s.load("device.list",cx);
+                        },cx)
+                    }))));
+            } else {
+                c = c.child(
+                    button(
+                        "phone-reset",
+                        tr(zh, "重置远程身份", "Reset remote identity"),
+                        p,
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.draft["confirmIdentityReset"] = json!(true);
+                        cx.notify()
+                    })),
+                );
+            }
+        }
         let devices: Vec<_> = items(self.resource("device.list"))
             .filter(|a| a["profile"].as_str().unwrap_or("phone") == "phone")
             .cloned()
@@ -231,15 +303,34 @@ impl Dialog {
         }
         for device in devices {
             let id = string(&device, "id");
-            let mut r = row().child(labels(
-                string(&device, "name").to_owned(),
-                format!(
-                    "{} · {}",
-                    string(&device, "permission"),
-                    string(&device, "expiresAt")
-                ),
-                p,
-            ));
+            let expired = device["expiresAt"]
+                .as_str()
+                .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                .is_some_and(|v| v <= chrono::Utc::now());
+            let state = if device["revokedAt"].is_string() {
+                tr(zh, "已撤销", "Revoked")
+            } else if expired {
+                tr(zh, "授权已过期", "Access expired")
+            } else {
+                tr(zh, "授权有效", "Access active")
+            };
+            let permission = if device["permission"] == "readonly" {
+                tr(zh, "只读", "Read-only")
+            } else {
+                tr(zh, "完全控制", "Full control")
+            };
+            let mut detail = format!(
+                "{permission} · {state} · {}",
+                local_time(&device["expiresAt"], zh)
+            );
+            if device["lastSeenAt"].is_string() {
+                detail.push_str(&format!(
+                    "\n{} {}",
+                    tr(zh, "上次访问", "Last seen"),
+                    local_time(&device["lastSeenAt"], zh)
+                ));
+            }
+            let mut r = row().child(labels(string(&device, "name").to_owned(), detail, p));
             for (method, cn, en) in [
                 ("device.rename", "改名", "Rename"),
                 ("device.renew", "续期授权", "Renew access"),
@@ -271,8 +362,11 @@ impl Dialog {
                 let key = format!("phone-name-{id}");
                 let input = self.field(&key, string(&device, "name"), w, cx);
                 let id = id.to_owned();
-                c=c.child(row().child(Input::new(&input)).child(button("phone-rename-save",tr(zh,"保存","Save"),p).on_click(cx.listener(move|s,_,_,cx|{
-                    let name=s.value(&key,cx);if !name.trim().is_empty(){s.run("device.rename",json!({"deviceId":id,"name":name.trim(),"operationId":operation_id()}),"phone-device",|s,_,cx|{s.draft["renamePhone"]=Value::Null;s.load("device.list",cx)},cx)}
+                let cancel = key.clone();
+                c=c.child(hint(tr(zh, "设备名称", "Device name"), p)).child(row().child(Input::new(&input).accessibility_id("phone-rename-value"))
+                .child(button("phone-rename-cancel",tr(zh,"取消","Cancel"),p).on_click(cx.listener(move|s,_,_,cx|{s.fields.remove(&cancel);s.draft["renamePhone"]=Value::Null;cx.notify()})))
+                .child(button("phone-rename-save",tr(zh,"保存","Save"),p).on_click(cx.listener(move|s,_,_,cx|{
+                    let name=s.value(&key,cx);if !name.trim().is_empty() && name.trim().encode_utf16().count()<=80{s.run("device.rename",json!({"deviceId":id,"name":name.trim(),"operationId":operation_id()}),"phone-device",|s,_,cx|{s.fields.retain(|k,_|!k.starts_with("phone-name-"));s.draft["renamePhone"]=Value::Null;s.load("device.list",cx)},cx)}
                 }))));
             }
         }

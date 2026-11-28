@@ -120,6 +120,7 @@ pub struct Session {
     /// `terminal` or `chat`.
     pub mode: String,
     pub status: String,
+    pub exit_code: Option<i32>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]

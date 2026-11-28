@@ -271,7 +271,7 @@ impl Dialog {
                                     .unwrap()
                                     .push(json!({"id":key,"match":program,"icon":icon}));
                                 let window = w.window_handle();
-                                let input=input.clone();
+                                let input = input.clone();
                                 s.patch_then(
                                     json!({"terminalIcons":v}),
                                     move |s, cx| {

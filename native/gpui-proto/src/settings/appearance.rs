@@ -12,7 +12,9 @@ impl Dialog {
         } else {
             mode(sel)
         };
-        self.patch(json!({"themeSelection":sel,"theme":mode}), cx)
+        let patch = json!({"themeSelection":sel,"theme":mode});
+        self.end_colors(cx);
+        self.patch(patch, cx)
     }
     pub(super) fn appearance(&mut self, zh: bool, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = self.p;
@@ -59,15 +61,11 @@ impl Dialog {
                         .bg(mini.sidebar),
                 )
                 .when(m == "system", |v| {
-                    v.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .right_0()
-                            .w(px(30.))
-                            .bg(Palette::dark().bg),
-                    )
+                    v.bg(linear_gradient(
+                        135.,
+                        linear_color_stop(Palette::light().bg, 0.499),
+                        linear_color_stop(Palette::dark().bg, 0.501),
+                    ))
                 })
                 .child(
                     div()
@@ -127,9 +125,18 @@ impl Dialog {
         if let Some(custom) = s.extra.get("customThemes").and_then(Value::as_object) {
             options.extend(custom.keys().map(|n| (format!("custom:{n}"), n.clone())))
         }
+        // The desktop gallery uses four equal cards at the full dialog width.
+        // Share the available width so smaller dialogs can switch to two columns.
+        let columns = if f32::from(w.viewport_size().width) < 760. {
+            2
+        } else {
+            4
+        };
         let mut gallery = card(p);
         for (group, cn, en) in [("light", "浅色", "Light"), ("dark", "深色", "Dark")] {
-            let mut grid = div().flex().flex_wrap().gap(px(8.));
+            let mut grid = column().gap(px(8.));
+            let mut line = div().flex().gap(px(8.));
+            let mut count = 0;
             for preset in PRESETS.iter().filter(|p| p.mode == group) {
                 let color = |k: &str| {
                     rgb(preset.colors[k]
@@ -144,14 +151,15 @@ impl Dialog {
                     format!("preset:{id}")
                 };
                 let selected = !current.starts_with("custom:") && active.id == *id;
-                grid = grid.child(
+                line = line.child(
                     div()
                         .id(format!("preset-{id}"))
                         .role(Role::Button)
                         .accessibility_id(format!("preset-{id}"))
                         .aria_label(preset.name.clone())
                         .cursor_pointer()
-                        .w(px(130.))
+                        .flex_1()
+                        .min_w_0()
                         .p(px(5.))
                         .border_1()
                         .border_color(if selected { p.primary } else { p.border })
@@ -159,7 +167,7 @@ impl Dialog {
                         .on_click(cx.listener(move |s, _, _, cx| s.apply_selection(&sel, cx)))
                         .child(
                             div()
-                                .h(px(36.))
+                                .h(px(51.))
                                 .rounded(px(4.))
                                 .p(px(4.))
                                 .flex()
@@ -171,26 +179,74 @@ impl Dialog {
                                         .flex_1()
                                         .h_full()
                                         .bg(color("panel"))
+                                        .relative()
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left(px(6.))
+                                                .top(px(8.))
+                                                .w(px(35.))
+                                                .h(px(3.))
+                                                .rounded_full()
+                                                .bg(color("text")),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left(px(6.))
+                                                .top(px(15.))
+                                                .w(px(25.))
+                                                .h(px(3.))
+                                                .rounded_full()
+                                                .bg(color("muted")),
+                                        )
                                         .flex()
                                         .items_end()
                                         .justify_end()
                                         .p(px(4.))
                                         .child(
-                                            div()
-                                                .w(px(14.))
-                                                .h(px(4.))
-                                                .rounded_full()
-                                                .bg(color("accent")),
+                                            div().size(px(10.)).rounded_full().bg(color("accent")),
                                         ),
                                 ),
                         )
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
                                 .text_size(px(11.))
-                                .child(preset.name.clone())
-                                .when(selected, |v| v.child(tr(zh, " · 当前", " · Current"))),
+                                .mt(px(4.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(preset.name.clone()),
+                                )
+                                .when(selected, |v| {
+                                    v.child(
+                                        div()
+                                            .flex_none()
+                                            .font_weight(FontWeight::NORMAL)
+                                            .text_color(p.primary)
+                                            .child(tr(zh, "当前", "Current")),
+                                    )
+                                }),
                         ),
                 );
+                count += 1;
+                if count == columns {
+                    grid = grid.child(line);
+                    line = div().flex().gap(px(8.));
+                    count = 0;
+                }
+            }
+            if count > 0 {
+                for _ in count..columns {
+                    line = line.child(div().flex_1().min_w_0());
+                }
+                grid = grid.child(line);
             }
             gallery = gallery.child(hint(tr(zh, cn, en), p)).child(grid)
         }

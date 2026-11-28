@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn column() -> Div {
     div().flex().flex_col().gap(px(12.)).min_w_0()
 }
-pub(super) fn card(p: Palette) -> Div {
+pub(crate) fn card(p: Palette) -> Div {
     column()
         .flex_none()
         .w_full()
@@ -59,6 +59,7 @@ pub(super) fn button(
         .id(id.clone())
         .accessibility_id(id.to_string())
         .role(Role::Button)
+        .tab_stop(true)
         .aria_label(label.to_string())
         .flex_none()
         .cursor_pointer()
@@ -75,7 +76,7 @@ pub(super) fn button(
         .hover(move |s| s.bg(p.fill_hover))
         .child(label)
 }
-pub(super) fn toggle(
+pub(crate) fn toggle(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     on: bool,
@@ -86,6 +87,8 @@ pub(super) fn toggle(
         .id(id.clone())
         .accessibility_id(id.to_string())
         .role(Role::Switch)
+        .tab_stop(true)
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
         .aria_label(label.to_string())
         .flex_none()
         .w(px(32.))
@@ -132,6 +135,8 @@ impl Dialog {
             .unwrap_or_else(|| value.to_owned());
         let id = id.into();
         let opened = self.popup.as_ref() == Some(&id);
+        let upwards = self.draft["menuUpwards"] == true;
+        let height = (options.len() as f32 * 26. + 8.).min(244.);
         let trigger = id.clone();
         let pick = std::rc::Rc::new(on_pick);
         div()
@@ -139,10 +144,16 @@ impl Dialog {
             .flex_none()
             .child(
                 button(id.clone(), active, p)
-                    .w(px(192.))
+                    .gap(px(8.))
+                    .min_w(px(if id == "default-shell" { 192. } else { 52. }))
                     .justify_between()
                     .child(icon("chevrons-up-down", 12., p.muted))
-                    .on_click(cx.listener(move |s, _, _, cx| {
+                    .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                        let bottom = (f32::from(w.viewport_size().height)
+                            + (f32::from(w.viewport_size().height) * 0.9).min(610.))
+                            * 0.5;
+                        s.draft["menuUpwards"] =
+                            json!(f32::from(e.position().y) + height + 14. > bottom);
                         s.popup = (!opened).then(|| trigger.clone());
                         cx.notify()
                     })),
@@ -154,7 +165,8 @@ impl Dialog {
                             .id(SharedString::from(format!("{id}-options")))
                             .occlude()
                             .absolute()
-                            .top(px(27.))
+                            .when(upwards, |d| d.bottom(px(27.)))
+                            .when(!upwards, |d| d.top(px(27.)))
                             .right_0()
                             .min_w(px(192.))
                             .max_h(px(244.))

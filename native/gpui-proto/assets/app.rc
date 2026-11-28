@@ -1,5 +1,7 @@
 // Icon 1 is the one GPUI loads for its windows (gpui-pre-windows platform.rs load_icon) and Explorer shows.
 1 ICON "threadterm.ico"
+2 ICON "badge-running.ico"
+3 ICON "badge-needs.ico"
 
 1 VERSIONINFO
 FILEVERSION 0,1,0,0

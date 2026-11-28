@@ -1,5 +1,8 @@
 use super::*;
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::{
+    color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
+    input::{Textarea, TextareaState},
+};
 const ROLES: [(&str, &str, &str, &str); 8] = [
     ("background", "frame", "窗口背景", "Window background"),
     ("sidebar", "sidebar", "侧栏背景", "Sidebar background"),
@@ -34,6 +37,19 @@ fn copy_name(name: &str, themes: &Value) -> String {
         })
         .find(|n| themes.get(n).is_none())
         .unwrap()
+}
+fn export_color_pack(themes: &Value) -> Value {
+    let mut colors = themes.clone();
+    for theme in colors
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|themes| themes.values_mut())
+    {
+        if let Some(tokens) = theme.as_object_mut() {
+            tokens.remove("backgrounds");
+        }
+    }
+    json!({"threadtermThemePack": 2, "themes": colors, "images": {}})
 }
 fn color_pack(text: &str) -> anyhow::Result<Value> {
     let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
@@ -79,6 +95,39 @@ fn color_pack(text: &str) -> anyhow::Result<Value> {
     Ok(entries)
 }
 impl Dialog {
+    fn preview_colors(&self, cx: &mut Context<Self>) {
+        let mut tokens = self.draft["colorEditor"]["tokens"].clone();
+        if tokens.is_null() {
+            return;
+        }
+        for (key, _, _, _) in ROLES {
+            if let Some(value) = normalize(&self.value(&format!("color-{key}"), cx)) {
+                tokens[key] = json!(value);
+            }
+        }
+        let mut settings = self.store.read(cx).settings.clone();
+        settings
+            .extra
+            .insert("themeSelection".into(), json!("custom:preview"));
+        settings
+            .extra
+            .insert("customThemes".into(), json!({"preview":tokens}));
+        let palette = theme::resolve(&settings, self.p.dark);
+        let shell = self.shell.clone();
+        cx.defer(move |cx| {
+            let _ = shell.update(cx, |s, cx| s.preview_settings_palette(Some(palette), cx));
+        });
+    }
+    pub(super) fn end_colors(&mut self, cx: &mut Context<Self>) {
+        if self.draft["colorEditor"].is_null() {
+            return;
+        }
+        self.draft["colorEditor"] = Value::Null;
+        let shell = self.shell.clone();
+        cx.defer(move |cx| {
+            let _ = shell.update(cx, |s, cx| s.preview_settings_palette(None, cx));
+        });
+    }
     fn begin_colors(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let settings = self.store.read(cx).settings.clone();
         let sel = theme::selection(&settings);
@@ -113,7 +162,18 @@ impl Dialog {
                     json!(v)
                 }
             }
-            let input = self.field(&format!("color-{k}"), "", w, cx);
+            let id = format!("color-{k}");
+            let subscribe = !self.fields.contains_key(&id);
+            let input = self.field(&id, "", w, cx);
+            if subscribe {
+                self._subscriptions
+                    .push(cx.subscribe(&input, |s, _, e: &InputEvent, cx| {
+                        if matches!(e, InputEvent::Change) {
+                            s.preview_colors(cx);
+                            cx.notify();
+                        }
+                    }));
+            }
             input.update(cx, |i, cx| {
                 i.set_value(string(&tokens, k).to_owned(), w, cx)
             });
@@ -177,7 +237,7 @@ impl Dialog {
         themes[&name] = tokens;
         self.patch_then(
             json!({"themeSelection":format!("custom:{name}"),"customThemes":themes}),
-            |s, _| s.draft["colorEditor"] = Value::Null,
+            |s, cx| s.end_colors(cx),
             cx,
         )
     }
@@ -215,11 +275,37 @@ impl Dialog {
             let color = normalize(input.read(cx).value().as_ref())
                 .and_then(|c| theme::hex(&c))
                 .unwrap_or_default();
+            let picker = self
+                .color_pickers
+                .entry(id.clone())
+                .or_insert_with(|| {
+                    let state = cx.new(|cx| ColorPickerState::new(w, cx));
+                    let field = input.clone();
+                    self._subscriptions.push(cx.subscribe_in(
+                        &state,
+                        w,
+                        move |_, _, event: &ColorPickerEvent, w, cx| {
+                            if let ColorPickerEvent::Change(Some(v)) = event {
+                                let hex = format!("#{:06x}", crate::palette::packed(*v));
+                                field.update(cx, |field, cx| field.set_value(hex, w, cx));
+                            }
+                        },
+                    ));
+                    state
+                })
+                .clone();
+            if picker.read(cx).value().map(crate::palette::packed) != Some(color) {
+                picker.update(cx, |picker, cx| picker.set_value(rgb(color), w, cx));
+            }
             let reset = string(&draft["defaults"], key).to_owned();
             c = c.child(
                 row()
                     .child(div().flex_1().child(tr(zh, cn, en)))
-                    .child(div().size(px(20.)).rounded(px(4.)).bg(rgb(color)))
+                    .child(ColorPicker::new(&picker).accessibility_label(format!(
+                        "{} {}",
+                        tr(zh, cn, en),
+                        tr(zh, "选色器", "colour picker")
+                    )))
                     .child(
                         div()
                             .w(px(140.))
@@ -251,7 +337,7 @@ impl Dialog {
                 .child(
                     button("color-cancel", tr(zh, "取消", "Cancel"), p).on_click(cx.listener(
                         |s, _, _, cx| {
-                            s.draft["colorEditor"] = Value::Null;
+                            s.end_colors(cx);
                             cx.notify()
                         },
                     )),
@@ -276,15 +362,15 @@ impl Dialog {
             .get("customThemes")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let export = themes.clone();
+        let export = export_color_pack(&themes);
         let mut c = card(p).child(
             row()
                 .child(labels(
                     tr(zh, "主题包", "Theme packs"),
                     tr(
                         zh,
-                        "导入或导出自定义主题。",
-                        "Import or export custom themes.",
+                        "导入或导出自定义配色。导出的主题包仅包含颜色。",
+                        "Import or export custom colors. Exported packs contain colors only.",
                     ),
                     p,
                 ))
@@ -463,7 +549,7 @@ impl Dialog {
         }
         c
     }
-    fn export_json(&mut self, filename: &str, json: Value, cx: &mut Context<Self>) {
+    pub(super) fn export_json(&mut self, filename: &str, json: Value, cx: &mut Context<Self>) {
         let pick = cx.prompt_for_new_path(std::path::Path::new("."), Some(filename));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = pick.await {
@@ -488,7 +574,15 @@ impl Dialog {
 }
 #[cfg(test)]
 mod tests {
-    use super::{color_pack, normalize};
+    use super::{color_pack, export_color_pack, json, normalize};
+    #[test]
+    fn exported_colors_do_not_leave_dangling_background_references() {
+        let themes = json!({"Ocean":{"accent":"#334455","base":"nord","backgrounds":{"window":{"image":"pic"}}}});
+        let bundle = export_color_pack(&themes);
+        assert!(bundle["themes"]["Ocean"].get("backgrounds").is_none());
+        assert_eq!(bundle["themes"]["Ocean"]["base"], "nord");
+        assert!(themes["Ocean"].get("backgrounds").is_some());
+    }
     #[test]
     fn short_hex_and_legacy_packs() {
         assert_eq!(normalize(" #AbC "), Some("#aabbcc".into()));

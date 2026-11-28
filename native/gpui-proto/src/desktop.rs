@@ -260,6 +260,16 @@ mod imp {
             ok
         }
 
+        pub fn shortcut_available(&self, accelerator: &str) -> bool {
+            let Some((modifiers, key)) = super::parse_accelerator(accelerator) else { return false };
+            const PROBE: i32 = 3;
+            unsafe {
+                if RegisterHotKey(self.hwnd, PROBE, modifiers | 0x4000, key) == 0 { return false; }
+                UnregisterHotKey(self.hwnd, PROBE);
+            }
+            true
+        }
+
         pub fn unregister_shortcuts(&mut self) {
             for id in self.shortcuts.drain(..) {
                 unsafe {
@@ -275,6 +285,30 @@ pub use imp::{Desktop, first_instance};
 
 /// The tray menu's language.
 pub static ZH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Taskbar overlays belong to the main HWND. The resources share the desktop app's status colors.
+#[cfg(windows)]
+pub(crate) fn set_taskbar_badge(window: &gpui_kit::Window, resource: u16, zh: bool) -> bool {
+    use raw_window_handle::{HasWindowHandle,RawWindowHandle};
+    use windows::Win32::{Foundation::HWND, System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
+        UI::{Shell::{ITaskbarList3,TaskbarList},WindowsAndMessaging::HICON}};
+    use windows::core::PCWSTR;
+    use windows_sys::Win32::{System::LibraryLoader::GetModuleHandleW,UI::WindowsAndMessaging::{LoadImageW,IMAGE_ICON,LR_SHARED}};
+    let Ok(handle)=HasWindowHandle::window_handle(window) else{return false};
+    let RawWindowHandle::Win32(handle)=handle.as_raw() else{return false};
+    let description=match (resource,zh) { (2,true)=>"有任务在运行",(2,false)=>"Tasks are running",(3,true)=>"有任务需要你处理",(3,false)=>"A task needs you",_=>"" };
+    let description:Vec<u16>=description.encode_utf16().chain(Some(0)).collect();
+    // GPUI initialized COM on this UI thread. LoadImage returns a module-owned shared icon.
+    unsafe {
+        let Ok(list)=CoCreateInstance::<_,ITaskbarList3>(&TaskbarList,None,CLSCTX_INPROC_SERVER) else{return false};
+        if list.HrInit().is_err(){return false;}
+        let icon=if resource==0 {std::ptr::null_mut()} else {
+            let handle=LoadImageW(GetModuleHandleW(std::ptr::null()),resource as usize as *const u16,IMAGE_ICON,16,16,LR_SHARED);
+            if handle.is_null(){return false;}handle
+        };
+        list.SetOverlayIcon(HWND(handle.hwnd.get() as *mut _),HICON(icon),PCWSTR(description.as_ptr())).is_ok()
+    }
+}
 
 /// Shows, raises and focuses a top-level window (also one hidden to the tray).
 #[cfg(windows)]

@@ -359,7 +359,8 @@ impl Island {
         let fresh = approvals.difference(&self.announced).next().is_some();
         self.announced = approvals;
         self.items = items;
-        if fresh {
+        let alerts=self._store.as_ref().and_then(|s|s.read(cx).settings.notifications.as_ref()).and_then(|v|v["islandAlert"].as_bool()).unwrap_or(true);
+        if fresh && alerts {
             self.announce(APPROVAL_HOLD, window, cx);
         }
         self.after_items_changed(window, cx);
@@ -492,7 +493,7 @@ impl Island {
         .detach();
     }
 
-    fn mark(&self, item: &Item, size: f32) -> Div {
+    fn mark(&self, item: &Item, size: f32, cx: &App) -> Div {
         let p = self.p;
         let ring = match item.state {
             Live::Running | Live::Done => p.running,
@@ -508,7 +509,7 @@ impl Island {
             .flex()
             .items_center()
             .justify_center()
-            .child(tile(&item.provider, size, &p))
+            .child(match &self._store { Some(store) => crate::settings::terminal_icons::mark(&item.provider,size,p,&store.read(cx).settings),None => tile(&item.provider,size,&p) })
     }
 
     fn render_pill(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -535,7 +536,7 @@ impl Island {
             .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx)))
             .child(div().flex().children(self.items.iter().take(3).enumerate().map(|(i, item)| {
-                self.mark(item, 18.).when(i > 0, |this| this.ml(px(-8.)))
+                self.mark(item, 18.,cx).when(i > 0, |this| this.ml(px(-8.)))
             })))
             .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(SharedString::from(label)))
             .child(
@@ -593,7 +594,7 @@ impl Island {
                     .cursor_pointer()
                     .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
                     .on_click(cx.listener(move |this, _, window, cx| this.present(id.clone(), window, cx)))
-                    .child(self.mark(item, 26.))
+                    .child(self.mark(item, 26.,cx))
                     .child(
                         div()
                             .flex_1()

@@ -15,10 +15,6 @@ pub(crate) fn row(p: Palette) -> Div {
     div().flex_none().min_h(px(48.)).px(px(14.)).py(px(8.)).flex().items_center().gap(px(12.)).border_b_1().border_color(p.border)
 }
 
-pub(crate) fn card(p: Palette) -> Div {
-    div().flex_none().rounded(px(12.)).border_1().border_color(p.border).bg(p.raised).overflow_hidden().flex().flex_col()
-}
-
 pub(crate) fn labels(title: &str, detail: Option<&str>, p: Palette) -> Div {
     div()
         .flex_1()
@@ -27,27 +23,6 @@ pub(crate) fn labels(title: &str, detail: Option<&str>, p: Palette) -> Div {
         .flex_col()
         .child(div().text_size(px(13.)).text_color(p.text).child(SharedString::from(title.to_owned())))
         .when_some(detail.map(str::to_owned), |this, detail| this.child(div().text_size(px(11.5)).text_color(p.muted).child(SharedString::from(detail))))
-}
-
-pub(crate) fn switch(id: impl Into<ElementId>, on: bool, p: Palette) -> Stateful<Div> {
-    div()
-        .id(id.into())
-        .flex_none()
-        .w(px(38.))
-        .h(px(22.))
-        .rounded_full()
-        .p(px(2.))
-        .cursor_pointer()
-        .bg(if on { p.running } else { p.fill_selected })
-        .flex()
-        .when(on, |this| this.justify_end())
-        .child(div().size(px(18.)).rounded_full().bg(hsla(0., 0., 1., 1.)).shadow(vec![BoxShadow {
-            color: hsla(0., 0., 0., 0.25),
-            offset: point(px(0.), px(1.)),
-            blur_radius: px(2.),
-            spread_radius: px(0.),
-            inset: false,
-        }]))
 }
 
 /// A segmented control: `(value, label)` options, the current value, and what to patch when one is picked.

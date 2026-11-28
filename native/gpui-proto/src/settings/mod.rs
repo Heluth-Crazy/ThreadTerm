@@ -15,7 +15,7 @@ pub(crate) mod terminal_icons;
 pub(crate) mod theme;
 mod tools;
 mod usage;
-mod widgets;
+pub(crate) mod widgets;
 
 use crate::{
     icon,
@@ -148,6 +148,10 @@ pub struct Dialog {
     _subscriptions: Vec<Subscription>,
     popup: Option<String>,
     notes: HashMap<&'static str, Entity<gpui_kit::component::input::TextareaState>>,
+    color_pickers: HashMap<String, Entity<gpui_kit::component::color_picker::ColorPickerState>>,
+    data_poll: Option<Task<()>>,
+    tool_git: Option<(Entity<threadterm_workbench::Workbench>, Subscription)>,
+    browser_prefs: Option<crate::browser::Preferences>,
     fields: HashMap<String, Entity<InputState>>,
     resources: HashMap<&'static str, Value>,
     busy: std::collections::HashSet<&'static str>,
@@ -175,7 +179,33 @@ impl Dialog {
         let search = cx.new(|cx| InputState::new(w, cx).placeholder(tr(zh, "搜索", "Search")));
         let subs = vec![
             cx.subscribe(&store, |s, store, e: &StoreEvent, cx| {
+                if let StoreEvent::Runtime(event) = e {
+                    if let Some((wb, _)) = &s.tool_git {
+                        wb.update(cx, |wb, cx| wb.on_runtime_event(event, cx));
+                    }
+                    match (s.tab, event.event.as_str(), event.data["kind"].as_str()) {
+                        ("agents", "state.changed", Some("providers")) => {
+                            s.load("provider.list", cx)
+                        }
+                        ("mobile", "state.changed", Some(kind))
+                            if kind.starts_with("device") || kind.starts_with("remote") =>
+                        {
+                            s.load("device.status", cx);
+                            s.load("device.list", cx)
+                        }
+                        ("usage", "state.changed", Some("settings"))
+                            if !s.busy.contains("ledger-write") =>
+                        {
+                            s.load("usage.ledger.settings", cx)
+                        }
+                        ("plugins", "state.changed", Some("plugins")) => s.load("plugin.list", cx),
+                        _ => {}
+                    }
+                }
                 if matches!(e, StoreEvent::Changed) {
+                    if s.tab == "agents" {
+                        s.check_installs(cx);
+                    }
                     s.revision = s.revision.max(store.read(cx).settings.revision);
                     cx.notify()
                 }
@@ -198,6 +228,10 @@ impl Dialog {
             _subscriptions: subs,
             popup: None,
             fields: HashMap::new(),
+            browser_prefs: None,
+            tool_git: None,
+            color_pickers: HashMap::new(),
+            data_poll: None,
             notes: HashMap::new(),
             resources: HashMap::new(),
             busy: Default::default(),
@@ -212,6 +246,9 @@ impl Dialog {
         s
     }
     fn activate(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        if id != self.tab {
+            self.end_colors(cx);
+        }
         self.tab = TABS
             .iter()
             .find(|t| {
@@ -221,6 +258,39 @@ impl Dialog {
         self.issue = None;
         self.popup = None;
         self.confirmation = None;
+        self.data_poll = (self.tab == "data").then(|| {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(5))
+                        .await;
+                    if this
+                        .update(cx, |s, cx| s.load("session.processes", cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
+        if self.tab == "agents" {
+            self.load_install_runs(cx);
+            self.check_installs(cx);
+        }
+        if self.tab == "data" {
+            self.run(
+                "runtime.snapshot",
+                json!({}),
+                "setting-count",
+                |s, snapshot, _| {
+                    let count = snapshot["settings"]
+                        .as_object()
+                        .map(|m| m.keys().filter(|k| k.as_str() != "revision").count());
+                    s.resources.insert("setting-count", json!(count));
+                },
+                cx,
+            );
+        }
         for &method in match self.tab {
             "controls" | "terminal" => &["terminal.host"][..],
             "agents" => &["provider.list"][..],
@@ -251,8 +321,15 @@ impl Dialog {
             method,
             params,
             key,
-            move |s, v, _| {
+            move |s, v, cx| {
+                if key == "usage.ledger.settings" {
+                    s.receive_ledger(v);
+                    return;
+                }
                 s.resources.insert(key, v);
+                if key == "provider.list" {
+                    s.check_installs(cx);
+                }
             },
             cx,
         )
@@ -298,10 +375,7 @@ impl Dialog {
         }
         self.saving = true;
         self.issue = None;
-        let req = self.store.read(cx).request(
-            "settings.update",
-            json!({"patch":patch,"expectedRevision":self.revision,"operationId":operation_id()}),
-        );
+        let req = self.store.read(cx).update_settings(patch, self.revision);
         let store = self.store.clone();
         cx.spawn(async move |this, cx| {
             let result = req.await;
@@ -381,6 +455,7 @@ impl Render for Dialog {
                     .id(SharedString::from(id.clone()))
                     .accessibility_id(id)
                     .role(Role::Tab)
+                    .aria_selected(active)
                     .aria_label(name)
                     .h(px(28.))
                     .flex_none()
@@ -391,7 +466,7 @@ impl Render for Dialog {
                     .when(i > 0 && tabs[i - 1].group != t.group, |v| v.mt(px(10.)))
                     .rounded(px(6.))
                     .cursor_pointer()
-                    .when(active, |v| v.bg(p.primary).text_color(white()))
+                    .when(active, |v| v.bg(p.primary).text_color(p.on_accent))
                     .when(!active, |v| v.hover(move |s| s.bg(p.fill_hover)))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         w.focus(&s.focus, cx);
@@ -477,16 +552,19 @@ impl Render for Dialog {
                         div()
                             .flex()
                             .flex_col()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(tr(
-                                zh,
-                                "本地用户",
-                                "Local user",
-                            )))
-                            .child(div().text_size(px(11.)).text_color(p.muted).child(tr(
-                                zh,
-                                "本地配置",
-                                "Local profile",
-                            ))),
+                            .child(
+                                div()
+                                    .line_height(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(tr(zh, "本地用户", "Local user")),
+                            )
+                            .child(
+                                div()
+                                    .line_height(px(14.))
+                                    .text_size(px(11.))
+                                    .text_color(p.muted)
+                                    .child(tr(zh, "本地配置", "Local profile")),
+                            ),
                     ),
             )
             .child(nav);
@@ -504,6 +582,7 @@ impl Render for Dialog {
             .child(
                 div()
                     .id("settings-window")
+                    .relative()
                     .role(Role::Dialog)
                     .aria_label(tr(zh, "设置", "Settings"))
                     .tab_group()
@@ -513,7 +592,10 @@ impl Render for Dialog {
                     .capture_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
                         let key = e.keystroke.key.as_str();
                         if key == "escape" {
-                            if s.popup.take().is_some() || s.confirmation.take().is_some() {
+                            if s.tool_git.take().is_some()
+                                || s.popup.take().is_some()
+                                || s.confirmation.take().is_some()
+                            {
                                 cx.notify()
                             } else {
                                 s.close(w, cx)
@@ -613,7 +695,31 @@ impl Render for Dialog {
                                     })
                                     .child(body),
                             ),
-                    ),
+                    )
+                    .when_some(self.tool_git.as_ref().map(|(v, _)| v.clone()), |v, wb| {
+                        v.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .bg(p.bg)
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    row()
+                                        .p(px(12.))
+                                        .child(tr(zh, "文件与更改", "Files and changes"))
+                                        .child(
+                                            button("tool-git-close", tr(zh, "关闭", "Close"), p)
+                                                .on_click(cx.listener(|s, _, _, cx| {
+                                                    s.tool_git = None;
+                                                    cx.notify()
+                                                })),
+                                        ),
+                                )
+                                .child(div().flex_1().min_h_0().child(wb)),
+                        )
+                    }),
             )
     }
 }

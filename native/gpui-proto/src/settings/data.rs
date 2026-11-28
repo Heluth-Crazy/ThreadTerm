@@ -1,4 +1,35 @@
 use super::*;
+use std::path::Path;
+
+// The runtime filters Electron profile names. Give it just the native settings files,
+// so WebView2 site storage and DPAPI-protected computer enrollments stay local.
+fn backup_preferences(root: &Path, target: &Path) -> anyhow::Result<tempfile::TempDir> {
+    std::fs::create_dir_all(root)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Invalid backup location"))?;
+    anyhow::ensure!(
+        !parent.canonicalize()?.starts_with(root.canonicalize()?),
+        "Choose a backup location outside ThreadTerm data"
+    );
+    let staged = tempfile::tempdir()?;
+    for name in [
+        "browser-preferences.json",
+        "settings-tool-runs.json",
+        "agent-installs.json",
+    ] {
+        let source = root.join(name);
+        match source.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {
+                std::fs::copy(source, staged.path().join(name))?;
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(staged)
+}
+
 impl Dialog {
     fn export_settings(&mut self, cx: &mut Context<Self>) {
         let path =
@@ -123,6 +154,23 @@ impl Dialog {
             string(status, "root").to_owned(),
             p,
         ));
+        let table_row = |name: String, size: String, count: String| {
+            row()
+                .border_b_1()
+                .border_color(p.border)
+                .py(px(4.))
+                .child(div().flex_1().child(name))
+                .child(div().w(px(145.)).child(size))
+                .child(div().w(px(64.)).child(count))
+        };
+        inventory = inventory.child(
+            table_row(
+                tr(zh, "类别", "Category").into(),
+                tr(zh, "大小", "Size").into(),
+                tr(zh, "项目", "Items").into(),
+            )
+            .font_weight(FontWeight::SEMIBOLD),
+        );
         for (cn, en, size, count) in [
             (
                 "会话与项目数据库",
@@ -143,28 +191,51 @@ impl Dialog {
                 "主题和偏好",
                 "Themes & preferences",
                 tr(zh, "计入数据库", "Included in database").into(),
-                self.store.read(cx).settings.extra.len().to_string(),
+                self.resource("setting-count")
+                    .as_u64()
+                    .map_or_else(|| "—".into(), |n| n.to_string()),
             ),
             ("可重建缓存", "Rebuildable cache", "—".into(), "—".into()),
         ] {
-            inventory = inventory.child(
-                row()
-                    .child(tr(zh, cn, en))
-                    .child(hint(size, p))
-                    .child(count),
-            )
+            inventory = inventory.child(table_row(tr(zh, cn, en).into(), size, count))
         }
-        let bundle = self.field("settings-bundle", "", w, cx);
+        let subscribe_bundle = !self.notes.contains_key("settings-bundle");
+        let bundle = self
+            .notes
+            .entry("settings-bundle")
+            .or_insert_with(|| {
+                cx.new(|cx| gpui_kit::component::input::TextareaState::new(w, cx).auto_grow(3, 8))
+            })
+            .clone();
+        if subscribe_bundle {
+            self._subscriptions
+                .push(cx.observe(&bundle, |_, _, cx| cx.notify()));
+        }
+        let text = bundle.read(cx).value().to_string();
+        if self.draft["importBundle"]
+            .as_str()
+            .is_some_and(|old| old != text)
+        {
+            self.resources.remove("preview");
+        }
         let mut import=card(p).child(labels(tr(zh,"设置导入与导出","Import & export settings"),tr(zh,"设置包包含主题、语言、通知、快捷键与终端兼容偏好；不包含会话、输出、密钥、配对设备或审计记录。","Settings bundles include themes, language, notifications, shortcuts and terminal compatibility. They exclude sessions, output, keys, paired devices and audit history."),p))
             .child(button("settings-export",tr(zh,"下载设置 JSON","Download settings JSON"),p).on_click(cx.listener(|s,_,_,cx|s.export_settings(cx))))
-            .child(tr(zh,"粘贴设置 JSON 以导入","Paste settings JSON to import")).child(Input::new(&bundle).accessibility_id("settings-bundle"))
+            .child(tr(zh,"粘贴设置 JSON 以导入","Paste settings JSON to import")).child(gpui_kit::component::input::Textarea::new(&bundle).accessibility_id("settings-bundle"))
             .child(button("import-preview",tr(zh,"验证并查看差异","Validate & preview differences"),p).on_click(cx.listener(|s,_,_,cx|{
-                let bundle=s.value("settings-bundle",cx);s.run("settings.import.preview",json!({"bundle":bundle}),"preview",move|s,v,_|{
+                let bundle=s.notes["settings-bundle"].read(cx).value().to_string();s.run("settings.import.preview",json!({"bundle":bundle}),"preview",move|s,v,_|{
                     s.draft["importBundle"]=json!(bundle);s.draft["selected"]=json!({});for c in items(&v["changes"]){s.draft["selected"][string(c,"key")]=json!(true)}s.resources.insert("preview",v);
                 },cx)
             })));
         let preview = self.resource("preview");
         if preview["valid"] == true {
+            import = import.child(hint(
+                if items(&preview["changes"]).next().is_none() {
+                    tr(zh, "设置没有差异。", "There are no settings differences.")
+                } else {
+                    tr(zh, "选择要导入的栏目。", "Select the sections to import.")
+                },
+                p,
+            ));
             for v in items(&preview["changes"]) {
                 let k = string(v, "key").to_owned();
                 let on = self.draft["selected"][&k] == true;
@@ -183,10 +254,15 @@ impl Dialog {
                         )),
                 )
             }
-            import=import.child(button("import-apply",tr(zh,"应用所选栏目","Apply selected sections"),p).on_click(cx.listener(|s,_,_,cx|{
+            if self.draft["selected"]
+                .as_object()
+                .is_some_and(|v| v.values().any(|on| *on == true))
+            {
+                import=import.child(button("import-apply",tr(zh,"应用所选栏目","Apply selected sections"),p).on_click(cx.listener(|s,_,_,cx|{
                 let keys:Vec<_>=s.draft["selected"].as_object().into_iter().flatten().filter(|(_,on)|**on==true).map(|(k,_)|k).collect();if keys.is_empty(){return}
                 s.run("settings.import.apply",json!({"bundle":s.draft["importBundle"],"expectedRevision":s.resource("preview")["currentRevision"],"selected":keys,"operationId":operation_id()}),"apply",|s,_,cx|{s.resources.remove("preview");s.store.update(cx,|s,cx|s.reload(false,cx));},cx)
             })));
+            }
         } else if !preview.is_null() {
             import = import.child(hint(
                 items(&preview["issues"])
@@ -196,7 +272,21 @@ impl Dialog {
                 p,
             ))
         }
+        if !preview.is_null() {
+            import = import.child(
+                button("import-cancel", tr(zh, "取消", "Cancel"), p).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        s.resources.remove("preview");
+                        s.draft["selected"] = json!({});
+                        cx.notify()
+                    },
+                )),
+            );
+        }
         let backup = self.field("backup-path", "", w, cx);
+        if let Some(path) = self.draft["newBackup"].take().as_str() {
+            backup.update(cx, |v, cx| v.set_value(path.to_owned(), w, cx));
+        }
         let backup_card = card(p)
             .child(labels(tr(zh, "备份与诊断", "Backup & diagnostics"), "", p))
             .child(
@@ -205,19 +295,32 @@ impl Dialog {
                     tr(zh, "备份 ThreadTerm 数据", "Back up ThreadTerm data"),
                     p,
                 )
-                .on_click(cx.listener(|_, _, _, cx| {
+                .on_click(cx.listener(move |_, _, _, cx| {
                     let path = cx.prompt_for_new_path(
                         std::path::Path::new("."),
-                        Some("threadterm-backup.zip"),
+                        Some("threadterm-v3-backup.sqlite3"),
                     );
                     cx.spawn(async move |this, cx| {
                         if let Ok(Ok(Some(path))) = path.await {
                             let _ = this.update(cx, |s, cx| {
+                                let Some(root) = crate::browser::native_root() else {
+                                    s.issue = Some(tr(zh, "找不到本机数据目录", "The native data folder is unavailable").into());
+                                    cx.notify();
+                                    return;
+                                };
+                                let staged = match backup_preferences(&root, &path) {
+                                    Ok(staged) => staged,
+                                    Err(error) => {
+                                        s.issue = Some(error.to_string());
+                                        cx.notify();
+                                        return;
+                                    }
+                                };
                                 s.run(
                                     "data.backup",
-                                    json!({"targetPath":path,"operationId":operation_id()}),
+                                    json!({"targetPath":path,"desktopDataRoot":staged.path(),"operationId":operation_id()}),
                                     "backup",
-                                    |s, v, _| s.issue = Some(string(&v, "path").to_owned()),
+                                    move |s, v, cx| { drop(staged); s.draft["newBackup"] = v["path"].clone(); s.issue = Some(string(&v, "path").to_owned()); s.load("data.status",cx); },
                                     cx,
                                 )
                             });
@@ -226,6 +329,15 @@ impl Dialog {
                     .detach()
                 })),
             )
+            .child(button("diagnostics-export",tr(zh,"导出诊断","Export diagnostics"),p).on_click(cx.listener(|s,_,_,cx|{
+                s.run("runtime.snapshot",json!({}),"diagnostics-snapshot",|s,snapshot,cx|{
+                    let providers: Vec<_> = items(&snapshot["providers"]).map(|v| json!({"id":v["id"],"installed":v["installed"],"version":v["version"],"terminal":v["terminal"],"chat":v["chat"]})).collect();
+                    let counts=json!({"projects":items(&snapshot["projects"]).count(),"sessions":items(&snapshot["sessions"]).count(),"providers":providers.len()});
+                    s.run("runtime.health",json!({}),"diagnostics-health",move|s,health,cx| {
+                        s.export_json("threadterm-v3-diagnostics.json",json!({"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"runtime":health,"counts":counts,"providers":providers}),cx)
+                    },cx)
+                },cx)
+            })))
             .child(tr(zh, "待校验的备份文件", "Backup file to verify"))
             .child(Input::new(&backup).accessibility_id("backup-path"))
             .child(
@@ -246,5 +358,28 @@ impl Dialog {
             .child(inventory)
             .child(import)
             .child(backup_card)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::backup_preferences;
+
+    #[test]
+    fn backup_stages_only_portable_native_preferences() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("profile");
+        std::fs::create_dir(&root).unwrap();
+        for name in [
+            "machines.json",
+            "browser-recent.json",
+            "browser-preferences.json",
+        ] {
+            std::fs::write(root.join(name), "{}").unwrap();
+        }
+        let staged = backup_preferences(&root, &temp.path().join("backup.sqlite3")).unwrap();
+        assert_eq!(std::fs::read_dir(staged.path()).unwrap().count(), 1);
+        assert!(staged.path().join("browser-preferences.json").is_file());
+        assert!(backup_preferences(&root, &root.join("backup.sqlite3")).is_err());
     }
 }

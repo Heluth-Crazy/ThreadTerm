@@ -1628,9 +1628,9 @@ impl ChatView {
         if self.choosing.as_deref()==Some("quick-messages") && self.writable(cx){
             let snippets=crate::settings::quick::messages(self.store.read(cx).settings.extra.get("quickMessages"));
             return Some(panel().id("composer-add-menu").max_h(px(240.)).overflow_y_scroll()
-                .child(row("attach-image".into()).accessibility_id("attach-image").on_click(cx.listener(|s,_,_,cx|{s.choosing=None;s.attach(cx);cx.notify()})).child(if zh{"添加图片"}else{"Attach image"}))
+                .child(row("attach-image".into()).accessibility_id("attach-image").role(Role::Button).aria_label(if zh { "添加图片" } else { "Attach image" }).on_click(cx.listener(|s,_,_,cx|{s.choosing=None;s.attach(cx);cx.notify()})).child(if zh{"添加图片"}else{"Attach image"}))
                 .children(snippets.into_iter().map(|m|{
-                    let id=format!("insert-{}",m.id);row(id.clone().into()).accessibility_id(id).child(m.title).on_click(cx.listener(move|s,_,w,cx|{
+                    let id=format!("insert-{}",m.id);row(id.clone().into()).accessibility_id(id).role(Role::Button).aria_label(m.title.clone()).child(m.title).on_click(cx.listener(move|s,_,w,cx|{
                         s.composer.update(cx,|v,cx|{v.replace_text_in_range(None,&m.text,w,cx);v.focus(w,cx)});s.choosing=None;cx.notify()
                     }))
                 })).into_any_element());
@@ -1854,6 +1854,9 @@ impl ChatView {
                     .child(
                         div()
                             .id("attach")
+                            .accessibility_id("composer-add")
+                            .role(Role::Button)
+                            .aria_label(if zh { "添加" } else { "Add" })
                             .size(px(28.))
                             .rounded(px(6.))
                             .flex()

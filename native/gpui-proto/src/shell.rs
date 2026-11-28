@@ -20,7 +20,7 @@ mod settle;
 
 pub use command::OpenCommand;
 use threadterm_workbench::{Language as WbLanguage, Scope as WbScope, View as WbView, Workbench, WorkbenchEvent, WorkbenchTheme};
-use threadterm_terminal::{TerminalHost, TerminalTheme, TerminalView};
+use threadterm_terminal::{TerminalHost, TerminalView};
 
 /// What a terminal view asks of its session; the shell sends it with the session's lease, in order.
 enum TermAction {
@@ -118,8 +118,11 @@ pub struct Shell {
     desktop: Option<desktop::Desktop>,
     /// The accelerators last registered, so a settings change re-registers only when they differ.
     shortcuts: String,
+    terminal_offers: bool,
+    taskbar_badge: Option<(u16,bool)>,
     island: Option<AnyWindowHandle>,
     page: Page,
+    preview_palette: Option<Palette>,
     settings_dialog: Option<Entity<crate::settings::Dialog>>,
     inbox_page: Option<Entity<InboxPage>>,
     terminals_page: Option<Entity<TerminalsPage>>,
@@ -199,6 +202,7 @@ impl Shell {
                 if !this.fixture && !this.store.read(cx).is_peer() {
                     this.apply_shortcuts(cx);
                     this.apply_island(cx);
+                    this.apply_taskbar_badge(window,cx);
                 }
             }
             StoreEvent::Lease(_) => this.sync(cx),
@@ -209,6 +213,7 @@ impl Shell {
                 }
             }
         })];
+        subscriptions.push(cx.observe_window_appearance(window, |s, _, cx| s.sync(cx)));
         let fixture = options.fixture;
         let local = !fixture && !store.read(cx).is_peer();
         if store.read(cx).is_peer() {
@@ -222,6 +227,7 @@ impl Shell {
         if let Some(hub) = &computers {
             subscriptions.push(cx.observe(hub, |_, _, cx| cx.notify()));
         }
+        let terminal_offers=crate::browser::Preferences::load(store.read(cx).browser_profile_root().as_deref()).dev_server_offers;
         let mut this = Self {
             computers, machine: None, machine_action: None, project_form: None,
             p,
@@ -254,8 +260,11 @@ impl Shell {
             #[cfg(windows)]
             desktop: None,
             shortcuts: String::new(),
+            taskbar_badge: None,
+            terminal_offers,
             island: None,
             page: Page::Session,
+            preview_palette: None,
             settings_dialog: None,
             inbox_page: None,
             terminals_page: None,
@@ -360,6 +369,22 @@ impl Shell {
     }
 
     /// Global shortcuts from `settings.shortcuts` with the desktop's defaults; re-registered when they change.
+    fn apply_taskbar_badge(&mut self, window: &Window, cx: &App) {
+        let enabled=self.store.read(cx).settings.notifications.as_ref().and_then(|n|n["taskbarBadge"].as_bool())!=Some(false);
+        let mut badge=0;
+        if enabled {
+            for session in self.sessions.iter().filter(|s|!s.archived && !s.read_only) {
+                match sidebar::activity_state(session) {
+                    "awaiting_approval"|"awaiting_input"=>{badge=3;break;}
+                    "running"=>badge=2,
+                    _=>{}
+                }
+            }
+        }
+        #[cfg(windows)]
+        if self.taskbar_badge!=Some((badge,self.zh)) && desktop::set_taskbar_badge(window,badge,self.zh){self.taskbar_badge=Some((badge,self.zh));}
+    }
+
     fn apply_shortcuts(&mut self, cx: &mut Context<Self>) {
         let settings = self.store.read(cx).settings.shortcuts.clone().unwrap_or_default();
         let pick = |key: &str, default: &str| match settings.get(key) {
@@ -487,9 +512,11 @@ impl Shell {
         let loaded = store.loaded;
         if loaded && !self.fixture {
             self.zh = zh;
+            self.sync_terminal_hints(cx);
             if let Some((browser, _)) = &self.browser {
                 browser.update(cx, |browser, cx| browser.set_language(zh, cx));
             }
+            let palette = self.preview_palette.unwrap_or(palette);
             if !self.theme_forced && palette != self.p {
                 self.set_palette(palette, cx);
             }
@@ -544,7 +571,7 @@ impl Shell {
         for view in self.views.values() {
             view.update(cx, |view, cx| view.set_palette(p, cx));
         }
-        let theme = if p.dark { TerminalTheme::Dark } else { TerminalTheme::Light };
+        let theme = p.terminal;
         for (view, _) in self.terminals.values() {
             view.update(cx, |view, cx| view.set_theme(theme, cx));
         }
@@ -591,19 +618,35 @@ impl Shell {
         cx.notify();
     }
 
+    pub(crate) fn preview_settings_palette(&mut self, palette: Option<Palette>, cx: &mut Context<Self>) {
+        if self.settings_dialog.is_some() && self.preview_palette != palette {
+            self.preview_palette = palette;
+            self.sync(cx);
+        }
+    }
+
     pub(crate) fn present_settings_session(&mut self, id: String, cx:&mut Context<Self>) {
         self.settings_dialog = None;
+        if self.preview_palette.take().is_some() { self.sync(cx); }
         self.pending_open = Some(id);
         self.store.update(cx, |s,cx|s.reload(false,cx));
         cx.notify();
     }
 
-    pub(crate) fn test_notification(&self, title:&str, body:&str) {
+    pub(crate) fn shortcut_available(&self, accelerator: &str) -> bool {
         #[cfg(windows)]
-        if let Some(desktop)=&self.desktop { desktop.notify(title,body,false,None); }
+        if let Some(desktop) = &self.desktop { return desktop.shortcut_available(accelerator); }
+        true
+    }
+
+    pub(crate) fn test_notification(&self, title:&str, body:&str) -> bool {
+        #[cfg(windows)]
+        if let Some(desktop)=&self.desktop { desktop.notify(title,body,false,None); return true; }
+        false
     }
     pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_dialog = None;
+        if self.preview_palette.take().is_some() { self.sync(cx); }
         window.focus(&self.focus,cx);
         cx.notify();
     }
@@ -840,9 +883,9 @@ impl Shell {
 
     // ── Workbench panel ─────────────────────────────────────────────────────────────────────────
 
-    fn panel_theme(p: &Palette) -> WorkbenchTheme {
+    pub(crate) fn panel_theme(p: &Palette) -> WorkbenchTheme {
         WorkbenchTheme {
-            background: p.bg,
+            background: p.editor,
             panel: p.bg,
             text: p.text,
             muted: p.muted,
@@ -851,9 +894,9 @@ impl Shell {
             hover: p.fill_hover,
             selected: p.fill_selected,
             accent: p.primary,
-            success: if p.dark { rgb(0x30d158).into() } else { rgb(0x1a7f37).into() },
-            warning: if p.dark { rgb(0xff9f0a).into() } else { rgb(0xb35900).into() },
-            danger: if p.dark { rgb(0xff453a).into() } else { rgb(0xd70015).into() },
+            success: p.running,
+            warning: p.warning,
+            danger: p.danger,
             ui_font: crate::UI_FONT.into(),
             mono_font: crate::MONO_FONT.into(),
         }
@@ -945,12 +988,32 @@ impl Shell {
         cx.notify();
     }
 
+    pub(crate) fn set_terminal_offers(&mut self,on:bool,cx:&mut Context<Self>){self.terminal_offers=on;self.sync_terminal_hints(cx);}
+    fn sync_terminal_hints(&self, cx:&mut Context<Self>) {
+        let store=self.store.read(cx);
+        let completion=store.settings.extra.get("terminalCompatibility").is_some_and(|v|v["aiCompletionHints"]==true);
+        let offers=self.terminal_offers && !store.is_peer();
+        for (id,(view,_)) in &self.terminals {
+            let supported=self.sessions.iter().find(|s|s.id==*id).is_some_and(|s|matches!(s.provider.as_str(),"codex"|"claude"|"kimi"|"gemini"|"opencode"));
+            view.update(cx,|v,cx|v.set_hints(completion&&supported,offers,self.zh,cx));
+        }
+    }
+    pub(crate) fn rearm_browser_unload(&self, cx: &mut Context<Self>) {
+        if let Some((browser,_)) = &self.browser { browser.update(cx,|v,cx|v.rearm_unload(cx)); }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn clear_browser_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) -> futures::channel::oneshot::Receiver<Result<(),String>> {
+        self.ensure_browser(window,cx);
+        self.browser.as_ref().unwrap().0.update(cx,|v,_|v.clear_profile(window))
+    }
     fn ensure_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Browser> {
         if let Some((browser, _)) = &self.browser {
             return browser.clone();
         }
         let (p, zh) = (self.p, self.zh);
-        let browser = cx.new(|cx| Browser::new(p, zh, window, cx));
+        let root = self.store.read(cx).browser_profile_root();
+        let browser = cx.new(|cx| Browser::new(p, zh, root, window, cx));
         let subscription = cx.subscribe(&browser, |this, _, event: &BrowserEvent, cx| match event {
             BrowserEvent::Close => {
                 this.browser_open = false;
@@ -963,7 +1026,10 @@ impl Shell {
 
     /// A web link clicked in a chat: shown in the panel's browser.
     pub fn open_link(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        if crate::browser::Preferences::load().link_target == "system" { cx.open_url(&url); return; }
+        if crate::browser::Preferences::load(self.store.read(cx).browser_profile_root().as_deref()).link_target == "system" { cx.open_url(&url); return; }
+        self.preview_web(url,window,cx);
+    }
+    fn preview_web(&mut self,url:String,window:&mut Window,cx:&mut Context<Self>){
         let browser = self.ensure_browser(window, cx);
         if !self.browser_open {
             self.toggle_browser(window, cx);
@@ -1072,9 +1138,13 @@ impl Shell {
         let store = self.store.read(cx);
         let (Some(client), Some(endpoint)) = (store.client(), store.endpoint()) else { return };
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        let theme = if self.p.dark { TerminalTheme::Dark } else { TerminalTheme::Light };
+        let theme = self.p.terminal;
         let session = id.to_owned();
         let view = cx.new(|cx| TerminalView::new(session.clone(), client, endpoint, std::sync::Arc::new(TermHost(tx)), theme, window, cx));
+        cx.subscribe_in(&view,window,|s,_,event:&threadterm_terminal::TerminalEvent,w,cx|match event {
+            threadterm_terminal::TerminalEvent::OpenLink(url)=>s.open_link(url.clone(),w,cx),
+            threadterm_terminal::TerminalEvent::PreviewServer(url)=>s.preview_web(url.clone(),w,cx),
+        }).detach();
         let store = self.store.clone();
         let task = cx.spawn(async move |_, cx| {
             use futures::StreamExt as _;
@@ -1104,6 +1174,7 @@ impl Shell {
         if self.terminals.insert(id.to_owned(), (view, task)).is_none() {
             self.store.update(cx, |store, cx| store.acquire(id, cx));
         }
+        self.sync_terminal_hints(cx);
     }
 
     fn close_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1598,7 +1669,7 @@ impl Shell {
                     .child(div().flex_1().min_w_0().text_color(p.muted).child(SharedString::from(link_label)))
                     .child(
                         div()
-                            .id("open-settings")
+                            .id("open-settings").accessibility_id("open-settings").role(Role::Button).aria_label(if self.zh {"设置"} else {"Settings"})
                             .tooltip({
                                 let text = if self.zh { "设置" } else { "Settings" };
                                 move |window, cx| crate::tooltip(text, window, cx)
@@ -1944,7 +2015,7 @@ impl Render for Shell {
                 .size_full()
                 .flex()
                 .flex_col()
-                .bg(if p.dark { rgb(0x1e1e1e) } else { rgb(0xffffff) })
+                .bg(p.editor)
                 .when(busy, |this| {
                     this.child(
                         div()

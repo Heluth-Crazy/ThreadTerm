@@ -26,13 +26,13 @@ use crate::palette::Palette;
 /// How long a closed panel keeps its page (and the 150–250 MB of WebView2 processes behind it).
 #[derive(Clone,serde::Serialize,serde::Deserialize)]
 #[serde(default,rename_all="camelCase")]
-pub(crate) struct Preferences {pub unload_after_minutes:u32,pub link_target:String}
-impl Default for Preferences {fn default()->Self{Self{unload_after_minutes:10,link_target:"builtin".into()}}}
+pub(crate) struct Preferences {pub unload_after_minutes:u32,pub link_target:String,pub dev_server_offers:bool}
+impl Default for Preferences {fn default()->Self{Self{unload_after_minutes:10,link_target:"builtin".into(),dev_server_offers:true}}}
 impl Preferences {
-    pub fn load()->Self{native_root().and_then(|p|std::fs::read(p.join("browser-preferences.json")).ok()).and_then(|v|serde_json::from_slice(&v).ok()).unwrap_or_default()}
-    pub fn save(&self)->anyhow::Result<()>{
+    pub fn load(root: Option<&std::path::Path>)->Self{root.and_then(|p|std::fs::read(p.join("browser-preferences.json")).ok()).and_then(|v|serde_json::from_slice(&v).ok()).unwrap_or_default()}
+    pub fn save(&self, root: Option<&std::path::Path>)->anyhow::Result<()>{
         use std::io::Write;
-        let root=native_root().ok_or_else(||anyhow::anyhow!("Browser profile unavailable"))?;
+        let root=root.ok_or_else(||anyhow::anyhow!("Browser profile unavailable"))?;
         std::fs::create_dir_all(&root)?;
         let mut file=tempfile::NamedTempFile::new_in(&root)?;
         file.write_all(&serde_json::to_vec(self)?)?;file.persist(root.join("browser-preferences.json"))?;Ok(())
@@ -65,6 +65,9 @@ struct Recent {
 
 pub struct Browser {
     p: Palette,
+    profile_root: Option<PathBuf>,
+    #[cfg(windows)]
+    clear_requests: Vec<futures::channel::oneshot::Sender<Result<(),String>>>,
     zh: bool,
     address: Entity<InputState>,
     /// Text for the address field, applied while drawing (setting it needs the window); the placeholder after a
@@ -101,7 +104,7 @@ pub struct Browser {
 impl EventEmitter<BrowserEvent> for Browser {}
 
 impl Browser {
-    pub fn new(p: Palette, zh: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(p: Palette, zh: bool, profile_root: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let address = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder(zh)));
         let subscription = cx.subscribe_in(&address, window, |this, address, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. })
@@ -132,7 +135,10 @@ impl Browser {
             can_back: false,
             can_forward: false,
             error: None,
-            recent: load_recent(),
+            recent: load_recent(profile_root.as_deref()),
+            profile_root,
+            #[cfg(windows)]
+            clear_requests: Vec::new(),
             servers: Vec::new(),
             open: false,
             covered: false,
@@ -174,12 +180,7 @@ impl Browser {
         if !open || covered {
             self.hide_page();
         }
-        if was_open && !open && let minutes=Preferences::load().unload_after_minutes && minutes>0 {
-            self.release = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(u64::from(minutes)*60)).await;
-                let _ = this.update(cx, |this, cx| this.release_page(cx));
-            }));
-        }
+        if was_open && !open { self.rearm_unload(cx); }
         if open && !was_open {
             self.release = None;
             if self.url.is_none() {
@@ -187,6 +188,40 @@ impl Browser {
             }
         }
         cx.notify();
+    }
+
+    pub(crate) fn rearm_unload(&mut self, cx: &mut Context<Self>) {
+        self.release = None;
+        let minutes = Preferences::load(self.profile_root.as_deref()).unload_after_minutes;
+        if self.open || minutes == 0 { return; }
+        self.release = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(u64::from(minutes)*60)).await;
+            let _ = this.update(cx, |s,cx| s.release_page(cx));
+        }));
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn clear_profile(&mut self, window: &Window) -> futures::channel::oneshot::Receiver<Result<(),String>> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if let Some(page) = self.page.borrow().as_ref() {
+            let _ = tx.send(page.clear_all_browsing_data().map_err(|e|e.to_string()));
+            return rx;
+        }
+        if !self.profile_root.as_ref().is_some_and(|r| r.join("browser").exists()) {
+            let _ = tx.send(Ok(()));
+            return rx;
+        }
+        self.clear_requests.push(tx);
+        self.build(window);
+        if !self.building { self.finish_clear(); }
+        rx
+    }
+    #[cfg(windows)]
+    fn finish_clear(&mut self) {
+        if self.clear_requests.is_empty() { return; }
+        let result = self.page.borrow().as_ref().ok_or_else(|| self.error.clone().unwrap_or_else(||"Browser unavailable".into()))
+            .and_then(|p| p.clear_all_browsing_data().map_err(|e|e.to_string()));
+        for tx in self.clear_requests.drain(..) { let _ = tx.send(result.clone()); }
     }
 
     pub fn navigate(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -261,7 +296,7 @@ impl Browser {
         self.started = Some(Instant::now());
         let url = self.queued.take().unwrap_or_else(|| "about:blank".into());
         let (slot, events) = (self.page.clone(), self.events.clone());
-        let profile = native_root().map(|root| root.join("browser"));
+        let profile = self.profile_root.as_ref().map(|root| root.join("browser"));
         let dark = self.p.dark;
         outside_app(move || match make_page(parent, &url, profile, dark, events.clone()) {
             Ok(page) => {
@@ -278,6 +313,8 @@ impl Browser {
         match event {
             PageEvent::Ready => {
                 self.building = false;
+                #[cfg(windows)]
+                if !self.clear_requests.is_empty() { self.finish_clear(); self.rearm_unload(cx); }
                 // Made at no size and hidden: the next paint gives it the panel's rectangle.
                 self.applied.set((None, false));
                 if let Some(started) = self.started {
@@ -292,6 +329,8 @@ impl Browser {
                 self.building = false;
                 self.loading = false;
                 self.error = Some(error);
+                #[cfg(windows)]
+                self.finish_clear();
             }
             PageEvent::Started(url) => {
                 self.loading = true;
@@ -342,7 +381,7 @@ impl Browser {
         self.recent.retain(|r| r.url != url);
         self.recent.insert(0, Recent { url, title });
         self.recent.truncate(RECENT);
-        save_recent(&self.recent);
+        save_recent(self.profile_root.as_deref(), &self.recent);
     }
 
     fn scan_servers(&mut self, cx: &mut Context<Self>) {
@@ -672,21 +711,21 @@ fn host(url: &str) -> String {
     rest.split(['/', '?', '#']).next().unwrap_or(rest).to_owned()
 }
 
-fn native_root() -> Option<PathBuf> {
+pub(crate) fn native_root() -> Option<PathBuf> {
     std::env::var_os("THREADTERM_NATIVE_DATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("ThreadTermNative")))
 }
 
-fn load_recent() -> Vec<Recent> {
-    native_root()
+fn load_recent(root: Option<&std::path::Path>) -> Vec<Recent> {
+    root
         .and_then(|root| std::fs::read(root.join("browser-recent.json")).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }
 
-fn save_recent(recent: &[Recent]) {
-    if let (Some(root), Ok(bytes)) = (native_root(), serde_json::to_vec_pretty(recent)) {
+fn save_recent(root: Option<&std::path::Path>, recent: &[Recent]) {
+    if let (Some(root), Ok(bytes)) = (root, serde_json::to_vec_pretty(recent)) {
         let _ = std::fs::create_dir_all(&root);
         let _ = std::fs::write(root.join("browser-recent.json"), bytes);
     }

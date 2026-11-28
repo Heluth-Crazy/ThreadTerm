@@ -3,9 +3,29 @@
 
 use gpui_kit::{Hsla, rgb, rgba};
 
+#[derive(PartialEq, serde::Deserialize)]
+pub struct Syntax {
+    pub keyword: String,
+    pub string: String,
+    pub number: String,
+    pub comment: String,
+    #[serde(rename = "fn")]
+    pub function: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub prop: String,
+    pub punct: String,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct Palette {
     pub dark: bool,
+    pub terminal: threadterm_terminal::TerminalTheme,
+    pub syntax: Option<&'static Syntax>,
+    pub editor: Hsla,
+    pub on_accent: Hsla,
+    pub warning: Hsla,
+    pub danger: Hsla,
     pub bg: Hsla,
     pub sidebar: Hsla,
     pub tabbar: Hsla,
@@ -27,10 +47,22 @@ pub struct Palette {
     pub shell_ink: Hsla,
 }
 
+pub fn packed(color: Hsla) -> u32 {
+    let c = color.to_rgb();
+    let byte = |v: f32| (v * 255.).round() as u32;
+    byte(c.r) << 16 | byte(c.g) << 8 | byte(c.b)
+}
+
 impl Palette {
     pub fn dark() -> Self {
         Self {
             dark: true,
+            terminal: threadterm_terminal::TerminalTheme::Dark,
+            syntax: None,
+            editor: rgb(0x1e1e1e).into(),
+            on_accent: rgb(0xffffff).into(),
+            warning: rgb(0xff9f0a).into(),
+            danger: rgb(0xff453a).into(),
             bg: rgb(0x1e1e1e).into(),
             sidebar: rgb(0x2a2a2c).into(),
             tabbar: rgb(0x252527).into(),
@@ -56,6 +88,12 @@ impl Palette {
     pub fn light() -> Self {
         Self {
             dark: false,
+            terminal: threadterm_terminal::TerminalTheme::Light,
+            syntax: None,
+            editor: rgb(0xffffff).into(),
+            on_accent: rgb(0xffffff).into(),
+            warning: rgb(0xb35900).into(),
+            danger: rgb(0xd70015).into(),
             bg: rgb(0xffffff).into(),
             sidebar: rgb(0xebebed).into(),
             tabbar: rgb(0xececee).into(),
@@ -80,11 +118,19 @@ impl Palette {
 
     /// The Zed-format syntax theme for code blocks: Xcode's palette, as `--syn-*` in the React UI.
     pub fn highlight_json(&self) -> serde_json::Value {
-        let (fg, bg, keyword, ident, string, number, comment) = if self.dark {
+        let (_, _, keyword, ident, string, number, comment) = if self.dark {
             ("#ececec", "#2a2a2c", "#fc5fa3", "#5dd8ff", "#fc6a5d", "#d0bf69", "#7f8c98")
         } else {
             ("#1d1d1f", "#f5f5f7", "#9b2393", "#0b4f79", "#c41a16", "#1c00cf", "#5d6c79")
         };
+        let (keyword, function, type_name, prop, string, number, comment, punct) = self.syntax.map_or(
+            (keyword, ident, ident, ident, string, number, comment, None),
+            |s| (s.keyword.as_str(), s.function.as_str(), s.type_name.as_str(), s.prop.as_str(), s.string.as_str(), s.number.as_str(), s.comment.as_str(), Some(s.punct.as_str())),
+        );
+        let hex = |v: Hsla| format!("#{:06x}", packed(v));
+        let fg = hex(self.text);
+        let bg = hex(self.editor);
+        let punct = punct.unwrap_or(&fg);
         let c = |color: &str| serde_json::json!({ "color": color });
         serde_json::json!({
             "name": if self.dark { "ThreadTerm Dark" } else { "ThreadTerm Light" },
@@ -94,12 +140,12 @@ impl Palette {
                 "editor.background": bg,
                 "syntax": {
                     "keyword": c(keyword), "keyword.control": c(keyword), "keyword.operator": c(keyword),
-                    "function": c(ident), "function.method": c(ident), "type": c(ident), "constructor": c(ident),
-                    "property": c(ident), "attribute": c(ident),
+                    "function": c(function), "function.method": c(function), "type": c(type_name), "constructor": c(type_name),
+                    "property": c(prop), "attribute": c(prop),
                     "string": c(string), "number": c(number), "boolean": c(keyword), "constant": c(number),
                     "comment": c(comment), "comment.doc": c(comment),
-                    "punctuation": c(fg), "punctuation.bracket": c(fg), "punctuation.delimiter": c(fg),
-                    "operator": c(fg), "variable": c(fg), "variable.special": c(keyword), "label": c(fg)
+                    "punctuation": c(punct), "punctuation.bracket": c(punct), "punctuation.delimiter": c(punct),
+                    "operator": c(&fg), "variable": c(&fg), "variable.special": c(keyword), "label": c(&fg)
                 }
             }
         })

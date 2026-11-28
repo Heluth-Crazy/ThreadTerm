@@ -1,4 +1,5 @@
 //! A native view of a ThreadTerm terminal session. The embedding app owns the lease.
+mod hints;
 mod ime;
 mod keys;
 mod paint;
@@ -29,7 +30,16 @@ const HEIGHT: f32 = FONT_SIZE * 1.35;
 const FAMILY: &str = "Cascadia Mono";
 const CJK_FAMILY: &str = "Microsoft YaHei UI";
 
+pub enum TerminalEvent {
+    OpenLink(String),
+    PreviewServer(String),
+}
+impl EventEmitter<TerminalEvent> for TerminalView {}
+
 pub struct TerminalView {
+    hint_settings: (bool, bool),
+    dismissed_offer: Option<String>,
+    zh: bool,
     focus: FocusHandle,
     host: Arc<dyn TerminalHost>,
     pending: Option<Session>,
@@ -101,6 +111,9 @@ impl TerminalView {
                 endpoint,
             }),
             worker: None,
+            hint_settings: (false, false),
+            dismissed_offer: None,
+            zh: false,
             sender,
             screen: None,
             theme,
@@ -121,6 +134,18 @@ impl TerminalView {
         self.theme = theme;
         self.command(Command::Theme(theme));
         cx.notify();
+    }
+
+    pub fn set_hints(&mut self, completion: bool, offers: bool, zh: bool, cx: &mut Context<Self>) {
+        if self.hint_settings != (completion, offers) {
+            self.hint_settings = (completion, offers);
+            self.command(Command::Hints(completion, offers));
+            cx.notify();
+        }
+        if self.zh != zh {
+            self.zh = zh;
+            cx.notify();
+        }
     }
 
     /// Durable byte offset of the snapshot currently presented.
@@ -194,6 +219,7 @@ impl TerminalView {
                 session,
                 grid,
                 self.theme,
+                self.hint_settings,
                 self.host.clone(),
                 self.sender.clone(),
             ) {
@@ -236,6 +262,16 @@ impl TerminalView {
     fn down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         let (x, y, side) = self.hit(e.position);
+        if e.button == MouseButton::Left
+            && (e.modifiers.control || e.modifiers.platform)
+            && let Some(row) = self.screen.as_ref().and_then(|s| s.rows.get(y))
+            && let Some((byte, _)) = row.cells.iter().rev().find(|(_, col)| *col <= x)
+            && let Some(url) = hints::link_at(&row.text, *byte)
+        {
+            cx.emit(TerminalEvent::OpenLink(url));
+            cx.stop_propagation();
+            return;
+        }
         if self.mode().intersects(TermMode::MOUSE_MODE) && !e.modifiers.shift {
             if let Some(code) = button(e.button) {
                 self.pressed = Some(e.button);
@@ -399,7 +435,68 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             );
-        if let Some(message) = self.status_message() {
+        if self.hint_settings.1
+            && let Some(url) = self
+                .screen
+                .as_ref()
+                .and_then(|s| s.dev_offer.clone())
+                .filter(|u| Some(u) != self.dismissed_offer.as_ref())
+        {
+            let dismiss = url.clone();
+            root = root.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .occlude()
+                    .p(px(6.))
+                    .flex()
+                    .gap(px(8.))
+                    .bg(rgb(self.theme.background()))
+                    .text_color(rgb(self.theme.foreground()))
+                    .text_size(px(12.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(url.clone())
+                    .child(
+                        div()
+                            .id("preview-dev-server")
+                            .accessibility_id("preview-dev-server")
+                            .role(Role::Button)
+                            .cursor_pointer()
+                            .text_color(rgb(self.theme.cursor()))
+                            .child(if self.zh {
+                                "在预览中打开"
+                            } else {
+                                "Open in preview"
+                            })
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.dismissed_offer = Some(url.clone());
+                                cx.emit(TerminalEvent::PreviewServer(url.clone()));
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("dismiss-dev-server")
+                            .accessibility_id("dismiss-dev-server")
+                            .role(Role::Button)
+                            .cursor_pointer()
+                            .child(if self.zh { "忽略" } else { "Dismiss" })
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.dismissed_offer = Some(dismiss.clone());
+                                cx.notify()
+                            })),
+                    ),
+            );
+        }
+        let completion = (self.hint_settings.0
+            && self.screen.as_ref().is_some_and(|s| s.completion_hint))
+        .then_some(if self.zh {
+            "可能已准备好输入"
+        } else {
+            "Possibly ready for input"
+        });
+        if let Some(message) = self.status_message().or(completion) {
             root = root.child(
                 div()
                     .absolute()

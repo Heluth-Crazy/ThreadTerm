@@ -14,7 +14,9 @@ impl Dialog {
                         tr(zh, "打开插件文件夹", "Open plugins folder"),
                         p,
                     )
-                    .on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&directory))),
+                    .on_click(move |_, _, cx| {
+                        cx.open_with_system(std::path::Path::new(&directory))
+                    }),
                 )
             })
             .child(

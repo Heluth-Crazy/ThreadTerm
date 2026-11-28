@@ -338,13 +338,7 @@ impl Computers {
         self.busy = true;
         self.issue = None;
         let store = self.store.read(cx);
-        let change = store.request(
-            "settings.update",
-            json!({
-                "patch": {"remoteMachines": {"enabled": enabled}},
-                "expectedRevision": store.settings.revision, "operationId": operation_id()
-            }),
-        );
+        let change = store.update_settings(json!({"remoteMachines":{"enabled":enabled}}),store.settings.revision);
         cx.spawn(async move |this, cx| {
             let result = change.await;
             let _ = this.update(cx, |s, cx| {

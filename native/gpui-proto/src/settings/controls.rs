@@ -70,20 +70,33 @@ impl Dialog {
             .child(switch("attention","需要你处理（批准、等待、失败）","Needs your attention (approvals, waiting, failures)",true,native,cx))
             .child(switch("completed","完成（回复、终端结束）","Finished (replies, ended terminals)",true,native,cx))
             .child(switch("sound","播放提示音","Play a sound",false,native,cx))
-            .child(button("test-notification",tr(zh,"发送测试通知","Send test notification"),p).on_click(cx.listener(move|s,_,_,cx|{
-                if native{let _=s.shell.update(cx,|s,_|s.test_notification("ThreadTerm",tr(zh,"测试通知","Test notification")));}
-                s.issue=Some(tr(zh,if native{"测试通知已发送。"}else{"测试未发送：通知已关闭"},if native{"Test notification sent."}else{"Test not sent: notifications are off"}).into());cx.notify()
-            })));
+            .child(div().flex().child(button("test-notification",tr(zh,"发送测试通知","Send test notification"),p).on_click(cx.listener(move|s,_,_,cx|{
+                let sent = native && s.shell.upgrade().is_some_and(|sh| sh.read(cx).test_notification("ThreadTerm",tr(zh,"测试通知","Test notification")));
+                s.issue=Some(tr(zh,if sent{"测试通知已发送。"}else{"未发送测试通知。"},if sent{"Test notification sent."}else{"Test notification was not sent."}).into());cx.notify()
+            }))));
         let island=card(p).child(labels(tr(zh,"任务岛","Task island"),tr(zh,"ThreadTerm 在后台时，在屏幕顶部显示运行中和需要你处理的任务。","While ThreadTerm is in the background, the top of the screen shows what is running and what needs you."),p))
             .child(switch("island","任务岛","Task island",true,true,cx)).child(switch("islandAlert","需要你处理时展开提醒","Expand when something needs you",true,true,cx))
-            .child(switch("islandToasts","任务岛显示时也弹出系统通知","Also show system notifications while the island is on",false,native,cx));
+            .child(switch("islandToasts","任务岛显示时也弹出系统通知","Also show system notifications while the island is on",false,native,cx))
+            .child(switch("taskbarBadge","任务栏图标显示运行和待处理状态","Show running and needs-you on the taskbar icon",true,true,cx));
         let light = settings.lightweight_mode;
         let title = tr(zh, "轻量模式", "Lightweight mode");
+        let compat = settings
+            .extra
+            .get("terminalCompatibility")
+            .is_some_and(|v| v["aiCompletionHints"] == true);
+        let compatibility = tr(
+            zh,
+            "启用补全兼容启发式",
+            "Enable completion compatibility heuristic",
+        );
         let bundled = settings.extra.get("conptyHost").and_then(Value::as_str) != Some("system");
         let host = tr(zh, "使用随附的 OpenConsole", "Use the bundled OpenConsole");
         column().child(shortcuts).child(notifications).child(island).child(card(p).child(row().child(title)
             .child(self.settings_toggle("lightweight",title,light,json!({"lightweightMode":!light}),true,cx)))
             .child(hint(format!("{} {}",tr(zh,"浮窗热键","Floating window hotkey"),string(&keys,"floatLastSession").replace("CommandOrControl","Ctrl")),p)))
+            .child(card(p).child(labels(tr(zh,"AI 补全兼容性","AI completion compatibility"),"",p))
+                .child(row().child(compatibility).child(self.settings_toggle("completion-hints",compatibility,compat,json!({"terminalCompatibility":{"aiCompletionHints":!compat}}),true,cx)))
+                .child(hint(tr(zh,"控制终端补全的输入兼容策略，不启用监督或后台检查。","Controls terminal completion input compatibility without enabling supervision or background checks."),p)))
             .when(cfg!(windows),|d|d.child(card(p).child(labels(tr(zh,"终端控制台主机","Terminal console host"),"",p))
                 .child(row().child(host).child(self.settings_toggle("conpty-host",host,bundled,json!({"conptyHost":if bundled{"system"}else{"bundled"}}),true,cx)))
                 .child(hint(tr(zh,"重新启动 ThreadTerm（包括后台运行时）后生效。","Takes effect after ThreadTerm, including its background runtime, restarts."),p)))).child(self.quick_messages(zh,_w,cx))
@@ -141,6 +154,26 @@ impl Dialog {
                 )
                 .into(),
             );
+            cx.notify();
+            return;
+        }
+        let default = if key == "showMainWindow" {
+            "CommandOrControl+Shift+Space"
+        } else {
+            "CommandOrControl+Shift+O"
+        };
+        if crate::desktop::parse_accelerator(keys[key].as_str().unwrap_or(default)) == parsed {
+            self.popup = None;
+            cx.notify();
+            return;
+        }
+        if !self.store.read(cx).is_peer()
+            && !self
+                .shell
+                .upgrade()
+                .is_some_and(|sh| sh.read(cx).shortcut_available(&value))
+        {
+            self.issue = Some(tr(self.store.read(cx).zh(),"系统无法注册此快捷键，已保留原设置。","The system could not register this shortcut. The previous assignment was kept.").into());
             cx.notify();
             return;
         }

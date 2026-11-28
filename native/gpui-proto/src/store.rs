@@ -88,8 +88,7 @@ pub struct Store {
     debounce: Option<Task<()>>,
     connecting: Option<Task<()>>,
     pub loaded: bool,
-    /// A settings patch refused for a stale revision, sent again after the next snapshot.
-    pending_settings: Option<Value>,
+
 }
 
 impl EventEmitter<StoreEvent> for Store {}
@@ -140,6 +139,18 @@ impl Store {
         store
     }
 
+    /// Peer certificate pins are stable across address changes and contain no shared secret.
+    pub(crate) fn browser_profile_root(&self) -> Option<std::path::PathBuf> {
+        let root = crate::browser::native_root()?;
+        match &self.peer {
+            None => Some(root),
+            Some(profile) => {
+                let key: String = profile.pin.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+                Some(root.join("peer-browser-profiles").join(key))
+            }
+        }
+    }
+
     pub fn is_peer(&self) -> bool { self.peer.is_some() }
 
     /// The static reference data (`--fixture`): no runtime, nothing written.
@@ -175,7 +186,6 @@ impl Store {
             debounce: None,
             connecting: None,
             loaded: false,
-            pending_settings: None,
         }
     }
 
@@ -407,9 +417,6 @@ impl Store {
                     Ok(snapshot) => this.apply(snapshot, catalog.ok(), visibility.ok(), trees),
                     Err(error) => eprintln!("runtime.snapshot: {error:#}"),
                 }
-                if let Some(patch) = this.pending_settings.take() {
-                    this.send_settings(patch, false, cx);
-                }
                 if first {
                     eprintln!("sidebar data in {} ms: {} projects, {} sessions", started.elapsed().as_millis(), this.projects.len(), this.sessions.len());
                     this.loaded = true;
@@ -444,35 +451,9 @@ impl Store {
         self.sessions = snapshot.sessions;
     }
 
-    /// `settings.update` with the revision last read; a conflict re-reads the settings and tries once more.
-    pub fn update_settings(&mut self, patch: Value, cx: &mut Context<Self>) {
-        self.send_settings(patch, true, cx);
-    }
-
-    fn send_settings(&mut self, patch: Value, retry: bool, cx: &mut Context<Self>) {
-        // Shown at once; the snapshot that follows confirms it.
-        if let Some(language) = patch.get("language").and_then(Value::as_str) {
-            self.settings.language = Some(language.to_owned());
-        }
-        if let Some(theme) = patch.get("theme").and_then(Value::as_str) {
-            self.settings.theme = Some(theme.to_owned());
-        }
-        cx.emit(StoreEvent::Changed);
-        let request = self.request("settings.update", json!({"patch": patch.clone(), "expectedRevision": self.settings.revision, "operationId": operation_id()}));
-        cx.spawn(async move |this, cx| {
-            let outcome = request.await;
-            let _ = this.update(cx, |this, cx| {
-                if let Err(error) = outcome {
-                    eprintln!("settings.update: {error}");
-                    if retry {
-                        // Retry against the fresh revision once the next snapshot is in.
-                        this.pending_settings = Some(patch);
-                    }
-                }
-                this.reload(false, cx);
-            });
-        })
-        .detach();
+    /// Commits exactly the revision the form displayed. The caller can preserve its draft on conflict.
+    pub fn update_settings(&self, patch: Value, revision: i64) -> impl std::future::Future<Output=Result<Value,RequestError>> + 'static + use<> {
+        self.request("settings.update",json!({"patch":patch,"expectedRevision":revision,"operationId":operation_id()}))
     }
 
     /// Marks 待处理 entries read.

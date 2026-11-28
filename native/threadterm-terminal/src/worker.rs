@@ -57,6 +57,7 @@ pub(crate) enum Command {
     Resize(GridSize),
     Scroll(Scroll),
     Theme(TerminalTheme),
+    Hints(bool, bool),
     Select(Point, Side, bool),
     Copy(oneshot::Sender<Option<String>>),
     ClearSelection,
@@ -186,6 +187,7 @@ impl Worker {
         session: Session,
         size: GridSize,
         theme: TerminalTheme,
+        hint_settings: (bool, bool),
         host: Arc<dyn TerminalHost>,
         screens: async_channel::Sender<Screen>,
     ) -> Result<Self> {
@@ -261,6 +263,8 @@ impl Worker {
                     }
                 };
                 *listener.replies.borrow_mut() = Some(Vec::new());
+                let mut hints = crate::hints::OutputHints::default();
+                hints.configure(hint_settings.0, hint_settings.1);
                 let mut theme = theme;
                 let mut size = size;
                 let mut connection = None;
@@ -277,13 +281,15 @@ impl Worker {
                         sync_deadline = None;
                     }
                     if dirty && now >= next {
-                        let frame = Screen::capture(
+                        let mut frame = Screen::capture(
                             &term,
                             theme,
                             cursor,
                             connection.clone().or_else(|| notice.clone()),
                             ready,
                         );
+                        frame.completion_hint = hints.complete;
+                        frame.dev_offer = hints.offer.clone();
                         if screens.force_send(frame).is_err() {
                             return;
                         }
@@ -309,6 +315,7 @@ impl Worker {
                     };
                     match cmd {
                         Command::Bytes(bytes, start, taken) => {
+                            hints.push(&bytes);
                             parser.advance(&mut term, &bytes);
                             listener.answer(&term, theme, host.as_ref(), size);
                             cursor = start + bytes.len() as u64;
@@ -329,6 +336,7 @@ impl Worker {
                             term.resize(grid);
                         }
                         Command::Scroll(scroll) => term.scroll_display(scroll),
+                        Command::Hints(completion, offers) => hints.configure(completion, offers),
                         Command::Theme(value) => theme = value,
                         Command::Select(p, side, start) => {
                             let p = p.grid_clamp(&term, alacritty_terminal::index::Boundary::Grid);

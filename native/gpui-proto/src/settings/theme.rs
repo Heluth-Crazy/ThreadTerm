@@ -10,6 +10,8 @@ pub(super) struct Preset {
     pub name: String,
     pub mode: String,
     pub colors: Value,
+    pub syntax: crate::palette::Syntax,
+    pub ansi: [String; 16],
 }
 pub(super) static PRESETS: LazyLock<Vec<Preset>> =
     LazyLock::new(|| serde_json::from_str(include_str!("presets.json")).expect("bundled presets"));
@@ -123,9 +125,6 @@ pub(crate) fn resolve(s: &Settings, dark: bool) -> Palette {
                 .iter()
                 .all(|k| c[k].as_str().and_then(hex).is_some())
         });
-    if custom.is_none() && matches!(base.id.as_str(), "threadterm-light" | "threadterm-dark") {
-        return p;
-    }
     let color = |role: &str, key: &str, alt: &str, default: Hsla| {
         custom
             .and_then(|c| c[key].as_str().or(c[alt].as_str()))
@@ -145,6 +144,50 @@ pub(crate) fn resolve(s: &Settings, dark: bool) -> Palette {
         .as_str()
         .and_then(hex)
         .map_or(p.running, |v| rgb(v).into());
+    p.editor = color("editor", "editor", "surface", p.bg);
+    p.warning = color("warn", "warn", "warn", p.warning);
+    p.danger = color("danger", "danger", "danger", p.danger);
+    use crate::palette::packed;
+    p.on_accent = if custom.is_some() {
+        let lum = luminance(packed(p.primary));
+        let ratio = |v: Hsla| {
+            let v = luminance(packed(v));
+            (lum.max(v) + 0.05) / (lum.min(v) + 0.05)
+        };
+        let candidate = if ratio(p.text) >= ratio(p.tabbar) {
+            p.text
+        } else {
+            p.tabbar
+        };
+        if ratio(candidate) >= 4.5 {
+            candidate
+        } else if ratio(black()) >= ratio(white()) {
+            black()
+        } else {
+            white()
+        }
+    } else {
+        color("accentFg", "accentFg", "accentFg", white())
+    };
+    p.terminal = threadterm_terminal::TerminalTheme::Custom {
+        background: packed(p.editor),
+        foreground: packed(p.text),
+        cursor: packed(p.primary),
+        ansi: std::array::from_fn(|i| hex(&base.ansi[i]).expect("bundled ANSI color")),
+    };
+    p.syntax = Some(&base.syntax);
+    if custom.is_none() && matches!(base.id.as_str(), "threadterm-light" | "threadterm-dark") {
+        let stock = if p.dark {
+            Palette::dark()
+        } else {
+            Palette::light()
+        };
+        return Palette {
+            terminal: p.terminal,
+            syntax: p.syntax,
+            ..stock
+        };
+    }
     p.control = p.bg;
     p.raised = p.bg;
     p.composer = p.bg;
@@ -166,8 +209,33 @@ mod tests {
         let s:Settings=serde_json::from_value(json!({"themeSelection":"custom:X","customThemes":{"X":{"surface":"#010203","background":"#020304","text":"#fafafa","muted":"#aaaaaa","accent":"#8899aa","border":"#333333"}}})).unwrap();
         let p = resolve(&s, false);
         assert!(p.dark);
+        assert_eq!(p.editor, p.bg);
         assert_eq!(p.bg, Hsla::from(rgb(0x010203)));
         assert_eq!(p.sidebar, Hsla::from(rgb(0x020304)));
+    }
+    #[test]
+    fn editor_syntax_and_ansi_follow_the_preset() {
+        let s: Settings =
+            serde_json::from_value(json!({"themeSelection":"preset:github-dark"})).unwrap();
+        let p = resolve(&s, false);
+        let preset = super::preset("github-dark").unwrap();
+        assert_eq!(
+            p.highlight_json()["style"]["syntax"]["keyword"]["color"],
+            preset.syntax.keyword
+        );
+        let threadterm_terminal::TerminalTheme::Custom {
+            background, ansi, ..
+        } = p.terminal
+        else {
+            panic!("missing terminal theme")
+        };
+        assert_eq!(
+            Some(background),
+            super::hex(preset.colors["editor"].as_str().unwrap())
+        );
+        for (actual, expected) in ansi.into_iter().zip(&preset.ansi) {
+            assert_eq!(Some(actual), super::hex(expected));
+        }
     }
     #[test]
     fn gallery_preserves_system_for_paired_families() {

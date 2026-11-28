@@ -16,6 +16,7 @@ impl Dialog {
             shells.push(("pwsh".into(), "PowerShell 7".into()))
         }
         card(self.p)
+            .gap(px(6.))
             .child(
                 row()
                     .child(tr(zh, "默认 Shell", "Default shell"))

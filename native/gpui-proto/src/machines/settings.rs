@@ -1,5 +1,7 @@
 use super::*;
-use crate::pages::{card, labels, row, section, switch};
+use crate::pages::{labels, row, section};
+use crate::settings::widgets::{card as settings_card, toggle};
+fn card(p: Palette) -> Div { settings_card(p).gap(px(8.)) }
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder as _;
 
@@ -81,21 +83,12 @@ impl Render for Computers {
             .w_full()
             .flex().flex_col().gap(px(12.))
             .child(
-                card(p).child(
-                    row(p)
-                        .id("machine-preview-setting").accessibility_id("machine-preview-setting").role(Role::Switch)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |s, _, _, cx| s.set_enabled(!enabled, cx)))
-                        .child(labels(
-                            t("Enable Computers preview", "启用电脑连接预览"),
-                            Some(t(
-                                "Connect to another ThreadTerm computer, or let it use this PC.",
-                                "从这里使用另一台装有 ThreadTerm 的电脑，或让它使用本机。",
-                            )),
-                            p,
-                        ))
-                        .child(switch("machine-gate", enabled, p)),
-                ),
+                card(p)
+                    .child(div().flex().items_center().gap(px(6.)).font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).child(t("Computers","电脑"))
+                        .child(div().rounded(px(4.)).bg(p.soft).px(px(5.)).text_size(px(11.)).text_color(p.muted).child(t("Preview","预览"))))
+                    .child(div().flex().items_center().justify_between().child(t("Enable Computers preview","启用电脑连接预览")).child(toggle("machine-preview-setting",t("Enable Computers preview","启用电脑连接预览"),enabled,p)
+                        .on_click(cx.listener(move|s,_,_,cx|s.set_enabled(!enabled,cx)))))
+                    .when(!enabled,|v|v.child(hint(t("Use this PC from another ThreadTerm computer, or use another computer from here.","让另一台装有 ThreadTerm 的电脑使用本机，或从这里使用另一台电脑。"))))
             );
         if enabled {
             let policy = row(p)
@@ -110,7 +103,7 @@ impl Render for Computers {
                     )),
                     p,
                 ))
-                .child(switch("tailscale", tailscale, p).when(ready, |button| {
+                .child(toggle("machine-tailscale",t("Only accept devices on my Tailscale network","仅接受我的 Tailscale 网络中的设备"),tailscale,p).when(ready, |button| {
                     button.on_click(cx.listener(move |s, _, _, cx| {
                         s.command(
                             "device.tailscaleOnly.set",
@@ -132,7 +125,7 @@ impl Render for Computers {
             };
             let cross_network = row(p)
                 .child(labels(t("Connect across networks", "跨网络连接"), Some(across_hint), p))
-                .child(switch("across", across, p)
+                .child(toggle("machine-across",t("Cross-network connections","跨网络连接"),across,p)
                     .when(tailscale, |button| button.opacity(0.45))
                     .when(!tailscale && ready, |button| button.on_click(cx.listener(move |s, _, _, cx| {
                         s.command("device.iroh.set", json!({

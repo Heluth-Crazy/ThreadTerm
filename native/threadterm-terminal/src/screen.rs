@@ -14,6 +14,12 @@ pub enum TerminalTheme {
     #[default]
     Dark,
     Light,
+    Custom {
+        background: u32,
+        foreground: u32,
+        cursor: u32,
+        ansi: [u32; 16],
+    },
 }
 
 const DARK: [u32; 16] = [
@@ -27,35 +33,33 @@ const LIGHT: [u32; 16] = [
 
 impl TerminalTheme {
     pub(crate) fn background(self) -> u32 {
-        if self == Self::Dark {
-            0x1e1e1e
-        } else {
-            0xffffff
+        match self {
+            Self::Dark => 0x1e1e1e,
+            Self::Light => 0xffffff,
+            Self::Custom { background, .. } => background,
         }
     }
     pub(crate) fn foreground(self) -> u32 {
-        if self == Self::Dark {
-            0xececec
-        } else {
-            0x1d1d1f
+        match self {
+            Self::Dark => 0xececec,
+            Self::Light => 0x1d1d1f,
+            Self::Custom { foreground, .. } => foreground,
         }
     }
     pub(crate) fn cursor(self) -> u32 {
-        if self == Self::Dark {
-            0x0a84ff
-        } else {
-            0x007aff
+        match self {
+            Self::Dark => 0x0a84ff,
+            Self::Light => 0x007aff,
+            Self::Custom { cursor, .. } => cursor,
         }
     }
     fn indexed(self, index: usize) -> u32 {
         match index {
-            0..16 => {
-                if self == Self::Dark {
-                    DARK[index]
-                } else {
-                    LIGHT[index]
-                }
-            }
+            0..16 => match self {
+                Self::Dark => DARK[index],
+                Self::Light => LIGHT[index],
+                Self::Custom { ansi, .. } => ansi[index],
+            },
             16..232 => {
                 let n = index - 16;
                 let step = |v| [0, 95, 135, 175, 215, 255][v];
@@ -233,6 +237,8 @@ pub(crate) struct Screen {
     pub cursor: u64,
     pub notice: Option<String>,
     pub ready: bool,
+    pub completion_hint: bool,
+    pub dev_offer: Option<String>,
 }
 
 impl Screen {
@@ -286,6 +292,8 @@ impl Screen {
             cursor,
             notice,
             ready,
+            completion_hint: false,
+            dev_offer: None,
         }
     }
 }
