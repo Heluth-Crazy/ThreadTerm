@@ -125,7 +125,7 @@ pub fn chip_text(option: &UiOption, zh: bool) -> String {
 /// The thinking chip drops a provider's redundant "thinking" prefix.
 pub fn thinking_text(option: &UiOption, zh: bool) -> String {
     let text = chip_text(option, zh);
-    let trimmed = if text.len() >= 9 && text[..9].eq_ignore_ascii_case("thinking ") { text[9..].trim_start().to_owned() } else { text };
+    let trimmed = if text.get(..9).is_some_and(|prefix| prefix.eq_ignore_ascii_case("thinking ")) { text[9..].trim_start().to_owned() } else { text };
     if trimmed.is_empty() { option.value.clone() } else { trimmed }
 }
 
@@ -158,6 +158,7 @@ mod tests {
             value: value.into(),
             category: String::new(),
             kind: String::new(),
+            recommended: None,
             choices: choices.iter().map(|(v, n)| (v.to_string(), n.to_string())).collect(),
         }
     }

@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 pub(super) struct Composition {
     text: String,
@@ -130,15 +131,10 @@ impl Room {
     }
 
     pub(super) fn quote(&mut self, reference: Value, to: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
-        self.extra = vec![reference];
-        self.excluded.clear();
+        let handoff = to.zip(self.group.as_ref()).map(|(handle, group)| (self.composition(group, cx).mentions.leading, handle));
+        apply_quote(&mut self.extra, &mut self.manual, reference, handoff);
         self.handoff = None;
-        let text = to.map(|h| format!("@{h} ")).unwrap_or_default();
-        self.manual = None;
-        self.composer.update(cx, |s, cx| {
-            s.set_value(text, w, cx);
-            s.focus_handle(cx).focus(w, cx);
-        });
+        self.composer.update(cx, |s, cx| s.focus_handle(cx).focus(w, cx));
         cx.notify();
     }
 
@@ -177,17 +173,19 @@ impl Room {
         let c = self.composition(g, cx);
         let key = c.mentions.leading.clone();
         let to = c.mentions.to.clone();
-        let mut chips = line().flex_wrap().child(tr(zh, "To:", "发送给："));
+        let mut chips = line().flex_wrap().child(div().text_size(px(12.)).text_color(p.muted).child(tr(zh, "To:", "发送给：")));
         for handle in &to {
             let remaining = to.iter().filter(|h| *h != handle).cloned().collect::<Vec<_>>();
             let key = key.clone();
             chips = chips.child(
                 button(
                     format!("to-{handle}"),
-                    format!("@{} ×", if handle == "all" { "All" } else { handle }),
+                    format!("@{}", if handle == "all" { "All" } else { handle }),
                     p,
                     active,
                 )
+                .child(icon("x", 12., p.text))
+                .min_w(px(66.)).h(px(26.)).rounded_full().justify_center().bg(p.bg).border_1().border_color(p.border)
                 .when(active, |b| {
                     b.on_click(cx.listener(move |s, _, _, cx| {
                         s.manual = Some((key.clone(), remaining.clone()));
@@ -197,12 +195,15 @@ impl Room {
             );
         }
         chips = chips.child(
-            button("add-recipient", tr(zh, "Add recipient ⌄", "添加接收者 ⌄"), p, active).when(active, |b| {
+            button("add-recipient", tr(zh, "Add recipient", "添加接收者"), p, active)
+                .child(icon("chevron-down", 13., p.text))
+                .min_w(px(104.)).h(px(26.)).rounded_full().justify_center().bg(p.bg).border_1().border_color(p.border)
+                .when(active, |b| {
                 b.on_click(cx.listener(|s, _, _, cx| {
                     s.recipients = !s.recipients;
                     cx.notify();
                 }))
-            }),
+                }),
         );
         if self.recipients {
             for handle in std::iter::once("all").chain(g.summary.members.iter().map(|m| m.handle.as_str())) {
@@ -245,38 +246,38 @@ impl Room {
                     let Some(g) = &s.group else {
                         return;
                     };
-                    let mut added = false;
+                    let mut added = Vec::new();
+                    let mut skipped = Vec::new();
                     for path in paths.paths() {
+                        let label = display_path(path);
                         if let Some(path) = model::file_in_folder(&g.cwd, &path.to_string_lossy()) {
                             let reference = json!({"kind":"file","path":path});
                             if !s.extra.contains(&reference) {
                                 s.extra.push(reference);
+                                added.push(label);
+                            } else {
+                                skipped.push(format!("{label} ({})", tr(s.store.read(cx).zh(), "already attached", "已附加")));
                             }
-                            added = true;
+                        } else {
+                            skipped.push(format!("{label} ({})", tr(s.store.read(cx).zh(), "outside the group folder", "不在群聊目录中")));
                         }
                     }
-                    if !added {
-                        s.issue = Some(
-                            tr(
-                                s.store.read(cx).zh(),
-                                "Choose a file inside the group folder.",
-                                "请选择群聊目录中的文件。",
-                            )
-                            .into(),
-                        );
+                    if !added.is_empty() || !skipped.is_empty() {
+                        s.issue = Some(dropped_file_notice(&added, &skipped, s.store.read(cx).zh()));
                     }
                     cx.notify();
                 }))
             })
             .flex_none()
             .w_full()
-            .mb(px(14.))
+            .mb(px(16.))
             .mt(px(8.))
-            .p(px(10.))
+            .px(px(12.)).pt(px(10.)).pb(px(8.))
             .border_1()
             .border_color(p.border)
-            .rounded(px(12.))
-            .bg(p.composer)
+            .rounded(px(18.))
+            .shadow(vec![BoxShadow { color: hsla(0.,0.,0.,if p.dark {0.32} else {0.09}), offset: point(px(0.),px(8.)), blur_radius:px(24.), spread_radius:px(0.), inset:false }])
+            .bg(p.bg)
             .child(chips);
         let mut includes = line().flex_wrap();
         for (i, r) in c.refs.iter().enumerate() {
@@ -367,16 +368,21 @@ impl Room {
         body.child(
             Textarea::new(&self.composer)
                 .accessibility_id("group-message")
-                .aria_label(tr(zh, "Message the group", "给群聊发送消息"))
+                .aria_label(tr(zh, "Message the group", "发送群聊消息"))
                 .appearance(false)
                 .bordered(false)
-                .text_size(px(13.5))
+                .px(px(0.)).text_size(px(13.5)).min_h(px(34.))
                 .disabled(!active),
         )
         .child(
             line()
                 .child(
-                    button("attachment", tr(zh, "＋ Attach", "＋ 附加"), p, active).when(active, |b| {
+                    button("attachment", "", p, active).bg(p.bg).rounded_full().child(icon("plus",14.,p.muted))
+                        .aria_label(tr(zh, "Attach reference", "附加引用"))
+                        .size(px(26.))
+                        .px(px(0.))
+                        .justify_center()
+                        .when(active, |b| {
                         b.on_click(cx.listener(move |s, _, w, cx| {
                             s.attachment = if s.attachment.is_some() {
                                 None
@@ -408,11 +414,98 @@ impl Room {
                         }),
                 )
                 .child(
-                    button("send", tr(zh, "Send ↑", "发送 ↑"), p, send)
-                        .bg(p.primary)
-                        .text_color(gpui_kit::white())
+                    button("send", "", p, send).child(icon("arrow-up",14.,p.bg))
+                        .aria_label(tr(zh, "Send", "发送"))
+                        .size(px(26.))
+                        .px(px(0.))
+                        .rounded(px(999.))
+                        .justify_center()
+                        .bg(p.text)
+                        .text_color(p.bg)
                         .when(send, |b| b.on_click(cx.listener(|s, _, w, cx| s.send(w, cx)))),
                 ),
         )
+    }
+}
+
+/// Quoting only appends context. An explicit handoff also changes the recipient
+/// for the current leading mentions. Both leave the editor and its caret alone.
+fn apply_quote(
+    references: &mut Vec<Value>,
+    recipients: &mut Option<(Vec<String>, Vec<String>)>,
+    reference: Value,
+    handoff: Option<(Vec<String>, String)>,
+) {
+    if !references.contains(&reference) {
+        references.push(reference);
+    }
+    if let Some((leading, handle)) = handoff {
+        *recipients = Some((leading, vec![handle]));
+    }
+}
+
+fn display_path(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+fn dropped_file_notice(added: &[String], skipped: &[String], zh: bool) -> String {
+    let mut notice = Vec::new();
+    if !added.is_empty() {
+        notice.push(if zh {
+            format!("已添加：{}。", added.join("、"))
+        } else {
+            format!("Added: {}.", added.join(", "))
+        });
+    }
+    if !skipped.is_empty() {
+        notice.push(if zh {
+            format!("已跳过：{}。", skipped.join("、"))
+        } else {
+            format!("Skipped: {}.", skipped.join(", "))
+        });
+    }
+    notice.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_quote, dropped_file_notice};
+    use serde_json::json;
+
+    #[test]
+    fn quote_references_accumulate_without_duplicates() {
+        let first = json!({"kind":"reply","messageId":"first"});
+        let second = json!({"kind":"reply","messageId":"second"});
+        let mut references = vec![first.clone()];
+        let chosen = Some((vec!["all".to_owned()], vec!["pi".to_owned(), "codex".to_owned()]));
+        let mut recipients = chosen.clone();
+        apply_quote(&mut references, &mut recipients, second.clone(), None);
+        apply_quote(&mut references, &mut recipients, first.clone(), None);
+        assert_eq!(references, vec![first, second]);
+        assert_eq!(recipients, chosen);
+    }
+
+    #[test]
+    fn explicit_handoff_selects_the_named_member_even_for_an_existing_reference() {
+        let quoted = json!({"kind":"reply","messageId":"first"});
+        let mut references = vec![quoted.clone()];
+        let mut recipients = None;
+        apply_quote(&mut references, &mut recipients, quoted, Some((vec!["pi".into()], "codex".into())));
+        assert_eq!(references.len(), 1);
+        assert_eq!(recipients, Some((vec!["pi".into()], vec!["codex".into()])));
+    }
+
+    #[test]
+    fn dropped_file_notice_names_added_and_skipped_files() {
+        let text = dropped_file_notice(
+            &["notes.md".into()],
+            &["secret.md (outside the group folder)".into()],
+            false,
+        );
+        assert_eq!(text, "Added: notes.md. Skipped: secret.md (outside the group folder).");
     }
 }

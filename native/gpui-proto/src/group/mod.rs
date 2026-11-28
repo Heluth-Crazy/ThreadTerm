@@ -130,8 +130,8 @@ impl Room {
         let zh = store.read(cx).zh();
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder(tr(zh, "Message the group…", "给群聊发送消息…"))
-                .auto_grow(2, 8)
+                .placeholder(tr(zh, "Message the group — @ to address an agent…", "发送群聊消息 — 使用 @ 指定智能体…"))
+                .auto_grow(1, 8)
                 .submit_on_enter(true)
         });
         let name = field("", "", window, cx);
@@ -395,7 +395,9 @@ impl Room {
         let add = enabled && !g.archived && g.summary.members.len() < 6;
         let archived = g.archived;
         let mut bar = line()
+            .gap(px(8.))
             .flex_none()
+            .mt(px(10.))
             .h(px(38.))
             .pl(px(14.))
             .pr(px(6.))
@@ -418,12 +420,16 @@ impl Room {
         } else {
             bar = bar.child(
                 line()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(22.)).justify_center().rounded(px(6.)).border_1().border_color(p.border).bg(p.control)
+                    .text_size(px(12.))
                     .id("group-name")
                     .accessibility_id("group-name")
                     .role(Role::Button)
                     .aria_label(tr(zh, "Rename group", "重命名群聊"))
                     .cursor_pointer()
-                    .child(icon("users", 16., p.muted))
+                    .child(icon("users", 14., p.muted))
                     .child(
                         div()
                             .truncate()
@@ -441,7 +447,7 @@ impl Room {
             );
         }
         let count = g.summary.members.len();
-        bar.child(div().flex_1())
+        bar.when(self.renaming, |b| b.child(div().flex_1()))
             .child(div().text_color(p.muted).child(if zh {
                 format!("{count} 位成员")
             } else {
@@ -449,11 +455,11 @@ impl Room {
             }))
             .when(archived, |b| b.child(tr(zh, "Archived", "已归档")))
             .child(
-                button("add-agent", tr(zh, "+ Add agent", "＋ 添加智能体"), p, add).when(add, |b| {
+                button("add-agent", tr(zh, "+ Add agent", "＋ 添加智能体"), p, add).min_w(px(98.)).h(px(22.)).justify_center().when(add, |b| {
                     b.on_click(cx.listener(|s, _, w, cx| s.edit(None, String::new(), w, cx)))
                 }),
             )
-            .child(button("group-more", "···", p, true).on_click(cx.listener(|s, _, _, cx| {
+            .child(button("group-more", "···", p, true).size(px(26.)).justify_center().on_click(cx.listener(|s, _, _, cx| {
                 s.more = !s.more;
                 cx.notify();
             })))
@@ -481,7 +487,7 @@ impl Render for Room {
         if self.composer_zh != zh {
             self.composer_zh = zh;
             self.composer.update(cx, |s, cx| {
-                s.set_placeholder(tr(zh, "Message the group…", "给群聊发送消息…"), w, cx)
+                s.set_placeholder(tr(zh, "Message the group — @ to address an agent…", "发送群聊消息 — 使用 @ 指定智能体…"), w, cx)
             });
         }
         let p = self.p;
