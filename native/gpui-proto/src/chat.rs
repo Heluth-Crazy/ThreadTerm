@@ -18,6 +18,7 @@ mod mention_context;
 mod mentions;
 mod menus;
 mod model_menu;
+mod navigation;
 mod options;
 mod overview;
 mod page_comments;
@@ -47,6 +48,7 @@ use crate::turns::{self, ImageRef, Turn};
 
 /// The `choosing` key of the model chip's menu (models and thinking levels together).
 const MODEL_MENU: &str = "\u{0}model-menu";
+const PERMISSION_MENU: &str = "\u{0}permission-menu";
 
 /// `chatImages.ts`: at most four images, 4 MiB of data URLs in all.
 const MAX_IMAGES: usize = 4;
@@ -155,6 +157,33 @@ enum Phase {
     Failed(String),
 }
 
+/// A submitted snapshot kept until its receipt is conclusive. Retrying reuses
+/// the same operation id, so an uncertain transport result cannot duplicate it.
+struct PendingSend {
+    display: String,
+    text: String,
+    images: Vec<(String, Arc<Image>)>,
+    mentions: Vec<mention_context::Entry>,
+    context_ids: HashSet<String>,
+    queued: bool,
+    resume: bool,
+    operation_id: String,
+    error: String,
+}
+
+fn retry_params(session_id: &str, pending: &PendingSend, epoch: i64) -> Value {
+    let mut params = json!({
+        "sessionId": session_id,
+        "text": pending.text,
+        "operationId": pending.operation_id,
+        "leaseEpoch": epoch,
+    });
+    if !pending.images.is_empty() {
+        params["images"] = json!(pending.images.iter().map(|(url, _)| url.clone()).collect::<Vec<_>>());
+    }
+    params
+}
+
 pub struct ChatView {
     pub session_id: String,
     store: Entity<Store>,
@@ -168,6 +197,7 @@ pub struct ChatView {
     /// Each turn's Markdown / bubble state, with the text it holds.
     answers: HashMap<String, (String, Entity<TextViewState>)>,
     list: ListState,
+    navigation: navigation::Navigation,
     phase: Phase,
     /// Live items that arrived while a snapshot page was loading, with their outbox `seq`.
     buffered: Option<Vec<(i64, ChatItem)>>,
@@ -203,7 +233,10 @@ pub struct ChatView {
     images_pending: HashSet<String>,
     /// Images to send with the next message (data URL, decoded).
     attachments: Vec<(String, Arc<Image>)>,
-    failed_send: Option<(String, Vec<(String, Arc<Image>)>)>,
+    failed_send: Option<PendingSend>,
+    /// The immutable outgoing snapshot while its receipt is pending. The editor
+    /// is already free for the next draft, so a receipt cannot erase new typing.
+    in_flight_message: Option<String>,
     file_contexts: Vec<FileContext>, // parity-p3
     ui: Ui,
     /// The session's project files for `@` (`filesystem.files`), read the first time `@` is typed.
@@ -220,12 +253,13 @@ pub struct ChatView {
     pub on_panel: Option<Rc<dyn Fn(threadterm_workbench::View, &mut Window, &mut App)>>,
     /// Opens a web link of the transcript (the shell shows it in the panel's browser).
     pub on_link: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
+    /// Starts this chat provider's existing sign-in flow from a recovery action.
+    pub on_sign_in: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
     /// The `@` matches for the text as it is now (computed before drawing).
     mention_matches_cached: Vec<mentions::Item>,
     commits: Option<Vec<(String, String, String)>>,
     commits_loading: bool,
     mention_context: Vec<mention_context::Entry>,
-    failed_mention_context: Option<Vec<mention_context::Entry>>,
     /// Picks in open question forms: approval id → question id → chosen option labels.
     picks: HashMap<String, HashMap<String, Vec<String>>>,
     /// The option whose choices are listed above the composer.
@@ -237,6 +271,8 @@ pub struct ChatView {
     mention_ticket: u64,
     menu_dismissed: Option<String>,
     model_menu: model_menu::State,
+    model_chip_focus: FocusHandle,
+    permission_chip_focus: FocusHandle,
     /// Messages waiting to be sent after the running turn (`chat.queue`): id and text.
     queue: queue::Queue,
     queue_controls: queue::Controls,
@@ -276,6 +312,10 @@ impl ChatView {
             cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| this.on_store(event, window, cx)),
         ];
         let editor_focus = composer.read(cx).focus_handle(cx);
+        let navigation = navigation::Navigation::new(cx);
+        subscriptions.push(cx.on_focus_out(&navigation.root, window, |this, event, _, _| {
+            this.navigation.left(event.blurred);
+        }));
         subscriptions.push(cx.on_focus(&editor_focus, window, |_, _, cx| cx.notify()));
         subscriptions.push(cx.on_blur(&editor_focus, window, |_, _, cx| cx.notify()));
         let release_store = store.clone();
@@ -296,6 +336,7 @@ impl ChatView {
             turns: Vec::new(),
             answers: HashMap::new(),
             list,
+            navigation,
             phase: Phase::Loading,
             buffered: Some(Vec::new()),
             has_earlier: false,
@@ -325,6 +366,7 @@ impl ChatView {
             images_pending: HashSet::new(),
             attachments: Vec::new(),
             failed_send: None,
+            in_flight_message: None,
             file_contexts: stored_file_contexts, // parity-p3
             ui: Ui::default(),
             picks: HashMap::new(),
@@ -334,12 +376,12 @@ impl ChatView {
             commits: None,
             commits_loading: false,
             mention_context: Vec::new(),
-            failed_mention_context: None,
             overview: overview::State::default(),
             page_comments_busy: false,
             page_comments_dirty: false,
             on_open: None,
             on_link: None,
+            on_sign_in: None,
             on_panel: None,
             choosing: None,
             review_picker: Default::default(),
@@ -349,6 +391,8 @@ impl ChatView {
             mention_ticket: 0,
             menu_dismissed: None,
             model_menu: Default::default(),
+            model_chip_focus: cx.focus_handle().tab_stop(true),
+            permission_chip_focus: cx.focus_handle().tab_stop(true),
             queue: queue::Queue::default(),
             queue_controls: queue::Controls::default(),
             _subscriptions: subscriptions,
@@ -749,7 +793,11 @@ impl ChatView {
     }
 
     fn set_option(&mut self, option: String, value: String, cx: &mut Context<Self>) {
-        self.choosing = None;
+        // Model and effort share one editor. Keep that popover available while
+        // a value updates so the next adjustment remains in the same context.
+        if self.choosing.as_deref() != Some(MODEL_MENU) {
+            self.choosing = None;
+        }
         let Some(epoch) = self.epoch(cx) else { return };
         let request = self.store.read(cx).request(
             "chat.option.set",
@@ -759,7 +807,9 @@ impl ChatView {
             let outcome = request.await;
             let _ = this.update(cx, |this, cx| {
                 match outcome {
-                    Ok(state) => this.ui = Ui::parse(&state),
+                    Ok(state) => {
+                        this.ui = Ui::parse(&state);
+                    }
                     Err(error) => this.notice = Some(error.message),
                 }
                 cx.notify();
@@ -898,11 +948,9 @@ impl ChatView {
                     Ok(state) => this.apply_connection(state),
                     // The runtime refuses an automatic reconnect to a released chat; that is not an error to show.
                     Err(error) if error.code.as_deref() == Some("session_resume_required") || error.message.contains("session_resume_required") => {}
-                    Err(error) => {
-                        if this.connection_details["error"]["message"].as_str() != Some(&error.message) {
-                            this.notice = Some(error.message);
-                        }
-                    }
+                    Err(error) => this.apply_connection(json!({
+                        "phase": "failed", "error": {"code": error.code, "message": error.message}
+                    })),
                 }
                 cx.notify();
             });
@@ -1060,15 +1108,28 @@ impl ChatView {
         let session = self.session_id.clone();
         let store = self.store.clone();
         let method = if queue { "chat.queue.add" } else { "chat.send" };
-        let mut params = json!({"sessionId": session, "text": text, "operationId": operation_id(), "leaseEpoch": epoch});
+        let send_operation_id = operation_id();
+        let mut params = json!({"sessionId": session, "text": text, "operationId": send_operation_id.clone(), "leaseEpoch": epoch});
         if !self.attachments.is_empty() {
             params["images"] = json!(self.attachments.iter().map(|(url, _)| url.clone()).collect::<Vec<_>>());
         }
         // Separate the submitted draft from the next one at the input boundary. A receipt only
         // acknowledges this snapshot, even when the next draft has exactly the same contents.
         let sent_text = self.composer.read(cx).value().to_string();
+        self.in_flight_message = Some(sent_text.clone());
         let sent_images = std::mem::take(&mut self.attachments);
         let sent_mentions = std::mem::take(&mut self.mention_context);
+        let pending = PendingSend {
+            display: sent_text.clone(),
+            text: params["text"].as_str().unwrap_or_default().to_owned(),
+            images: sent_images,
+            mentions: sent_mentions,
+            context_ids: sent_context_ids,
+            queued: queue,
+            resume,
+            operation_id: send_operation_id,
+            error: String::new(),
+        };
         self.composer.update(cx, |editor, cx| editor.set_value("", window, cx));
         cx.spawn_in(window, async move |this, cx| {
             let outcome = async {
@@ -1088,7 +1149,7 @@ impl ChatView {
             }
             .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_send_receipt(outcome, sent_text, sent_images, sent_mentions, sent_context_ids, window, cx);
+                this.finish_send_receipt(outcome, pending, window, cx);
             });
         })
         .detach();
@@ -1098,46 +1159,35 @@ impl ChatView {
     fn finish_send_receipt(
         &mut self,
         outcome: Result<Value, threadterm_client::RequestError>,
-        sent_text: String,
-        sent_images: Vec<(String, Arc<Image>)>,
-        sent_mentions: Vec<mention_context::Entry>,
-        sent_context_ids: HashSet<String>,
-        window: &mut Window,
+        mut pending: PendingSend,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.busy = None;
+        self.in_flight_message = None;
         match outcome {
             Ok(_) => {
                 self.resume = false;
-                FileContext::complete_send(&self.session_id, &mut self.file_contexts, &sent_context_ids); // parity-p3
+                FileContext::complete_send(&self.session_id, &mut self.file_contexts, &pending.context_ids); // parity-p3
                 self.save_draft(cx);
             }
             Err(error) => {
-                self.notice = Some(error.message);
-                self.failed_send = Some((sent_text, sent_images));
-                self.failed_mention_context = Some(sent_mentions);
-                self.restore_failed_send(window, cx);
+                pending.error = error.to_string();
+                self.failed_send = Some(pending);
             }
         }
         cx.notify();
     }
 
     fn restore_failed_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, images)) = &self.failed_send else {
-            return;
-        };
-        if self.attachments.len() + images.len() > MAX_IMAGES
-            || self.attachments.iter().chain(images).map(|(url, _)| url.len()).sum::<usize>() > MAX_IMAGE_BYTES
-        {
-            return;
-        }
-        let (text, mut images) = self.failed_send.take().unwrap();
-        if let Some(mentions) = self.failed_mention_context.take() {
-            mentions.into_iter().chain(std::mem::take(&mut self.mention_context)).for_each(|entry| {
-                if !self.mention_context.iter().any(|existing| existing.token == entry.token) {
-                    self.mention_context.push(entry);
-                }
-            });
+        let Some(pending) = self.failed_send.take() else { return };
+        let text = pending.display;
+        let mut images = pending.images;
+        let newer = std::mem::take(&mut self.mention_context);
+        for entry in pending.mentions.into_iter().chain(newer) {
+            if !self.mention_context.iter().any(|existing| existing.token == entry.token) {
+                self.mention_context.push(entry);
+            }
         }
         images.append(&mut self.attachments);
         self.attachments = images;
@@ -1145,6 +1195,36 @@ impl ChatView {
         let joined = attachments::join_drafts(&text, &current);
         self.composer.update(cx, |editor, cx| editor.set_value(joined, window, cx));
         self.save_draft_soon(cx);
+        cx.notify();
+    }
+
+    /// Retries the original immutable submission. The composer stays as the
+    /// next draft and its later attachments/context remain untouched.
+    fn retry_failed_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(pending) = self.failed_send.take() else { return };
+        let Some(epoch) = self.epoch(cx) else {
+            self.failed_send = Some(pending);
+            return;
+        };
+        self.busy = Some("send".into());
+        self.notice = None;
+        self.in_flight_message = Some(pending.display.clone());
+        let session = self.session_id.clone();
+        let store = self.store.clone();
+        let method = if pending.queued { "chat.queue.add" } else { "chat.send" };
+        let params = retry_params(&session, &pending, epoch);
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = async {
+                if pending.resume {
+                    store.read_with(cx, |store, _| store.request("chat.connect", json!({"sessionId": session.clone(), "leaseEpoch": epoch, "operationId": operation_id(), "resume": true}))).await?;
+                }
+                store.read_with(cx, |store, _| store.request(method, params)).await
+            }.await;
+            let _ = this.update_in(cx, |this, window, cx| this.finish_send_receipt(outcome, pending, window, cx));
+        }).detach();
         cx.notify();
     }
 
@@ -1271,8 +1351,6 @@ impl ChatView {
             Some(LeaseState::Held(_)) => {
                 if self.stopped(cx) {
                     say("Stopped — send or Continue to resume", "已停止 — 发送或点继续即可恢复")
-                } else if self.connection == "unavailable" {
-                    say("The agent is not connected", "智能体未连接")
                 } else {
                     String::new()
                 }
@@ -2124,14 +2202,18 @@ impl ChatView {
         let queued = self.should_queue(cx);
         let can_send = writable && self.draft_loaded && self.busy.is_none() && self.failed_send.is_none();
         let hint = self.control_hint(cx);
+        let option_reason = if !writable { hint.clone() } else if self.connection != "ready" {
+            if zh { "连接智能体后可以调整选项" } else { "Connect the agent to change options" }.into()
+        } else { String::new() };
+        let options_enabled = option_reason.is_empty();
+        let can_repair_permissions = writable &&
+            self.connection_details.pointer("/error/code").and_then(Value::as_str) == Some("chat_permission_restore_failed");
         let busy_lease = matches!(self.lease(cx), Some(LeaseState::Busy | LeaseState::Lost(_)));
-        let stopped = writable && self.stopped(cx);
         let empty = self.composer.read(cx).value().trim().is_empty()
             && self.attachments.is_empty()
             && !mention_context::copied(&self.mention_context)
             && self.file_contexts.is_empty();
         let groups = options::partition(&self.ui.options);
-        let chip_order: Vec<usize> = groups.mode.into_iter().chain(groups.extras.iter().copied()).collect();
         let model_chip = groups.model.map(|at| options::chip_text(&self.ui.options[at], zh));
         let thinking = groups.thinking.map(|at| options::thinking_text(&self.ui.options[at], zh));
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
@@ -2147,7 +2229,7 @@ impl ChatView {
                 color: p.primary.opacity(0.45),
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(0.),
-                spread_radius: px(3.),
+                spread_radius: px(2.),
                 inset: false,
             });
         }
@@ -2193,22 +2275,7 @@ impl ChatView {
                         .child(if zh { "发现旧草稿 · 恢复" } else { "Previous draft found · Restore" }),
                 )
             })
-            .when(self.failed_send.is_some(), |root| {
-                root.child(
-                    div()
-                        .id("recover-failed-send")
-                        .px(px(12.))
-                        .text_color(p.primary)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|s, _, w, cx| s.restore_failed_send(w, cx)))
-                        .child(if zh {
-                            "发送失败 · 腾出图片空间后恢复"
-                        } else {
-                            "Send failed · Free image space and restore"
-                        }),
-                )
-            })
-            .when(!hint.is_empty(), |this| {
+            .when(!hint.is_empty() && !self.stopped(cx), |this| {
                 this.child(
                     div()
                         .px(px(8.))
@@ -2218,7 +2285,7 @@ impl ChatView {
                         .gap(px(8.))
                         .text_size(px(12.))
                         .text_color(p.muted)
-                        .child(SharedString::from(hint))
+                        .child(SharedString::from(hint.clone()))
                         .when(busy_lease, |this| {
                             this.child(
                                 div()
@@ -2233,23 +2300,6 @@ impl ChatView {
                                         this.store.update(cx, |store, cx| store.retry_lease(&id, cx));
                                     }))
                                     .child(if zh { "重试" } else { "Retry" }),
-                            )
-                        })
-                        .when(stopped, |this| {
-                            this.child(
-                                div()
-                                    .id("resume")
-                                    .px(px(8.))
-                                    .rounded(px(6.))
-                                    .bg(p.soft)
-                                    .text_color(p.text)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.resume = true;
-                                        this.maybe_connect(cx);
-                                        cx.notify();
-                                    }))
-                                    .child(if zh { "继续" } else { "Continue" }),
                             )
                         }),
                 )
@@ -2318,7 +2368,7 @@ impl ChatView {
                     .text_size(px(13.5))
                     .line_height(px(20.25))
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if this.model_menu_key(event, cx)
+                        if this.model_menu_key(event, window, cx)
                             || (this.composer.read(cx).focus_handle(cx).is_focused(window) && this.menu_key(event, window, cx))
                         {
                             cx.stop_propagation();
@@ -2371,63 +2421,33 @@ impl ChatView {
                             })
                             .child(icon("plus", 15., p.muted)),
                     )
-                    .children(chip_order.into_iter().map(|at| {
-                        let option = &self.ui.options[at];
-                        let id = option.id.clone();
-                        let open = self.choosing.as_deref() == Some(option.id.as_str());
-                        let boolean = options::is_boolean(option);
-                        let on = boolean && options::is_on(option);
-                        let label = if boolean {
-                            format!("{}: {}", options::title(option, zh), options::chip_text(option, zh))
-                        } else {
-                            options::chip_text(option, zh)
-                        };
-                        let next = option
-                            .choices
-                            .iter()
-                            .find(|(value, _)| *value != option.value)
-                            .map(|(value, _)| value.clone())
-                            .unwrap_or_default();
-                        let tip = options::title(option, zh);
-                        div()
-                            .id(SharedString::from(format!("option-{}", option.id)))
-                            .accessibility_id(format!("option-{}", option.id))
-                            .role(Role::Button)
-                            .aria_label(label.clone())
-                            .h(px(26.))
-                            .px(px(7.))
-                            .rounded(px(7.))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .text_size(px(12.))
-                            .text_color(if on { p.primary } else { p.text })
-                            .when(open, |this| this.bg(p.fill_selected))
-                            .when(!writable, |this| this.opacity(0.55))
-                            .tooltip(move |window, cx| crate::tooltip(SharedString::from(tip.clone()), window, cx))
-                            .when(writable, |this| {
-                                this.cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(move |this, _, _, cx| {
-                                    if boolean {
-                                        this.set_option(id.clone(), next.clone(), cx);
-                                    } else {
-                                        this.choosing = if this.choosing.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) };
-                                    }
-                                    cx.notify();
-                                }))
-                            })
-                            .when(groups.mode == Some(at), |s| s.child(icon("shield-check", 14., p.muted)))
-                            .child(SharedString::from(label))
-                    }))
                     .child(div().flex_1())
-                    .when(model_chip.is_some() || thinking.is_some(), |this| {
+                    .child({
                         let open = self.choosing.as_deref() == Some(MODEL_MENU);
-                        this.child(
-                            div()
+                        let available = self.ui.options.iter().any(|option| !options::is_permission(option));
+                        let label = match (&model_chip, &thinking) {
+                            (Some(model), Some(effort)) => format!("{model} · {effort}"),
+                            (Some(model), None) => format!("{model} · {}", if zh { "强度" } else { "Effort" }),
+                            (None, Some(effort)) => format!("{} · {effort}", if zh { "模型" } else { "Model" }),
+                            (None, None) => if zh { "模型 · 强度".into() } else { "Model · effort".into() },
+                        };
+                        let unavailable = if !available {
+                            if zh { "此智能体当前没有提供模型或强度选项。" } else { "This agent does not expose model or effort options now." }.to_owned()
+                        } else {
+                            option_reason.clone()
+                        };
+                        let tooltip_label = label.clone();
+                        div()
                                 .id("option-model")
+                                .track_focus(&self.model_chip_focus)
+                                .on_key_down(cx.listener(|s,event: &KeyDownEvent,w,cx| {
+                                    if s.model_menu_key(event,w,cx) { cx.stop_propagation(); }
+                                }))
+                                .focus_visible(move |s| s.border_2().border_color(p.primary))
                                 .accessibility_id("option-model")
                                 .role(Role::Button)
-                                .aria_label(if zh { "模型和推理程度" } else { "Model and thinking" })
-                                .h(px(26.))
+                                .aria_label(if zh { "模型和强度" } else { "Model and effort" })
+                                .h(px(28.))
                                 .px(px(8.))
                                 .rounded(px(6.))
                                 .flex()
@@ -2436,18 +2456,51 @@ impl ChatView {
                                 .text_size(px(12.))
                                 .text_color(p.muted)
                                 .when(open, |this| this.bg(p.fill_selected))
-                                .when(!writable, |this| this.opacity(0.55))
-                                .when(writable, |this| {
+                                .when(!options_enabled || !available, |this| this.opacity(0.55))
+                                .tooltip(move |window, cx| crate::tooltip(SharedString::from(if unavailable.is_empty() { tooltip_label.clone() } else { unavailable.clone() }), window, cx))
+                                .when(options_enabled && available, |this| {
                                     this.cursor_pointer()
                                         .hover(move |s| s.bg(p.fill_hover))
+                                    .active(move |s| s.bg(p.fill_selected))
                                         .on_click(cx.listener(|this, _, window, cx| this.toggle_model_menu(window, cx)))
                                 })
-                                .when_some(model_chip, |s, label| {
-                                    s.child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(label))
-                                })
-                                .when_some(thinking, |s, label| s.child(label))
-                                .child(icon("chevron-down", 10., p.faint)),
-                        )
+                                .child(div().font_weight(FontWeight::MEDIUM).text_color(p.text).child(label))
+                                .child(icon("chevron-down", 10., p.faint))
+                    })
+                    .child({
+                        let option = self.ui.options.iter().find(|option| option.id.eq_ignore_ascii_case("sandbox"))
+                            .or_else(|| groups.mode.map(|index| &self.ui.options[index]))
+                            .or_else(|| self.ui.options.iter().find(|option| options::is_permission(option)));
+                        let open = self.choosing.as_deref() == Some(PERMISSION_MENU);
+                        let label = option.map(|option| format!("{} · {}", if zh { "权限" } else { "Permission" }, options::chip_text(option, zh)))
+                            .unwrap_or_else(|| if zh { "权限".into() } else { "Permission".into() });
+                        let reason = if can_repair_permissions { String::new() } else if option.is_none() {
+                            if zh { "此智能体当前没有提供权限选项。" } else { "This agent does not expose permission options now." }.to_owned()
+                        } else {
+                            option_reason.clone()
+                        };
+                        let available = option.is_some() && (options_enabled || can_repair_permissions);
+                        let tooltip_label = label.clone();
+                        div().id("option-permission").track_focus(&self.permission_chip_focus).focus_visible(move |s| s.border_2().border_color(p.primary)).accessibility_id("option-permission").role(Role::Button).aria_label(label.clone())
+                            .h(px(28.)).px(px(8.)).rounded(px(7.)).flex().items_center().gap(px(4.)).text_size(px(12.))
+                            .when(open, |s| s.bg(p.fill_selected)).when(!available, |s| s.opacity(0.55))
+                            .tooltip(move |window, cx| crate::tooltip(SharedString::from(if reason.is_empty() { tooltip_label.clone() } else { reason.clone() }), window, cx))
+                            .when(available, |button| button.cursor_pointer().hover(move |s| s.bg(p.fill_hover))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                if this.permission_menu_key(event, window, cx) {
+                                    cx.stop_propagation();
+                                } else if matches!(event.keystroke.key.as_str(), "enter" | "space" | "down") {
+                                    this.choosing = Some(PERMISSION_MENU.into());
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choosing = (this.choosing.as_deref() != Some(PERMISSION_MENU)).then(|| PERMISSION_MENU.into());
+                                this.permission_chip_focus.focus(window, cx);
+                                cx.notify();
+                            })).active(move |s| s.bg(p.fill_selected)))
+                            .child(icon("shield-check", 13., p.muted)).child(label).child(icon("chevron-down", 10., p.faint))
                     })
                     .child(self.connection_chip(cx))
                     .when(running, |this| {
@@ -2578,6 +2631,7 @@ fn upsert(items: &mut Vec<ChatItem>, item: ChatItem) {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.finish_activation(window, cx);
         let p = self.p;
         if let Some((target, previous_height)) = self.split_anchor.take() {
             cx.on_next_frame(window, move |this, _, cx| {
@@ -2618,13 +2672,13 @@ impl Render for ChatView {
         }
         let transcript = match &self.phase {
             Phase::Loading => div().size_full().into_any_element(),
-            Phase::Failed(message) => div()
+            Phase::Failed(_) => div()
                 .size_full()
                 .pt(px(120.))
                 .flex()
                 .justify_center()
                 .text_color(p.muted)
-                .child(SharedString::from(format!("{} {message}", if self.zh { "无法读取对话：" } else { "Could not read the chat:" })))
+                .child(if self.zh { "会话未能载入" } else { "The session could not load" })
                 .into_any_element(),
             Phase::Ready => list(
                 self.list.clone(),
@@ -2668,6 +2722,8 @@ impl Render for ChatView {
         let overview = self.render_overview(cx);
         let origin = self.render_origin(cx);
         div()
+            .id("chat-session")
+            .track_focus(&self.navigation.root)
             .size_full()
             .relative()
             .flex()
@@ -2690,7 +2746,6 @@ impl Render for ChatView {
                 .size_full(),
             )
             .when_some(origin, |this, origin| this.child(origin))
-            .when_some(self.connection_banner(cx), |s, b| s.child(b))
             .child(div().flex_1().min_h_0().child(transcript))
             .when_some(self.notice.clone(), |this, notice| {
                 this.child(
@@ -2702,6 +2757,21 @@ impl Render for ChatView {
                 )
             })
             .when_some(self.render_queue(cx), |this, above| this.child(div().px(px(12.)).flex().justify_center().child(above)))
+            .when_some(self.recovery_bar(cx), |this, bar| this.child(div().px(px(12.)).flex().justify_center().child(bar)))
+            .when_some(self.in_flight_message.as_ref(), |this, text| {
+                let p = self.p;
+                let zh = self.zh;
+                let summary = text.lines().next().unwrap_or_default().trim();
+                this.child(
+                    div().px(px(12.)).flex().justify_center().child(
+                        div().w_full().max_w(px(760.)).mb(px(8.)).flex().justify_end().child(
+                            div().id("in-flight-message").accessibility_id("in-flight-message").max_w_full().h(px(22.)).px(px(8.)).rounded_full().bg(p.primary.opacity(0.10)).text_size(px(12.)).text_color(p.primary)
+                                .flex().items_center().gap(px(4.)).child(icon("loader", 12., p.primary))
+                                .child(div().min_w_0().truncate().child(format!("{}{}", if zh { "发送中：" } else { "Sending: " }, summary))),
+                        ),
+                    ),
+                )
+            })
             .child(div().px(px(12.)).flex().justify_center().child(self.render_composer(window, cx)))
             .when_some(overview, |this, overview| this.child(overview))
     }

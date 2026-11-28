@@ -30,6 +30,19 @@ fn run_settled(agent: &Value, kind: &str, exit: Option<i64>) -> bool {
         }
 }
 impl Dialog {
+    // ux-w3: use the same provider-supplied sign-in command as the Agents page.
+    pub(crate) fn sign_in_to_chat_agent(&mut self, provider: String, cx: &mut Context<Self>) {
+        self.run("provider.list", json!({}), "chat-sign-in", move |dialog, list, cx| {
+            let agent = items(&list).find(|agent| agent["id"] == provider);
+            if let Some(agent) = agent.filter(|agent| {
+                agent["signIn"]["executable"].is_string() || agent["remoteSignIn"]["executable"].is_string()
+            }) {
+                dialog.agent_command(agent.clone(), "signIn", cx);
+            } else {
+                dialog.issue = Some(tr(dialog.store.read(cx).zh(), "智能体没有提供登录命令。", "The agent has no sign-in command.").into());
+            }
+        }, cx);
+    }
     pub(super) fn load_install_runs(&mut self, cx: &App) {
         if self.draft["installRuns"].is_null() {
             self.draft["installRuns"] = self

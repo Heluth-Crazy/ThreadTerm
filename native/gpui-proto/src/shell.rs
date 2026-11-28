@@ -786,13 +786,16 @@ impl Shell {
 
     pub fn open_session(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.draft_visit += 1; // ux-w3
+        if let Some(chat) = self.active_chat() { // ux-w3: capture the outgoing tree while it is mounted.
+            chat.update(cx, |chat, cx| chat.remember_chat_focus(window, cx));
+        }
         if let Some(group_id) = id.strip_prefix("group:")
             && !self.rooms.contains_key(&id)
         {
             self.open_group(group_id, window, cx);
             return;
         }
-        let focus_session = self.should_focus_session(window, cx);
+        let focus_session = self.active.as_ref() != Some(&id) || self.should_focus_session(window, cx); // ux-w3
         let old_run = self.run_scope();
         if let Some(wb) = self.wb() {
             wb.update(cx, |wb, cx| wb.show_session(cx));
@@ -858,12 +861,35 @@ impl Shell {
             let shell = cx.entity().downgrade();
             let panel_shell = shell.clone();
             let link_shell = shell.clone();
+            let sign_in_shell = shell.clone(); // ux-w3
+            let origin = id.to_owned();
+            let open_origin = origin.clone();
             view.update(cx, |view, _| {
                 view.on_link = Some(std::rc::Rc::new(move |url: String, window: &mut Window, cx: &mut App| {
                     let _ = link_shell.update(cx, |shell, cx| shell.open_link(url, window, cx));
                 }));
+                view.on_sign_in = Some(std::rc::Rc::new(move |window, cx| { // ux-w3
+                    let _ = sign_in_shell.update(cx, |shell, cx| {
+                        let Some(agent) = shell.store.read(cx).session(&origin).map(|s| s.provider.clone()) else { return };
+                        shell.open_settings("agents", window, cx);
+                        if let Some(dialog) = &shell.settings_dialog {
+                            dialog.update(cx, |d, cx| d.sign_in_to_chat_agent(agent, cx));
+                        }
+                    });
+                }));
                 view.on_open = Some(std::rc::Rc::new(move |id: String, window: &mut Window, cx: &mut App| {
-                    let _ = shell.update(cx, |shell, cx| shell.open_session(id, window, cx));
+                    // ux-w3: navigation reads the old chat's focus. Finish its click listener first.
+                    let shell = shell.clone();
+                    let origin = open_origin.clone();
+                    window.defer(cx, move |w, cx| { let _ = shell.update(cx, |s, cx| {
+                        if s.page == Page::Session && s.catalogue_scope.is_none() && !s.covered()
+                            && s.active.as_deref() == Some(&origin) {
+                            s.open_session(id, w, cx);
+                        } else {
+                            s.created_notices.push((id, None));
+                            cx.notify();
+                        }
+                    }); });
                 }));
                 // Opens the panel on the view; already open there, it stays open.
                 view.on_panel = Some(std::rc::Rc::new(move |target: WbView, window: &mut Window, cx: &mut App| {
