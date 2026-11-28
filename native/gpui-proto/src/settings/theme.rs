@@ -194,12 +194,20 @@ pub(crate) fn resolve(s: &Settings, dark: bool) -> Palette {
     p.fill_hover = p.text.opacity(0.055);
     p.fill_selected = p.text.opacity(0.10);
     p.soft = p.fill_hover;
-    p.bubble = p.bg.blend(p.text.opacity(0.10));
+    // Desktop derives custom light bubbles from the surface with a neutral
+    // black overlay. Using the text color here gives custom palettes a visibly
+    // darker, chromatic bubble than their saved theme specifies.
+    p.bubble = if p.dark {
+        p.bg.blend(white().opacity(0.10))
+    } else {
+        p.bg.blend(black().opacity(0.07))
+    };
     p
 }
 #[cfg(test)]
 mod tests {
     use super::{Hsla, Settings, family_mode, json, resolve, rgb};
+    use crate::palette::packed;
     #[test]
     fn system_family_and_custom_colors() {
         let s: Settings =
@@ -241,5 +249,37 @@ mod tests {
     fn gallery_preserves_system_for_paired_families() {
         assert_eq!(family_mode("github", "system"), "system:github");
         assert_eq!(family_mode("dracula", "system"), "preset:dracula");
+    }
+    #[test]
+    fn copied_light_theme_uses_every_saved_window_role() {
+        let settings: Settings = serde_json::from_value(json!({
+            "themeSelection": "custom:ThreadTerm Light (custom 2)",
+            "customThemes": {
+                "ThreadTerm Light (custom 2)": {
+                    "base": "threadterm-light",
+                    "background": "#f5f4ef",
+                    "surface": "#fefdfb",
+                    "sidebar": "#eeede6",
+                    "text": "#23221f",
+                    "muted": "#6c6961",
+                    "border": "#e4e2da",
+                    "accent": "#4f59c8",
+                    "editor": "#fefdfb"
+                }
+            }
+        }))
+        .unwrap();
+        let palette = resolve(&settings, false);
+        assert!(!palette.dark);
+        assert_eq!(packed(palette.tabbar), 0xf5f4ef);
+        assert_eq!(packed(palette.bg), 0xfefdfb);
+        assert_eq!(packed(palette.composer), 0xfefdfb);
+        assert_eq!(packed(palette.editor), 0xfefdfb);
+        assert_eq!(packed(palette.sidebar), 0xeeede6);
+        assert_eq!(packed(palette.text), 0x23221f);
+        assert_eq!(packed(palette.muted), 0x6c6961);
+        assert_eq!(packed(palette.border), 0xe4e2da);
+        assert_eq!(packed(palette.primary), 0x4f59c8);
+        assert_eq!(packed(palette.bubble), 0xecebe9);
     }
 }

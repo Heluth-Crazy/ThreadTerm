@@ -93,13 +93,20 @@ pub(crate) fn toggle(
         .flex_none()
         .w(px(32.))
         .h(px(19.))
-        .p(px(2.))
-        .rounded_full()
         .cursor_pointer()
         .flex()
-        .bg(if on { p.primary } else { p.faint })
-        .when(on, |d| d.justify_end())
-        .child(div().size(px(15.)).rounded_full().bg(white()))
+        .items_center()
+        .child(
+            div()
+                .w_full()
+                .h(px(19.))
+                .p(px(2.))
+                .rounded_full()
+                .flex()
+                .bg(if on { p.primary } else { p.faint })
+                .when(on, |d| d.justify_end())
+                .child(div().size(px(15.)).rounded_full().bg(white())),
+        )
 }
 
 impl Dialog {
@@ -113,6 +120,10 @@ impl Dialog {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         toggle(id.to_owned(), label.to_owned(), on, self.p)
+            // The desktop switch control is 24 px tall. Together with the
+            // card's 12 px rhythm, this preserves its 36 px row cadence.
+            .h(px(24.))
+            .items_center()
             .when(!enabled || self.saving, |d| d.opacity(0.45))
             .when(enabled && !self.saving, |d| {
                 d.on_click(cx.listener(move |s, _, _, cx| s.patch(patch.clone(), cx)))
