@@ -11,6 +11,7 @@ mod scm_rows;
 mod scm_ui;
 mod search;
 pub mod switcher;
+mod turn_sidebar;
 mod ui;
 
 pub use file_context::FileContext;
@@ -28,6 +29,7 @@ use std::{
     time::Duration,
 };
 use threadterm_client::{Client, protocol::RuntimeEvent};
+pub use turn_sidebar::{TurnReviewSidebar, TurnReviewSidebarEvent};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Language {

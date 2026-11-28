@@ -23,6 +23,9 @@ mod catalogue_preferences;
 mod catalogue_visibility;
 mod catalogue_scope_menu;
 mod scope;
+mod chat_links; // ux-w3
+pub mod content; // ux-w3: W2 content interface
+pub mod sidebar_views; // ux-w3: W1 sidebar interface
 mod navigation;
 mod header;
 mod overview;
@@ -119,6 +122,8 @@ pub struct Shell {
     window: AnyWindowHandle,
     opened_first: bool,
     picker: Option<Entity<NewSession>>,
+    pub(super) git_sidebar_visible: bool, // ux-stub W1
+    pub(super) turn_review_sidebar: Option<(Entity<threadterm_workbench::TurnReviewSidebar>, Subscription)>, // ux-stub W1/W4
     pub(crate) draft_visit: u64, // ux-w3: a receipt belongs to one visit, including the cached landing.
     pub(crate) draft_remedy: Option<(String, Entity<NewSession>, bool)>, // ux-w3
     session_picker: Option<session_picker::SessionPicker>, // parity-p4
@@ -306,6 +311,7 @@ impl Shell {
             window: window.window_handle(),
             opened_first: false,
             picker: None,
+            git_sidebar_visible: false, turn_review_sidebar: None, // ux-stub W1/W4
             draft_visit: 0, draft_remedy: None, // ux-w3
             landing: None, session_picker: None, created_notices: Vec::new(), // parity-p4
             pending_open: None,
@@ -743,6 +749,7 @@ impl Shell {
     }
 
     pub(crate) fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.git_sidebar_visible = false; // ux-stub W1
         self.draft_visit += 1; // ux-w3
         let (store, p, shell) = (self.store.clone(), self.p, cx.weak_entity());
         self.picker = None; self.session_picker = None; // parity-p4
@@ -795,6 +802,7 @@ impl Shell {
             self.open_group(group_id, window, cx);
             return;
         }
+        if self.active.as_ref() != Some(&id) { self.git_sidebar_visible = false; } // ux-stub W1
         let focus_session = self.active.as_ref() != Some(&id) || self.should_focus_session(window, cx); // ux-w3
         let old_run = self.run_scope();
         if let Some(wb) = self.wb() {
@@ -861,12 +869,18 @@ impl Shell {
             let shell = cx.entity().downgrade();
             let panel_shell = shell.clone();
             let link_shell = shell.clone();
+            let review_shell = shell.clone(); // ux-w3
             let sign_in_shell = shell.clone(); // ux-w3
-            let origin = id.to_owned();
-            let open_origin = origin.clone();
+            let origin = id.to_owned(); // ux-w3
+            let review_origin = origin.clone();
+            let link_origin = origin.clone();
+            let open_origin = origin.clone(); // ux-w3
             view.update(cx, |view, _| {
                 view.on_link = Some(std::rc::Rc::new(move |url: String, window: &mut Window, cx: &mut App| {
-                    let _ = link_shell.update(cx, |shell, cx| shell.open_link(url, window, cx));
+                    let _ = link_shell.update(cx, |shell, cx| shell.open_chat_link(&link_origin, url, window, cx)); // ux-w3
+                }));
+                view.on_review_turn = Some(std::rc::Rc::new(move |range, window, cx| { // ux-w3
+                    let _ = review_shell.update(cx, |shell, cx| shell.show_turn_changes(&review_origin, range, window, cx));
                 }));
                 view.on_sign_in = Some(std::rc::Rc::new(move |window, cx| { // ux-w3
                     let _ = sign_in_shell.update(cx, |shell, cx| {
@@ -1101,10 +1115,8 @@ impl Shell {
         self.preview_web(url,window,cx);
     }
     fn preview_web(&mut self,url:String,window:&mut Window,cx:&mut Context<Self>){
+        self.open_content(content::Content::Browser, window, cx); // ux-w3
         let browser = self.ensure_browser(window, cx);
-        if !self.browser_open {
-            self.toggle_browser(window, cx);
-        }
         browser.update(cx, |browser, cx| browser.navigate(url, window, cx));
     }
 
@@ -1416,6 +1428,7 @@ impl Render for Shell {
             .when(!self.fullscreen && on_session, |el| el.child(self.tab_bar(tab_room, cx)))
             .child(div().flex_1().min_h_0().child(body)).into_any_element();
         let primary = if on_session { self.workspace_body(primary, window, cx) } else { primary };
+        let git_sidebar = self.git_sidebar_visible.then(|| self.render_turn_review_sidebar(window,cx).into_any_element()); // ux-stub W1/W4
         self.panel_width.track(div(), workspace_width, |s: &mut Shell| &mut s.panel_width, cx)
             .relative()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -1478,7 +1491,7 @@ impl Render for Shell {
             .child(div().size_full().when(framed, |el| el.p(px(10.)))
                 .child(div().relative().size_full().flex().bg(p.bg)
                     .when(framed, |el| el.border_1().border_color(p.border).rounded(px(10.)).overflow_hidden())
-            .when(!self.sidebar_collapsed && !self.fullscreen, |this| this.child(self.sidebar(window, cx)))
+            .when(!self.sidebar_collapsed && !self.fullscreen, |this| this.child(git_sidebar.unwrap_or_else(|| self.sidebar(window, cx).into_any_element())))
             .child(
                 div()
                     .flex_1()

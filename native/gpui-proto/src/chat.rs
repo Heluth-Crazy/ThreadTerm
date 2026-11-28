@@ -26,6 +26,7 @@ mod queue;
 #[cfg(test)]
 mod regression_tests;
 mod status_card;
+mod turn_footer;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -39,7 +40,7 @@ use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
-use threadterm_client::protocol::{ChatItem, ChatItemEvent, ChatSnapshot, RuntimeEvent};
+use threadterm_client::protocol::{ChatItem, ChatItemEvent, ChatSnapshot, ChatTurnReview, RuntimeEvent};
 use threadterm_workbench::FileContext; // parity-p3
 
 use crate::palette::Palette;
@@ -251,6 +252,8 @@ pub struct ChatView {
     pub on_open: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
     /// Opens the workbench panel on a view (the overview's change rows).
     pub on_panel: Option<Rc<dyn Fn(threadterm_workbench::View, &mut Window, &mut App)>>,
+    /// Opens the Git sidebar scoped to one completed turn.
+    pub on_review_turn: Option<Rc<dyn Fn(ChatTurnReview, &mut Window, &mut App)>>,
     /// Opens a web link of the transcript (the shell shows it in the panel's browser).
     pub on_link: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
     /// Starts this chat provider's existing sign-in flow from a recovery action.
@@ -383,6 +386,7 @@ impl ChatView {
             on_link: None,
             on_sign_in: None,
             on_panel: None,
+            on_review_turn: None,
             choosing: None,
             review_picker: Default::default(),
             menu_index: 0,
@@ -1410,7 +1414,15 @@ impl ChatView {
         };
         let prose = matches!(step.kind, "thinking" | "commentary");
         let expanded = self.open_folds.contains(&id);
-        let title = step.tool_name.clone().unwrap_or_else(|| step.title.clone());
+        // Protocol identifiers belong in saved data. The transcript shows the
+        // resolved action and target.
+        let title = if prose {
+            step.detail.clone().unwrap_or_else(|| step.title.clone())
+        } else if let Some(detail) = step.detail.as_deref().filter(|detail| !detail.is_empty()) {
+            format!("{} {detail}", step.title)
+        } else {
+            step.title.clone()
+        };
         let row = div()
             .id(SharedString::from(id.clone()))
             .accessibility_id(id.clone())
@@ -1422,7 +1434,10 @@ impl ChatView {
             .items_center()
             .when(!prose, |this| {
                 let toggle = id.clone();
-                this.cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(move |this, _, _, cx| {
+                this.track_focus(&self.control_focus(&id,cx)).rounded(px(5.)).aria_expanded(expanded)
+                    .focus_visible(move |s| s.border_2().border_color(p.primary))
+                    .active(move |s| s.bg(p.fill_selected))
+                    .cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(move |this, _, _, cx| {
                     if !this.open_folds.remove(&toggle) {
                         this.open_folds.insert(toggle.clone());
                     }
@@ -1824,6 +1839,7 @@ impl ChatView {
             && turn.status_card.is_none()
             && turn.errors.is_empty()
             && turn.approvals.is_empty()
+            && turn.review.as_ref().is_none_or(|review| review.file_count == 0)
         {
             return div().into_any_element();
         }
@@ -1831,7 +1847,6 @@ impl ChatView {
         let user = self.user_state(index, cx).filter(|_| turn.user.as_ref().is_some_and(|text| !text.trim().is_empty()));
         let user_images: Vec<Option<Arc<Image>>> = turn.user_images.clone().iter().map(|image| self.image(index, image, cx)).collect();
         let style = self.text_style();
-        let elapsed = turn.elapsed_ms.map(|ms| turns::duration(ms, zh));
         let open = self.open_folds.contains(&turn.key);
         let steps = turn.fold.as_ref().map(|fold| fold.steps.clone()).unwrap_or_default();
         let has_resolved = turn.approvals.iter().any(|request| request.status != "pending");
@@ -1844,16 +1859,12 @@ impl ChatView {
             } else {
                 fold.label(zh)
             };
-            let lead = if turn.live() { Some(if zh { "正在处理".to_owned() } else { "Working".to_owned() }) } else { elapsed.clone() };
+            // The footer already owns completed-turn duration. The collapsed
+            // activity summary keeps its useful count without repeating it.
+            let lead = turn.live().then(|| if zh { "正在处理".to_owned() } else { "Working".to_owned() });
             (lead, counts)
         });
-        // `turnFooter.ts`: the model and the token figures; the duration heads the fold when there is one.
-        let footer = [turn.fold.is_none().then_some(()).and(elapsed.clone()), turn.model.clone()]
-            .into_iter()
-            .flatten()
-            .chain(turn.usage.iter().cloned())
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let footer = self.turn_footer(&turn, index, cx);
         let key = turn.key.clone();
         let group_delivery = turn.user.as_deref().and_then(group_delivery_parts).map(|(details, _)| details.to_owned());
         let pending_approvals: Vec<AnyElement> = turn
@@ -1897,7 +1908,11 @@ impl ChatView {
                                 .bg(p.soft)
                                 .text_size(px(12.))
                                 .text_color(p.muted)
-                                .id(SharedString::from(disclosure_key))
+                                .id(SharedString::from(disclosure_key.clone()))
+                                .accessibility_id(disclosure_key.clone()).role(Role::Button).aria_expanded(expanded)
+                                .track_focus(&self.control_focus(&disclosure_key,cx))
+                                .hover(move |s| s.bg(p.fill_hover)).active(move |s| s.bg(p.fill_selected))
+                                .focus_visible(move |s| s.border_2().border_color(p.primary))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !this.open_folds.remove(&toggle_key) {
@@ -1966,6 +1981,9 @@ impl ChatView {
                             div()
                                 .id(SharedString::from(format!("fold-{fold_key}")))
                                 .accessibility_id(format!("fold-{fold_key}"))
+                                .track_focus(&self.control_focus(&format!("fold-{fold_key}"),cx))
+                                .focus_visible(move |s| s.border_2().border_color(p.primary))
+                                .active(move |s| s.bg(p.fill_selected))
                                 .role(Role::Button)
                                 .aria_label(label.clone())
                                 .mt(px(18.))
@@ -2084,14 +2102,12 @@ impl ChatView {
                                                 if !open {
                                                     return;
                                                 }
-                                                let web = href.starts_with("http://") || href.starts_with("https://");
                                                 match chat
                                                     .upgrade()
                                                     .and_then(|chat| chat.read(cx).on_link.clone())
-                                                    .filter(|_| web)
                                                 {
                                                     Some(open) => open(href.to_string(), window, cx),
-                                                    None => cx.open_url(href),
+                                                    None => {}
                                                 }
                                             }
                                         }),
@@ -2109,87 +2125,7 @@ impl ChatView {
                             .text_color(rgb(0xff6961))
                             .child(SharedString::from(error.clone()))
                     }))
-                    .when((!footer.is_empty() || !turn.answer.is_empty()) && !turn.live(), |this| {
-                        let answer = turn.answer.clone();
-                        this.child(
-                            div()
-                                .mt(px(4.))
-                                .mr(px(11.))
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .justify_end()
-                                        .gap(px(4.))
-                                        .when(!answer.is_empty(), |this| {
-                                            this.child(
-                                                div()
-                                                    .id(SharedString::from(format!("copy-{}", turn.key)))
-                                                    .accessibility_id(format!("copy-{}", turn.key))
-                                                    .role(Role::Button)
-                                                    .bg(p.control)
-                                                    .border_1()
-                                                    .border_color(p.border)
-                                                    .h(px(22.))
-                                                    .invisible()
-                                                    .group_hover("chat-transcript-turn", |s| s.visible())
-                                                    .px(px(8.))
-                                                    .rounded(px(6.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(5.))
-                                                    .text_size(px(12.))
-                                                    .text_color(p.text)
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(p.fill_hover))
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.write_to_clipboard(ClipboardItem::new_string(answer.clone()))
-                                                    })
-                                                    .child(if zh { "复制" } else { "Copy" }),
-                                            )
-                                        })
-                                        .when_some(turn.fork_item_id.clone(), |this, item_id| {
-                                            this.child(
-                                                div()
-                                                    .id(SharedString::from(format!("fork-{}", turn.key)))
-                                                    .accessibility_id(format!("fork-{}", turn.key))
-                                                    .role(Role::Button)
-                                                    .bg(p.control)
-                                                    .border_1()
-                                                    .border_color(p.border)
-                                                    .h(px(22.))
-                                                    .invisible()
-                                                    .group_hover("chat-transcript-turn", |s| s.visible())
-                                                    .px(px(8.))
-                                                    .rounded(px(6.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(px(12.))
-                                                    .text_color(p.text)
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(p.fill_hover))
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.fork(Some(item_id.clone()), window, cx)
-                                                    }))
-                                                    .child(if zh { "从这里分叉" } else { "Fork from here" }),
-                                            )
-                                        }),
-                                )
-                                .when(!footer.is_empty(), |s| {
-                                    s.child(
-                                        div()
-                                            .id(SharedString::from(format!("attribution-{}", turn.key)))
-                                            .accessibility_id(format!("attribution-{}", turn.key))
-                                            .role(Role::Group)
-                                            .mt(px(24.))
-                                            .text_size(px(11.))
-                                            .text_color(p.muted)
-                                            .child(SharedString::from(footer)),
-                                    )
-                                }),
-                        )
-                    }),
+                    .when_some(footer, |row, footer| row.child(footer)),
             )
             .into_any_element()
     }

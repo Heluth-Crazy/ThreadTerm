@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use threadterm_client::protocol::{ChatItem, ChatPart};
+use threadterm_client::protocol::{ChatItem, ChatPart, ChatTurnReview};
 
 /// An image attached to a user message: inline (`data.images`) or kept by the runtime (`data.imageRefs`, read with
 /// `chat.image.read`), as `chatImages.ts` describes.
@@ -167,6 +167,8 @@ pub struct Turn {
     pub usage: Vec<String>,
     /// The provider's turn id (what `chat.cancel` stops).
     pub turn_id: Option<String>,
+    /// Captured checkpoints and file count for this turn's review.
+    pub review: Option<ChatTurnReview>,
     /// Requests for the user still open in this turn, and decided ones (shown in the fold).
     pub approvals: Vec<Approval>,
 }
@@ -354,7 +356,7 @@ fn tool_step(part: &ChatPart, item_id: &str, part_index: usize, zh: bool) -> Ste
             a.iter().filter_map(|f| f.get("path").and_then(|p| p.as_str()).map(str::to_owned)).collect::<Vec<_>>()
         });
         let detail = find(&["file_path", "filePath", "path"]).or_else(|| files.filter(|f| !f.is_empty()).map(|f| f.join(", ")));
-        ("edit", say("Edit", "修改"), detail.map(short))
+        ("edit", say("Edit", "编辑"), detail.map(short))
     } else if lower.contains("grep") || lower.contains("glob") || lower.contains("search") || lower.starts_with("web") {
         ("search", say("Search", "搜索"), find(&["pattern", "query", "glob", "url"]).map(short))
     } else if lower.contains("read") || lower == "view" || lower == "open" {
@@ -598,6 +600,7 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
         status,
         usage: usage_segments(body, zh),
         turn_id: body.iter().rev().find_map(|item| item.turn_id.clone()),
+        review: body.iter().rev().find_map(|item| item.turn_review.clone()),
         approvals,
     }
 }
@@ -808,6 +811,30 @@ mod tests {
         assert_eq!(blocks[1], ("Result", "contents".to_owned()));
         part.data.as_mut().unwrap()["resultRedacted"] = json!(true);
         assert_eq!(super::tool_blocks(&part, false)[0], ("Page data", "Unavailable".to_owned()));
+    }
+
+    #[test]
+    fn tool_steps_use_an_action_and_target_instead_of_protocol_names() {
+        let saved = item(json!({"id":"a","role":"assistant","parts":[
+            {"type":"tool","toolName":"read_file","data":{"arguments":{"path":"README.md"}}},
+            {"type":"tool","toolName":"commandExecution","data":{"command":"npm test"}},
+            {"type":"tool","toolName":"fileChange","data":{"changes":[{"path":"auth.ts"}]}}
+        ]}));
+        let turns = segment(&[saved], true);
+        let steps = &turns[0].fold.as_ref().unwrap().steps;
+        assert_eq!((steps[0].title.as_str(), steps[0].detail.as_deref()), ("读取", Some("README.md")));
+        assert_eq!((steps[1].title.as_str(), steps[1].detail.as_deref()), ("运行", Some("npm test")));
+        assert_eq!((steps[2].title.as_str(), steps[2].detail.as_deref()), ("编辑", Some("auth.ts")));
+    }
+
+    #[test]
+    fn captured_turn_review_stays_with_its_turn() {
+        let saved = item(json!({"id":"a","role":"assistant","turnId":"t","turnReview":{
+            "from":"checkpoint-before","to":"checkpoint-after","fileCount":3
+        },"parts":[]}));
+        let turns = segment(&[saved], true);
+        let review = turns[0].review.as_ref().unwrap();
+        assert_eq!((review.from.as_str(), review.to.as_str(), review.file_count), ("checkpoint-before", "checkpoint-after", 3));
     }
 
     #[test]

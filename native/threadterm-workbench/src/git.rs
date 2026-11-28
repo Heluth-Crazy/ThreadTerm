@@ -588,6 +588,36 @@ impl Workbench {
         self.load_review(cx);
         cx.notify();
     }
+
+    /// Opens a file in the exact checkpoint pair captured with a turn.
+    /// It must not derive `to` from the current review ordering.
+    pub fn open_turn_review_diff(
+        &mut self,
+        path: String,
+        from: String,
+        to: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_view(View::AgentChanges, cx);
+        self.open_diff(
+            Target::Review {
+                path,
+                from,
+                to: Some(to),
+            },
+            cx,
+        );
+    }
+
+    /// The shell content router carries the sidebar's immutable checkpoint
+    /// pair as `checkpoint:<from>:<to>` without exposing `Target`.
+    pub fn open_review_diff_scope(&mut self, path: String, scope: &str, cx: &mut Context<Self>) {
+        let Some((from, to)) = checkpoint_pair(scope) else {
+            return;
+        };
+        self.open_turn_review_diff(path, from.to_owned(), to.to_owned(), cx);
+    }
+
     pub(super) fn create_review_checkpoint(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
@@ -686,5 +716,24 @@ fn status_selection_paths(status: &Status) -> (HashSet<String>, HashSet<String>,
     (staged, changes, untracked)
 }
 
+fn checkpoint_pair(scope: &str) -> Option<(&str, &str)> {
+    scope.strip_prefix("checkpoint:")?.split_once(':')
+}
+
 #[cfg(test)]
 mod scm_tests;
+
+#[cfg(test)]
+mod turn_range_tests {
+    use super::checkpoint_pair;
+
+    #[test]
+    fn content_scope_keeps_both_captured_checkpoints() {
+        assert_eq!(
+            checkpoint_pair("checkpoint:before:after"),
+            Some(("before", "after"))
+        );
+        assert_eq!(checkpoint_pair("checkpoint:before"), None);
+        assert_eq!(checkpoint_pair("branch"), None);
+    }
+}

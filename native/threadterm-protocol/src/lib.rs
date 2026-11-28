@@ -100,7 +100,7 @@ pub struct SessionDelegation {
 }
 
 /// A turn's captured change: checkpoints before and after it and how many files differ.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)] // ux-w3: Turn retains the captured review range.
 #[serde(rename_all = "camelCase")]
 pub struct ChatTurnReview {
     pub from: String,

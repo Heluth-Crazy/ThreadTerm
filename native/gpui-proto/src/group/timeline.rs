@@ -161,9 +161,12 @@ impl Room {
         for (i, url) in o.urls.iter().enumerate() {
             let url = url.clone();
             let safe = url.starts_with("https://") || url.starts_with("http://");
+            let shell = self.shell.clone();
             links = links.child(
                 button(format!("url-{}-{i}", m.id), url.clone(), p, safe)
-                    .when(safe, |b| b.on_click(move |_, _, cx| cx.open_url(&url))),
+                    .when(safe, |b| b.on_click(move |_, window, cx| {
+                        let _ = shell.update(cx, |shell, cx| shell.open_link(url.clone(), window, cx));
+                    })),
             );
         }
         out = out.child(links);
@@ -324,6 +327,7 @@ impl Room {
                 .map(|m| m.provider.as_str())
                 .unwrap_or("shell");
             let link_room = cx.weak_entity();
+            let link_shell = self.shell.clone();
             let key = format!("reply-{}", m.id);
             let expanded = self.expanded.contains(&key);
             let overflow = self.overflowing.contains(&key);
@@ -373,7 +377,7 @@ impl Room {
                             .image_source(|_| ImageSource::Custom(std::sync::Arc::new(|_, _| None)))
                             .on_link_click(move |href, _, w, cx| {
                                 if href.starts_with("https://") || href.starts_with("http://") {
-                                    cx.open_url(href);
+                                    let _ = link_shell.update(cx, |s, cx| s.open_link(href.to_string(), w, cx));
                                 } else if model::relative_file(href) {
                                     let _ = link_room.update(cx, |s, cx| s.open_output(href.to_string(), w, cx));
                                 }
