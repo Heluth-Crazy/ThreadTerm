@@ -25,6 +25,7 @@ mod store;
 mod stress;
 mod tiles;
 mod turns;
+mod widgets_status; // ux-w4: shared status words in pages
 
 use std::sync::Arc;
 use std::time::Instant;

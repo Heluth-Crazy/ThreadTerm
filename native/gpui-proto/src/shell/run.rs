@@ -722,6 +722,18 @@ impl Shell {
         .detach();
     }
 
+    // ux-w4: rerun exactly the verification entry displayed in this folder.
+    pub(super) fn rerun_review(&mut self, entry_id: &str, cx: &mut Context<Self>) {
+        let Some(scope) = RunScope::current(self) else { return };
+        let entry = RunEntry {
+            command_id: entry_id.to_owned(),
+            name: if self.zh { "重跑验证" } else { "Rerun verification" }.to_owned(),
+            command: String::new(),
+            group: String::new(),
+        };
+        self.run(scope, entry, cx);
+    }
+
     fn run_recent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scope) = RunScope::current(self) else {
             return;

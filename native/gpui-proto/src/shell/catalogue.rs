@@ -789,7 +789,8 @@ impl Shell {
                 })
         };
         let store = self.store.read(cx);
-        let terminals = store.sessions.iter().filter(|s| store.current_terminal(s)).count();
+        let terminals = store.catalogue_count(); // ux-w4: identical default catalogue predicate
+        let pending = store.pending_count(); // ux-w4
         let unread = store
             .inbox_items
             .iter()
@@ -1017,13 +1018,13 @@ impl Shell {
                     .child(nav_row(
                         "inbox",
                         "inbox",
-                        if zh { "待处理" } else { "Inbox" }.into(),
-                        (self.inbox > 0).then(|| self.inbox.to_string()),
+                        if zh { "需要我" } else { "Needs me" }.into(),
+                        (pending > 0).then(|| pending.to_string()),
                     ))
                     .child(nav_row(
                         "terminals",
                         "square-terminal",
-                        if zh { "所有终端" } else { "Terminals" }.into(),
+                        if zh { "全部会话" } else { "All sessions" }.into(),
                         (terminals > 0).then(|| terminals.to_string()),
                     ))
                     .child(

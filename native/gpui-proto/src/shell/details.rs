@@ -533,7 +533,7 @@ impl Shell {
                 .child(label)
         };
         let choices = [
-            ("none", t("No intent", "无")),
+            ("none", t("No tags", "无标签")),
             ("review", t("Review", "评审")),
             ("fix", t("Fix", "修复")),
             ("research", t("Research", "调研")),
@@ -604,32 +604,30 @@ impl Shell {
                         }),
                     ),
             )
-            .child(
-                div()
-                    .mt(px(10.))
-                    .line_height(px(16.))
-                    .text_size(px(12.))
-                    .text_color(p.muted)
-                    .child(t("Intent", "意图")),
-            )
-            .child(
+            // ux-w4: the runtime stores one legacy intent value. Display it as
+            // an editable tag alongside the other organization controls.
+            .child(div().mt(px(10.)).flex().items_center().child(
                 div()
                     .id("details-intent")
                     .accessibility_id("details-intent")
                     .role(Role::ComboBox)
-                    .aria_label(t("Intent", "意图"))
+                    .aria_label(format!("{} · {}", t("Tags", "标签"), choices[index].1))
                     .aria_expanded(open)
                     .tab_index(0)
-                    .mt(px(5.))
                     .h(px(24.))
                     .px(px(8.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.control)
+                    .rounded(px(12.))
+                    .gap(px(5.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(if index == 0 { p.soft } else { p.primary.opacity(0.12) })
+                    .text_color(if index == 0 { p.muted } else { p.primary })
                     .flex()
                     .items_center()
                     .cursor_pointer()
+                    .hover(move |s| s.bg(p.primary.opacity(0.18)))
+                    .active(move |s| s.bg(p.primary.opacity(0.24)))
+                    .focus_visible(move |s| s.border_2().border_color(p.primary))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.detail_state.intent_menu_open = !open;
                         s.detail_state.intent_index = index;
@@ -675,13 +673,15 @@ impl Shell {
                         cx.stop_propagation();
                         cx.notify();
                     }))
-                    .child(div().flex_1().text_size(px(12.5)).child(choices[index].1))
-                    .child(icon("chevrons-up-down", 11., p.muted)),
-            )
+                    .child(icon(if index == 0 { "plus" } else { "tag" }, 12., if index == 0 { p.muted } else { p.primary }))
+                    .child(if index == 0 { t("Add tag", "添加标签") } else { choices[index].1 })
+                    .child(icon("chevron-down", 10., p.muted)),
+            ))
             .when(open, |el| {
                 el.child(
                     div()
                         .id("details-intent-menu")
+                        .accessibility_id("details-intent-menu")
                         .role(Role::ListBox)
                         .rounded(px(6.))
                         .bg(p.raised)
@@ -695,6 +695,7 @@ impl Shell {
                         .children(choices.into_iter().enumerate().map(|(i, (value, label))| {
                             div()
                                 .id(format!("details-intent-{value}"))
+                                .accessibility_id(format!("details-tag-{value}"))
                                 .role(Role::ListBoxOption)
                                 .aria_selected(i == index)
                                 .h(px(24.))

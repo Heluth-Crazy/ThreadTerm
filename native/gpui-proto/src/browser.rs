@@ -267,6 +267,32 @@ impl Browser {
         }
     }
 
+    // ux-stub: W2 restores the session browser or focuses its empty address bar.
+    pub(crate) fn focus_current(&self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if self.url.is_some() && let Some(page) = self.page.borrow().as_ref() {
+            let _ = page.focus();
+            return;
+        }
+        self.address.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    // ux-stub: W2's browser exposes this same native focus check.
+    pub(crate) fn page_has_focus(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows as _;
+            use windows_sys::Win32::UI::{Input::KeyboardAndMouse::GetFocus, WindowsAndMessaging::IsChild};
+            let page = self.page.borrow();
+            let Some(page) = page.as_ref() else { return false };
+            let child = page.hwnd().0;
+            let focused = unsafe { GetFocus() };
+            focused == child || unsafe { IsChild(child, focused) != 0 }
+        }
+        #[cfg(not(windows))]
+        { false }
+    }
+
     fn hide_page(&self) {
         #[cfg(windows)]
         {

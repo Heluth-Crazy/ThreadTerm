@@ -5,7 +5,10 @@
 //! late receipt cannot replace newer user state.
 
 use super::queue::{RemoveFailure, remove_failure};
-use super::{DraftRestoreAction, draft_restore_action, group_delivery_parts, unseen_older_items};
+use super::{
+    DraftRestoreAction, draft_restore_action, group_delivery_parts,
+    transcript_reveal_fraction, unseen_older_items,
+};
 use threadterm_client::protocol::ChatItem;
 
 fn item(id: &str) -> ChatItem {
@@ -76,4 +79,18 @@ fn initial_group_delivery_header_is_folded_without_hiding_the_human_message() {
         ))
     );
     assert!(group_delivery_parts("Follow-up: check the test result.").is_none());
+}
+
+#[test]
+fn catalogue_jump_targets_a_late_sentence_inside_a_long_multi_item_turn() {
+    let parse = |value| serde_json::from_value(value).unwrap();
+    let long_first = "first ".repeat(800);
+    let long_last = format!("{}needle at the end", "last ".repeat(800));
+    let items = vec![
+        parse(serde_json::json!({"id":"u","role":"user","parts":[{"type":"text","text":"question"}]})),
+        parse(serde_json::json!({"id":"a1","role":"assistant","parts":[{"type":"text","text":long_first}]})),
+        parse(serde_json::json!({"id":"a2","role":"assistant","parts":[{"type":"text","text":long_last}]})),
+    ];
+    let fraction = transcript_reveal_fraction(&items, "a2", "needle", false).unwrap();
+    assert!(fraction > 0.9, "late result should reveal near turn end: {fraction}");
 }

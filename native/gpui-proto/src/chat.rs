@@ -177,6 +177,11 @@ pub struct ChatView {
     earlier_failed: bool,
     split_anchor: Option<(ListOffset, Pixels)>,
     history_generation: u64,
+    /// A catalogue search result can point into a paged transcript. It stays
+    /// local to this view and is cleared as soon as the exact item is found.
+    jump_target: Option<TranscriptJump>,
+    /// Pending second-stage reveal after the containing virtual turn is laid out.
+    jump_reveal: Option<(usize, f32)>,
     opened: Instant,
     /// How long the first page took: request, parse, segmentation (ms), and the first frame after it.
     pub timing: Option<(u128, u128)>,
@@ -304,6 +309,8 @@ impl ChatView {
             earlier_failed: false,
             split_anchor: None,
             history_generation: 0,
+            jump_target: None,
+            jump_reveal: None,
             opened: Instant::now(),
             timing: None,
             first_frame_pending: false,
@@ -403,6 +410,66 @@ impl ChatView {
 
     pub fn composer(&self) -> &Entity<TextareaState> {
         &self.composer
+    }
+
+    /// Brings a known transcript item into view. Catalogue results only expose
+    /// item ids that were returned by the runtime, so this never guesses an
+    /// adjacent turn when a transcript has changed underneath the page.
+    pub(crate) fn jump_to_item(
+        &mut self,
+        item_id: &str,
+        query: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.jump_target = Some(TranscriptJump {
+            item_id: item_id.to_owned(),
+            query: query.to_owned(),
+        });
+        self.jump_reveal = None;
+        self.earlier_failed = false;
+        self.jump_to_loaded_item(cx)
+    }
+
+    fn jump_to_loaded_item(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.jump_target.clone() else {
+            return false;
+        };
+        let Some(item) = self
+            .items
+            .iter()
+            .position(|item| item.id == target.item_id)
+        else {
+            if self.has_earlier && !self.loading_earlier {
+                self.load_earlier(cx);
+            }
+            return false;
+        };
+        let turn = self
+            .starts
+            .partition_point(|&start| start <= item)
+            .saturating_sub(1);
+        let start = self.starts[turn];
+        let end = self
+            .starts
+            .get(turn + 1)
+            .copied()
+            .unwrap_or(self.items.len());
+        let fraction = transcript_reveal_fraction(
+            &self.items[start..end],
+            &target.item_id,
+            &target.query,
+            self.zh,
+        )
+        .unwrap_or(0.);
+        self.list.set_follow_mode(FollowMode::Normal);
+        self.list.scroll_to(ListOffset {
+            item_ix: turn,
+            offset_in_item: px(0.),
+        });
+        self.jump_target = None;
+        self.jump_reveal = Some((turn, fraction));
+        cx.notify();
+        true
     }
     pub fn attach_file_context(&mut self, context: FileContext, cx: &mut Context<Self>) { // parity-p3
         if let Err(message) = FileContext::attach_to_draft(&self.session_id, &mut self.file_contexts, context, self.zh) { self.notice = Some(message); } // parity-p3
@@ -528,6 +595,7 @@ impl ChatView {
         self.rebuild();
         self.list.reset(self.turns.len());
         self.phase = Phase::Ready;
+        self.jump_to_loaded_item(cx);
         self.timing = Some((self.opened.elapsed().as_millis(), 0));
         self.first_frame_pending = true;
         cx.notify();
@@ -597,6 +665,10 @@ impl ChatView {
                 }
             }
         }
+        // A result from the catalogue may be in a preceding snapshot page.
+        // Continue page-by-page until that exact message is available, then
+        // stop rather than leaving a partial, nearby result selected.
+        self.jump_to_loaded_item(cx);
         cx.notify();
     }
 
@@ -2563,6 +2635,66 @@ fn unseen_older_items(existing: &[ChatItem], page: Vec<ChatItem>) -> Vec<ChatIte
     page.into_iter().filter(|item| !known.contains(item.id.as_str())).collect()
 }
 
+#[derive(Clone)]
+struct TranscriptJump {
+    item_id: String,
+    query: String,
+}
+
+/// Estimate the matching sentence's position inside a rendered turn. The
+/// actual pixel offset is applied only after the virtual item has been measured.
+/// Folded commentary/tool prose returns `None` and falls back to the turn start.
+fn transcript_reveal_fraction(
+    items: &[ChatItem],
+    item_id: &str,
+    query: &str,
+    zh: bool,
+) -> Option<f32> {
+    let target = items.iter().find(|item| item.id == item_id)?;
+    let turn = turns::build_turn(items, zh);
+    let user = turn.user.as_deref().unwrap_or_default();
+    let answer = turn.answer.as_str();
+    let total = user.chars().count() + answer.chars().count();
+    if total == 0 {
+        return Some(0.);
+    }
+    let query = query.trim().to_lowercase();
+    let within = |text: &str| {
+        if query.is_empty() {
+            return 0.;
+        }
+        let lower = text.to_lowercase();
+        lower
+            .find(&query)
+            .map(|at| at as f32 / lower.len().max(1) as f32)
+            .unwrap_or(0.)
+    };
+    if items
+        .first()
+        .is_some_and(|item| item.id == item_id && item.role == "user")
+    {
+        let position = within(user) * user.chars().count() as f32;
+        return Some((position / total as f32).clamp(0., 0.98));
+    }
+    for text in target
+        .parts
+        .iter()
+        .filter(|part| part.kind == "text")
+        .filter_map(|part| part.text.as_deref())
+        .filter(|text| !text.trim().is_empty())
+    {
+        let Some(answer_at) = answer.find(text) else {
+            continue;
+        };
+        let before = answer[..answer_at].chars().count() as f32;
+        let position = user.chars().count() as f32
+            + before
+            + within(text) * text.chars().count() as f32;
+        return Some((position / total as f32).clamp(0., 0.98));
+    }
+    None
+}
+
 /// `chatState.ts::upsertChatItem`.
 fn upsert(items: &mut Vec<ChatItem>, item: ChatItem) {
     let index = items.iter().position(|existing| existing.id == item.id);
@@ -2579,6 +2711,21 @@ fn upsert(items: &mut Vec<ChatItem>, item: ChatItem) {
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
+        if let Some((turn, fraction)) = self.jump_reveal.take() {
+            cx.on_next_frame(window, move |this, _, cx| {
+                if let Some(bounds) = this.list.bounds_for_item(turn) {
+                    let offset =
+                        px((f32::from(bounds.size.height) * fraction - 48.).max(0.));
+                    this.list.scroll_to(ListOffset {
+                        item_ix: turn,
+                        offset_in_item: offset,
+                    });
+                } else {
+                    this.jump_reveal = Some((turn, fraction));
+                }
+                cx.notify();
+            });
+        }
         if let Some((target, previous_height)) = self.split_anchor.take() {
             cx.on_next_frame(window, move |this, _, cx| {
                 let current = this.list.logical_scroll_top();

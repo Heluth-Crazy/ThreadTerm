@@ -27,6 +27,9 @@ mod navigation;
 mod header;
 mod overview;
 mod command;
+pub mod sidebar_views; // ux-w4
+pub mod content; // ux-w4
+mod review_host; // ux-w4
 mod details;
 mod menus;
 mod settle;
@@ -155,6 +158,8 @@ pub struct Shell {
     settle_notice_task: Option<Task<()>>,
     /// The command palette (Ctrl K / 搜索), while open.
     command: Option<command::Command>,
+    review_host: review_host::ReviewHost, // ux-w4
+    git_sidebar_visible: bool, // ux-stub: W1 sidebar view
     /// The bell's notifications popover.
     notifications_open: bool,
     /// The sidebar is hidden (the header's panel button brings it back).
@@ -222,6 +227,9 @@ impl Shell {
                 {
                     workbench.update(cx, |workbench, cx| workbench.set_client(client, cx));
                 }
+                if matches!(event, StoreEvent::Ready) {
+                    this.reconnect_reviews(cx); // ux-w4
+                }
                 this.sync(cx);
                 if matches!(event, StoreEvent::Ready) && this.store.read(cx).is_peer() {
                     // Output authentication is bound to the new control group after a reconnect.
@@ -238,6 +246,7 @@ impl Shell {
             StoreEvent::Lease(_) => this.sync(cx),
             StoreEvent::Runtime(event) => {
                 this.notify(event, window, cx);
+                this.refresh_reviews(event, cx); // ux-w4
                 if event.event == "state.changed" && event.data["kind"] == "git" {
                     this.invalidate_header_git(event.data["projectId"].as_str(), event.data["worktreePath"].as_str(), cx);
                 }
@@ -333,6 +342,8 @@ impl Shell {
             settle_notice: None,
             settle_notice_task: None,
             command: None,
+            review_host: Default::default(), // ux-w4
+            git_sidebar_visible: false, // ux-stub
             notifications_open: false,
             sidebar_collapsed: false,
             focus: cx.focus_handle(),
@@ -757,7 +768,7 @@ impl Shell {
         match page {
             Page::Landing if self.landing.is_none() => self.landing = Some(cx.new(|cx| workbench_landing::WorkbenchLanding::new(store, shell, p, window, cx))), // parity-p4
             Page::Inbox if self.inbox_page.is_none() => self.inbox_page = Some(cx.new(|cx| InboxPage::new(store, shell, p, window, cx))), // parity-p4
-            Page::Terminals => self.terminals_page = Some(cx.new(|cx| TerminalsPage::new(store, shell, p, window, cx))), // parity-p4
+            Page::Terminals if self.terminals_page.is_none() => self.terminals_page = Some(cx.new(|cx| TerminalsPage::new(store, shell, p, window, cx))), // parity-p4
             _ => {}
         }
         self.visible_room(None, cx);
@@ -845,6 +856,25 @@ impl Shell {
         self.sync_browser_scope(window, cx);
         if focus_session { self.focus_session(window, cx); }
         cx.notify();
+    }
+
+    // ux-w4: catalogue text matches identify a concrete chat item. Open the
+    // owning session once, then let its paged transcript locate that item.
+    // Later paging stays in the view and never opens a different session.
+    pub(crate) fn open_session_message(
+        &mut self,
+        session_id: String,
+        item_id: String,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_session(session_id.clone(), window, cx);
+        if let Some(view) = self.views.get(&session_id).cloned() {
+            view.update(cx, |view, cx| {
+                view.jump_to_item(&item_id, &query, cx);
+            });
+        }
     }
 
     fn ensure_session_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1255,6 +1285,7 @@ impl Render for Shell {
             self.open_session(id, window, cx);
         }
         self.sync_panel_if_needed(window, cx);
+        let review_sidebar = self.git_sidebar_visible.then(|| self.review_sidebar(window, cx)); // ux-w4
         self.sync_header_git(cx);
         self.sync_browser_scope(window, cx);
         self.update_overlay_focus(window, cx);
@@ -1440,7 +1471,7 @@ impl Render for Shell {
             .child(div().size_full().when(framed, |el| el.p(px(10.)))
                 .child(div().relative().size_full().flex().bg(p.bg)
                     .when(framed, |el| el.border_1().border_color(p.border).rounded(px(10.)).overflow_hidden())
-            .when(!self.sidebar_collapsed && !self.fullscreen, |this| this.child(self.sidebar(window, cx)))
+            .when(!self.sidebar_collapsed && !self.fullscreen, |this| this.child(review_sidebar.unwrap_or_else(|| self.sidebar(window, cx).into_any_element()))) // ux-stub
             .child(
                 div()
                     .flex_1()
