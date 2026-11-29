@@ -1,6 +1,6 @@
 use super::{
-    commit_diff_params, compare_diff_params, compare_files_params, selected_commit_payload,
-    status_selection_paths,
+    all_staged_commit_payload, commit_diff_params, compare_diff_params, compare_files_params,
+    selected_commit_payload, status_selection_paths,
 };
 use crate::{
     model::{Pair, Status},
@@ -48,6 +48,37 @@ fn selected_commit_payload_requires_a_supported_snapshot_and_staged_selection() 
     assert!(selected_commit_payload(&status, &HashSet::from(["working.rs".into()]), "x").is_none());
     status.selected_commit.as_mut().unwrap()["supported"] = json!(false);
     assert!(selected_commit_payload(&status, &HashSet::from(["working.rs".into()]), "x").is_none());
+}
+
+#[test]
+fn selected_commit_payload_deduplicates_duplicate_status_paths() {
+    let status = status(json!([
+        {"path":"same.rs","indexStatus":"M","worktreeStatus":" ","untracked":false},
+        {"path":"same.rs","indexStatus":"M","worktreeStatus":"M","untracked":false}
+    ]));
+    let payload =
+        selected_commit_payload(&status, &HashSet::from(["same.rs".into()]), "same").unwrap();
+    assert_eq!(payload["selected"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn all_staged_payload_uses_the_same_verified_snapshot() {
+    let status = status(json!([
+        {"path":"staged.rs","indexStatus":"M","worktreeStatus":" ","untracked":false},
+        {"path":"both.rs","indexStatus":"M","worktreeStatus":"M","untracked":false},
+        {"path":"working.rs","indexStatus":" ","worktreeStatus":"M","untracked":false}
+    ]));
+    let payload = all_staged_commit_payload(&status, "all").unwrap();
+    assert_eq!(payload["message"], "all");
+    assert_eq!(payload["expectedIndexFingerprint"], "b".repeat(64));
+    assert_eq!(payload["selected"].as_array().unwrap().len(), 2);
+    assert!(
+        payload["selected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["path"] != "working.rs")
+    );
 }
 
 #[test]

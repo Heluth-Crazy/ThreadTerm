@@ -45,11 +45,14 @@ fn selected_commit_payload(
     if !snapshot["supported"].as_bool().unwrap_or(false) {
         return None;
     }
+    let mut seen = HashSet::new();
     let selected = status
         .changes
         .iter()
         .filter(|change| {
-            selected_staged.contains(&change.path) && change.groups().contains(&Group::Staged)
+            selected_staged.contains(&change.path)
+                && change.groups().contains(&Group::Staged)
+                && seen.insert(change.path.clone())
         })
         .map(|change| {
             let mut entry = json!({"path": change.path, "indexStatus": change.index_status});
@@ -67,6 +70,16 @@ fn selected_commit_payload(
             "expectedIndexFingerprint": index_fingerprint,
         })
     })
+}
+
+fn all_staged_commit_payload(status: &Status, message: &str) -> Option<Value> {
+    let staged = status
+        .changes
+        .iter()
+        .filter(|change| change.groups().contains(&Group::Staged))
+        .map(|change| change.path.clone())
+        .collect::<HashSet<_>>();
+    selected_commit_payload(status, &staged, message)
 }
 
 fn compare_files_params(compare: &crate::scm_compare::CompareState) -> Value {
@@ -115,6 +128,13 @@ impl Workbench {
         cx.notify();
     }
     pub(super) fn load_status(&mut self, cx: &mut Context<Self>) {
+        // A refresh supersedes the displayed index snapshot immediately. Keep
+        // commit/stage actions fenced until the runtime returns a new one.
+        self.status = None;
+        self.status_fresh = false;
+        self.status_refresh_failed = false;
+        self.confirm = None;
+        self.scm.actions.amend_subject = None;
         self.request(
             "status",
             self.client.call("git.status", self.scope.params(json!({}))),
@@ -130,6 +150,8 @@ impl Workbench {
                     .selected_untracked
                     .retain(|path| untracked.contains(path));
                 this.status = Some(status);
+                this.status_fresh = true;
+                this.status_refresh_failed = false;
             },
             cx,
         );
@@ -262,22 +284,17 @@ impl Workbench {
         );
     }
     fn commit_with_options(&mut self, amend: bool, push: bool, cx: &mut Context<Self>) {
-        if self.busy || self.confirm.is_some() {
+        if !amend {
+            self.commit_all_staged(push, cx);
+            return;
+        }
+        if self.busy || self.confirm.is_some() || !self.status_fresh {
             return;
         }
         let msg = self.message.read(cx).value().trim().to_owned();
         if msg.is_empty() {
             self.issue = Some(self.t("Enter a commit message.", "请输入提交说明。").into());
             cx.notify();
-            return;
-        }
-        let has_staged = self.status.as_ref().is_some_and(|status| {
-            status
-                .changes
-                .iter()
-                .any(|change| change.groups().contains(&Group::Staged))
-        });
-        if !amend && !has_staged {
             return;
         }
         self.busy = true;
@@ -304,31 +321,20 @@ impl Workbench {
         self.commit_with_options(true, false, cx);
     }
     pub(super) fn commit(&mut self, cx: &mut Context<Self>) {
+        if !self.status_fresh {
+            return;
+        }
         if self.commit_selected(cx) {
             return;
         }
-        if self.busy
-            || self.confirm.is_some()
-            || !self.status.as_ref().is_some_and(|status| {
-                status
-                    .changes
-                    .iter()
-                    .any(|change| change.groups().contains(&Group::Staged))
-            })
-        {
-            return;
-        }
-        let message = self.message.read(cx).value().trim().to_owned();
-        if message.is_empty() {
-            self.issue = Some(self.t("Enter a commit message.", "请输入提交说明。").into());
-            cx.notify();
-            return;
-        }
-        self.mutation("git.commit", json!({"message": message}), cx);
+        self.commit_all_staged(false, cx);
     }
     pub(super) fn commit_selected(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.scm.selected_staged.is_empty() || self.busy || self.confirm.is_some() {
+        if self.scm.selected_staged.is_empty() {
             return false;
+        }
+        if !self.status_fresh || self.busy || self.confirm.is_some() {
+            return true;
         }
         let message = self.message.read(cx).value().trim().to_owned();
         if message.is_empty() {
@@ -367,6 +373,50 @@ impl Workbench {
             cx,
         );
         true
+    }
+    fn commit_all_staged(&mut self, push: bool, cx: &mut Context<Self>) {
+        if !self.status_fresh || self.busy || self.confirm.is_some() {
+            return;
+        }
+        let message = self.message.read(cx).value().trim().to_owned();
+        if message.is_empty() {
+            self.issue = Some(self.t("Enter a commit message.", "请输入提交说明。").into());
+            cx.notify();
+            return;
+        }
+        let Some(status) = &self.status else {
+            return;
+        };
+        let Some(mut payload) = all_staged_commit_payload(status, &message) else {
+            self.issue = Some(
+                self.t(
+                    "Verified commits are not available for this repository.",
+                    "此仓库无法进行已验证提交。",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        };
+        payload["operationId"] = json!(uuid::Uuid::new_v4().to_string());
+        self.busy = true;
+        self.issue = None;
+        self.request(
+            "mutation",
+            self.client
+                .request("git.commit.selected", self.scope.params(payload)),
+            move |this, _: Value, cx| {
+                this.scm.selected_staged.clear();
+                this.reset_message(cx);
+                this.branches = None;
+                this.scm.branch_menu_open = false;
+                this.refresh(cx);
+                if push {
+                    this.prepare_push(cx);
+                }
+            },
+            cx,
+        );
     }
     pub(super) fn open_diff(&mut self, target: Target, cx: &mut Context<Self>) {
         // ux-w2 · retain the exact index/checkpoint/base selected in the list.
@@ -465,7 +515,10 @@ impl Workbench {
                 pair.old_text.clear();
                 if pair.binary {
                     // git.diff also marks a pair binary when only its index side is binary.
-                    if let Ok(document) = client.call::<Document>("filesystem.read", file_params).await {
+                    if let Ok(document) = client
+                        .call::<Document>("filesystem.read", file_params)
+                        .await
+                    {
                         pair.new_text = document.content;
                         pair.binary = false;
                     }
@@ -516,6 +569,9 @@ impl Workbench {
         )
     }
     pub(super) fn stage(&mut self, path: String, group: Group, cx: &mut Context<Self>) {
+        if !self.status_fresh {
+            return;
+        }
         if group != Group::Conflicts {
             let method = if group == Group::Staged {
                 "git.unstage"
@@ -633,10 +689,11 @@ impl Workbench {
             self.client
                 .call("review.list", json!({"sessionId":session})),
             |this, r: Review, cx| {
-                let ready = r
-                    .checkpoints
-                    .iter()
-                    .filter(|c| r.available && c.status == "ready");
+                let ready = r.checkpoints.iter().filter(|c| {
+                    r.available
+                        && c.status == "ready"
+                        && crate::review::checkpoint_end(&r, &c.id).is_some()
+                });
                 let selected = this
                     .checkpoint
                     .as_ref()
@@ -655,10 +712,27 @@ impl Workbench {
         )
     }
     pub(super) fn review_checkpoint(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(to) = self
+            .review
+            .as_ref()
+            .and_then(|review| crate::review::checkpoint_end(review, &id))
+        else {
+            self.checkpoint = None;
+            self.review_files = None;
+            self.issue = Some(
+                self.t(
+                    "This checkpoint range is unavailable because its next checkpoint failed.",
+                    "后一检查点失败，无法读取此检查点范围。",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        };
         self.checkpoint = Some(id.clone());
         self.review_files = None;
         let mut args = json!({"sessionId":self.session,"from":id});
-        if let Some(to) = self.review.as_ref().and_then(|review| review.end_of(&id)) {
+        if let Some(to) = to {
             args["to"] = json!(to);
         }
         self.request(
@@ -729,8 +803,19 @@ impl Workbench {
             ReviewScope::Uncommitted if review.available => json!({"kind":"uncommitted"}),
             ReviewScope::Turn => {
                 let Some(from) = &self.checkpoint else { return };
+                let Some(to) = crate::review::checkpoint_end(review, from) else {
+                    self.issue = Some(
+                        self.t(
+                            "This checkpoint range is unavailable because its next checkpoint failed.",
+                            "后一检查点失败，无法审查此检查点范围。",
+                        )
+                        .into(),
+                    );
+                    cx.notify();
+                    return;
+                };
                 let mut scope = json!({"kind":"checkpoints","from":from});
-                if let Some(to) = review.end_of(from) {
+                if let Some(to) = to {
                     scope["to"] = json!(to);
                 }
                 scope

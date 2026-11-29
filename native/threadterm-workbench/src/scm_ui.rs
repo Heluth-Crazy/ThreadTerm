@@ -184,9 +184,29 @@ impl Workbench {
             ScmSurface::Changes => {}
         }
         let Some(status) = &self.status else {
-            return surface()
-                .child(self.note(self.t("Loading…", "正在加载…")))
-                .into_any_element();
+            let body = surface().child(self.note(if self.status_refresh_failed {
+                self.t(
+                    "The staging list could not be refreshed.",
+                    "暂存清单未能刷新。",
+                )
+            } else {
+                self.t("Loading…", "正在加载…")
+            }));
+            return if self.status_refresh_failed {
+                body.child(
+                    self.text_button(
+                        "retry-status",
+                        self.t(
+                            "Staging list could not refresh · Retry",
+                            "暂存清单未能刷新 · 重试",
+                        ),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.load_status(cx))),
+                )
+                .into_any_element()
+            } else {
+                body.into_any_element()
+            };
         };
         let mut body = column()
             .id("source-control")
@@ -637,12 +657,11 @@ impl Workbench {
             .filter(|change| change.groups().contains(&Group::Staged))
             .collect();
         let disabled = self.busy
+            || !self.status_fresh
             || staged.is_empty()
-            || (!self.scm.selected_staged.is_empty()
-                && !status
-                    .selected_commit
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot["supported"] == true));
+            || !status.selected_commit.as_ref().is_some_and(|snapshot| {
+                snapshot["supported"] == true && snapshot["indexFingerprint"].as_str().is_some()
+            });
         let commit = self
             .text_button(
                 "commit",
@@ -660,7 +679,12 @@ impl Workbench {
             .opacity(if disabled { 0.45 } else { 1. })
             .disabled(disabled)
             .on_click(cx.listener(|this, _, _, cx| this.commit(cx)));
-        let more = self.commit_menu(!staged.is_empty(), status.upstream.is_none(), cx);
+        let more = self.commit_menu(
+            !staged.is_empty() && !disabled,
+            status.upstream.is_none(),
+            self.status_fresh,
+            cx,
+        );
         let field = column()
             .h(px(85.))
             .rounded(px(8.))
@@ -911,17 +935,10 @@ impl Workbench {
                     )
                     .into_any_element();
             }
-            if let Some((summary, detail)) = review
-                .checkpoints
-                .iter()
-                .find(|checkpoint| checkpoint.status == "failed" && checkpoint.error.is_some())
-                .and_then(|checkpoint| checkpoint.error.as_ref())
-                .and_then(|detail| {
-                    crate::review::compact_git_error(detail)
-                        .map(|summary| (summary, detail.clone()))
-                })
-                .filter(|(summary, _)| self.issue.as_deref() != Some(summary.as_str()))
+            if let Some(error) = crate::review::checkpoint_git_error(review)
+                .filter(|error| self.issue.as_deref() != Some(error.summary.as_str()))
             {
+                let detail = error.detail;
                 body = body.child(
                     div()
                         .id("agent-checkpoint-error")
@@ -933,19 +950,23 @@ impl Workbench {
                         .rounded(px(6.))
                         .bg(self.theme.background)
                         .text_color(self.theme.danger)
-                        .child(summary)
-                        .child(
-                            self.text_button(
-                                "agent-checkpoint-error-details",
-                                self.t("Details", "详情"),
+                        .child(error.summary)
+                        .when(!detail.is_empty(), |banner| {
+                            banner.child(
+                                self.text_button(
+                                    "agent-checkpoint-error-details",
+                                    self.t("Details", "详情"),
+                                )
+                                .accessibility_id("agent-checkpoint-error-details")
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.show_issue_detail = !this.show_issue_detail;
+                                        cx.notify();
+                                    },
+                                )),
                             )
-                            .accessibility_id("agent-checkpoint-error-details")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_issue_detail = !this.show_issue_detail;
-                                cx.notify();
-                            })),
-                        )
-                        .when(self.show_issue_detail, |banner| {
+                        })
+                        .when(self.show_issue_detail && !detail.is_empty(), |banner| {
                             banner.child(
                                 div()
                                     .id("agent-checkpoint-error-detail")
@@ -960,7 +981,10 @@ impl Workbench {
                         }),
                 );
             }
-            let ready = review.checkpoints.iter().any(|c| c.status == "ready");
+            let ready = review.checkpoints.iter().any(|checkpoint| {
+                checkpoint.status == "ready"
+                    && crate::review::checkpoint_end(review, &checkpoint.id).is_some()
+            });
             body = body.child(line().mt(px(6.)).ml(px(4.)).mr(px(-2.)).flex_none().h(px(22.)).child(div().flex_1().text_size(px(11.)).text_color(self.theme.muted)
                 .child(if ready {self.t("Since latest checkpoint", "最新检查点以来")} else {self.t("No checkpoint yet", "暂无检查点")}))
                 .child(self.text_button("checkpoint", self.t("Checkpoint", "检查点")).w(px(74.)).h(px(22.)).small().bg(self.theme.background).rounded(px(5.)).border_1().border_color(self.theme.border)
@@ -973,14 +997,12 @@ impl Workbench {
                     "Checkpoints are captured before each chat turn and when an agent terminal starts.",
                     "每次发送对话前、以及 Agent 终端启动时都会自动创建检查点。")));
             }
-            for (index, checkpoint) in review
-                .checkpoints
-                .iter()
-                .filter(|checkpoint| checkpoint.status == "ready")
-                .enumerate()
-            {
+            for checkpoint in review.checkpoints.iter().filter(|checkpoint| {
+                checkpoint.status == "ready"
+                    && crate::review::checkpoint_end(review, &checkpoint.id).is_some()
+            }) {
                 let id = checkpoint.id.clone();
-                let label = if index == 0 {
+                let label = if crate::review::checkpoint_end(review, &checkpoint.id) == Some(None) {
                     self.t("Since latest checkpoint", "最新检查点以来")
                         .to_owned()
                 } else {
@@ -1009,7 +1031,8 @@ impl Workbench {
                     to: self
                         .review
                         .as_ref()
-                        .and_then(|review| review.end_of(id))
+                        .and_then(|review| crate::review::checkpoint_end(review, id))
+                        .flatten()
                         .map(str::to_owned),
                 };
                 let counts = if file.binary == Some(true) {

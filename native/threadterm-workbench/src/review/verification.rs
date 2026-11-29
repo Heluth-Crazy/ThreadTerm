@@ -124,32 +124,75 @@ fn result_label(run: &Run, zh: bool) -> String {
     }
 }
 
-fn changed_since(folder: &Path, paths: &[String], time: SystemTime) -> usize {
+fn changed_since(folder: &Path, paths: &[String], time: SystemTime) -> (usize, bool) {
     // The status response uses repository-relative names. Do not follow Windows
     // paths or symlinks outside the selected worktree to determine freshness.
     let Ok(root) = folder.canonicalize() else {
-        return 0;
+        return (0, true);
     };
-    paths
-        .iter()
-        .filter(|relative| {
-            let relative = Path::new(relative);
-            if !relative
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
+    let mut changed = 0;
+    let mut unknown = false;
+    for relative in paths {
+        let relative = Path::new(relative);
+        if !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            unknown = true;
+            continue;
+        }
+        let target = root.join(relative);
+        match target.canonicalize() {
+            Ok(path) if path.starts_with(&root) => match target
+                .symlink_metadata()
+                .and_then(|metadata| metadata.modified())
             {
-                return false;
+                Ok(modified) => changed += usize::from(modified > time),
+                Err(_) => unknown = true,
+            },
+            Ok(_) => unknown = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A deleted or renamed-away path has no file timestamp. Its
+                // nearest existing parent's directory-entry timestamp tells
+                // whether that absence happened after the successful run.
+                let mut parent = target.parent();
+                let mut observed = false;
+                while let Some(candidate) = parent.filter(|path| path.starts_with(&root)) {
+                    match candidate.canonicalize() {
+                        Ok(path) if path.starts_with(&root) => {
+                            match candidate
+                                .symlink_metadata()
+                                .and_then(|metadata| metadata.modified())
+                            {
+                                Ok(modified) => changed += usize::from(modified > time),
+                                Err(_) => unknown = true,
+                            }
+                            observed = true;
+                            break;
+                        }
+                        Ok(_) => {
+                            unknown = true;
+                            observed = true;
+                            break;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            parent = candidate.parent();
+                        }
+                        Err(_) => {
+                            unknown = true;
+                            observed = true;
+                            break;
+                        }
+                    }
+                }
+                if !observed {
+                    unknown = true;
+                }
             }
-            let target = root.join(relative);
-            target
-                .canonicalize()
-                .is_ok_and(|path| path.starts_with(&root))
-                && target
-                    .symlink_metadata()
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|modified| modified > time)
-        })
-        .count()
+            Err(_) => unknown = true,
+        }
+    }
+    (changed, unknown)
 }
 
 /// Called on the background executor after an authoritative branch status read.
@@ -194,12 +237,16 @@ pub(super) async fn read(
     let zh = matches!(lang, Language::Chinese);
     let stamp = run.ended_at.as_ref().unwrap_or(&run.started_at);
     let time = DateTime::parse_from_rfc3339(stamp).ok();
-    let changed_after_run = if client.principal.starts_with("peer:") || run.ended_at.is_none() {
-        0
-    } else {
-        time.as_ref()
-            .map_or(0, |t| changed_since(Path::new(&cwd), &paths, (*t).into()))
-    };
+    let remote_freshness_unknown = client.principal.starts_with("peer:") && run.ended_at.is_some();
+    let (changed_after_run, local_freshness_unknown) =
+        if remote_freshness_unknown || run.ended_at.is_none() {
+            (0, false)
+        } else if let Some(time) = time.as_ref() {
+            changed_since(Path::new(&cwd), &paths, (*time).into())
+        } else {
+            (0, true)
+        };
+    let freshness_unknown = remote_freshness_unknown || local_freshness_unknown;
     let result = result_label(&run, zh);
     Ok((
         Verification {
@@ -210,6 +257,7 @@ pub(super) async fn read(
                 |t| t.with_timezone(&Local).format("%m-%d %H:%M").to_string(),
             )),
             changed_after_run,
+            freshness_unknown,
         },
         Some(run.entry_id),
     ))
@@ -224,22 +272,41 @@ mod tests {
     };
 
     #[test]
-    fn verification_only_counts_newer_files_inside_its_worktree() {
+    fn verification_counts_changes_after_run_and_clears_after_rerun() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&root).unwrap();
         fs::write(root.join("changed.txt"), "edited").unwrap();
-        let names = [
-            "changed.txt".into(),
-            "../elsewhere".into(),
-            "missing".into(),
-        ];
-        assert_eq!(changed_since(&root, &names, SystemTime::UNIX_EPOCH), 1);
+        let names = ["changed.txt".into(), "missing".into()];
+        assert_eq!(
+            changed_since(&root, &names, SystemTime::UNIX_EPOCH),
+            (2, false)
+        );
         assert_eq!(
             changed_since(&root, &names, SystemTime::now() + Duration::from_secs(10)),
-            0
+            (0, false)
         );
         fs::remove_file(root.join("changed.txt")).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn unverifiable_relative_path_makes_freshness_unknown() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&root).unwrap();
+        assert_eq!(
+            changed_since(&root, &["../elsewhere".into()], SystemTime::UNIX_EPOCH),
+            (0, true)
+        );
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn missing_worktree_makes_verification_freshness_unknown() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        assert_eq!(
+            changed_since(&root, &["deleted.txt".into()], SystemTime::UNIX_EPOCH),
+            (0, true)
+        );
     }
 
     #[test]

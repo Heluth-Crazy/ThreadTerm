@@ -122,6 +122,7 @@ impl Workbench {
         &self,
         enabled: bool,
         publish: bool,
+        status_fresh: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let owner = cx.weak_entity();
@@ -164,9 +165,13 @@ impl Workbench {
                         let _ = push_owner.update(cx, |this, cx| this.commit_then_push(cx));
                     }),
             )
-            .item(PopupMenuItem::new(amend).on_click(move |_, _, cx| {
-                let _ = amend_owner.update(cx, |this, cx| this.prepare_amend(cx));
-            }))
+            .item(
+                PopupMenuItem::new(amend)
+                    .disabled(!status_fresh)
+                    .on_click(move |_, _, cx| {
+                        let _ = amend_owner.update(cx, |this, cx| this.prepare_amend(cx));
+                    }),
+            )
         })
         .into_any_element()
     }
