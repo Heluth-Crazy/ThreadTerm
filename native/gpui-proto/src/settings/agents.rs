@@ -520,7 +520,7 @@ impl Dialog {
                 .count();
             let mut line =
                 row()
-                    .h(px(42.))
+                    .h(px(48.))
                     .gap(px(6.))
                     .px(px(6.))
                     .border_t_1()
@@ -548,14 +548,30 @@ impl Dialog {
                             .items_center()
                             .justify_start()
                             .gap(px(9.))
-                            .text_size(px(12.))
-                            .child(crate::tile(id, 14., &p))
-                            .child(name.to_owned())
+                            .child(crate::tile(id, 16., &p))
                             .child(
                                 div()
-                                    .text_size(px(10.))
-                                    .text_color(p.muted)
-                                    .child(string(agent, "version").to_owned()),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(name.to_owned()),
+                                    )
+                                    .when(!string(agent, "version").is_empty(), |details| {
+                                        details.child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(p.muted)
+                                                .child(string(agent, "version").to_owned()),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -663,35 +679,26 @@ impl Dialog {
             let menu_id = format!("agent-menu-{id}");
             let opened = self.popup.as_ref() == Some(&menu_id);
             let menu_key = menu_id.clone();
-            let mut menu = div().relative().child(crate::tip(
-                div()
-                    .id(menu_id.clone())
+            let bounds = threadterm_mac::MenuTrigger::default();
+            let trigger = bounds.track(threadterm_mac::menu_trigger(
+                threadterm_mac::icon_button(
+                    menu_id.clone(),
+                    format!("{name} {}", tr(zh, "的更多操作", "actions")),
+                    p.into(),
+                    icon("ellipsis", 14., p.muted),
+                )
                     .accessibility_id(menu_id.clone())
-                    .role(Role::Button)
-                    .tab_stop(true)
-                    .aria_label(format!("{name} {}", tr(zh, "的更多操作", "actions")))
-                    .size(px(28.))
-                    .flex_none()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.))
-                    .rounded(px(5.))
-                    .hover(move |d| d.bg(p.fill_hover))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.popup = (!opened).then(|| menu_key.clone());
-                        cx.notify()
-                    }))
-                    .child("⋯"),
-                tr(zh, "更多操作", "Actions"),
+                    .size(px(28.)),
+                opened,
             ));
-            if opened {
+            let mut menu = div().relative().child(trigger.on_click(cx.listener(move |s, _, _, cx| {
+                s.popup_position = bounds.bounds();
+                s.popup = (!opened).then(|| menu_key.clone());
+                cx.notify()
+            })));
+            if let Some(position) = self.popup_position.filter(|_| opened) {
                 let mut actions = threadterm_mac::menu(p.into())
                     .id(format!("agent-{id}-actions-menu"))
-                    .absolute()
-                    .right_0()
-                    .top(px(27.))
                     .w(px(176.))
                     .role(Role::Menu)
                     .aria_label(format!("{name} {}", tr(zh, "的更多操作", "actions")));
@@ -759,7 +766,10 @@ impl Dialog {
                         })),
                     )
                 }
-                menu = menu.child(deferred(actions.occlude()).with_priority(2));
+                menu = menu.child(deferred(
+                    threadterm_mac::menu_below(position, threadterm_mac::MenuAlignment::Trailing)
+                        .child(actions),
+                ).with_priority(2));
             }
             rows = rows.child(line.child(menu));
             if id == "gemini" && agent["source"] == "plugin" && self.store.read(cx).is_peer() {

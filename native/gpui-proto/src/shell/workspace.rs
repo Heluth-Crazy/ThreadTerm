@@ -5,7 +5,7 @@ use threadterm_mac as mac;
 /// so this lightweight state never renders one chat or terminal entity twice.
 #[derive(Default)]
 pub(super) struct Panes {
-    pub(super) menu: Option<Point<Pixels>>,
+    pub(super) menu: Option<Bounds<Pixels>>,
     tab_scroll: ScrollHandle,
     active_tab_focus: Option<FocusHandle>,
     menu_focus: Option<FocusHandle>,
@@ -393,7 +393,12 @@ impl Shell {
                         .is_some_and(|next| self.active.as_deref() != Some(next.as_str()));
                 let (open, context, keyboard_context, keyboard_open, close) =
                     (id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
-                div()
+                let context_open = matches!(
+                    self.menu.as_ref(),
+                    Some((MenuTarget::Tab(target), _)) if target == id
+                );
+                let tab_trigger = mac::MenuTrigger::default();
+                let tab = div()
                     .id(SharedString::from(format!("tab-{}", id)))
                     .accessibility_id(format!("workspace-tab-{id}"))
                     .role(Role::Tab)
@@ -410,7 +415,8 @@ impl Shell {
                             let tip = status.map_or_else(|| full_title.clone(), |status| format!("{full_title} · {status}"));
                             crate::tooltip(tip, window, cx)
                         }
-                    })
+                    });
+                tab_trigger.track(mac::menu_trigger(tab, context_open))
                     .group("tab")
                     .h(px(if active { 33. } else { 32. }))
                     .when(!active, |tab| tab.mb(px(1.)))
@@ -466,7 +472,13 @@ impl Shell {
                             "home" => this.tabs.first().cloned(),
                             "end" => this.tabs.last().cloned(),
                             "f10" if event.keystroke.modifiers.shift => {
-                                this.open_tab_menu(&keyboard_context, point(px(16.), px(64.)), cx);
+                                if let Some(bounds) = tab_trigger.bounds() {
+                                    this.open_tab_menu(
+                                        &keyboard_context,
+                                        mac::MenuPosition::Below(bounds, mac::MenuAlignment::Leading),
+                                        cx,
+                                    );
+                                }
                                 cx.stop_propagation();
                                 return;
                             }
@@ -638,33 +650,28 @@ impl Shell {
         focus: Option<PaneFocus>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
-        let measured = bounds.clone();
+        let trigger = mac::MenuTrigger::default();
         let pressed = self.p.fill_selected;
         let button_focus = match focus {
             Some(PaneFocus::Secondary) => self.panes.secondary_menu_focus.clone(),
             _ => self.panes.primary_menu_focus.clone(),
         };
+        let owner = focus.unwrap_or(PaneFocus::Primary);
+        let button = trigger.track(mac::menu_trigger(
+            button,
+            self.panes.menu.is_some() && self.panes.menu_return == owner,
+        ));
         button
             .tab_stop(true)
             .active(move |button| button.bg(pressed))
             .when_some(button_focus, |button, focus| button.track_focus(&focus))
-            .relative()
-            .child(
-                canvas(move |at, _, _| measured.set(Some(at)), |_, _, _, _| {})
-                    .absolute()
-                    .inset_0(),
-            )
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(focus) = focus {
                     this.panes.focus = focus;
                 }
-                this.panes.menu_return = focus.unwrap_or(PaneFocus::Primary);
-                this.panes.menu = this
-                    .panes
-                    .menu
-                    .is_none()
-                    .then(|| bounds.get().map_or(event.position(), |at| at.origin));
+                let was_open = this.panes.menu.is_some() && this.panes.menu_return == owner;
+                this.panes.menu_return = owner;
+                this.panes.menu = if was_open { None } else { trigger.bounds() };
                 if this.panes.menu.is_some() {
                     if let Some(menu_focus) = &this.panes.menu_focus {
                         menu_focus.focus(window, cx);
@@ -695,17 +702,11 @@ impl Shell {
                 && !session.read_only
                 && !matches!(session.status.as_str(), "starting" | "running" | "waiting")
         });
-        let item = |id: &'static str,
-                    glyph: &'static str,
-                    text: &'static str,
-                    icon_color: Hsla,
-                    text_color: Hsla| {
-            let active = false;
-            let t = p.into();
-            mac::menu_item(id, text, t, active, false)
+        let item = |id: &'static str, glyph: &'static str, text: &'static str, disabled: bool| {
+            mac::menu_item(id, text, p.into(), false, disabled)
                 .accessibility_id(id)
-                .child(mac::menu_ink(icon(glyph, 14., icon_color), icon_color, active))
-                .child(mac::menu_ink(div(), text_color, active).child(text))
+                .child(mac::menu_ink(icon(glyph, 14., p.muted), p.muted, false))
+                .child(text)
         };
         Some(
             div()
@@ -720,10 +721,7 @@ impl Shell {
                     }),
                 )
                 .child(deferred(
-                    anchored()
-                        .position(point(window.viewport_size().width - px(8.), at.y))
-                        .anchor(Anchor::TopRight)
-                        .snap_to_window_with_margin(px(8.))
+                    mac::menu_below(at, mac::MenuAlignment::Trailing)
                         .child(
                             mac::menu(p.into())
                                 .id("workspace-menu")
@@ -781,11 +779,8 @@ impl Shell {
                                         } else {
                                             "Fullscreen pane"
                                         },
-                                        hsla(0., 0., 1., 1.),
-                                        hsla(0., 0., 1., 1.),
+                                        false,
                                     )
-                                    .bg(p.primary)
-                                    .hover(move |row| row.bg(p.primary))
                                     .on_click(cx.listener(
                                         |this, _, window, cx| {
                                             if this.fullscreen {
@@ -810,11 +805,8 @@ impl Shell {
                                         "workspace-split-horizontal",
                                         "columns-2",
                                         if zh { "左右拆分" } else { "Split right" },
-                                        p.muted,
-                                        p.text,
+                                        self.panes.split.is_some(),
                                     )
-                                    .hover(move |row| row.bg(p.fill_hover))
-                                    .when(self.panes.split.is_some(), |row| row.opacity(0.4))
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
                                             if this.panes.split.is_some() {
@@ -836,11 +828,8 @@ impl Shell {
                                         "workspace-split-vertical",
                                         "rows-2",
                                         if zh { "上下拆分" } else { "Split down" },
-                                        p.muted,
-                                        p.text,
+                                        self.panes.split.is_some(),
                                     )
-                                    .hover(move |row| row.bg(p.fill_hover))
-                                    .when(self.panes.split.is_some(), |row| row.opacity(0.4))
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
                                             if this.panes.split.is_some() {
@@ -867,10 +856,8 @@ impl Shell {
                                             } else {
                                                 "Open floating window"
                                             },
-                                            p.muted,
-                                            p.text,
+                                            false,
                                         )
-                                        .hover(move |row| row.bg(p.fill_hover))
                                         .on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 this.pop_out_session(cx);
@@ -883,11 +870,8 @@ impl Shell {
                                         "workspace-close-pane",
                                         "x",
                                         if zh { "关闭窗格" } else { "Close pane" },
-                                        p.faint,
-                                        p.faint,
+                                        self.panes.split.is_none(),
                                     )
-                                    .hover(move |row| row.bg(p.fill_hover))
-                                    .when(self.panes.split.is_none(), |row| row.opacity(0.4))
                                     .on_click(cx.listener(
                                         |this, _, window, cx| {
                                             if this.panes.split.is_none() {
@@ -912,49 +896,16 @@ impl Shell {
                                     )),
                                 )
                                 .when(can_fork, |menu| {
-                                    menu.child(
-                                        div()
-                                            .mt(px(2.))
-                                            .pt(px(4.))
-                                            .border_t_1()
-                                            .border_color(p.border)
-                                            .child(
-                                                div()
-                                                    .id("workspace-fork-session")
-                                                    .accessibility_id("workspace-fork-session")
-                                                    .role(Role::Button)
-                                                    .aria_label(if zh {
-                                                        "分叉会话"
-                                                    } else {
-                                                        "Fork session"
-                                                    })
-                                                    .h(px(24.))
-                                                    .w_full()
-                                                    .rounded(px(6.))
-                                                    .border_1()
-                                                    .border_color(p.border)
-                                                    .bg(p.control)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(px(12.))
-                                                    .cursor_pointer()
-                                                    .focusable()
-                                                    .tab_stop(true)
-                                                    .hover(move |row| row.bg(p.fill_hover))
-                                                    .active(move |row| row.bg(p.fill_selected))
-                                                    .focus_visible(move |row| {
-                                                        row.border_2().border_color(p.primary)
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.fork_focused_session(cx)
-                                                    }))
-                                                    .child(if zh {
-                                                        "分叉会话"
-                                                    } else {
-                                                        "Fork session"
-                                                    }),
-                                            ),
+                                    menu.child(mac::separator(p.into())).child(
+                                        item(
+                                            "workspace-fork-session",
+                                            "git-branch",
+                                            if zh { "分叉会话" } else { "Fork session" },
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.fork_focused_session(cx)
+                                        })),
                                     )
                                 })
                                 .with_animation(

@@ -335,10 +335,10 @@ impl Workbench {
                         cx.listener(move |this, _, w, cx| this.reveal_result(&second, true, w, cx)),
                     ),
                 );
-            let overlay = anchored()
-                .snap_to_window_with_margin(px(6.))
-                .when_some(menu.pointer, |anchor, pos| anchor.position(pos))
-                .child(panel);
+            let anchor = menu
+                .pointer
+                .map_or_else(|| anchored().snap_to_window_with_margin(px(8.)), mac::context_menu);
+            let overlay = anchor.child(panel);
             row = row.child(
                 div()
                     .absolute()

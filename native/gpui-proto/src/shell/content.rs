@@ -186,6 +186,7 @@ pub(super) struct ContentState {
     active_tab: FocusHandle,
     pub(super) panel_focus: FocusHandle,
     pub(super) menu_open: bool,
+    pub(super) tool_menu_trigger: mac::MenuTrigger,
     pub(super) tool_index: usize,
     pub(super) drag: Option<(String, f32, f32)>,
     pub(super) tab_selection: Vec<Content>,
@@ -197,7 +198,6 @@ pub(super) struct ContentState {
     /// Updated during prepaint from the real scroll handle, so arrows appear
     /// only when horizontal tab content truly exceeds its viewport.
     tab_overflow: Rc<Cell<bool>>,
-    pub(super) panel_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     directory: Option<PathBuf>,
 }
 impl ContentState {
@@ -210,6 +210,7 @@ impl ContentState {
             active_tab: cx.focus_handle(),
             panel_focus: cx.focus_handle(),
             menu_open: false,
+            tool_menu_trigger: mac::MenuTrigger::default(),
             tool_index: 0,
             drag: None,
             tab_selection: Vec::new(),
@@ -219,7 +220,6 @@ impl ContentState {
             panel_save_pending: Vec::new(),
             panel_save_error: None,
             tab_overflow: Rc::new(Cell::new(false)),
-            panel_bounds: Rc::new(Cell::new(None)),
             directory: root.map(|p| p.join("right-panel")),
         }
     }
@@ -935,7 +935,7 @@ impl Shell {
                 label: label.clone(),
                 p,
             };
-            let select_button = Button::new(("select-content", index))
+            let select_button = mac::menu_trigger(Button::new(("select-content", index))
                 .accessibility_label(label.clone())
                 .accessibility_id(format!("content-tab-{index}"))
                 .role(Role::Tab)
@@ -967,7 +967,7 @@ impl Shell {
                     cx.listener(move |s, event: &MouseDownEvent, w, cx| {
                         s.select_panel_tab(select.clone(), event.modifiers.shift, w, cx);
                     }),
-                );
+                ), self.content.tab_menu.as_ref() == Some(entry));
             tabs = tabs.child(
                 div()
                     .id(("panel-tab", index))
@@ -1134,7 +1134,10 @@ impl Shell {
             .child(tabs)
             .child(measure_tabs)
             .child(
-                action("content-add", plus, "plus")
+                self.content.tool_menu_trigger.track(mac::menu_trigger(
+                    action("content-add", plus, "plus"),
+                    self.content.menu_open,
+                ))
                     .track_focus(&self.content.add_button)
                     .on_click(cx.listener(|s, _, w, cx| s.open_tool_menu(w, cx))),
             )
@@ -1182,7 +1185,6 @@ impl Shell {
                 })
                 .into_any_element()
         });
-        let panel_bounds = self.content.panel_bounds.clone();
         Some(
             div()
                 .id("content-pane")
@@ -1213,14 +1215,6 @@ impl Shell {
                     mac::edge_fill(panel, mac::radius::SHEET, 1., mac::Edge::All)
                         .pb(px(mac::radius::SHEET - 1.))
                 })
-                .child(
-                    canvas(
-                        move |bounds, _, _| panel_bounds.set(Some(bounds)),
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .inset_0(),
-                )
                 .child(self.panel_strip(width, cx, picture.is_some(), sheet))
                 .child(div().flex_1().min_h_0().overflow_hidden().child(body))
                 .when(self.content.menu_open, |el| {

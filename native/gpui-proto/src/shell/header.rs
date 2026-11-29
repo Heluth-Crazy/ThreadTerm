@@ -108,7 +108,10 @@ impl Render for HeaderTip {
             Some(SharedString::from(format!("{verb}{} · {shortcut}", self.title)))
         }).unwrap_or_else(|| self.title.clone());
         let below_titlebar = (px(SESSION_HEADER_HEIGHT + 5.) - window.mouse_position().y).max(px(0.));
-        div().pt(below_titlebar).child(mac::tooltip(self.tokens).font(crate::ui_font()).child(text))
+        div().pt(below_titlebar).child(
+            mac::tooltip_label(self.tokens, text, window.viewport_size().width)
+                .font(crate::ui_font()),
+        )
     }
 }
 
@@ -213,7 +216,11 @@ impl Shell {
                     tokens: t,
                 }).into())
         };
-        let title_bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
+        let title_trigger = mac::MenuTrigger::default();
+        let title_menu_open = matches!(
+            self.menu.as_ref(),
+            Some((MenuTarget::Session(id), _)) if self.active.as_ref() == Some(id)
+        );
         let crumb_focus = window.use_keyed_state("shell-session-crumb", cx, |_, cx| cx.focus_handle()).read(cx).clone();
         let crumb_focused = crumb_focus.is_focused(window) && window.last_input_was_keyboard();
         let breadcrumb = div()
@@ -242,27 +249,25 @@ impl Shell {
             })
             .when_some(title, |row, title| {
                 row.child(
-                    crumb_button("session-title", title.clone())
-                        .relative()
+                    title_trigger.track(mac::menu_trigger(
+                        crumb_button("session-title", title.clone()),
+                        title_menu_open,
+                    ))
                         .group("shell-session-crumb")
                         .track_focus(&crumb_focus)
                         .child(div().min_w_0().truncate().line_height(px(21.)).child(title))
                         .child(crate::icon("chevron-down", 14., p.muted)
                             .text_color(if crumb_focused { p.muted } else { transparent_black() })
                             .group_hover("shell-session-crumb", move |style| style.text_color(p.muted)))
-                        .child({
-                            let measured = title_bounds.clone();
-                            canvas(move |bounds, _, _| measured.set(Some(bounds)), |_, _, _, _| {})
-                                .absolute().inset_0()
-                        })
                         .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
                             if let Some(id) = s.active.clone() {
                                 if let Some(room) = s.rooms.get(&id) {
                                     room.update(cx, |r, cx| r.toggle_actions(cx));
                                 } else {
-                                    let at = title_bounds.get().map_or(event.position(), |b| {
-                                        point(b.left(), b.bottom() + px(4.))
-                                    });
+                                    let at = title_trigger.bounds().map_or(
+                                        mac::MenuPosition::Context(event.position()),
+                                        |bounds| mac::MenuPosition::Below(bounds, mac::MenuAlignment::Leading),
+                                    );
                                     s.open_session_menu(&id, at, cx);
                                 }
                             }
@@ -313,7 +318,7 @@ impl Shell {
             ),
         ] {
             let weak = shell.clone();
-            toggles = toggles.child(
+            toggles = toggles.child(mac::menu_trigger(
                 mac::style_button(Button::new(id).accessibility_label(label), t, mac::ButtonKind::Ghost)
                     .accessibility_id(id)
                     .aria_toggled(if pressed { Toggled::True } else { Toggled::False })
@@ -336,7 +341,8 @@ impl Shell {
                         1 => s.toggle_terminal_drawer(w, cx),
                         _ => s.toggle_right_panel(w, cx),
                     })),
-            );
+                pressed,
+            ));
         }
         div()
             .flex_none()

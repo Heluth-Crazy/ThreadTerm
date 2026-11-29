@@ -805,9 +805,7 @@ impl Render for TerminalView {
             let copy = if self.zh { "复制" } else { "Copy" };
             let paste = if self.zh { "粘贴" } else { "Paste" };
             root = root.child(deferred(
-                anchored()
-                    .position(position)
-                    .snap_to_window_with_margin(px(8.))
+                mac::context_menu(position)
                     .child(
                         mac::menu(tokens)
                             .id("terminal-context-menu")

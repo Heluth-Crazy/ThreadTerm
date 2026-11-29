@@ -27,6 +27,7 @@ use crate::{
     store::{Store, StoreEvent, operation_id},
 };
 use gpui_kit::{
+    base::Scrollbar,
     component::input::{Input, InputEvent, InputState},
     prelude::FluentBuilder as _,
     *,
@@ -777,7 +778,7 @@ pub struct Dialog {
     _subscriptions: Vec<Subscription>,
     popup: Option<String>,
     popup_index: usize,
-    popup_upwards: bool,
+    popup_position: Option<Bounds<Pixels>>,
     popup_scroll: ScrollHandle,
     popup_focus: FocusHandle,
     popup_triggers: HashMap<String, FocusHandle>,
@@ -895,7 +896,7 @@ impl Dialog {
             _subscriptions: subs,
             popup: None,
             popup_index: 0,
-            popup_upwards: false,
+            popup_position: None,
             popup_scroll: ScrollHandle::new(),
             popup_focus: cx.focus_handle(),
             popup_triggers: HashMap::new(),
@@ -1779,27 +1780,37 @@ impl Render for Dialog {
                                 )
                                 .child(
                                     div()
-                                        .id(SharedString::from(format!(
-                                            "settings-body-{}",
-                                            self.tab
-                                        )))
+                                        .relative()
                                         .flex_1()
                                         .min_h_0()
-                                        .overflow_y_scroll()
-                                        .track_scroll(&self.body_scroll)
-                                        .px(px(28.))
-                                        .pt(px(4.))
-                                        .pb(px(28.))
-                                        .when_some(self.issue.clone(), |d, e| {
-                                            d.child(
-                                                div()
-                                                    .id("settings-feedback")
-                                                    .role(Role::Alert)
-                                                    .text_color(rgb(0xda4942))
-                                                    .child(e),
-                                            )
-                                        })
-                                        .child(body),
+                                        .child(
+                                            div()
+                                                .id(format!("settings-body-{}", self.tab))
+                                                .size_full()
+                                                .overflow_y_scroll()
+                                                .track_scroll(&self.body_scroll)
+                                                .pl(px(28.))
+                                                .pr(px(39.))
+                                                .pt(px(4.))
+                                                .pb(px(28.))
+                                                .when_some(self.issue.clone(), |d, e| {
+                                                    d.child(
+                                                        div()
+                                                            .id("settings-feedback")
+                                                            .role(Role::Alert)
+                                                            .text_color(rgb(0xda4942))
+                                                            .child(e),
+                                                    )
+                                                })
+                                                .child(body),
+                                        )
+                                        .child(
+                                            div().absolute().inset_0().child(
+                                                Scrollbar::vertical(&self.body_scroll)
+                                                    .viewport_from_layout()
+                                                    .styles(|s| s.track(|track| track.width(px(11.)))),
+                                            ),
+                                        ),
                                 ),
                         )
                         .when_some(self.tool_git.as_ref().map(|(v, _)| v.clone()), |v, wb| {

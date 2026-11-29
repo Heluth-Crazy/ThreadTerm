@@ -284,14 +284,18 @@ impl Shell {
             );
         }
         if popup {
+            let Some(bounds) = self.content.tool_menu_trigger.bounds() else {
+                return div().into_any_element();
+            };
             return deferred(
-                threadterm_mac::menu(p.into())
-                    .absolute().right(px(6.)).top(px(37.)).w(px(242.))
+                mac::menu_below(bounds, mac::MenuAlignment::Trailing).child(
+                    mac::menu(p.into()).w(px(242.))
                     .on_mouse_down_out(cx.listener(|s, _, _, cx| {
                         s.content.menu_open = false;
                         cx.notify();
                     }))
                     .child(rows),
+                ),
             )
             .into_any_element();
         }

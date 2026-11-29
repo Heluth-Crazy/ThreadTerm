@@ -14,7 +14,7 @@ use gpui_kit::*;
 use serde_json::json;
 
 pub(super) const ADD_MENU: &str = "\0add-menu";
-const QUICK_MESSAGES_MENU: &str = "quick-messages";
+pub(super) const QUICK_MESSAGES_MENU: &str = "quick-messages";
 pub(super) const REVIEW_MENU: &str = "\0review";
 
 // Input resolves editor actions before dispatching a raw KeyDownEvent.
@@ -631,7 +631,7 @@ impl ChatView {
                     .into_any_element(),
             );
         }
-        let panel = || mac::menu(p.into()).w_full().max_w(px(760.)).mb(px(6.));
+        let panel = || mac::menu(p.into()).w_full().max_w(px(760.));
         let action_row = |id: &'static str, label: &'static str| {
             mac::menu_item(id, label, p.into(), false, false).accessibility_id(id)
         };

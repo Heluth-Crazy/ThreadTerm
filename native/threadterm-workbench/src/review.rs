@@ -143,6 +143,7 @@ pub struct ReviewView {
     show_details: bool,
     checkpoint_error: Option<GitError>,
     show_checkpoint_details: bool,
+    review_menu_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -217,6 +218,7 @@ impl ReviewView {
             show_details: false,
             checkpoint_error: None,
             show_checkpoint_details: false,
+            review_menu_open: false,
             _subscriptions: subscriptions,
         };
         view.refresh(cx);
@@ -1393,6 +1395,7 @@ impl Render for ReviewView {
         let owner = cx.weak_entity();
         let history_label = self.t("History", "历史");
         let sync_label = self.t("Sync", "同步");
+        let review_menu_state = owner.clone();
         let branch = self
             .status
             .as_ref()
@@ -1431,13 +1434,16 @@ impl Render for ReviewView {
                     |header| header.child(div().flex_1()),
                 )
                 .child(
-                    Button::new("review-more")
+                    mac::menu_trigger(
+                        Button::new("review-more")
                         .accessibility_id("review-more")
                         .accessibility_label(self.t("More Git actions", "更多 Git 操作"))
                         .ghost()
                         .small()
                         .child(Icon::new(IconName::Ellipsis).with_size(px(15.)))
-                        .tooltip(self.t("More Git actions", "更多 Git 操作"))
+                        .tooltip(self.t("More Git actions", "更多 Git 操作")),
+                        self.review_menu_open,
+                    )
                         .dropdown_menu(move |menu, _, _| {
                             let history = owner.clone();
                             let sync = owner.clone();
@@ -1452,6 +1458,13 @@ impl Render for ReviewView {
                                     let _ = sync.update(cx, |_, cx| cx.emit(ReviewEvent::Sync));
                                 }),
                             )
+                        })
+                        .on_open_change(move |open, _, cx| {
+                            let open = *open;
+                            let _ = review_menu_state.update(cx, |this, cx| {
+                                this.review_menu_open = open;
+                                cx.notify();
+                            });
                         }),
                 ),
         );

@@ -53,7 +53,8 @@ license text appears below with the other MIT-licensed source attributions.
 The native workspace carries local copies of GPUI Kit's existing Apache-2.0 dependencies
 `gpui-pre` and `gpui-pre-windows`, both version 0.3.14. ThreadTerm modified the frame
 and Windows input paths to resolve the frontmost hitbox at the coordinates of each
-Windows hit-test message. ThreadTerm also extended the Windows crate's existing `fxc.exe`
+Windows hit-test message. The GPUI copy also supports dismissing and suppressing tooltips
+on popup triggers. ThreadTerm extended the Windows crate's existing `fxc.exe`
 build step to embed DirectX shader bytecode by default in every build profile. Shader
 developers can opt into reading and compiling the vendored HLSL at runtime with the
 `gpui-pre-windows/runtime-shader-compilation` Cargo feature. The local window options

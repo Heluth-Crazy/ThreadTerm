@@ -167,7 +167,7 @@ pub struct TerminalsPage {
     saved_search_filters: Option<BrowseFilters>, // ux2-d
     popup: Option<CatalogPopup>,
     card_menu: Option<String>,
-    card_menu_above: bool,
+    menu_position: Option<Bounds<Pixels>>,
     previews: HashMap<String, CatalogPreview>,
     preview_queue: VecDeque<PreviewJob>,
     previews_in_flight: usize,
@@ -244,7 +244,7 @@ impl TerminalsPage {
             saved_search_filters: None,
             popup: None,
             card_menu: None,
-            card_menu_above: false,
+            menu_position: None,
             previews: HashMap::new(),
             preview_queue: VecDeque::new(),
             previews_in_flight: 0,
@@ -417,9 +417,16 @@ impl TerminalsPage {
         self.pump_previews(cx);
     }
 
-    fn toggle_popup(&mut self, popup: CatalogPopup, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_popup(
+        &mut self,
+        popup: CatalogPopup,
+        bounds: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.card_menu = None;
         self.popup = (self.popup != Some(popup)).then_some(popup);
+        self.menu_position = bounds;
         if self.popup.is_some() {
             self.remember_layer_focus(window, cx);
             window.focus(&self.focus, cx);
@@ -1115,6 +1122,8 @@ impl TerminalsPage {
         let tokens: mac::Tokens = p.into();
         let page = cx.weak_entity();
         let open = self.popup == Some(kind);
+        let placement = mac::MenuTrigger::default();
+        let trigger = placement.clone();
         let accessible_label = format!("{label}: {value}");
         let visible_value = if compact {
             accessible_label.clone()
@@ -1139,7 +1148,7 @@ impl TerminalsPage {
             })
             .when(compact, |filter| filter.flex().items_center())
             .child(
-                mac::field(tokens)
+                placement.track(mac::menu_trigger(mac::field(tokens)
                     .id(SharedString::from(format!("{id}-trigger")))
                     .accessibility_id(format!("{id}-trigger"))
                     .role(Role::Button)
@@ -1155,7 +1164,9 @@ impl TerminalsPage {
                     .on_click({
                         let page = page.clone();
                         move |_, window, cx| {
-                            let _ = page.update(cx, |page, cx| page.toggle_popup(kind, window, cx));
+                            let _ = page.update(cx, |page, cx| {
+                                page.toggle_popup(kind, trigger.bounds(), window, cx);
+                            });
                         }
                     })
                     .child(
@@ -1167,17 +1178,14 @@ impl TerminalsPage {
                             .text_color(p.text)
                             .child(visible_value),
                     )
-                    .child(icon("chevron-down", 11., p.muted)),
+                    .child(icon("chevron-down", 11., p.muted)), open)),
             );
-        if open {
+        if let Some(bounds) = self.menu_position.filter(|_| open) {
             let mut menu = mac::menu(tokens)
                 .id(SharedString::from(format!("{id}-menu")))
                 .accessibility_id(format!("{id}-menu"))
                 .role(Role::Menu)
                 .aria_label(label)
-                .absolute()
-                .top(px(if compact { 30. } else { 48. }))
-                .left_0()
                 .w(px(230.))
                 .max_h(px(280.))
                 .overflow_y_scroll()
@@ -1214,7 +1222,10 @@ impl TerminalsPage {
                         .child(div().flex_1().min_w_0().truncate().child(option.label)),
                 );
             }
-            button = button.child(deferred(crate::fade_overlay("catalogue-filter-open", menu)).with_priority(3),
+            button = button.child(deferred(
+                mac::menu_below(bounds, mac::MenuAlignment::Leading)
+                    .child(crate::fade_overlay("catalogue-filter-open", menu)),
+            ).with_priority(3),
             );
         }
         button.into_any_element()
@@ -1224,13 +1235,11 @@ impl TerminalsPage {
         if self.popup != Some(CatalogPopup::Page) {
             return None;
         }
+        let bounds = self.menu_position?;
         let (p, zh, page) = (self.p, self.store.read(cx).zh(), cx.weak_entity());
         let mut menu = mac::menu(p.into())
             .id("terminal-page-menu")
             .accessibility_id("terminal-page-menu")
-            .absolute()
-            .top(px(38.))
-            .right_0()
             .w(px(230.))
             .gap(px(2.))
             .on_click(|_, _, cx| cx.stop_propagation())
@@ -1294,7 +1303,10 @@ impl TerminalsPage {
                 let _ = page.update(cx, |page, cx| page.toggle_history(window, cx));
             }),
         );
-        Some(deferred(crate::fade_overlay("catalogue-menu-open", menu)).with_priority(4).into_any_element(),
+        Some(deferred(
+            mac::menu_below(bounds, mac::MenuAlignment::Trailing)
+                .child(crate::fade_overlay("catalogue-menu-open", menu)),
+        ).with_priority(4).into_any_element(),
         )
     }
 
@@ -1302,6 +1314,7 @@ impl TerminalsPage {
         if self.card_menu.as_deref() != Some(session.id.as_str()) {
             return None;
         }
+        let bounds = self.menu_position?;
         let (p, zh, page) = (self.p, self.store.read(cx).zh(), cx.weak_entity());
         let (selected, busy) = (
             self.selected.contains(&session.id),
@@ -1313,10 +1326,6 @@ impl TerminalsPage {
                 session.id
             )))
             .accessibility_id(format!("terminal-card-menu-{}", session.id))
-            .absolute()
-            .right_0()
-            .when(self.card_menu_above, |menu| menu.bottom(px(34.)))
-            .when(!self.card_menu_above, |menu| menu.top(px(34.)))
             .w(px(210.))
             .max_h(px(220.))
             .overflow_y_scroll()
@@ -1459,7 +1468,10 @@ impl TerminalsPage {
                 }
             }),
         );
-        Some(deferred(crate::fade_overlay("catalogue-menu-open", menu)).with_priority(4).into_any_element(),
+        Some(deferred(
+            mac::menu_below(bounds, mac::MenuAlignment::Trailing)
+                .child(crate::fade_overlay("catalogue-menu-open", menu)),
+        ).with_priority(4).into_any_element(),
         )
     }
 
@@ -1746,6 +1758,7 @@ impl TerminalsPage {
             let (open, card_session, menu_id) =
                 (session.id.clone(), session.clone(), session.id.clone());
             let menu_page = page.clone();
+            let menu_trigger = mac::MenuTrigger::default();
             let source = session.id.clone();
             let reorder_disabled = self.ordering || self.filters_locked(cx);
             let before = (index > 0).then(|| sessions[index - 1].id.clone());
@@ -1903,22 +1916,22 @@ impl TerminalsPage {
                     }),
                 )
                 .child(
-                    crate::icon_button(
+                    menu_trigger.track(mac::menu_trigger(mac::icon_button(
                         SharedString::from(format!("terminal-more-{}", session.id)),
-                        "ellipsis",
-                        &p,
-                    )
-                    .accessibility_id(format!("terminal-more-{}", session.id))
-                    .role(Role::Button)
-                    .on_click(move |event: &ClickEvent, window, cx| {
+                        if zh { "更多选项" } else { "More options" },
+                        p.into(),
+                        icon("ellipsis", 15., p.muted),
+                    ).size(px(28.)).accessibility_id(format!("terminal-more-{}", session.id)),
+                        self.card_menu.as_deref() == Some(session.id.as_str()),
+                    ))
+                    .on_click(move |_, window, cx| {
                         let _ = menu_page.update(cx, |page, cx| {
                             let opening = page.card_menu.as_deref() != Some(&menu_id);
                             page.card_menu = opening.then_some(menu_id.clone());
                             if opening {
                                 page.remember_layer_focus(window, cx);
                                 window.focus(&page.focus, cx);
-                                page.card_menu_above = f32::from(event.position().y)
-                                    > f32::from(window.viewport_size().height) - 230.;
+                                page.menu_position = menu_trigger.bounds();
                             }
                             page.popup = None;
                             cx.notify();
@@ -2611,6 +2624,7 @@ impl Render for TerminalsPage {
             .then(|| self.render_group_rows(&groups, row_order.clone(), zh, cx));
 
         let (header_page, history_page) = (cx.weak_entity(), cx.weak_entity());
+        let page_menu_trigger = mac::MenuTrigger::default();
         let selected_count = self.selected.len();
         let (follow_page, unfollow_page, clear_page) =
             (cx.weak_entity(), cx.weak_entity(), cx.weak_entity());
@@ -2764,7 +2778,8 @@ impl Render for TerminalsPage {
                             div()
                                 .relative()
                                 .child(
-                                    crate::icon_button("terminal-page-options", "ellipsis", &p)
+                                    page_menu_trigger.track(mac::menu_trigger(
+                                        crate::icon_button("terminal-page-options", "ellipsis", &p)
                                         .accessibility_id("terminal-page-options")
                                         .role(Role::Button)
                                         .aria_label(if zh { "更多选项" } else { "More options" })
@@ -2774,10 +2789,17 @@ impl Render for TerminalsPage {
                                             window,
                                             cx,
                                         )
-                                    })
+                                    }),
+                                        self.popup == Some(CatalogPopup::Page),
+                                    ))
                                     .on_click(move |_, window, cx| {
                                             let _ = header_page.update(cx, |page, cx| {
-                                                page.toggle_popup(CatalogPopup::Page, window, cx)
+                                                page.toggle_popup(
+                                                    CatalogPopup::Page,
+                                                    page_menu_trigger.bounds(),
+                                                    window,
+                                                    cx,
+                                                )
                                             });
                                         }),
                                 )

@@ -197,15 +197,11 @@ impl Room {
             );
         }
         let t: mac::Tokens = p.into();
-        let trigger_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+        let recipient_menu_trigger = self.recipient_menu_trigger.clone();
         let mut recipient_menu = mac::menu(t)
             .id("group-recipient-menu")
             .accessibility_id("group-recipient-menu")
             .role(Role::Menu)
-            .absolute()
-            .bottom_full()
-            .left_0()
-            .mb(px(6.))
             .w(px(220.))
             .max_h(px(220.))
             .overflow_y_scroll()
@@ -219,9 +215,9 @@ impl Room {
                 }
             }))
             .on_mouse_down_out(cx.listener({
-                let bounds = trigger_bounds.clone();
+                let trigger = recipient_menu_trigger.clone();
                 move |s, event: &MouseDownEvent, _, cx| {
-                    if !bounds.get().contains(&event.position) {
+                    if !trigger.bounds().is_some_and(|bounds| bounds.contains(&event.position)) {
                         s.recipients = false;
                         cx.notify();
                     }
@@ -254,13 +250,8 @@ impl Room {
         }
         chips = chips.child(
             div()
-                .relative()
-                .on_children_prepainted(move |children, _, _| {
-                    if let Some(trigger) = children.first() {
-                        trigger_bounds.set(*trigger);
-                    }
-                })
                 .child(
+                    self.recipient_menu_trigger.track(mac::menu_trigger(
                     button("add-recipient", tr(zh, "Add recipient", "添加接收者"), p, active)
                         .child(icon("chevron-down", 13., p.text))
                         .min_w(px(104.)).h(px(26.)).rounded_full().justify_center().bg(p.bg).border_1().border_color(p.border)
@@ -274,8 +265,11 @@ impl Room {
                                 cx.notify();
                             }))
                         }),
-                )
-                .when(self.recipients, |anchor| anchor.child(recipient_menu)),
+                    self.recipients,
+                    )))
+                .when_some(self.recipients.then(|| self.recipient_menu_trigger.bounds()).flatten(), |anchor, bounds| {
+                    anchor.child(deferred(mac::menu_above(bounds, mac::MenuAlignment::Leading).child(recipient_menu)))
+                }),
         );
         let keyboard_focus = window.last_input_was_keyboard()
             && self.composer.read(cx).focus_handle(cx).is_focused(window);

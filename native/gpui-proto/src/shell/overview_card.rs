@@ -58,9 +58,10 @@ pub(super) struct OverviewState {
     focus: FocusHandle,
     density: Density,
     available_height: f32,
-    customize_open: bool,
+    pub(super) customize_open: bool,
     customize_focus: FocusHandle,
     customize_anchor: Option<Point<Pixels>>,
+    branch_trigger: mac::MenuTrigger,
     git_menu_open: bool,
     pushing: std::collections::HashSet<WbScope>,
     pub(super) git_refresh_token: u64,
@@ -94,6 +95,7 @@ impl OverviewState {
             customize_open: false,
             customize_focus: _cx.focus_handle(),
             customize_anchor: None,
+            branch_trigger: mac::MenuTrigger::default(),
             git_menu_open: false,
             pushing: Default::default(),
             git_refresh_token: 0,
@@ -457,6 +459,7 @@ impl Shell {
         if let Some(scope) = scope {
             if self.overview.shows(OverviewRow::Branch) {
                 let branch_scope = scope.clone();
+                let branch_trigger = self.overview.branch_trigger.clone();
                 body = body.child(
                     div()
                         .mx(px(8.))
@@ -465,7 +468,7 @@ impl Shell {
                         .border_t_1()
                         .border_color(p.border)
                         .child(
-                            row(
+                            branch_trigger.track(row(
                                 "overview-branch".into(),
                                 "git-branch",
                                 self.branch_name(&scope),
@@ -479,13 +482,10 @@ impl Shell {
                                 "Switch branch or create worktree"
                             })
                             .cursor_pointer()
-                            .on_click(cx.listener(move |shell, event: &ClickEvent, window, cx| {
-                                shell.open_header_branch_menu(
-                                    branch_scope.clone(),
-                                    event.position(),
-                                    window,
-                                    cx,
-                                );
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                if let Some(bounds) = shell.overview.branch_trigger.bounds() {
+                                    shell.open_header_branch_menu(branch_scope.clone(), bounds, window, cx);
+                                }
                             }))
                             .child(
                                 div().ml_auto().child(crate::icon(
@@ -493,7 +493,7 @@ impl Shell {
                                     14.,
                                     p.muted,
                                 )),
-                            ),
+                            )),
                         ),
                 );
             }
@@ -899,10 +899,7 @@ impl Shell {
                     }),
                 )
                 .child(deferred(
-                    anchored()
-                        .position(at)
-                        .anchor(Anchor::TopRight)
-                        .snap_to_window_with_margin(px(8.))
+                    threadterm_mac::context_menu(at)
                         .child(menu),
                 ));
         }

@@ -160,8 +160,8 @@ impl Dialog {
                 .border_color(p.border)
                 .py(px(4.))
                 .child(div().flex_1().child(name))
-                .child(div().w(px(145.)).child(size))
-                .child(div().w(px(64.)).child(count))
+                .child(div().w(px(145.)).text_right().child(size))
+                .child(div().w(px(64.)).text_right().child(count))
         };
         inventory = inventory.child(
             table_row(

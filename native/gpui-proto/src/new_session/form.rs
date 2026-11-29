@@ -32,6 +32,7 @@ pub(super) struct FormState {
     menu: Option<Menu>,
     active: usize,
     triggers: HashMap<Menu, FocusHandle>,
+    menu_triggers: HashMap<Menu, mac::MenuTrigger>,
     menu_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
     seeded: Option<String>,
@@ -404,6 +405,7 @@ impl NewSession {
             .or_insert_with(|| cx.focus_handle().tab_stop(true))
             .clone();
         let open = self.form.menu == Some(menu);
+        let menu_trigger = self.form.menu_triggers.entry(menu).or_default().clone();
         let control = button(menu.id(), label, p, enabled)
             .track_focus(&focus)
             .bg(p.soft)
@@ -452,16 +454,14 @@ impl NewSession {
                 }))
             });
         let popup = open.then(|| self.menu_list(menu, &rows, cx));
+        let menu_bounds = menu_trigger.bounds();
         div()
             .flex_none()
             .relative()
-            .child(control)
-            .when_some(popup, |el, list| {
+            .child(menu_trigger.track(mac::menu_trigger(control, open)))
+            .when_some(popup.zip(menu_bounds), |el, (list, bounds)| {
                 el.child(deferred(
-                    anchored()
-                        .anchor(Anchor::TopLeft)
-                        .offset(point(px(0.), px(6.)))
-                        .snap_to_window_with_margin(px(8.))
+                    mac::menu_below(bounds, mac::MenuAlignment::Leading)
                         .child(list),
                 ))
             })
@@ -721,13 +721,9 @@ impl Render for NewSession {
                     .size_full(),
                 )
                 .child(model_menu::trigger(self, editable, &reason, compact, cx));
-            if self.form.model_open {
+            if self.form.model_open && let Some(bounds) = self.form.model_menu.bounds() {
                 actions = actions.child(deferred(
-                    anchored()
-                        .anchor(Anchor::TopLeft)
-                        .attach(self.form.model_menu.bounds(), Anchor::BottomLeft)
-                        .offset(point(px(0.), px(4.)))
-                        .snap_to_window_with_margin(px(8.))
+                    threadterm_mac::menu_below(bounds, threadterm_mac::MenuAlignment::Leading)
                         .child(model_menu::render(self, window, cx)),
                 ));
             }
