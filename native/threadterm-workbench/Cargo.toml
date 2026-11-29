@@ -6,6 +6,7 @@ publish = false
 description = "Native ThreadTerm workbench panel for files, search, source control and review."
 
 [dependencies]
+threadterm-mac = { path = "../threadterm-mac" }
 anyhow = "1"
 base64 = "0.22"
 chrono = "0.4"

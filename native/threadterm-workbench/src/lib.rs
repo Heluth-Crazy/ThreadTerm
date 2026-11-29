@@ -57,6 +57,16 @@ pub struct WorkbenchTheme {
     pub ui_font: SharedString,
     pub mono_font: SharedString,
 }
+impl From<&WorkbenchTheme> for threadterm_mac::Tokens {
+    fn from(p: &WorkbenchTheme) -> Self {
+        Self {
+            dark: p.dark, surface: p.background, raised: p.panel, control: p.panel,
+            text: p.text, muted: p.muted, faint: p.faint, border: p.border,
+            hover: p.hover, selected: p.selected, accent: p.accent, danger: p.danger,
+            ..Self::neutral(p.dark)
+        }
+    }
+}
 impl Default for WorkbenchTheme {
     fn default() -> Self {
         Self {

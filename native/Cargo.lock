@@ -7081,6 +7081,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "threadterm-client",
+ "threadterm-mac",
  "threadterm-terminal",
  "threadterm-workbench",
  "url",
@@ -7090,6 +7091,14 @@ dependencies = [
  "windows 0.62.2",
  "windows-sys 0.61.2",
  "wry",
+]
+
+[[package]]
+name = "threadterm-mac"
+version = "0.0.0"
+dependencies = [
+ "gpui-kit",
+ "regex",
 ]
 
 [[package]]
@@ -7131,6 +7140,7 @@ dependencies = [
  "serde_json",
  "similar",
  "threadterm-client",
+ "threadterm-mac",
  "url",
  "uuid",
 ]

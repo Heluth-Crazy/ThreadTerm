@@ -1,0 +1,505 @@
+//! Mac-style native controls for ThreadTerm. Convert the active preset to
+//! [Tokens] at the render boundary. The builders return ordinary GPUI elements,
+//! so the caller owns sizing, positioning, focus handles and event handlers.
+//!
+//! ```
+//! use gpui_kit::*;
+//! use threadterm_mac as mac;
+//! let t = mac::Tokens::neutral(false);
+//! let menu = mac::menu(t).child(mac::menu_header("View", t))
+//!     .child(mac::menu_item("compact", "Compact", t, false, false)
+//!         .child("Compact").child(mac::check(true)));
+//! let sheet = mac::dialog("rename", "Rename session", t)
+//!     .child(mac::dialog_header().child("Rename session"))
+//!     .child(mac::dialog_body().child(mac::field(t)))
+//!     .child(mac::dialog_footer()
+//!         .child(mac::button("cancel", "Cancel", t, mac::ButtonKind::Default))
+//!         .child(mac::button("save", "Save", t, mac::ButtonKind::Primary)));
+//! let settings = mac::group(t).child(mac::group_row().child("Appearance"))
+//!     .child(mac::inset_separator(t)).child(mac::group_row().child("Theme"));
+//! ```
+mod tokens;
+pub use tokens::*;
+
+use gpui_kit::{base::Button, prelude::FluentBuilder as _, *};
+
+#[derive(Clone, Copy)]
+pub enum Edge {
+    All,
+    Top,
+    Right,
+    Bottom,
+    Left,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// Paint the matching corners of a child fill; GPUI overflow clipping alone
+/// clips a rectangle. Unmatched corners stay square. Insets are logical pixels.
+pub fn edge_fill<E: Styled>(element: E, radius: f32, inset: f32, edge: Edge) -> E {
+    use Edge::*;
+    let r = px((radius - inset).max(0.));
+    let corner = |touches| if touches { r } else { px(0.) };
+    element
+        .rounded_tl(corner(matches!(edge, All | Left | Top | TopLeft)))
+        .rounded_tr(corner(matches!(edge, All | Right | Top | TopRight)))
+        .rounded_bl(corner(matches!(edge, All | Left | Bottom | BottomLeft)))
+        .rounded_br(corner(matches!(edge, All | Right | Bottom | BottomRight)))
+}
+
+pub fn elevated<E: Styled>(element: E, level: Elevation, t: Tokens) -> E {
+    let mut shadows = vec![level.shadow(t)];
+    if t.dark && level == Elevation::Window {
+        shadows.push(BoxShadow {
+            inset: true,
+            ..tokens::shadow(0., 0., 1., white().opacity(0.05))
+        });
+    }
+    element
+        .border_1()
+        .border_color(level.edge(t))
+        .shadow(shadows)
+}
+
+/// Supply to GPUI's focus_visible, or to the frame of a tracked text input
+/// once its focus handle is focused and window.last_input_was_keyboard().
+pub fn focus_ring<E: Styled>(style: E, t: Tokens) -> E {
+    style.shadow(vec![tokens::shadow(0., 0., 3., t.focus_color())])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ButtonKind {
+    Default,
+    Primary,
+    Destructive,
+    Ghost,
+}
+
+pub fn style_button<E: IntoElement + StatefulInteractiveElement + Styled>(
+    element: E,
+    t: Tokens,
+    kind: ButtonKind,
+) -> E {
+    let base = element
+        .flex_none()
+        .h(px(BUTTON_HEIGHT))
+        .px(px(12.))
+        .rounded(px(radius::BUTTON))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .text_size(px(12.5))
+        .line_height(px(17.))
+        .text_color(t.text)
+        .focus_visible(move |s| focus_ring(s, t));
+    if kind == ButtonKind::Ghost {
+        return base
+            .hover(move |s| s.bg(t.hover))
+            .active(move |s| s.bg(t.selected));
+    }
+    let fill = match kind {
+        ButtonKind::Primary => t.accent.alpha(1.),
+        ButtonKind::Destructive => t.danger_fill(),
+        _ => t.control.alpha(1.),
+    };
+    let neutral = kind == ButtonKind::Default;
+    let edge = if neutral && t.dark {
+        white().opacity(0.035)
+    } else if neutral {
+        black().opacity(0.075)
+    } else {
+        fill.blend(black().opacity(0.3)).opacity(0.5)
+    };
+    let mut shadows = vec![tokens::shadow(
+        0.5,
+        1.5,
+        0.,
+        black().opacity(if t.dark { 0.35 } else { 0.1 }),
+    )];
+    if t.dark && neutral {
+        shadows.push(BoxShadow {
+            inset: true,
+            ..tokens::shadow(0.5, 0., 0., white().opacity(0.1))
+        });
+    }
+    let hover = if neutral && t.dark {
+        fill.blend(white().opacity(0.08))
+    } else {
+        fill.blend(black().opacity(0.055))
+    };
+    base.bg(fill)
+        .border_1()
+        .border_color(edge)
+        .shadow(shadows)
+        .when(kind == ButtonKind::Primary, |e| {
+            e.bg(linear_gradient(
+                180.,
+                linear_color_stop(fill.blend(white().opacity(0.18)), 0.),
+                linear_color_stop(fill, 1.),
+            ))
+        })
+        .text_color(match kind {
+            ButtonKind::Destructive => white(),
+            ButtonKind::Primary => t.on_accent,
+            _ => t.text,
+        })
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(fill.blend(black().opacity(0.12))))
+}
+
+pub fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    t: Tokens,
+    kind: ButtonKind,
+) -> Button {
+    let label = label.into();
+    style_button(Button::new(id).accessibility_label(label.clone()), t, kind)
+        .styles(|s| s.disabled(|s| s.opacity(0.45)))
+        .child(label)
+}
+
+struct Tip {
+    label: SharedString,
+    tokens: Tokens,
+}
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        tooltip(self.tokens).child(self.label.clone())
+    }
+}
+
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    t: Tokens,
+    glyph: impl IntoElement,
+) -> Button {
+    let label = label.into();
+    style_button(
+        Button::new(id).accessibility_label(label.clone()),
+        t,
+        ButtonKind::Ghost,
+    )
+    .w(px(BUTTON_HEIGHT))
+    .px_0()
+    .child(glyph)
+    .styles(|s| s.disabled(|s| s.opacity(0.45)))
+    .tooltip(move |_, cx| {
+        cx.new(|_| Tip {
+            label: label.clone(),
+            tokens: t,
+        })
+        .into()
+    })
+}
+
+pub fn close_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    t: Tokens,
+    parent_radius: f32,
+) -> Button {
+    let glyph = svg().size(px(10.)).text_color(t.text)
+        .data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="m.5.5 9 9m0-9-9 9" fill="none" stroke="black"/></svg>"#)
+        .group_hover("mac-window-close", |s| s.text_color(white()));
+    edge_fill(
+        icon_button(id, label, t, glyph).group("mac-window-close"),
+        parent_radius,
+        0.,
+        Edge::TopRight,
+    )
+    .w(px(46.))
+    .h(px(46.))
+    .hover(|s| s.bg(rgb(0xc42b1c)).text_color(white()))
+    .active(|s| s.bg(rgb(0xa42318)).text_color(white()))
+}
+
+pub fn segment_track(t: Tokens) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .p(px(2.))
+        .rounded(px(radius::TRACK))
+        .bg(t.hover)
+}
+
+pub fn segment(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    t: Tokens,
+    selected: bool,
+) -> Button {
+    button(id, label, t, ButtonKind::Ghost)
+        .selected(selected)
+        .aria_selected(selected)
+        .h(px(24.))
+        .rounded(px(radius::SEGMENT))
+        .when(selected, |e| {
+            e.bg(t.control.alpha(1.)).shadow(vec![tokens::shadow(
+                1.,
+                2.,
+                0.,
+                black().opacity(0.14),
+            )])
+        })
+}
+
+/// Frame an appearance(false) input; track its existing focus handle on this frame.
+pub fn field(t: Tokens) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .h(px(FIELD_HEIGHT))
+        .px(px(8.))
+        .bg(t.control.alpha(1.))
+        .rounded(px(radius::FIELD))
+        .border_1()
+        .border_color(t.hairline())
+        .focus_visible(move |s| focus_ring(s, t))
+}
+
+pub fn menu(t: Tokens) -> Div {
+    elevated(div(), Elevation::Popover, t)
+        .flex()
+        .flex_col()
+        .p(px(MENU_PADDING))
+        .rounded(px(radius::MENU))
+        .bg(t.menu_fill())
+        .text_color(t.text)
+        .occlude()
+}
+
+/// Append the visible icon and/or label as children; icons should inherit
+/// current text colour. Disabled rows remain named but cannot activate.
+pub fn menu_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    t: Tokens,
+    active: bool,
+    disabled: bool,
+) -> Button {
+    Button::new(id)
+        .role(Role::MenuItem)
+        .accessibility_label(label)
+        .disabled(disabled)
+        .group("mac-menu-row")
+        .flex_none()
+        .h(px(MENU_ITEM_HEIGHT))
+        .pl(px(8.))
+        .pr(px(10.))
+        .rounded(px(radius::MENU_ITEM))
+        .flex()
+        .items_center()
+        .justify_start()
+        .gap(px(8.))
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .text_color(t.text)
+        .when(!disabled, |e| e.cursor_pointer())
+        .when(active && !disabled, |e| {
+            e.bg(t.accent).text_color(white()).aria_active_descendant()
+        })
+        .hover(move |s| s.bg(t.accent).text_color(white()))
+        .active(move |s| s.bg(t.accent).text_color(white()))
+        .focus_visible(move |s| s.bg(t.accent).text_color(white()))
+        .styles(|s| s.disabled(|s| s.opacity(0.45)))
+}
+
+pub fn menu_header(text: impl Into<SharedString>, t: Tokens) -> Div {
+    div()
+        .flex_none()
+        .px(px(9.))
+        .pt(px(5.))
+        .pb(px(2.))
+        .text_size(px(11.))
+        .line_height(px(15.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.faint)
+        .child(text.into())
+}
+pub fn separator(t: Tokens) -> Div {
+    div()
+        .flex_none()
+        .h(px(1.))
+        .mx(px(9.))
+        .my(px(5.))
+        .bg(t.hairline())
+}
+pub fn shortcut(text: impl Into<SharedString>, t: Tokens, active: bool) -> Div {
+    menu_ink(div(), t.faint, active)
+        .ml_auto()
+        .pl(px(18.))
+        .text_size(px(12.))
+        .child(text.into())
+}
+
+/// GPUI SVG elements need an explicit color. Use this for an icon or auxiliary
+/// label with a different resting color from its row.
+pub fn menu_ink<E: Styled + InteractiveElement>(element: E, rest: Hsla, active: bool) -> E {
+    element
+        .text_color(if active { white() } else { rest })
+        .group_hover("mac-menu-row", |s| s.text_color(white()))
+}
+pub fn check(checked: bool) -> Div {
+    div()
+        .flex_none()
+        .w(px(14.))
+        .text_center()
+        .when(checked, |d| d.child("✓"))
+}
+pub fn popover(t: Tokens) -> Div {
+    elevated(div(), Elevation::Popover, t)
+        .flex()
+        .flex_col()
+        .rounded(px(radius::POPOVER))
+        .bg(t.menu_fill())
+        .text_color(t.text)
+        .occlude()
+}
+pub fn palette(t: Tokens) -> Div {
+    elevated(div(), Elevation::Palette, t)
+        .flex()
+        .flex_col()
+        .rounded(px(radius::PALETTE))
+        .bg(t.menu_fill())
+        .text_color(t.text)
+        .occlude()
+}
+pub fn window(t: Tokens) -> Div {
+    elevated(div(), Elevation::Window, t)
+        .rounded(px(radius::WINDOW))
+        .bg(t.surface.alpha(1.))
+        .text_color(t.text)
+        .occlude()
+}
+pub fn dialog(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    t: Tokens,
+) -> Stateful<Div> {
+    elevated(div(), Elevation::Sheet, t)
+        .id(id)
+        .role(Role::Dialog)
+        .aria_label(title)
+        .flex()
+        .flex_col()
+        .rounded(px(radius::SHEET))
+        .bg(t.surface.alpha(1.))
+        .text_color(t.text)
+        .occlude()
+}
+pub fn dialog_header() -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .justify_between()
+        .items_center()
+        .px(px(20.))
+        .pt(px(18.))
+        .pb(px(4.))
+        .text_size(px(15.))
+        .line_height(px(20.))
+        .font_weight(FontWeight::SEMIBOLD)
+}
+pub fn dialog_body() -> Div {
+    div().flex().flex_col().min_h_0().px(px(20.)).py(px(8.))
+}
+pub fn dialog_footer() -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .justify_end()
+        .items_center()
+        .gap(px(8.))
+        .px(px(20.))
+        .pt(px(16.))
+        .pb(px(18.))
+}
+pub fn scrim() -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(black().opacity(0.12))
+}
+/// Place the sheet in a scrim padded to SHEET_TOP. Animate the sheet itself,
+/// leaving the hit target and the tint of the backdrop stable.
+pub fn sheet_slide<E: IntoElement + Styled + 'static>(
+    id: impl Into<ElementId>,
+    sheet: E,
+) -> impl IntoElement {
+    sheet.with_animation(
+        id,
+        Animation::new(std::time::Duration::from_millis(200)),
+        |e, progress| {
+            let remaining = (1. - progress).powi(3);
+            e.relative()
+                .top(px(-14. * remaining))
+                .opacity(1. - remaining)
+        },
+    )
+}
+pub fn group(t: Tokens) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .rounded(px(radius::GROUP))
+        .bg(t.group_fill())
+        .border_1()
+        .border_color(t.hairline())
+        .text_color(t.text)
+}
+pub fn group_row() -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .min_w_0()
+        .min_h(px(42.))
+        .px(px(12.))
+        .gap(px(12.))
+        .items_center()
+        .justify_between()
+}
+pub fn inset_separator(t: Tokens) -> Div {
+    div().flex_none().h(px(1.)).mx(px(12.)).bg(t.hairline())
+}
+pub fn tooltip(t: Tokens) -> Div {
+    elevated(div(), Elevation::Tooltip, t)
+        .max_w(px(360.))
+        .px(px(8.))
+        .py(px(4.))
+        .rounded(px(radius::TOOLTIP))
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(t.text)
+        .bg(t.menu_fill())
+}
+pub fn list_row(id: impl Into<ElementId>, t: Tokens, selected: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_selected(selected)
+        .focusable()
+        .tab_stop(true)
+        .flex_none()
+        .flex()
+        .items_center()
+        .h(px(28.))
+        .px(px(8.))
+        .gap(px(6.))
+        .rounded(px(radius::ROW))
+        .text_color(t.text)
+        .cursor_pointer()
+        .when(selected, |d| d.bg(t.selected))
+        .hover(move |s| s.bg(if selected { t.selected } else { t.hover }))
+        .active(move |s| s.bg(t.selected))
+        .focus_visible(move |s| focus_ring(s, t))
+}

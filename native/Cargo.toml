@@ -1,5 +1,5 @@
 [workspace]
-members = ["gpui-proto", "threadterm-client", "threadterm-protocol", "threadterm-terminal", "threadterm-workbench"]
+members = ["gpui-proto", "threadterm-client", "threadterm-mac", "threadterm-protocol", "threadterm-terminal", "threadterm-workbench"]
 # The Chrome native host builds on its own (its lockfile, its target folder, its registration scripts).
 exclude = ["chrome-host"]
 resolver = "3"

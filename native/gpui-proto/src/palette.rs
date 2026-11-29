@@ -53,6 +53,17 @@ pub fn packed(color: Hsla) -> u32 {
     byte(c.r) << 16 | byte(c.g) << 8 | byte(c.b)
 }
 
+impl From<Palette> for threadterm_mac::Tokens {
+    fn from(p: Palette) -> Self {
+        Self {
+            dark: p.dark, surface: p.bg, raised: p.raised, control: p.control,
+            text: p.text, muted: p.muted, faint: p.faint, border: p.border,
+            hover: p.fill_hover, selected: p.fill_selected, accent: p.primary,
+            on_accent: p.on_accent, danger: p.danger,
+        }
+    }
+}
+
 impl Palette {
     pub fn dark() -> Self {
         Self {

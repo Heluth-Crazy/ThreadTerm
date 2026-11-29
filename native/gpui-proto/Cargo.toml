@@ -6,6 +6,7 @@ publish = false
 description = "ThreadTerm main window in GPUI: a read-only client of the running runtime (pilot A), or static reference data with --fixture."
 
 [dependencies]
+threadterm-mac = { path = "../threadterm-mac" }
 anyhow = "1"
 base64 = "0.22"
 chrono = "0.4"
