@@ -28,6 +28,19 @@ mod sidebar_chrome;
 pub use sidebar_views::SidebarView;
 mod catalogue_visibility;
 pub mod content;
+pub mod right_panel;
+mod overview_card;
+mod editor_launcher;
+mod panel_tab_actions;
+mod terminal_drawer;
+mod workbench_surfaces;
+pub use right_panel::{ReviewScope, Surface};
+
+// ux2-icons: asset loading rewrites Lucide strokes for the layout controls.
+pub(crate) fn layout_icon(name: &str, size: f32, color: Hsla) -> Svg {
+    svg().path(SharedString::from(format!("layout-icons/{name}.svg")))
+        .size(px(size)).flex_none().text_color(color)
+}
 mod chat_links;
 mod header;
 mod header_branch;
@@ -106,6 +119,7 @@ pub struct Options {
 mod group_hooks;
 
 struct HeaderGit {
+    line_stats: Option<(u32,u32)>,
     scope: WbScope,
     head: Option<String>,
     branch: Option<String>,
@@ -224,14 +238,20 @@ pub struct Shell {
     header_git: Option<HeaderGit>,
     header_branch: Option<header_branch::HeaderBranchMenu>,
     choosing_folder: bool,
-    browser_key: Option<scope::BrowserScope>,
-    parked_browsers: HashMap<scope::BrowserScope, (Entity<Browser>, Subscription)>,
-    service_browsers: HashMap<(scope::BrowserScope, url::Origin), (Entity<Browser>, Subscription)>,
+    browser_key: Option<(scope::BrowserScope,Option<u16>)>,
+    parked_browsers: HashMap<(scope::BrowserScope,Option<u16>), (Entity<Browser>, Subscription)>,
     catalogue_scope: Option<WbScope>,
     /// 浏览器 (`browser.rs`): made on first use, and whether the panel shows it.
     browser: Option<(Entity<Browser>, Subscription)>,
     browser_open: bool,
     content: content::ContentState,
+    overview: overview_card::OverviewState,
+    editor_launcher: editor_launcher::EditorLauncher,
+    drawer: terminal_drawer::DrawerState,
+    sidebar_area: FocusHandle,
+    chat_area: FocusHandle,
+    drawer_area: FocusHandle,
+    area_history: [Option<WeakFocusHandle>; 4],
     /// The window was closed to the tray (the browser's page counts as closed meanwhile).
     window_hidden: bool,
     /// Where 运行 was last drawn (window coordinates): its menu opens under it.
@@ -261,6 +281,9 @@ impl Shell {
                                 for editor in this.content.editors() {
                                     editor.update(cx, |wb, cx| wb.set_client(client.clone(), cx));
                                 }
+                                for review in this.content.reviews() {
+                                    review.update(cx, |review, cx| review.set_client(client.clone(), cx));
+                                }
                             }
                             this.sync(cx);
                             if matches!(event, StoreEvent::Ready) && this.store.read(cx).is_peer() {
@@ -282,6 +305,7 @@ impl Shell {
                         }
                         StoreEvent::Lease(_) => this.sync(cx),
                         StoreEvent::Runtime(event) => {
+                            this.consider_turn_review(event,window,cx);
                             this.notify(event, window, cx);
                             this.sidebar_views.runtime_event(event, &this.sessions, cx);
                             if event.event == "state.changed" && event.data["kind"] == "git" {
@@ -293,6 +317,9 @@ impl Shell {
                             }
                             for editor in this.content.editors() {
                                 editor.update(cx, |wb, cx| wb.on_runtime_event(event, cx));
+                            }
+                            for review in this.content.reviews() {
+                                review.update(cx, |review, cx| review.on_runtime_event(event, cx));
                             }
                         }
                     }
@@ -334,6 +361,8 @@ impl Shell {
         let catalogue_preferences =
             catalogue_preferences::Preferences::load(catalogue_preferences_root.as_deref());
         let recent_sessions = workbench_landing::recent_sessions(&store, fixture, cx);
+        let editor_launcher=editor_launcher::EditorLauncher::load(catalogue_preferences_root.as_deref());
+        let panel_state = content::ContentState::new(catalogue_preferences_root.as_deref(), cx);
         let mut this = Self {
             computers,
             machine: None,
@@ -437,12 +466,18 @@ impl Shell {
             choosing_folder: false,
             browser_key: None,
             parked_browsers: HashMap::new(),
-            service_browsers: HashMap::new(),
             catalogue_scope: None,
             browser: None,
             browser_open: false,
             recent_sessions,
-            content: content::ContentState::new(cx),
+            content: panel_state,
+            overview: overview_card::OverviewState::new(cx),
+            editor_launcher,
+            drawer: Default::default(),
+            sidebar_area: cx.focus_handle(),
+            chat_area: cx.focus_handle(),
+            drawer_area: cx.focus_handle(),
+            area_history: Default::default(),
             window_hidden: false,
             preview_servers: Default::default(),
             run_list_focus: cx.focus_handle(),
@@ -707,6 +742,7 @@ impl Shell {
                 self.set_palette(palette, cx);
             }
         }
+        if loaded { self.reconcile_terminal_drawer(); }
         // A session that is gone closes its tab.
         let known: HashSet<String> = self.sessions.iter().map(|s| s.id.clone()).chain(self.rooms.keys().cloned()).collect();
         if loaded && !self.fixture {
@@ -720,9 +756,8 @@ impl Shell {
             self.tabs.retain(|id| known.contains(id));
             self.views.retain(|id, _| known.contains(id));
             self.content.retain(&known);
-            self.service_browsers.retain(|(scope, _), _| scope.session_id().is_some_and(|id| known.contains(id)));
-            self.parked_browsers.retain(|scope, _| scope.session_id().is_some_and(|id| known.contains(id)));
-            if self.browser_key.as_ref().and_then(scope::BrowserScope::session_id).is_some_and(|id| !known.contains(id)) {
+            self.parked_browsers.retain(|(scope,_), _| scope.session_id().is_some_and(|id| known.contains(id)));
+            if self.browser_key.as_ref().and_then(|(scope,_)|scope.session_id()).is_some_and(|id| !known.contains(id)) {
                 if let Some((browser, _)) = self.browser.take() {
                     browser.update(cx, |browser, cx| browser.show(false, true, cx));
                 }
@@ -789,6 +824,9 @@ impl Shell {
         }
         for editor in self.content.editors() {
             editor.update(cx, |wb, cx| wb.set_theme(Self::panel_theme(&p), cx));
+        }
+        for review in self.content.reviews() {
+            review.update(cx,|view,cx|view.set_theme(Self::panel_theme(&p),cx));
         }
         if let Some((browser, _)) = &self.browser {
             browser.update(cx, |browser, cx| browser.set_theme(p, cx));
@@ -972,8 +1010,10 @@ impl Shell {
             store.set_visible(&id, true);
         });
         self.content.finish_transition();
-        self.browser_open = self.selected_content() == Some(&Content::Browser);
-        self.details_open = self.selected_content() == Some(&Content::Details);
+        self.content.restore(&id);
+        self.restore_terminal_drawer_preferences();
+        self.browser_open = self.panel_open() && matches!(self.selected_content(),Some(Content::Browser{..}));
+        self.details_open = self.panel_open() && self.selected_content() == Some(&Content::Details);
         if self.details_open && !id.starts_with("group:") {
             self.load_documents(&id, cx);
         }
@@ -1054,15 +1094,12 @@ impl Shell {
                 // Opens the panel on the view; already open there, it stays open.
                 view.on_panel = Some(std::rc::Rc::new(move |target: WbView, window: &mut Window, cx: &mut App| {
                     let _ = panel_shell.update(cx, |shell, cx| {
-                        let view = match target {
-                            WbView::Files => SidebarView::Files,
-                            WbView::Search => SidebarView::Search,
-                            WbView::SourceControl | WbView::AgentChanges => SidebarView::Git,
-                        };
-                        shell.show_sidebar_view(view, window, cx);
-                        if target == WbView::AgentChanges && let Some(review) = &shell.sidebar_views.review {
-                            review.update(cx, |review, cx| review.select_this_session(cx));
-                        }
+                        shell.open_surface(match target {
+                            WbView::Files=>Surface::Files,
+                            WbView::Search=>Surface::Search,
+                            WbView::SourceControl=>Surface::Review{scope:ReviewScope::WorkingTree},
+                            WbView::AgentChanges=>Surface::Review{scope:ReviewScope::ThisSession},
+                        },window,cx);
                     });
                 }));
             });
@@ -1119,51 +1156,66 @@ impl Shell {
             wb
         });
         cx.observe(&workbench, |_, _, cx| cx.notify()).detach();
+        let owner = self.active.clone();
         let subscription = cx.subscribe_in(
             &workbench,
             window,
-            |s, _, event: &WorkbenchEvent, window, cx| match event {
-                // parity-p3
-                WorkbenchEvent::Closed => cx.notify(),
-                WorkbenchEvent::OpenContentFile { path, location } => {
-                    s.open_document_at(path.clone(), *location, window, cx);
+            move |s, _, event: &WorkbenchEvent, window, cx| {
+                if s.active != owner {
+                    return;
                 }
-                WorkbenchEvent::OpenExternalFile { path, id } => {
-                    s.open_external_document(path.clone(), id.clone(), window, cx);
-                }
-                WorkbenchEvent::OpenContentDiff { path, scope } => {
-                    s.open_content(
-                        Content::Diff {
-                            path: path.clone(),
-                            scope: scope.clone(),
-                        },
-                        window,
-                        cx,
-                    );
-                }
-                WorkbenchEvent::Compose { session_id, text } => {
+                match event {
                     // parity-p3
-                    s.open_session(session_id.clone(), window, cx); // parity-p3
-                    if let Some(chat) = s.views.get(session_id) {
-                        Workbench::append_draft(
-                            &chat.read(cx).composer().clone(),
-                            text,
+                    WorkbenchEvent::Closed => cx.notify(),
+                    WorkbenchEvent::PanelDocumentSaved { path, clean } => {
+                        s.panel_document_save_finished(path, *clean, window, cx)
+                    }
+                    WorkbenchEvent::PanelDocumentSaveFailed { path, message } => {
+                        s.panel_document_save_failed(path, message.clone(), cx)
+                    }
+                    WorkbenchEvent::PreviewContentFile { path, pin, .. } => {
+                        s.mirror_file_preview(path.clone(), *pin, window, cx);
+                    }
+                    WorkbenchEvent::OpenContentFile { path, location } => {
+                        s.open_document_at(path.clone(), *location, window, cx);
+                    }
+                    WorkbenchEvent::OpenExternalFile { path, id } => {
+                        s.open_external_document(path.clone(), id.clone(), window, cx);
+                    }
+                    WorkbenchEvent::OpenContentDiff { path, scope } => {
+                        s.open_content(
+                            Content::Diff {
+                                path: path.clone(),
+                                scope: scope.clone(),
+                            },
                             window,
                             cx,
                         );
-                    } // parity-p3
-                }
-                WorkbenchEvent::AttachFileContext {
-                    session_id,
-                    context,
-                } => {
-                    // parity-p3
-                    s.open_session(session_id.clone(), window, cx);
-                    if let Some(chat) = s.views.get(session_id) {
-                        chat.update(cx, |chat, cx| chat.attach_file_context(context.clone(), cx));
                     }
+                    WorkbenchEvent::Compose { session_id, text } => {
+                        // parity-p3
+                        s.open_session(session_id.clone(), window, cx); // parity-p3
+                        if let Some(chat) = s.views.get(session_id) {
+                            Workbench::append_draft(
+                                &chat.read(cx).composer().clone(),
+                                text,
+                                window,
+                                cx,
+                            );
+                        } // parity-p3
+                    }
+                    WorkbenchEvent::AttachFileContext {
+                        session_id,
+                        context,
+                    } => {
+                        // parity-p3
+                        s.open_session(session_id.clone(), window, cx);
+                        if let Some(chat) = s.views.get(session_id) {
+                            chat.update(cx, |chat, cx| chat.attach_file_context(context.clone(), cx));
+                        }
+                    }
+                    WorkbenchEvent::PreviewAddress(url) => s.preview_web(url.clone(), window, cx), // parity-p3
                 }
-                WorkbenchEvent::PreviewAddress(url) => s.preview_web(url.clone(), window, cx), // parity-p3
             },
         );
         Some((workbench, subscription))
@@ -1174,42 +1226,63 @@ impl Shell {
         if self.page != Page::Session || self.catalogue_scope.is_some() {
             self.open_session(session, window, cx);
         }
-        self.open_content(Content::Browser, window, cx);
-        if let Some((browser, _)) = &self.browser {
-            browser.update(cx, |browser, cx| browser.focus_current(window, cx));
-        }
+        self.open_surface(Surface::Browser {service:None},window,cx);
     }
 
     fn preview_service(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(origin) = crate::browser::web_origin(&url) else { return };
-        self.open_content(Content::Browser, window, cx);
-        let scope = self.browser_scope(cx);
-        let previous = self.browser.as_ref().and_then(|(view, _)| view.read(cx).origin());
-        if previous.as_ref() == Some(&origin) {
-            if let Some((view, _)) = &self.browser {
-                view.update(cx, |browser, cx| browser.focus_current(window, cx));
-            }
+        let Some(port) = url::Url::parse(&url)
+            .ok()
+            .and_then(|u| u.port_or_known_default())
+        else {
             return;
-        }
-        // Hold the entire browser entity: its native page, unsaved feedback, focus
-        // and subscriptions belong to the session that owns the service.
-        if let Some(previous) = previous && let Some(old) = self.browser.take() {
-            old.0.update(cx, |browser, cx| browser.show(false, false, cx));
-            self.service_browsers.insert((scope.clone(), previous), old);
-        }
-        if let Some(parked) = self.service_browsers.remove(&(scope, origin)) {
-            self.browser = Some(parked);
-            let browser = self.ensure_browser(window, cx);
-            browser.update(cx, |v, cx| {
-                v.set_theme(self.p, cx);
-                v.set_language(self.zh, cx);
-                v.focus_current(window, cx);
-            });
+        };
+        self.open_surface(
+            Surface::Browser {
+                service: Some(port),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn selected_browser_service(&self) -> Option<u16> {
+        if let Some(Content::Browser { service }) = self.selected_content() {
+            *service
         } else {
-            let browser = self.ensure_browser(window, cx);
-            browser.update(cx, |v, cx| v.navigate(url, window, cx));
+            self.session_content().and_then(|s| s.recent_browser)
         }
-        cx.notify();
+    }
+
+    fn browser_for_service(&self, service: Option<u16>, cx: &App) -> Option<&Entity<Browser>> {
+        let key = (self.browser_scope(cx), service);
+        if self.browser_key.as_ref() == Some(&key) {
+            self.browser.as_ref().map(|(b, _)| b)
+        } else {
+            self.parked_browsers.get(&key).map(|(b, _)| b)
+        }
+    }
+
+    fn panel_browser_url(&self, service: Option<u16>, cx: &App) -> Option<String> {
+        self.browser_for_service(service, cx)?
+            .read(cx)
+            .tab_url()
+            .map(str::to_owned)
+    }
+
+    fn close_browser_page(&mut self, service: Option<u16>, cx: &mut Context<Self>) {
+        let key = (self.browser_scope(cx), service);
+        let removed = if self.browser_key.as_ref() == Some(&key) {
+            self.browser_key = None;
+            self.browser.take()
+        } else {
+            self.parked_browsers.remove(&key)
+        };
+        if let Some((b, _)) = removed {
+            b.update(cx, |b, cx| {
+                b.set_retained(false, cx);
+                b.show(false, true, cx);
+            });
+        }
     }
 
     fn shortcut_belongs_to_control(&self, window: &Window, cx: &App) -> bool {
@@ -1256,7 +1329,8 @@ impl Shell {
             });
             return browser.clone();
         }
-        let scope = self.browser_scope(cx);
+        let service=self.selected_browser_service();
+        let scope = (self.browser_scope(cx),service);
         if let Some((browser, subscription)) = self.parked_browsers.remove(&scope) {
             let source = self.browser_source_line(cx);
             let feedback = self.active_chat().is_some();
@@ -1273,12 +1347,18 @@ impl Shell {
         let (p, zh) = (self.p, self.zh);
         let root = self.store.read(cx).browser_profile_root();
         let browser = cx.new(|cx| Browser::new(p, zh, root, window, cx));
+        browser.update(cx,|b,cx|b.set_retained(true,cx));
         let source = self.browser_source_line(cx);
         let feedback = self.active_chat().is_some();
         browser.update(cx, |browser, cx| {
             browser.set_source(source, cx);
             browser.set_feedback_enabled(feedback, cx);
         });
+        if let Some(port)=service {
+            let url=self.folder_preview_urls().into_iter().find(|s|url::Url::parse(s).ok().and_then(|u|u.port_or_known_default())==Some(port))
+                .unwrap_or_else(||format!("http://localhost:{port}"));
+            browser.update(cx,|b,cx|b.navigate(url,window,cx));
+        }
         let origin = self.active.clone();
         let subscription = cx.subscribe_in(
             &browser,
@@ -1298,8 +1378,22 @@ impl Shell {
         self.preview_web(url,window,cx);
     }
     fn preview_web(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_content(Content::Browser, window, cx);
-        if let Some((browser, _)) = &self.browser {
+        let origin = crate::browser::web_origin(&url);
+        let matching_tab = origin.as_ref().and_then(|origin| {
+            self.session_content()?.items.iter().find_map(|tab| {
+                let Content::Browser { service } = tab else { return None };
+                (self.browser_for_service(*service, cx)?.read(cx).origin().as_ref() == Some(origin))
+                    .then_some(*service)
+            })
+        });
+        let service = matching_tab.unwrap_or_else(|| {
+            self.folder_preview_urls().iter().find_map(|service| {
+                let address = url::Url::parse(service).ok()?;
+                (Some(address.origin()) == origin).then(|| address.port_or_known_default()).flatten()
+            })
+        });
+        self.open_content(Content::Browser { service }, window, cx);
+        if let Some((browser, _)) = &self.browser && browser.read(cx).tab_url() != Some(&url) {
             browser.update(cx, |browser, cx| browser.navigate(url, window, cx));
         }
     }
@@ -1312,7 +1406,8 @@ impl Shell {
             || self.notifications_open || self.catalogue_state.scope_open
             || self.command.is_some()
             || self.header_branch.is_some()
-            || self.content.menu_open
+            || self.overview_overlay_open()
+            || self.content.menu_open || self.content.tab_menu.is_some() || self.content.dirty_close.is_some()
             || self.config.is_some()
             || self.runs.covered() || self.panes.covered()
             || self.group_overlay.is_some()
@@ -1492,50 +1587,77 @@ impl Render for Shell {
         // 待处理, 所有终端, 设置 and 电脑 replace the session area (`App.tsx` routes): no tabs, tools or side panel.
         let on_session = self.page == Page::Session && self.catalogue_scope.is_none();
         let catalog_page = matches!(self.page, Page::Inbox | Page::Terminals);
-        let side = if on_session && !self.fullscreen {
-            if self.runs.panel_scope.is_some() {
-                self.render_run_view(cx)
-            } else {
-                self.render_content(window, cx)
-            }
-        } else {
-            None
-        };
+        self.begin_terminal_mount_pass();
+        if on_session && !self.fullscreen {self.prepare_terminal_drawer(window,cx);}
         let viewport = f32::from(window.viewport_size().width);
-        let expanded_width = (viewport - 244.).max(1.);
-        let session_width = expanded_width - self.content_extent(expanded_width, false);
-        self.update_sidebar_rail(side.is_some(), session_width);
-        let workspace_width = (viewport - self.catalog_sidebar_width()).max(1.);
-        let compact = workspace_width < 850.;
-        let stacked = workspace_width < 720.;
-        let extent = if stacked {
-            (f32::from(window.viewport_size().height) - header::header_height(compact) - SESSION_TAB_BAR_HEIGHT)
-                .max(1.)
+        let height = f32::from(window.viewport_size().height);
+        let show_panel = on_session && !self.fullscreen && self.panel_open();
+        let sheet = viewport <= 980.;
+        let expanded = (viewport - 244.).max(1.);
+        self.update_sidebar_rail(
+            show_panel && !sheet,
+            expanded - self.panel_width(viewport, expanded),
+        );
+        let workspace_width = (viewport
+            - if self.fullscreen {
+                0.
+            } else {
+                self.catalog_sidebar_width()
+            })
+        .max(1.);
+        let width = self.panel_width(viewport, workspace_width);
+        let maximized = show_panel && self.session_content().is_some_and(|s| s.maximized);
+        let chat_width = if show_panel && (!sheet || maximized) {
+            workspace_width - width
         } else {
             workspace_width
         };
-        let width = self.content_extent(extent, stacked);
-        let covered = self.covered()
-            || self.runs.panel_scope.is_some()
-            || self.fullscreen
-            || self.content.drag.is_some();
+        let body_height = (height - SESSION_HEADER_HEIGHT - SESSION_TAB_BAR_HEIGHT).max(0.);
+        let drawer_height = if self.drawer_visible() {
+            self.drawer_height(body_height)
+        } else {
+            0.
+        };
+        let inline_overview = self.layout_overview(chat_width, body_height - drawer_height - 24.);
+        let mut side = if show_panel {
+            self.render_content(window, cx)
+        } else {
+            None
+        };
+        self.sync_drawer_leases(
+            show_panel,
+            on_session && !self.fullscreen && !maximized && self.drawer_visible(),
+            cx,
+        );
+        let covered = self.covered() || self.fullscreen || self.content.drag.is_some();
         if let Some((browser, _)) = &self.browser {
             let open =
-                self.browser_open && !self.window_hidden && on_session && !self.content.closing();
+                self.browser_open && show_panel && !self.window_hidden;
             let source = self.browser_source_line(cx);
             let servers = self.folder_preview_urls();
-            let standalone = self.single_browser();
+
             let feedback_enabled = self.active_chat().is_some();
             browser.update(cx, |browser, cx| {
                 browser.set_source(source, cx);
                 browser.set_project_preview_urls(servers, cx);
-                browser.set_standalone_toolbar(standalone, cx);
+                browser.set_standalone_toolbar(false, cx);
                 browser.set_feedback_enabled(feedback_enabled, cx);
                 browser.show(open, covered, cx);
             });
         }
         let tab_room = workspace_width;
-        let body: AnyElement = if let Some(page) = page { page } else if let Some(terminal) = terminal {
+        let body: AnyElement = if let Some(page) = page {page}
+        else if !self.fullscreen && self.active.as_deref().is_some_and(|id| self.terminal_hosted_in_tool(id)) && terminal.is_some() {
+            let title=if self.zh {"在会话中显示终端"}else{"Show terminal in session"};
+            div().size_full().flex().items_center().justify_center()
+                .child(gpui_kit::base::Button::new("return-terminal").accessibility_label(title)
+                    .px(px(12.)).h(px(30.)).rounded(px(6.)).bg(p.control).flex().items_center().child(title)
+                    .on_click(cx.listener(|s,_,w,cx|{
+                        if s.panel_open() && matches!(s.selected_content(),Some(Content::Terminal{session_id}) if session_id==&s.active) {s.toggle_right_panel(w,cx);}
+                        if s.drawer_visible(){s.toggle_terminal_drawer(w,cx);}
+                        s.focus_session(w,cx);
+                    }))).into_any_element()
+        } else if let Some(terminal) = terminal {
             let id = self.active.clone().unwrap_or_default();
             let ended = session.as_ref().is_some_and(|s| s.read_only || !matches!(s.status.as_str(), "starting" | "running" | "idle" | "waiting")); // parity-p3
             let busy = !ended && matches!(self.store.read(cx).lease(&id), Some(crate::store::LeaseState::Busy | crate::store::LeaseState::Lost(_)));
@@ -1611,37 +1733,87 @@ impl Render for Shell {
         } else {
             body
         };
+        let mut card = if on_session && !self.fullscreen && !maximized {
+            self.render_overview_card(window, cx)
+        } else {
+            None
+        };
+        let popover = if !inline_overview { card.take() } else { None };
+        let chat_column = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("workspace-chat-area")
+                    .track_focus(&self.chat_area)
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .size_full()
+                            .when(inline_overview && on_session && !self.fullscreen, |body| {
+                                body.pr(px(324.))
+                            })
+                            .child(primary),
+                    )
+                    .when_some(card, |body, card| body.child(card)),
+            )
+            .when_some(
+                if on_session && !self.fullscreen {
+                    self.render_terminal_drawer(body_height, cx)
+                } else {
+                    None
+                },
+                |col, drawer| {
+                    col.child(
+                        div()
+                            .id("workspace-drawer-area")
+                            .track_focus(&self.drawer_area)
+                            .flex_none()
+                            .child(drawer),
+                    )
+                },
+            );
+        let sheet_content = if sheet && !maximized {
+            side.take()
+        } else {
+            None
+        };
         let body = div()
+            .relative()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .flex()
-            .when(stacked, |row| row.flex_col())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(primary),
-            )
+            .when(!maximized, |row| row.child(chat_column))
             .when_some(side, |row, side| {
-                let edge = self.content_divider(extent, stacked, cx);
                 row.child(
                     div()
                         .relative()
                         .flex_none()
-                        .when(stacked, |p| p.h(px(width)).w_full())
-                        .when(!stacked, |p| p.w(px(width)).h_full())
+                        .h_full()
+                        .w(px(width))
+                        .bg(p.editor)
                         .child(side)
-                        .child(edge),
+                        .when(!maximized, |panel| {
+                            panel.child(self.content_divider(viewport, workspace_width, cx))
+                        }),
                 )
             });
-        self.track_content_drag(div(), extent, stacked, cx)
+        let root = self.track_content_drag(div(), viewport, workspace_width, cx);
+        self.track_drawer_resize(root,body_height,cx)
             .key_context("ThreadTerm")
             .relative()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.remember_focus(window, cx);
+                if this.panel_layout_shortcut(event,window,cx) {return;}
                 if this.catalogue_menu_key(event, window, cx) { return; } // ux-w1
                 if !this.covered() && this.entry_shortcut(event, window, cx) { return; } // ux-w1
                 let key = event.keystroke.key.as_str();
@@ -1736,8 +1908,9 @@ impl Render for Shell {
                     .flex()
                     .bg(p.bg)
                     .when(!self.fullscreen, |root| {
-                        if self.sidebar_is_rail() { root.child(self.render_sidebar_rail(cx)) }
-                        else { root.child(self.sidebar(window, cx)) }
+                        let sidebar=if self.sidebar_is_rail() {self.render_sidebar_rail(cx).into_any_element()}
+                            else {self.sidebar(window,cx).into_any_element()};
+                        root.child(div().id("workspace-sidebar-area").track_focus(&self.sidebar_area).flex_none().h_full().child(sidebar))
                     })
                     .child(
                         div()
@@ -1747,20 +1920,32 @@ impl Render for Shell {
                             .flex()
                             .flex_col()
                             .when(!self.fullscreen && !catalog_page, |el| {
-                                el.child(self.header(session.as_ref(), compact, cx))
+                                el.child(self.header(session.as_ref(), cx))
                             })
                             .when(!self.fullscreen && on_session, |el| {
                                 el.child(self.tab_bar(tab_room, cx))
                             })
                             .child(body),
                     )
+                    .when_some(sheet_content,|root,side|root.child(div()
+                        .absolute().top(px(SESSION_HEADER_HEIGHT)).right_0().left_0().bottom_0()
+                        .child(div().id("panel-backdrop").absolute().inset_0().bg(p.bg.opacity(0.6)).occlude()
+                            .on_mouse_down(MouseButton::Left,cx.listener(|s,_,w,cx|{s.toggle_right_panel(w,cx);cx.stop_propagation();})))
+                        .child(div().absolute().right_0().top_0().bottom_0().w(px(width)).bg(p.raised).shadow_lg().occlude().child(side))))
+                    .when_some(popover,|root,card|root
+                        .child(div().id("overview-dismiss").absolute().top(px(SESSION_HEADER_HEIGHT)).right_0().left_0().bottom_0()
+                            .occlude().on_mouse_down(MouseButton::Left,cx.listener(|s,_,w,cx|{
+                                s.dismiss_overview_popover();s.focus_session(w,cx);cx.notify();cx.stop_propagation();
+                            })))
+                        .child(div().absolute().top(px(SESSION_HEADER_HEIGHT-8.))
+                            .right(px(200.)).w(px(304.)).bottom_0().child(card)))
                     .when(catalog_page && !self.fullscreen, |root| {
                         root.child(
                             div()
                                 .absolute()
                                 .right_0()
                                 .top_0()
-                                .child(self.header(None, compact, cx)),
+                                .child(self.header(None, cx)),
                         )
                     })
 ,

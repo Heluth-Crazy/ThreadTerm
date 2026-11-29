@@ -64,6 +64,112 @@ fn workspace_paths(status: &serde_json::Value) -> Vec<String> {
     paths.into_iter().collect()
 }
 
+/// Produces the single HEAD-to-worktree number the overview needs.  The
+/// runtime's status endpoint deliberately has no totals, while combining its
+/// staged and unstaged diffs would count a file twice.  Keep this local,
+/// read-only fallback conservative: an unparseable, binary, symlinked,
+/// submodule, or otherwise unusual entry makes the whole total unknown.
+fn local_worktree_line_stats(root: &std::path::Path) -> Option<(u32, u32)> {
+    fn git(root: &std::path::Path, args: &[&str]) -> Option<std::process::Output> {
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(root).args(args);
+        // The command is strictly read-only, but a background refresh must
+        // not flash a console window on Windows.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        command
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+    }
+    fn add(total: &mut u32, count: usize) -> Option<()> {
+        *total = total.checked_add(u32::try_from(count).ok()?)?;
+        Some(())
+    }
+    fn untracked_line_count(path: &std::path::Path) -> Option<usize> {
+        use std::io::Read as _;
+
+        let mut file = std::io::BufReader::with_capacity(64 * 1024, std::fs::File::open(path).ok()?);
+        let mut buffer = [0u8; 64 * 1024];
+        let mut lines = 0usize;
+        let mut saw_byte = false;
+        let mut last = 0u8;
+        loop {
+            let read = file.read(&mut buffer).ok()?;
+            if read == 0 {
+                break;
+            }
+            let chunk = &buffer[..read];
+            if chunk.contains(&0) {
+                return None;
+            }
+            lines = lines.checked_add(chunk.iter().filter(|byte| **byte == b'\n').count())?;
+            saw_byte = true;
+            last = *chunk.last()?;
+        }
+        lines.checked_add(usize::from(saw_byte && last != b'\n'))
+    }
+
+    if !root.is_dir() {
+        return None;
+    }
+    let head = if git(root, &["rev-parse", "--verify", "HEAD"]).is_some() {
+        "HEAD"
+    } else {
+        // The canonical empty-tree object lets newly initialized repositories
+        // retain an exact total without creating any repository state.
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    };
+    let diff = git(
+        root,
+        &[
+            "diff",
+            "--numstat",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            head,
+            "--",
+        ],
+    )?;
+    let mut added = 0u32;
+    let mut removed = 0u32;
+    for line in std::str::from_utf8(&diff.stdout).ok()?.lines() {
+        let mut fields = line.splitn(3, '\t');
+        let (Some(additions), Some(deletions), Some(_path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return None;
+        };
+        // Git represents binary deltas as '-'.
+        add(&mut added, additions.parse::<usize>().ok()?)?;
+        add(&mut removed, deletions.parse::<usize>().ok()?)?;
+    }
+
+    let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    for relative in untracked.stdout.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
+        let relative = std::str::from_utf8(relative).ok()?;
+        let relative = std::path::Path::new(relative);
+        if relative.is_absolute()
+            || relative.components().any(|component| {
+                matches!(component, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_))
+            })
+        {
+            return None;
+        }
+        let path = root.join(relative);
+        let metadata = std::fs::symlink_metadata(&path).ok()?;
+        if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+            return None;
+        }
+        add(&mut added, untracked_line_count(&path)?)?;
+    }
+    Some((added, removed))
+}
+
 impl Shell {
     /// Clears only the header Git result belonging to a runtime Git event's
     /// actual folder. Runtime paths may be verbatim/case-varied on Windows, so
@@ -116,28 +222,62 @@ impl Shell {
             return;
         };
         self.header_git = Some(HeaderGit {
+            // `git.status` has no line totals. Do not synthesize a number by
+            // adding staged and unstaged deltas: a path changed in both areas
+            // would double count. The card omits the suffix until a scoped,
+            // end-to-end comparison is available.
+            line_stats: None,
             head: None,
             scope: scope.clone(),
             branch: None,
             paths: Vec::new(),
         });
+        // A runtime event can invalidate and restart this exact scope while
+        // its prior status/numstat task is still running.  Scope equality is
+        // not enough to distinguish those replies.
+        self.overview.git_refresh_token = self.overview.git_refresh_token.wrapping_add(1);
+        let refresh_token = self.overview.git_refresh_token;
         let status = self
             .store
             .read(cx)
             .request("git.status", serde_json::json!(scope));
+        let local_root = scope.worktree_path.clone().or_else(|| {
+            self.projects
+                .iter()
+                .find(|project| project.id == scope.project_id)
+                .map(|project| project.path.clone())
+        });
+        let local_stats_allowed = !self.store.read(cx).is_peer();
         cx.spawn(async move |this, cx| {
             let result = status.await;
+            let line_stats = match &result {
+                Ok(status) if local_stats_allowed && !workspace_paths(status).is_empty() => {
+                    match local_root.clone() {
+                        Some(root) => {
+                            let stats = cx.background_spawn(async move {
+                                local_worktree_line_stats(std::path::Path::new(&root))
+                            });
+                            stats.await
+                        }
+                        None => None,
+                    }
+                }
+                Ok(status) if workspace_paths(status).is_empty() => Some((0, 0)),
+                _ => None,
+            };
             let _ = this.update(cx, |s, cx| {
                 match result {
                     Ok(status) => {
                         if let Some(header) = &mut s.header_git
                             && header.scope == scope
+                            && s.overview.git_refresh_token == refresh_token
                         {
                             header.branch = status["branch"].as_str().map(str::to_owned);
                             header.head = status["selectedCommit"]["head"]["oid"]
                                 .as_str()
                                 .map(str::to_owned);
                             header.paths = workspace_paths(&status);
+                            header.line_stats = line_stats;
                             cx.notify();
                         }
                     }
@@ -148,7 +288,10 @@ impl Shell {
                         // and retry this scope.
                         if s.header_git
                             .as_ref()
-                            .is_some_and(|header| header.scope == scope)
+                            .is_some_and(|header| {
+                                header.scope == scope
+                                    && s.overview.git_refresh_token == refresh_token
+                            })
                         {
                             s.header_git = None;
                         }
@@ -251,7 +394,7 @@ impl Shell {
         if self.browser.is_none() && !self.browser_open {
             return;
         }
-        let next = self.browser_scope(cx);
+        let next = (self.browser_scope(cx), self.selected_browser_service()); // ux2-a
         if self.browser_key.as_ref() == Some(&next) {
             return;
         }
@@ -484,5 +627,47 @@ mod workspace_count_tests {
             {"path":"a", "index":"M"}
         ]});
         assert_eq!(workspace_paths(&status), ["a", "conflict", "fresh", "new"]);
+    }
+}
+
+#[cfg(test)]
+mod local_worktree_line_stats_tests {
+    use super::local_worktree_line_stats;
+    use std::process::Command;
+
+    fn git(root: &std::path::Path, args: &[&str]) {
+        let output = Command::new("git").arg("-C").arg(root).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn counts_head_to_worktree_once_and_preserves_renames() {
+        let checkout = tempfile::tempdir().unwrap();
+        let root = checkout.path();
+        git(root, &["init"]);
+        git(root, &["config", "user.email", "overview@example.test"]);
+        git(root, &["config", "user.name", "Overview test"]);
+        std::fs::write(root.join("tracked.txt"), "one\ntwo\n").unwrap();
+        git(root, &["add", "tracked.txt"]);
+        git(root, &["commit", "-m", "initial"]);
+
+        assert_eq!(local_worktree_line_stats(root), Some((0, 0)));
+        std::fs::write(root.join("tracked.txt"), "one\nthree\nfour\n").unwrap();
+        assert_eq!(local_worktree_line_stats(root), Some((2, 1)));
+
+        // An index update followed by a worktree edit must still compare only
+        // HEAD to the final worktree rather than summing two overlapping diffs.
+        git(root, &["add", "tracked.txt"]);
+        std::fs::write(root.join("tracked.txt"), "one\nthree\nfive\n").unwrap();
+        assert_eq!(local_worktree_line_stats(root), Some((2, 1)));
+
+        std::fs::write(root.join("untracked.txt"), "alpha\nbeta").unwrap();
+        assert_eq!(local_worktree_line_stats(root), Some((4, 1)));
+
+        git(root, &["reset", "--hard"]);
+        std::fs::remove_file(root.join("untracked.txt")).unwrap();
+        std::fs::rename(root.join("tracked.txt"), root.join("renamed.txt")).unwrap();
+        git(root, &["add", "-A"]);
+        assert_eq!(local_worktree_line_stats(root), Some((0, 0)));
     }
 }

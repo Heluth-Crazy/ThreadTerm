@@ -166,9 +166,38 @@ pub enum WorkbenchEvent {
     },
     PreviewAddress(String),
     // ux-w2 · navigation in a hosted sidebar opens the session’s content pane.
-    OpenContentFile { path: String, location: Option<(u32, u32)> },
-    OpenExternalFile { path: String, id: String },
-    OpenContentDiff { path: String, scope: String },
+    OpenContentFile {
+        path: String,
+        location: Option<(u32, u32)>,
+    },
+    OpenExternalFile {
+        path: String,
+        id: String,
+    },
+    OpenContentDiff {
+        path: String,
+        scope: String,
+    },
+    /// A retained Files or Search surface opened a file. Panel hosts use this
+    /// to update their preview tab while the workbench keeps the editor state
+    /// needed when the user returns to the surface.
+    PreviewContentFile {
+        path: String,
+        location: Option<(u32, u32)>,
+        /// Pinning is add-only. A following ordinary click must never unpin
+        /// an already pinned preview.
+        pin: bool,
+    },
+    /// Completion for a panel-host initiated save. The host keeps its close
+    /// confirmation open until the exact optimistic write has settled.
+    PanelDocumentSaved {
+        path: String,
+        clean: bool,
+    },
+    PanelDocumentSaveFailed {
+        path: String,
+        message: String,
+    },
 }
 
 pub struct Workbench {
@@ -177,6 +206,15 @@ pub struct Workbench {
     sidebar_list: bool, // ux-w1
     sidebar_focus: FocusHandle,
     navigation_host: bool, // ux-w2 · tree and search live outside the content pane
+    /// The right-panel host owns its tab strip. Files retain the local editor
+    /// state and report preview intent to that strip.
+    panel_host: bool,
+    panel_document_projection: bool,
+    /// The native panel keeps its Files navigator on the right of a file
+    /// preview. These are local layout choices for this retained workbench.
+    panel_explorer_width: f32,
+    panel_explorer_collapsed: bool,
+    panel_explorer_drag: Option<(f32, f32)>,
     client: Client,
     scope: Scope,
     lang: Language,
@@ -298,6 +336,11 @@ impl Workbench {
             sidebar_list: false, // ux-w1
             sidebar_focus: cx.focus_handle(),
             navigation_host: false, // ux-w2
+            panel_host: false,
+            panel_document_projection: false,
+            panel_explorer_width: 256.,
+            panel_explorer_collapsed: false,
+            panel_explorer_drag: None,
             client,
             scope,
             lang,

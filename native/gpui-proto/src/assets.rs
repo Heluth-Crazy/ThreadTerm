@@ -37,6 +37,13 @@ impl AssetSource for Assets {
         if let Some((_, bytes)) = TILES.iter().find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
+        // ux2-icons: the revised controls use the lighter Lucide stroke.
+        if let Some(name) = path.strip_prefix("layout-icons/") {
+            let resource = format!("icons/{name}");
+            return Ok(gpui_kit::assets::AllAssets.load(&resource)?.map(|svg| {
+                Cow::Owned(String::from_utf8_lossy(&svg).replace("stroke-width=\"2\"", "stroke-width=\"1.75\"").into_bytes())
+            }));
+        }
         gpui_kit::assets::AllAssets.load(path)
     }
 

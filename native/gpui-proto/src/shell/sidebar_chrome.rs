@@ -128,9 +128,9 @@ impl Shell {
                 crate::tip(
                     icon_button("toggle-sidebar", "panel-left-close", &p),
                     if zh {
-                        "收起侧栏 · Ctrl+Alt+B"
+                        "收起侧栏 · Ctrl+B"
                     } else {
-                        "Collapse sidebar · Ctrl+Alt+B"
+                        "Collapse sidebar · Ctrl+B"
                     },
                 )
                 .accessibility_id("toggle-sidebar")
@@ -373,7 +373,7 @@ impl Shell {
         self.sidebar_rail.expand_by_user();
     }
 
-    /// The explicit handle and Ctrl+Alt+B share one user-owned toggle. A rail
+    /// The explicit handle and Ctrl+B share one user-owned toggle. A rail
     /// always expands here, whether it came from a manual or automatic rule.
     pub(super) fn toggle_sidebar_by_user(&mut self) {
         if self.sidebar_is_rail() {
@@ -595,9 +595,9 @@ impl Shell {
                 rail_button(
                     "expand-sidebar-rail".into(),
                     if zh {
-                        "展开侧栏 · Ctrl+Alt+B"
+                        "展开侧栏 · Ctrl+B"
                     } else {
-                        "Expand sidebar · Ctrl+Alt+B"
+                        "Expand sidebar · Ctrl+B"
                     }
                     .into(),
                     "panel-left-open",

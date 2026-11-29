@@ -55,7 +55,7 @@ impl Shell {
                     chat.attach_browser_feedback(text, screenshot.clone(), window, cx)
                 });
             }
-            BrowserEvent::ServersChanged => {
+            BrowserEvent::TabChanged | BrowserEvent::ServersChanged => { // ux2-a: reflect page metadata in its tab.
                 cx.notify();
             }
         }

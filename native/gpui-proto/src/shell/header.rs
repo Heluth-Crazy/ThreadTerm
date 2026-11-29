@@ -48,17 +48,10 @@ fn live_service_preview_url(session: &Session) -> Option<String> {
         return None;
     }
     run["url"].as_str().map(str::to_owned).or_else(|| {
-        run["port"].as_u64()
+        run["port"]
+            .as_u64()
             .map(|port| format!("http://localhost:{port}"))
     })
-}
-
-pub(super) fn header_height(two_rows: bool) -> f32 {
-    if two_rows {
-        SESSION_HEADER_HEIGHT + 36.
-    } else {
-        SESSION_HEADER_HEIGHT
-    }
 }
 
 impl Shell {
@@ -93,16 +86,12 @@ impl Shell {
         urls
     }
 
-    fn header_preview_url(&self) -> Option<String> {
-        self.folder_preview_urls().into_iter().next()
-    }
-
     pub(super) fn header(
         &self,
         session: Option<&Session>,
-        compact: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        use gpui_kit::base::Button;
         let p = self.p;
         let zh = self.zh;
         let control = |id: &'static str, area: WindowControlArea, danger: bool| {
@@ -115,11 +104,11 @@ impl Shell {
                 .justify_center()
                 .window_control_area(area)
                 .hover(move |s| {
-                    if danger {
-                        s.bg(rgb(0xe81123))
+                    s.bg(if danger {
+                        rgb(0xe81123).into()
                     } else {
-                        s.bg(p.fill_hover)
-                    }
+                        p.fill_hover
+                    })
                 })
                 .child(caption_mark(id, p.text))
         };
@@ -136,399 +125,171 @@ impl Shell {
         if self.page == Page::Landing {
             return self.landing_header(caption, cx);
         }
-        let on_session = self.page == Page::Session && self.catalogue_scope.is_none();
-        let can_configure = on_session && session.is_some();
-        let session = session
-            .or_else(|| self.group_header_session(cx))
-            .filter(|_| on_session);
+        let eligible =
+            self.page == Page::Session && self.active.is_some() && self.catalogue_scope.is_none();
+        let scope = self.panel_scope(cx);
+        let project = scope
+            .as_ref()
+            .and_then(|scope| self.projects.iter().find(|p| p.id == scope.project_id));
         let title = session.map(|s| s.title.clone()).or_else(|| {
             self.active
                 .as_ref()
                 .and_then(|id| self.rooms.get(id))
-                .filter(|_| on_session)
                 .map(|room| room.read(cx).title.clone())
         });
-        let scope = self.panel_scope(cx).filter(|_| on_session);
-        let project = scope
-            .as_ref()
-            .and_then(|s| self.projects.iter().find(|p| p.id == s.project_id));
-        let branch = scope
-            .as_ref()
-            .map(|s| self.branch_name(s))
-            .unwrap_or_default();
-        let back = if on_session {
-            let name = if project.is_some() {
-                branch.clone()
-            } else if zh {
-                "所有终端".into()
-            } else {
-                "all terminals".into()
-            };
-            if zh {
-                format!("返回 {name}")
-            } else {
-                format!("Back to {name}")
-            }
-        } else if zh {
-            "返回".into()
-        } else {
-            "Back".into()
-        };
-        let crumb = |id: &'static str| {
-            div()
-                .id(id)
+        let crumb_button = |id: &'static str, name: String| {
+            Button::new(id)
                 .accessibility_id(id)
-                .role(Role::Button)
+                .accessibility_label(name)
+                .h(px(28.))
+                .min_w_0()
+                .max_w(px(270.))
+                .px(px(4.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .gap(px(5.))
                 .cursor_pointer()
-                .focusable()
-                .tab_stop(true)
-                .rounded(px(3.))
-                .hover(move |s| s.bg(p.fill_hover).text_color(p.text))
-                .active(move |s| s.bg(p.fill_selected))
+                .hover(move |s| s.bg(p.fill_hover))
                 .focus_visible(move |s| s.border_2().border_color(p.primary))
         };
-        let preview_branch = branch.clone();
-        let review_branch = branch.clone();
-        let identity = div()
+        let breadcrumb = div()
             .flex_1()
             .min_w_0()
-            .h_full()
-            .pl(px(10.))
             .flex()
             .items_center()
-            .child(
-                div()
-                    .id("back")
-                    .accessibility_id("back")
-                    .role(Role::Button)
-                    .focusable()
-                    .tab_stop(true)
-                    .aria_label(back.clone())
-                    .tooltip(move |w, cx| crate::tooltip(back.clone(), w, cx))
-                    .w(px(30.))
-                    .h(px(28.))
-                    .rounded(px(6.))
-                    .flex_none()
+            .gap(px(5.))
+            .pl(px(16.))
+            .text_size(px(14.))
+            .font_weight(FontWeight::MEDIUM)
+            .when_some(project, |row, project| {
+                let target = WbScope {
+                    project_id: project.id.clone(),
+                    worktree_path: None,
+                };
+                row.child(
+                    crumb_button("project-crumb", project.name.clone())
+                        .text_color(p.muted)
+                        .child(div().truncate().child(project.name.clone()))
+                        .on_click(
+                            cx.listener(move |s, _, _, cx| s.open_catalogue(target.clone(), cx)),
+                        ),
+                )
+                .child(div().text_color(p.faint).child("/"))
+            })
+            .when_some(title, |row, title| {
+                row.child(
+                    crumb_button("session-title", title.clone())
+                        .child(div().truncate().child(title))
+                        .child(layout_icon("chevron-down", 12., p.muted).relative().top(px(1.5))) // ux2-icons
+                        .on_click(cx.listener(|s, event: &ClickEvent, _, cx| {
+                            if let Some(id) = s.active.clone() {
+                                if let Some(room) = s.rooms.get(&id) {
+                                    room.update(cx, |r, cx| r.toggle_actions(cx));
+                                } else {
+                                    s.open_session_menu(&id, event.position(), cx);
+                                }
+                            }
+                        }))
+                        .on_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "enter"
+                                && event.keystroke.modifiers == Modifiers::alt()
+                            {
+                                s.open_session_details(window.focused(cx), window, cx);
+                                cx.stop_propagation();
+                            }
+                        })),
+                )
+            });
+        let mut toggles = div().flex_none().flex().gap(px(4.)).pr(px(10.));
+        for (index, id, glyph, label, chord, pressed) in [
+            (
+                0,
+                "toggle-overview",
+                "square-menu",
+                if zh {
+                    "会话概览"
+                } else {
+                    "Session overview"
+                },
+                "Ctrl+Shift+B",
+                self.overview_visible(),
+            ),
+            (
+                1,
+                "toggle-terminal-drawer",
+                "panel-bottom",
+                if zh {
+                    "终端抽屉"
+                } else {
+                    "Terminal drawer"
+                },
+                "Ctrl+J",
+                self.drawer_visible(),
+            ),
+            (
+                2,
+                "toggle-right-panel",
+                "panel-right",
+                if zh { "右侧面板" } else { "Right panel" },
+                "Ctrl+Alt+B",
+                self.panel_open(),
+            ),
+        ] {
+            let verb = match (zh, pressed) {
+                (true, true) => "隐藏",
+                (true, false) => "显示",
+                (false, true) => "Hide ",
+                (false, false) => "Show ",
+            };
+            let tip = format!("{verb}{label} · {chord}");
+            toggles = toggles.child(
+                Button::new(id)
+                    .accessibility_id(id)
+                    .accessibility_label(label)
+                    .aria_toggled(if pressed {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+                    .aria_keyshortcuts(chord)
+                    .size(px(28.))
+                    .rounded(px(8.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.fill_hover))
-                    .active(move |s| s.bg(p.fill_selected))
-                    .focus_visible(move |s| s.border_2().border_color(p.primary))
-                    .on_click(cx.listener(|s, _, w, cx| s.go_back(w, cx)))
-                    .child(icon("chevron-left", 17., p.muted)),
-            )
-            .when_some(title, |el, title| {
-                el.child(
-                    div()
-                        .ml(px(10.))
-                        .mr(px(6.))
-                        .w(px(200.))
-                        .min_w(px(160.))
-                        .flex_shrink(1.)
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .child(
-                            crumb("session-title")
-                                .aria_label(title.clone())
-                                .h(px(17.))
-                                .line_height(px(17.))
-                                .truncate()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .when(can_configure, |el| {
-                                    el.on_click(cx.listener(|s, _, w, cx| {
-                                        s.open_session_details(w.focused(cx), w, cx);
-                                    }))
-                                    .on_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
-                                        if event.keystroke.key == "enter"
-                                            && event.keystroke.modifiers == Modifiers::alt()
-                                        {
-                                            s.open_session_details(w.focused(cx), w, cx);
-                                            cx.stop_propagation();
-                                        }
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(|s, event: &MouseDownEvent, _, cx| {
-                                            if let Some(id) = s.active.clone() {
-                                                s.open_session_menu(&id, event.position, cx);
-                                            }
-                                        }),
-                                    )
-                                })
-                                .child(title),
-                        )
-                        .when_some(project.zip(scope.as_ref()), |col, (project, scope)| {
-                            let project_target = WbScope {
-                                project_id: project.id.clone(),
-                                worktree_path: None,
-                            };
-                            let branch_target = WbScope {
-                                project_id: project.id.clone(),
-                                worktree_path: Some(
-                                    scope
-                                        .worktree_path
-                                        .clone()
-                                        .unwrap_or_else(|| project.path.clone()),
-                                ),
-                            };
-                            col.child(
-                                div()
-                                    .h(px(16.))
-                                    .overflow_hidden()
-                                    .flex()
-                                    .gap(px(3.))
-                                    .items_center()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.muted)
-                                    .child(
-                                        crumb("project-crumb")
-                                            .h(px(16.))
-                                            .line_height(px(16.))
-                                            .px(px(3.))
-                                            .mx(px(-3.))
-                                            .min_w_0()
-                                            .truncate()
-                                            .on_click(cx.listener(move |s, _, _, cx| {
-                                                s.open_catalogue(project_target.clone(), cx)
-                                            }))
-                                            .child(project.name.clone()),
-                                    )
-                                    .child("›")
-                                    .child(
-                                        crumb("branch-crumb")
-                                            .track_focus(&self.branch_crumb_focus)
-                                            .tab_stop(true)
-                                            .h(px(16.))
-                                            .line_height(px(16.))
-                                            .px(px(3.))
-                                            .mx(px(-3.))
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(3.))
-                                            .on_click(cx.listener(
-                                                move |s, event: &ClickEvent, window, cx| {
-                                                    s.open_header_branch_menu(
-                                                        branch_target.clone(),
-                                                        event.position(),
-                                                        window,
-                                                        cx,
-                                                    )
-                                                },
-                                            ))
-                                            .child(icon("git-branch", 11., p.muted))
-                                            .child(div().min_w_0().truncate().child(branch)),
-                                    ),
-                            )
-                        }),
-                )
-            });
-        let slot = |width| {
-            div()
-                .flex_none()
-                .w(px(width))
-                .h(px(32.))
-                .flex()
-                .items_center()
-        };
-        let run = slot(168.).when(self.run_scope().is_some(), |el| {
-            el.child(self.run_control(false, cx))
-        });
-        let preview = slot(112.).when_some(self.header_preview_url(), |el, url| {
-            let label = if zh { "预览" } else { "Preview" };
-            let url_for_click = url.clone();
-            let port_label = url::Url::parse(&url)
-                .ok()
-                .and_then(|url| url.port_or_known_default())
-                .map(|port| format!(":{port}"))
-                .unwrap_or_default();
-            let preview_scope = self
-                .run_scope()
-                .map(|(project, cwd)| super::run::RunScope { project, cwd });
-            let name = self
-                .sessions
-                .iter()
-                .find(|session| {
-                    preview_scope.as_ref().is_some_and(|scope| {
-                        super::run::session_in_run_scope(session, scope, &self.projects)
-                    }) && live_service_preview_url(session).as_deref() == Some(&url)
-                })
-                .and_then(|session| session.run.as_ref()?.get("name")?.as_str())
-                .unwrap_or("dev");
-            let preview_tip = if zh {
-                format!("预览 {preview_branch} 的 {name} · {url} · Ctrl+Alt+/")
-            } else {
-                format!("Preview {name} on {preview_branch} · {url} · Ctrl+Alt+/")
-            };
-            el.child(
-                div()
-                    .id("header-preview")
-                    .accessibility_id("header-preview")
-                    .role(Role::Button)
-                    .focusable()
-                    .tab_stop(true)
-                    .aria_label(preview_tip.clone())
-                    .tooltip(move |w, cx| crate::tooltip(preview_tip.clone(), w, cx))
-                    .w_full()
-                    .h(px(26.))
-                    .px(px(8.))
-                    .rounded(px(7.))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.fill_hover))
-                    .active(move |s| s.bg(p.fill_selected))
-                    .focus_visible(move |s| s.border_2().border_color(p.primary))
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        s.preview_service(url_for_click.clone(), w, cx)
-                    }))
-                    .child(icon("globe", 16., p.muted))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .child(format!("{label} {port_label}")),
-                    ),
-            )
-        });
-        let review = slot(148.).when_some(
-            self.header_git.as_ref().and_then(|header| {
-                header
-                    .paths
-                    .first()
-                    .map(|path| (path.clone(), header.paths.len()))
-            }),
-            |el, (first, count)| {
-                let label = if zh {
-                    format!("审查 {count} 个文件")
-                } else {
-                    format!("Review {count} files")
-                };
-                let review_tip = if zh {
-                    format!("审查 {review_branch} 工作区的 {count} 个改动文件")
-                } else {
-                    format!("Review {count} changed files in the {review_branch} working tree")
-                };
-                el.child(
-                    div()
-                        .id("header-review")
-                        .accessibility_id("header-review")
-                        .role(Role::Button)
-                        .focusable()
-                        .tab_stop(true)
-                        .aria_label(label.clone())
-                        .tooltip(move |w, cx| crate::tooltip(review_tip.clone(), w, cx))
-                        .w_full()
-                        .h(px(26.))
-                        .px(px(8.))
-                        .rounded(px(7.))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(p.fill_hover))
-                        .active(move |s| s.bg(p.fill_selected))
-                        .focus_visible(move |s| s.border_2().border_color(p.primary))
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.show_sidebar_view(super::sidebar_views::SidebarView::Git, w, cx);
-                            s.open_content(
-                                super::content::Content::Diff {
-                                    path: first.clone(),
-                                    scope: "working-tree".into(),
-                                },
-                                w,
-                                cx,
-                            );
-                        }))
-                        .child(icon("file-diff", 16., p.muted))
-                        .child(div().text_size(px(12.5)).child(label)),
-                )
-            },
-        );
-        let more = slot(32.).when(on_session, |el| {
-            el.child(
-                icon_button("more", "ellipsis", &p)
-                    .w(px(30.))
-                    .accessibility_id("session-more")
-                    .role(Role::Button)
-                    .focusable()
-                    .tab_stop(true)
-                    .aria_label(if zh {
-                        "会话操作"
-                    } else {
-                        "Session actions"
-                    })
-                    .tooltip(move |w, cx| {
-                        crate::tooltip(
-                            if zh {
-                                "会话操作"
-                            } else {
-                                "Session actions"
-                            },
-                            w,
-                            cx,
-                        )
-                    })
-                    .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
-                        if let Some(id) = s.active.clone() {
-                            s.open_session_menu(&id, e.position(), cx);
-                        }
-                    })),
-            )
-        });
-        let actions = div()
-            .id("header-actions")
+                    .when(pressed, |b| b.bg(p.fill_selected))
+                    .when(!eligible, |b| b.opacity(0.64))
+                    .tooltip(move |w, cx| crate::tooltip(tip.clone(), w, cx))
+                    .hover(move |b| b.bg(p.fill_hover))
+                    .focus_visible(move |b| b.border_2().border_color(p.primary))
+                    .child(layout_icon(
+                        glyph,
+                        16.,
+                        if pressed { p.text } else { p.muted },
+                    )) // ux2-icons
+                    .when(eligible, |b| {
+                        b.cursor_pointer()
+                            .on_click(cx.listener(move |s, _, w, cx| match index {
+                                0 => s.toggle_overview(w, cx),
+                                1 => s.toggle_terminal_drawer(w, cx),
+                                _ => s.toggle_right_panel(w, cx),
+                            }))
+                    }),
+            );
+        }
+        div()
             .flex_none()
-            .h(px(32.))
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .mr(px(8.))
-            .child(run)
-            .child(preview)
-            .child(review)
-            .child(more);
-        let header = div()
-            .flex_none()
-            .h(px(header_height(compact)))
+            .h(px(SESSION_HEADER_HEIGHT))
             .bg(p.bg)
             .border_b_1()
             .border_color(p.border)
             .flex()
-            .window_control_area(WindowControlArea::Drag);
-        if compact {
-            header
-                .flex_col()
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(SESSION_HEADER_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .child(identity)
-                        .child(caption),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .w_full()
-                        .flex()
-                        .justify_end()
-                        .items_center()
-                        .child(actions),
-                )
-        } else {
-            header
-                .items_center()
-                .child(identity)
-                .child(actions)
-                .child(caption)
-        }
+            .items_center()
+            .window_control_area(WindowControlArea::Drag)
+            .child(breadcrumb)
+            .child(toggles)
+            .child(caption)
     }
 }
 

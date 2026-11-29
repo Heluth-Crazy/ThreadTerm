@@ -221,6 +221,23 @@ impl Shell {
         self.detail_state
             .intent_focus
             .get_or_insert_with(|| cx.focus_handle());
+        if let Some(room)=self.active.as_ref().and_then(|id|self.rooms.get(id)) {
+            let room=room.read(cx);
+            let summary=room.summary()?;
+            let mut list=div().id("group-session-details").size_full().overflow_y_scroll().p(px(16.))
+                .bg(self.p.editor).flex().flex_col().gap(px(8.)).child(div().font_weight(FontWeight::SEMIBOLD).child(room.title.clone()))
+                .child(div().text_size(px(12.)).text_color(self.p.muted).child(if self.zh {"群聊成员"}else{"Group members"}));
+            for (i,member) in summary.members.iter().enumerate(){
+                let id=member.session_id.clone();
+                list=list.child(gpui_kit::base::Button::new(("details-member",i)).accessibility_label(member.handle.clone())
+                    .h(px(32.)).px(px(8.)).rounded(px(8.)).flex().items_center().gap(px(9.))
+                    .hover({let p=self.p;move |r|r.bg(p.fill_hover)})
+                    .child(crate::tile(&member.provider,16.,&self.p))
+                    .child(div().text_size(px(13.)).child(member.handle.clone()))
+                    .on_click(cx.listener(move|s,_,w,cx|s.open_session(id.clone(),w,cx))));
+            }
+            return Some(list.into_any_element());
+        }
         let session = self.active_session()?;
         let p = self.p;
         let zh = self.zh;

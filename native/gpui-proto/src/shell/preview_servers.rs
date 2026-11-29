@@ -14,6 +14,15 @@ pub(super) struct PreviewServers {
     next_check: Option<Instant>,
 }
 
+/// A verified local development origin.  The overview deliberately receives
+/// only an origin and a short label, so it cannot accidentally expose an
+/// unverified terminal hint as a browser launcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PreviewService {
+    pub(super) url: String,
+    pub(super) port_label: String,
+}
+
 impl PreviewServers {
     fn update_candidates(&mut self, folder: Option<run::RunScope>, candidates: Vec<String>) {
         if self.folder == folder && self.candidates == candidates {
@@ -56,6 +65,19 @@ fn loopback_targets(candidate: &str) -> Option<Vec<SocketAddr>> {
 }
 
 impl Shell {
+    pub(super) fn overview_preview_services(&self) -> Vec<PreviewService> {
+        self.folder_preview_urls()
+            .into_iter()
+            .filter_map(|url| {
+                let port = Url::parse(&url).ok()?.port_or_known_default()?;
+                Some(PreviewService {
+                    url,
+                    port_label: format!(":{port}"),
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn sync_terminal_preview_servers(&mut self, cx: &mut Context<Self>) {
         let folder = self
             .run_scope()

@@ -128,6 +128,11 @@ pub fn tab_key(id: &str) -> String {
 }
 
 impl Room {
+    // ux2-a: the breadcrumb and the room toolbar share the room action menu.
+    pub(crate) fn toggle_actions(&mut self, cx: &mut Context<Self>) {
+        self.more = !self.more;
+        cx.notify();
+    }
     pub fn summary(&self) -> Option<&GroupSummary> {
         self.group.as_ref().map(|g| &g.summary)
     }

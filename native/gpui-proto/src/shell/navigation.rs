@@ -86,7 +86,8 @@ impl Shell {
             return false;
         }
         match (m.alt, m.shift, event.keystroke.key.as_str()) {
-            (true, false, "b") => self.toggle_sidebar_by_user(),
+            // ux2-a: layout chords are handled by the shell before content shortcuts.
+            (false, false, "b") => self.toggle_sidebar_by_user(),
             (true, false, "/" | "slash") if self.active.is_some() => {
                 self.open_session_browser(window, cx);
             }

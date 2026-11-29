@@ -20,7 +20,7 @@ mod menus;
 mod model_menu;
 mod navigation;
 mod options;
-mod overview;
+pub(crate) mod overview; // ux2-a: shared task status and elapsed-time text.
 mod page_comments;
 mod queue;
 #[cfg(test)]
@@ -2843,9 +2843,7 @@ impl Render for ChatView {
             .size_full()
             .into_any_element(),
         };
-        let width = self.overview.width.clone();
-        let entity = cx.entity().downgrade();
-        let overview = self.render_overview(cx);
+        // ux2-a: Shell mounts the session overview beside the transcript.
         let origin = self.render_origin(cx);
         div()
             .id("chat-session")
@@ -2854,23 +2852,6 @@ impl Render for ChatView {
             .relative()
             .flex()
             .flex_col()
-            // The chat's width decides whether the overview docks; measured here, re-rendered when it changes.
-            .child(
-                canvas(
-                    move |bounds, _, cx| {
-                        let w = f32::from(bounds.size.width);
-                        if (width.get() - w).abs() > 0.5 {
-                            width.set(w);
-                            cx.defer(move |cx| {
-                                let _ = entity.update(cx, |_, cx| cx.notify());
-                            });
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
             .when_some(origin, |this, origin| this.child(origin))
             .child(div().flex_1().min_h_0().child(transcript))
             .when_some(self.notice.clone(), |this, notice| {
@@ -2899,6 +2880,5 @@ impl Render for ChatView {
                 )
             })
             .child(div().px(px(12.)).flex().justify_center().child(self.render_composer(window, cx)))
-            .when_some(overview, |this, overview| this.child(overview))
     }
 }

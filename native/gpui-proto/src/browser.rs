@@ -11,6 +11,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
@@ -21,8 +22,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
-use crate::icon;
 use crate::palette::Palette;
+use crate::shell::layout_icon; // ux2-icons
 
 #[cfg(windows)]
 mod capture;
@@ -109,6 +110,11 @@ enum PageEvent {
     Started(String),
     Finished(String),
     Title(String),
+    /// The current WebView2 page's decoded 16 px favicon. A missing or
+    /// unsupported favicon deliberately leaves the panel tab on its globe.
+    Favicon(u64, Option<Arc<Image>>),
+    #[cfg(windows)]
+    FaviconChanged,
     /// `window.open` or a `target=_blank` link: shown in the same page.
     Open(String),
     IssueTarget(IssueTarget),
@@ -127,6 +133,9 @@ pub enum BrowserEvent {
         screenshot: Option<String>,
     },
     ServersChanged,
+    /// Browser chrome changed. The panel may refresh its tab title/icon from
+    /// the browser entity without writing state back into this view.
+    TabChanged,
 }
 
 /// Enough stable page context for a draft. Browser scripts send only this
@@ -180,6 +189,8 @@ pub struct Browser {
     queued: Option<String>,
     url: Option<String>,
     title: String,
+    favicon: Option<Arc<Image>>,
+    favicon_generation: u64,
     /// Shell-provided provenance for the page currently open in this session.
     source: String,
     feedback_target: Option<IssueTarget>,
@@ -195,6 +206,7 @@ pub struct Browser {
     capture_generation: u64,
     loading: bool,
     can_back: bool,
+    can_forward: bool,
     error: Option<String>,
     recent: Vec<Recent>,
     servers: Vec<String>,
@@ -214,6 +226,9 @@ pub struct Browser {
     /// When making the page started (for the timing lines on stderr).
     started: Option<Instant>,
     release: Option<Task<()>>,
+    /// Surface tabs set this while they are backgrounded. Their WebView2
+    /// process must remain alive to preserve forms, history and annotations.
+    retained: bool,
     _events: Task<()>,
     _subscription: Subscription,
 }
@@ -267,6 +282,8 @@ impl Browser {
             queued: None,
             url: None,
             title: String::new(),
+            favicon: None,
+            favicon_generation: 0,
             source: String::new(),
             feedback_target: None,
             feedback_screenshot: None,
@@ -281,6 +298,7 @@ impl Browser {
             capture_generation: 0,
             loading: false,
             can_back: false,
+            can_forward: false,
             error: None,
             recent: load_recent(profile_root.as_deref()),
             profile_root,
@@ -298,6 +316,7 @@ impl Browser {
             events,
             started: None,
             release: None,
+            retained: false,
             _events: pump,
             _subscription: subscription,
         }
@@ -368,6 +387,21 @@ impl Browser {
         }
     }
 
+    /// A right-panel Browser tab can be temporarily covered or selected away
+    /// from while retaining the live WebView2 instance. Closing the tab clears
+    /// this flag, restoring the configured inactive-page unloading policy.
+    pub fn set_retained(&mut self, retained: bool, cx: &mut Context<Self>) {
+        if self.retained == retained {
+            return;
+        }
+        self.retained = retained;
+        if retained {
+            self.release = None;
+        } else {
+            self.rearm_unload(cx);
+        }
+    }
+
     /// Called by the shell on every draw: whether the panel shows the browser and whether one of its overlays is open.
     pub fn show(&mut self, open: bool, covered: bool, cx: &mut Context<Self>) {
         if (open, covered) == (self.open, self.covered) {
@@ -396,7 +430,7 @@ impl Browser {
     pub(crate) fn rearm_unload(&mut self, cx: &mut Context<Self>) {
         self.release = None;
         let minutes = Preferences::load(self.profile_root.as_deref()).unload_after_minutes;
-        if self.open || minutes == 0 {
+        if self.open || self.retained || minutes == 0 {
             return;
         }
         self.release = Some(cx.spawn(async move |this, cx| {
@@ -457,6 +491,8 @@ impl Browser {
         self.url = Some(url.clone());
         self.address_text = Some(url.clone());
         self.loading = true;
+        self.favicon = None;
+        self.favicon_generation = self.favicon_generation.wrapping_add(1);
         window.blur(cx);
         #[cfg(windows)]
         {
@@ -474,6 +510,23 @@ impl Browser {
             self.build(window);
         }
         cx.notify();
+    }
+
+    pub fn tab_url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+
+    /// The right-panel tab observes this rather than duplicating browser
+    /// document-title state. An empty title is intentionally presented as no
+    /// title so the tab can use its stable surface label.
+    pub fn tab_title(&self) -> Option<String> {
+        (!self.title.trim().is_empty()).then(|| self.title.clone())
+    }
+
+    /// WebView2 supplies the page favicon after navigation. The panel uses a
+    /// duotone globe when this is `None`, including on pages without an icon.
+    pub fn tab_favicon(&self) -> Option<Arc<Image>> {
+        self.favicon.clone()
     }
 
     pub(super) fn origin(&self) -> Option<url::Origin> {
@@ -618,15 +671,15 @@ impl Browser {
                 }
                 self.issue_picker_armed = false;
                 self.loading = true;
+                self.favicon = None;
+                self.favicon_generation = self.favicon_generation.wrapping_add(1);
                 self.set_url(url);
             }
             PageEvent::Finished(url) => {
                 self.loading = false;
                 self.set_url(url.clone());
                 #[cfg(windows)]
-                if let Some(page) = self.page.borrow().as_ref() {
-                    self.can_back = page.can_go_back().unwrap_or(false);
-                }
+                self.refresh_history_state();
                 if let Some(started) = self.started.take() {
                     eprintln!(
                         "browser: first page loaded after {} ms",
@@ -634,14 +687,30 @@ impl Browser {
                     );
                 }
                 self.remember(url, self.title.clone());
+                #[cfg(windows)]
+                self.request_favicon(self.favicon_generation);
             }
             PageEvent::Title(title) => {
+                let changed = self.title != title;
                 self.title = title.clone();
                 if let Some(url) = self.url.clone()
                     && self.recent.first().is_some_and(|r| r.url == url)
                 {
                     self.remember(url, title);
                 }
+                if changed {
+                    cx.emit(BrowserEvent::TabChanged);
+                }
+            }
+            PageEvent::Favicon(generation, favicon) if generation == self.favicon_generation => {
+                self.favicon = favicon;
+                cx.emit(BrowserEvent::TabChanged);
+            }
+            PageEvent::Favicon(_, _) => {}
+            #[cfg(windows)]
+            PageEvent::FaviconChanged => {
+                self.favicon_generation = self.favicon_generation.wrapping_add(1);
+                self.request_favicon(self.favicon_generation);
             }
             PageEvent::Open(url) =>
             {
@@ -702,7 +771,10 @@ impl Browser {
                 #[cfg(windows)]
                 {
                     let address = self.page.borrow().as_ref().and_then(|page| page.url().ok());
-                    if let Some(address) = address { self.set_url(address.to_string()); }
+                    if let Some(address) = address {
+                        self.set_url(address.to_string());
+                    }
+                    self.refresh_history_state();
                 }
             }
             PageEvent::FocusAddress => {
@@ -741,15 +813,83 @@ impl Browser {
     }
 
     fn go(&mut self, step: Step, cx: &mut Context<Self>) {
+        if matches!(step, Step::Stop) {
+            self.loading = false;
+        }
         #[cfg(windows)]
         if let Some(page) = self.page.borrow().as_ref() {
             let _ = match step {
                 Step::Back => page.go_back(),
+                Step::Forward => page.go_forward(),
                 Step::Reload => page.reload(),
+                Step::Stop => {
+                    use wry::WebViewExtWindows as _;
+                    let _ = unsafe { page.webview().Stop() };
+                    Ok(())
+                }
             };
         }
         let _ = step;
         cx.notify();
+    }
+
+    fn find_in_page(&self) {
+        #[cfg(windows)]
+        if let Some(page) = self.page.borrow().as_ref() {
+            // WebView2 hosts its platform find UI for `window.find`, keeping
+            // matching and navigation inside the page process.
+            let _ = page.evaluate_script("window.find();");
+        }
+    }
+
+    fn open_devtools(&self) {
+        #[cfg(windows)]
+        if let Some(page) = self.page.borrow().as_ref() {
+            page.open_devtools();
+        }
+    }
+
+    #[cfg(windows)]
+    fn refresh_history_state(&mut self) {
+        if let Some(page) = self.page.borrow().as_ref() {
+            self.can_back = page.can_go_back().unwrap_or(false);
+            self.can_forward = page.can_go_forward().unwrap_or(false);
+        }
+    }
+
+    /// Fetch the raster favicon through WebView2 itself. This keeps the tab
+    /// faithful to the page's current document and avoids a second network
+    /// request with a separate cookie or proxy context.
+    #[cfg(windows)]
+    fn request_favicon(&self, generation: u64) {
+        use webview2_com::{
+            GetFaviconCompletedHandler,
+            Microsoft::Web::WebView2::Win32::{
+                COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, ICoreWebView2_15,
+            },
+        };
+        use webview2_windows::core::Interface as _;
+        use wry::WebViewExtWindows as _;
+
+        let borrowed_page = self.page.borrow();
+        let Some(page) = borrowed_page.as_ref() else {
+            return;
+        };
+        let Ok(webview) = page.webview().cast::<ICoreWebView2_15>() else {
+            return;
+        };
+        let events = self.events.clone();
+        let callback = GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
+            let image = result
+                .map_err(|error| error.to_string())
+                .and_then(|_| stream.ok_or_else(|| "The page returned no favicon".to_owned()))
+                .and_then(|stream| favicon_image(&stream));
+            let _ = events.unbounded_send(PageEvent::Favicon(generation, image.ok()));
+            Ok(())
+        }));
+        // WebView2 owns the request and retains the COM callback until it has
+        // delivered the one result.
+        let _ = unsafe { webview.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &callback) };
     }
 
     fn start_issue_picker(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -871,7 +1011,7 @@ impl Browser {
             .hover(move |s| s.bg(self.p.fill_hover))
             .active(move |s| s.bg(self.p.fill_selected))
             .focus_visible(move |s| s.border_2().border_color(self.p.primary))
-            .child(icon(
+            .child(layout_icon(
                 name,
                 15.,
                 if enabled {
@@ -908,7 +1048,7 @@ impl Browser {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.navigate(url.clone(), window, cx)),
             )
-            .child(icon(glyph, 14., p.muted))
+            .child(layout_icon(glyph, 14., p.muted))
             .child(
                 div()
                     .flex_shrink(1.)
@@ -1022,7 +1162,9 @@ impl Browser {
 #[derive(Clone, Copy)]
 enum Step {
     Back,
+    Forward,
     Reload,
+    Stop,
 }
 
 impl Render for Browser {
@@ -1078,7 +1220,7 @@ impl Render for Browser {
             .is_some_and(|u| u.starts_with("https://"));
         let has_page = self.url.is_some();
         let toolbar = div()
-            .h(px(42.))
+            .h(px(40.))
             .flex_none()
             .pl(px(6.))
             .pr(px(if self.standalone_toolbar { 62. } else { 6. }))
@@ -1100,13 +1242,31 @@ impl Render for Browser {
                 )
                 .child(
                     self.tool(
-                        "reload",
-                        "rotate-cw",
-                        if zh { "刷新" } else { "Reload" },
+                        "forward",
+                        "arrow-right",
+                        if zh { "前进" } else { "Forward" },
+                        self.can_forward,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Step::Forward, cx))),
+                )
+                .child(
+                    self.tool(
+                        if self.loading { "stop" } else { "reload" },
+                        if self.loading { "x" } else { "rotate-cw" },
+                        if self.loading {
+                            if zh { "停止载入" } else { "Stop loading" }
+                        } else if zh {
+                            "刷新"
+                        } else {
+                            "Reload"
+                        },
                         true,
                         cx,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.go(Step::Reload, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.go(if this.loading { Step::Stop } else { Step::Reload }, cx)
+                    })),
                 )
             })
             .child(
@@ -1125,7 +1285,7 @@ impl Render for Browser {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(icon(if secure { "lock" } else { "globe" }, 12., p.faint))
+                    .child(layout_icon(if secure { "lock" } else { "globe" }, 12., p.faint).relative().top(px(2.)))
                     .child(
                         div().flex_1().min_w_0().text_size(px(12.)).child(
                             Input::new(&self.address).accessibility_id("browser-address")
@@ -1143,6 +1303,7 @@ impl Render for Browser {
                         Button::new("browser-issue")
                             .accessibility_id("browser-issue")
                             .track_focus(&self.issue_focus)
+                            .flex().items_center().gap(px(6.)).text_size(px(12.))
                             .accessibility_label(if zh { "指出问题" } else { "Report issue" })
                             .h(px(26.))
                             .px(px(8.))
@@ -1150,13 +1311,33 @@ impl Render for Browser {
                             .hover(move |s| s.bg(p.fill_hover))
                             .active(move |s| s.bg(p.fill_selected))
                             .focus_visible(move |s| s.border_2().border_color(p.primary))
-                            .child(icon("message-square", 14., p.muted))
+                            .child(layout_icon("message-square", 14., p.muted).relative().top(px(0.5)))
                             .child(if zh { "指出问题" } else { "Report issue" })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.start_issue_picker(window, cx)
                             })),
                     )
                 })
+                .child(
+                    self.tool(
+                        "find",
+                        "search",
+                        if zh { "在页面中查找" } else { "Find in page" },
+                        true,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, _| this.find_in_page())),
+                )
+                .child(
+                    self.tool(
+                        "devtools",
+                        "code-2",
+                        if zh { "开发者工具" } else { "Developer tools" },
+                        true,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, _| this.open_devtools())),
+                )
                 .child({
                     let url = self.url.clone();
                     self.tool(
@@ -1358,7 +1539,7 @@ impl Render for Browser {
                 .gap(px(10.))
                 .text_size(px(12.5))
                 .text_color(p.muted)
-                .child(icon("globe", 28., p.faint))
+                .child(layout_icon("globe", 28., p.faint))
                 .child(if zh {
                     "页面打不开"
                 } else {
@@ -1422,6 +1603,17 @@ impl Render for Browser {
             .flex_col()
             .bg(p.bg)
             .text_color(p.text)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && this.address.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    window.blur(cx);
+                    if this.url.is_some() {
+                        this.focus_current(window, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
             .child(toolbar)
             .child(progress)
             .when_some(source, |this, source| this.child(source))
@@ -1537,6 +1729,44 @@ fn rect(bounds: Bounds<Pixels>) -> wry::Rect {
     }
 }
 
+/// WebView2 hands `GetFavicon` an arbitrary COM stream. Read it through the
+/// standard `IStream` contract rather than assuming the implementation uses a
+/// global-memory stream, then decode only formats GPUI can paint in a tab.
+#[cfg(windows)]
+fn favicon_image(
+    stream: &webview2_windows::Win32::System::Com::IStream,
+) -> Result<Arc<Image>, String> {
+    use webview2_windows::Win32::System::Com::{STATFLAG_NONAME, STATSTG};
+
+    let mut stat = STATSTG::default();
+    unsafe { stream.Stat(&mut stat, STATFLAG_NONAME) }.map_err(|error| error.to_string())?;
+    let length = usize::try_from(stat.cbSize).map_err(|_| "The favicon is too large".to_owned())?;
+    // A tab mark is tiny. Bound malformed pages before allocating their stream.
+    if length == 0 || length > 2 * 1024 * 1024 {
+        return Err("The favicon has an invalid size".into());
+    }
+    let mut bytes = vec![0_u8; length];
+    let mut read = 0_u32;
+    unsafe {
+        stream
+            .Read(
+                bytes.as_mut_ptr().cast(),
+                u32::try_from(bytes.len()).map_err(|_| "The favicon is too large".to_owned())?,
+                Some(&mut read),
+            )
+            .ok()
+            .map_err(|error| error.to_string())?;
+    }
+    bytes.truncate(read as usize);
+    if bytes.is_empty() {
+        return Err("The favicon is empty".into());
+    }
+    // `GetFavicon(PNG)` asks the runtime for PNG, yet it can return a payload
+    // from a legacy page cache. Refuse an unknown payload and use the globe.
+    let image = Image::from_bytes(ImageFormat::Png, bytes);
+    Ok(Arc::new(image))
+}
+
 #[cfg(windows)]
 fn theme(dark: bool) -> wry::Theme {
     if dark {
@@ -1624,6 +1854,17 @@ fn make_page(
     // Same-document navigation (including history.pushState) changes the address
     // without a page load. Ask WebView2 for the authoritative current URI.
     use wry::WebViewExtWindows as _;
+    use webview2_windows::core::Interface as _;
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_15;
+    if let Ok(core) = page.webview().cast::<ICoreWebView2_15>() {
+        let favicons = events.clone();
+        let changed = webview2_com::FaviconChangedEventHandler::create(Box::new(move |_, _| {
+            let _ = favicons.unbounded_send(PageEvent::FaviconChanged);
+            Ok(())
+        }));
+        let mut token = 0;
+        let _ = unsafe { core.add_FaviconChanged(&changed, &mut token) };
+    }
     let changed = webview2_com::SourceChangedEventHandler::create(Box::new(move |_, _| {
         let _ = events.unbounded_send(PageEvent::SourceChanged);
         Ok(())

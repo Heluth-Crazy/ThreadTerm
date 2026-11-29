@@ -1,5 +1,5 @@
 //! Route transcript actions through the shell that owns the session.
-use super::{content::Content, sidebar_views::SidebarView, *};
+use super::{content::Content, *};
 use threadterm_client::protocol::ChatTurnReview;
 
 enum LinkTarget {
@@ -96,8 +96,8 @@ impl Shell {
         if self.active.as_deref() != Some(session) {
             return;
         }
-        self.show_sidebar_view(SidebarView::Git, w, cx);
-        self.show_sidebar_turn_range(session, &range, w, cx);
+        self.open_content(Content::Review,w,cx); // ux2-a: preserve the originating checkpoint pair.
+        self.choose_turn_range(&range,w,cx);
     }
 }
 

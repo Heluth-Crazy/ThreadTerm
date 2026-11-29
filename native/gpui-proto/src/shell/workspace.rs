@@ -326,13 +326,9 @@ impl Shell {
 
     pub(super) fn tab_bar(&self, room: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
-        let overview = self
-            .active_chat()
-            .filter(|_| self.page == Page::Session)
-            .and_then(|view| view.update(cx, |view, cx| view.header_overview(cx)));
-        // The width each tab would get: the bar less its padding, ＋ and the overview chip.
+        // ux2-a: session overview now belongs to the header toggle and chat canvas.
         let count = self.tabs.len().max(1) as f32;
-        let narrow = (room - 24. - 36. - if overview.is_some() { 120. } else { 0. }) / count < 110.;
+        let narrow = (room - 24. - 36.) / count < 110.;
         let tabs: Vec<AnyElement> = self
             .tabs
             .iter()
@@ -614,18 +610,7 @@ impl Shell {
                     .child(icon("plus", 15., p.muted)),
             )
             .child(div().flex_1())
-            // A narrow chat's overview chip (`ChatOverview.tsx` puts it in the header there).
-            .when_some(overview, |this, overview| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .h(px(32.))
-                        .flex()
-                        .items_center()
-                        .child(overview),
-                )
-            })
-            .when(self.selected_content().is_none(), |bar| bar.child(self.render_content_add_button(cx)))
+            // ux2-a: the tool chooser lives in the right panel.
             .child(
                 tip(
                     icon_button("workspace-actions", "ellipsis", &p),

@@ -1,66 +1,67 @@
-//! The right-hand content pane belongs to the selected session. Resizing changes a
-//! proportion, so restoring a session at a different window size still fits both panes.
+//! Session-owned right panel tabs. Logical pixel preferences survive viewport changes.
 use super::*;
 use gpui_kit::base::Button;
-use std::time::{Duration, Instant};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::{cell::Cell, rc::Rc};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Content {
+    Files,
+    Search,
+    Review,
     File { path: String },
     Diff { path: String, scope: String },
-    Browser,
+    Browser { service: Option<u16> },
+    Terminal { session_id: Option<String> },
     Details,
 }
 
-impl Content {
-    fn label(&self, zh: bool) -> String {
-        match self {
-            Self::File { path } | Self::Diff { path, .. } => {
-                path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned()
-            }
-            Self::Browser => if zh { "预览" } else { "Preview" }.into(),
-            Self::Details => if zh {
-                "会话详情"
-            } else {
-                "Session details"
-            }
-            .into(),
-        }
-    }
-
-    fn glyph(&self) -> &'static str {
-        match self {
-            Self::File { .. } => "file",
-            Self::Diff { .. } => "git-branch",
-            Self::Browser => "globe",
-            Self::Details => "info",
-        }
-    }
-}
-
-#[derive(Default)]
-struct SessionContent {
-    items: Vec<Content>,
-    current: Option<usize>,
-    ratio: Option<f32>,
-    default_ratio: f32,
-    editor: Option<(Entity<Workbench>, Subscription)>,
-    document: Option<Content>,
-    tabs_scroll: ScrollHandle,
-    external_files: HashMap<String, String>,
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct SessionContent {
+    pub(super) items: Vec<Content>,
+    pub(super) current: Option<usize>,
+    width: Option<f32>,
+    pub(super) open: bool,
+    pub(super) maximized: bool,
+    pub(super) recent_browser: Option<u16>,
+    /// Per-chat terminal drawer presentation, persisted alongside this session's
+    /// panel tabs. The live `TerminalView` itself stays in `Shell::terminals`.
+    pub(super) drawer_open: bool,
+    pub(super) drawer_terminal: Option<String>,
+    pub(super) drawer_height: Option<f32>,
+    pub(super) last_auto_review: Option<String>,
+    pub(super) recently_closed: Vec<Content>,
+    preview: Option<String>,
     before_details: Option<Content>,
+    #[serde(skip)]
     details_return_focus: Option<WeakFocusHandle>,
+    #[serde(skip)]
+    pub(super) editor: Option<(Entity<Workbench>, Subscription)>,
+    #[serde(skip)]
+    pub(super) document: Option<Content>,
+    #[serde(skip)]
+    pub(super) host: super::workbench_surfaces::SurfaceHost,
+    #[serde(skip)]
+    tabs_scroll: ScrollHandle,
+    #[serde(skip)]
+    pub(super) external_files: HashMap<String, String>,
 }
 
 impl SessionContent {
+    pub(super) fn selected(&self) -> Option<&Content> {
+        self.items.get(self.current?)
+    }
+
     fn select(&mut self, item: Content) {
-        if self.items.is_empty() {
-            self.default_ratio = if item == Content::Browser { 0.5 } else { 0.45 };
+        if let Content::Browser { service } = &item {
+            self.recent_browser = *service;
         }
         let index = self
             .items
             .iter()
-            .position(|entry| entry == &item)
+            .position(|e| e == &item)
             .unwrap_or_else(|| {
                 self.items.push(item);
                 self.items.len() - 1
@@ -69,269 +70,240 @@ impl SessionContent {
         self.tabs_scroll.scroll_to_item(index);
     }
 
-    fn select_details(&mut self, return_focus: Option<WeakFocusHandle>) {
+    fn select_details(&mut self, focus: Option<WeakFocusHandle>) {
         if self.selected() != Some(&Content::Details) {
             self.before_details = self.selected().cloned();
-            self.details_return_focus = return_focus;
+            self.details_return_focus = focus;
         }
         self.select(Content::Details);
     }
 
-    fn close_details(&mut self) -> (Option<Content>, Option<WeakFocusHandle>) {
-        let previous = self.before_details.take();
-        let focus = self.details_return_focus.take();
-        self.remove(&Content::Details);
-        if let Some(previous) = previous.clone()
-            && self.items.contains(&previous)
-        {
-            self.select(previous);
-        }
-        (previous, focus)
-    }
-
     fn remove(&mut self, item: &Content) {
-        let Some(index) = self.items.iter().position(|entry| entry == item) else {
+        let Some(i) = self.items.iter().position(|e| e == item) else {
             return;
         };
-        self.items.remove(index);
-        self.current = self.current.and_then(|selected| {
+        self.items.remove(i);
+        self.current = self.current.and_then(|j| {
             (!self.items.is_empty()).then(|| {
-                if selected > index {
-                    selected - 1
+                if j > i {
+                    j - 1
                 } else {
-                    selected.min(self.items.len() - 1)
+                    j.min(self.items.len() - 1)
                 }
             })
         });
-        if let Some(index) = self.current {
-            self.tabs_scroll.scroll_to_item(index);
+        if let Content::File { path } = item
+            && self.preview.as_ref() == Some(path)
+        {
+            self.preview = None;
+        }
+        if let Content::Browser { service } = item
+            && self.recent_browser == *service
+        {
+            self.recent_browser = self
+                .items
+                .iter()
+                .rev()
+                .find_map(|c| match c {
+                    Content::Browser { service } => Some(*service),
+                    _ => None,
+                })
+                .flatten();
         }
     }
 
-    fn selected(&self) -> Option<&Content> {
-        self.current.and_then(|index| self.items.get(index))
+    fn reorder(&mut self, from: &Content, to: &Content) {
+        let (Some(a), Some(b)) = (
+            self.items.iter().position(|c| c == from),
+            self.items.iter().position(|c| c == to),
+        ) else {
+            return;
+        };
+        let selected = self.selected().cloned();
+        let tab = self.items.remove(a);
+        self.items.insert(b, tab);
+        if let Some(tab) = selected {
+            self.select(tab);
+        }
+    }
+
+    fn reorder_group(&mut self, group: &[Content], target: &Content) {
+        if group.is_empty() || !self.items.contains(target) {
+            return;
+        }
+        let selected = self.selected().cloned();
+        let removed: Vec<_> = self
+            .items
+            .iter()
+            .filter(|item| group.contains(item))
+            .cloned()
+            .collect();
+        self.items.retain(|item| !group.contains(item));
+        let at = self
+            .items
+            .iter()
+            .position(|item| item == target)
+            .unwrap_or(self.items.len());
+        self.items.splice(at..at, removed);
+        if let Some(selected) = selected {
+            self.select(selected);
+        }
     }
 }
 
 pub(super) struct ContentState {
-    sessions: HashMap<String, SessionContent>,
+    pub(super) sessions: HashMap<String, SessionContent>,
     divider: FocusHandle,
-    menu_button: FocusHandle,
-    menu: FocusHandle,
-    add_button: FocusHandle,
-    add_menu: FocusHandle,
+    pub(super) chooser: FocusHandle,
+    pub(super) add_button: FocusHandle,
     active_tab: FocusHandle,
+    pub(super) panel_focus: FocusHandle,
     pub(super) menu_open: bool,
-    menu_is_add: bool,
-    menu_index: usize,
-    pub(super) drag: Option<(f32, f32)>,
-    opened: Option<Instant>,
-    dismissed: Option<(Content, Instant)>,
+    pub(super) tool_index: usize,
+    pub(super) drag: Option<(String, f32, f32)>,
+    pub(super) tab_selection: Vec<Content>,
+    pub(super) tab_menu: Option<Content>,
+    pub(super) tab_menu_position: Option<Point<Pixels>>,
+    pub(super) dirty_close: Option<Vec<Content>>,
+    pub(super) panel_save_pending: Vec<String>,
+    pub(super) panel_save_error: Option<String>,
+    /// Updated during prepaint from the real scroll handle, so arrows appear
+    /// only when horizontal tab content truly exceeds its viewport.
+    tab_overflow: Rc<Cell<bool>>,
+    pub(super) panel_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    directory: Option<PathBuf>,
 }
-
 impl ContentState {
-    pub(super) fn new(cx: &mut Context<Shell>) -> Self {
+    pub(super) fn new(root: Option<&Path>, cx: &mut Context<Shell>) -> Self {
         Self {
             sessions: HashMap::new(),
             divider: cx.focus_handle(),
-            menu_button: cx.focus_handle(),
-            menu: cx.focus_handle(),
+            chooser: cx.focus_handle(),
             add_button: cx.focus_handle(),
-            add_menu: cx.focus_handle(),
             active_tab: cx.focus_handle(),
+            panel_focus: cx.focus_handle(),
             menu_open: false,
-            menu_is_add: false,
-            menu_index: 0,
+            tool_index: 0,
             drag: None,
-            opened: None,
-            dismissed: None,
+            tab_selection: Vec::new(),
+            tab_menu: None,
+            tab_menu_position: None,
+            dirty_close: None,
+            panel_save_pending: Vec::new(),
+            panel_save_error: None,
+            tab_overflow: Rc::new(Cell::new(false)),
+            panel_bounds: Rc::new(Cell::new(None)),
+            directory: root.map(|p| p.join("right-panel")),
         }
     }
 
-    pub(super) fn editors(&self) -> impl Iterator<Item = Entity<Workbench>> + use<'_> {
-        self.sessions
-            .values()
-            .filter_map(|state| state.editor.as_ref().map(|(editor, _)| editor.clone()))
+    fn path(&self, id: &str) -> Option<PathBuf> {
+        let name: String = id.bytes().map(|b| format!("{b:02x}")).collect();
+        Some(self.directory.as_ref()?.join(format!("{name}.json")))
     }
 
+    pub(super) fn restore(&mut self, id: &str) {
+        if self.sessions.contains_key(id) {
+            return;
+        }
+        let state = self
+            .path(id)
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        self.sessions.insert(id.to_owned(), state);
+    }
+
+    fn save(&self, id: &str) {
+        let (Some(path), Some(state)) = (self.path(id), self.sessions.get(id)) else {
+            return;
+        };
+        let result = (|| -> anyhow::Result<()> {
+            let directory = path.parent().unwrap();
+            std::fs::create_dir_all(directory)?;
+            let mut file = tempfile::NamedTempFile::new_in(directory)?;
+            serde_json::to_writer(&mut file, state)?;
+            file.persist(path)?;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            eprintln!("Saving right panel: {err}");
+        }
+    }
     pub(super) fn retain(&mut self, known: &HashSet<String>) {
         self.sessions.retain(|id, _| known.contains(id));
     }
-
+    pub(super) fn editors(&self) -> impl Iterator<Item = Entity<Workbench>> + use<'_> {
+        self.sessions
+            .values()
+            .filter_map(|s| s.editor.as_ref().map(|(e, _)| e.clone()))
+            .chain(
+                self.sessions
+                    .values()
+                    .filter_map(|s| s.host.review_aux_entity().map(|(_, workbench)| workbench)),
+            )
+    }
+    pub(super) fn reviews(
+        &self,
+    ) -> impl Iterator<Item = Entity<threadterm_workbench::review::ReviewView>> + use<'_> {
+        self.sessions
+            .values()
+            .filter_map(|s| s.host.review_entity())
+    }
     pub(super) fn finish_transition(&mut self) {
-        self.dismissed = None;
-        self.opened = None;
-        self.menu_open = false;
-        self.menu_is_add = false;
         self.drag = None;
+        self.menu_open = false;
+        self.tool_index = 0;
+        self.tab_selection.clear();
+        self.tab_menu = None;
+        self.tab_menu_position = None;
+        self.dirty_close = None;
+        self.panel_save_pending.clear();
+        self.panel_save_error = None;
     }
-
-    pub(super) fn closing(&self) -> bool {
-        self.dismissed.is_some()
-    }
-}
-
-fn bounded_extent(ratio: f32, available: f32, stacked: bool) -> f32 {
-    let minimum = (if stacked { 160_f32 } else { 360_f32 }).min(available / 2.);
-    (ratio * available).clamp(minimum, available - minimum)
-}
-
-fn pane_button(id: impl Into<ElementId>, label: String, p: Palette) -> Button {
-    Button::new(id)
-        .accessibility_label(label)
-        .h(px(26.))
-        .px(px(6.))
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(4.))
-        .cursor_pointer()
-        .hover(move |s| s.bg(p.fill_hover))
-        .active(move |s| s.bg(p.fill_selected))
-        .focus_visible(move |s| s.border_2().border_color(p.primary))
 }
 
 impl Shell {
-    fn session_content(&self) -> Option<&SessionContent> {
+    pub(super) fn session_content(&self) -> Option<&SessionContent> {
         self.content.sessions.get(self.active.as_ref()?)
     }
-
-    pub(super) fn single_browser(&self) -> bool {
-        self.session_content()
-            .is_some_and(|s| s.items.as_slice() == [Content::Browser])
-    }
-
     pub(super) fn selected_content(&self) -> Option<&Content> {
         self.session_content()?.selected()
     }
-
-    fn content_label(&self, content: &Content) -> String {
-        if content != &Content::Details {
-            return content.label(self.zh);
-        }
-        let name = self
-            .active
-            .as_ref()
-            .and_then(|id| self.sessions.iter().find(|session| &session.id == id))
-            .map(|session| session.title.as_str())
-            .unwrap_or_default();
-        if self.zh {
-            format!("会话详情 · {name}")
-        } else {
-            format!("Session details · {name}")
+    pub(super) fn panel_open(&self) -> bool {
+        self.session_content().is_some_and(|s| s.open)
+    }
+    pub(super) fn persist_panel(&self) {
+        if let Some(id) = &self.active {
+            self.content.save(id);
         }
     }
 
-    /// The fixed browser entry used beside an open content tab strip or the closed-pane tab bar.
-    pub(super) fn render_content_add_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = self.p;
-        let zh = self.zh;
-        div()
-            .id("content-add-anchor")
-            .relative()
-            .flex_none()
-            .child(
-                pane_button(
-                    "content-add",
-                    if zh {
-                        "打开浏览器…（Ctrl+Alt+/）"
-                    } else {
-                        "Open browser… (Ctrl+Alt+/)"
-                    }
-                    .into(),
-                    p,
-                )
-                .accessibility_id("content-add")
-                .track_focus(&self.content.add_button)
-                .child(icon("plus", 14., p.muted))
-                .on_click(cx.listener(|s, _, w, cx| {
-                    s.content.menu_open = !s.content.menu_open || !s.content.menu_is_add;
-                    s.content.menu_is_add = true;
-                    if s.content.menu_open {
-                        s.content.add_menu.focus(w, cx);
-                    }
-                    cx.notify();
-                })),
-            )
-            .when(self.content.menu_open && self.content.menu_is_add, |el| {
-                el.child(self.content_add_menu(cx))
-            })
-            .into_any_element()
-    }
-
-    fn content_add_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = self.p;
-        let label = if self.zh {
-            "打开浏览器…"
-        } else {
-            "Open browser…"
+    pub(crate) fn replace_active_panel_terminal(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(active) = self.active.clone() else {
+            return;
         };
-        deferred(
-            div()
-                .id("content-add-menu")
-                .accessibility_id("content-add-menu")
-                .role(Role::Menu)
-                .track_focus(&self.content.add_menu)
-                .absolute()
-                .right_0()
-                .top(px(32.))
-                .w(px(210.))
-                .p(px(4.))
-                .bg(p.raised)
-                .rounded(px(8.))
-                .border_1()
-                .border_color(p.border)
-                .shadow_md()
-                .occlude()
-                .on_mouse_down_out(cx.listener(|s, _, _, cx| {
-                    s.content.menu_open = false;
-                    cx.notify();
-                }))
-                .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                    match e.keystroke.key.as_str() {
-                        "escape" => {
-                            s.content.menu_open = false;
-                            s.content.add_button.focus(w, cx);
-                        }
-                        "enter" | "space" => {
-                            s.content.menu_open = false;
-                            s.open_session_browser(w, cx);
-                        }
-                        _ => return,
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
-                .child(
-                    pane_button("content-open-browser", label.into(), p)
-                        .accessibility_id("content-open-browser")
-                        .role(Role::MenuItem)
-                        .justify_start()
-                        .child(icon("globe", 14., p.muted))
-                        .child(div().flex_1().child(label))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(p.faint)
-                                .child("Ctrl+Alt+/"),
-                        )
-                        .on_click(cx.listener(|s, _, w, cx| {
-                            s.content.menu_open = false;
-                            s.open_session_browser(w, cx);
-                        })),
-                )
-                .with_animation(
-                    "content-add-menu-fade",
-                    Animation::new(Duration::from_millis(120)),
-                    |el, progress| el.opacity(progress),
-                ),
-        )
-        .into_any_element()
+        let state = self.content.sessions.entry(active).or_default();
+        let terminal = Content::Terminal {
+            session_id: Some(id),
+        };
+        if let Some(index) = state.current.filter(|index| {
+            matches!(
+                state.items.get(*index),
+                Some(Content::Terminal { session_id: None })
+            )
+        }) {
+            state.items[index] = terminal;
+        } else {
+            state.select(terminal);
+        }
+        state.open = true;
+        self.persist_panel();
+        cx.notify();
     }
 
-    pub fn open_content(&mut self, content: Content, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_content_at(content, None, window, cx);
+    pub fn open_content(&mut self, content: Content, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_content_at(content, None, w, cx);
     }
 
     /// Opens this session's unique details tab and restores the supplied source focus when it closes.
@@ -375,14 +347,13 @@ impl Shell {
             return;
         }
         if matches!(content, Content::Details)
+            && !self.rooms.contains_key(&id)
             && self.sessions.iter().all(|session| session.id != id)
         {
             return;
         }
-        let opening = self.selected_content().is_none();
-        self.content.dismissed = None;
+        self.dismiss_overview_popover();
         self.content.menu_open = false;
-        self.runs.panel_scope = None;
         let state = self.content.sessions.entry(id).or_default();
         if content == Content::Details {
             state.select_details(
@@ -391,9 +362,8 @@ impl Shell {
         } else {
             state.select(content);
         }
-        if opening {
-            self.content.opened = Some(Instant::now());
-        }
+        state.open = true;
+        self.persist_panel();
         self.activate_content(location, window, cx);
     }
 
@@ -440,106 +410,177 @@ impl Shell {
         self.open_content(Content::File { path }, w, cx);
     }
 
-    fn activate_content(
+    pub(super) fn activate_content(
         &mut self,
         location: Option<(u32, u32)>,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let item = self.selected_content().cloned();
-        self.details_open = item == Some(Content::Details);
-        self.browser_open = item == Some(Content::Browser);
-        match item {
-            Some(Content::Browser) => {
-                self.sync_browser_scope(window, cx);
-                self.ensure_browser(window, cx);
+        let selected = self.selected_content().cloned();
+        self.details_open = selected == Some(Content::Details);
+        self.browser_open = matches!(selected, Some(Content::Browser { .. }));
+        match selected {
+            Some(Content::Browser { .. }) => {
+                self.sync_browser_scope(w, cx);
+                self.ensure_browser(w, cx)
+                    .update(cx, |b, cx| b.focus_current(w, cx));
             }
             Some(Content::Details) => {
-                if let Some(id) = self.active.clone() {
+                if let Some(id) = self.active.clone()
+                    && !id.starts_with("group:")
+                {
                     self.load_documents(&id, cx);
                 }
+                self.content.active_tab.focus(w, cx);
             }
-            Some(doc) => {
-                self.load_content_document(doc, location, window, cx);
+            Some(Content::Terminal { session_id }) => {
+                self.content.active_tab.focus(w, cx);
+                if let Some(id) = session_id
+                    && self
+                        .sessions
+                        .iter()
+                        .any(|s| s.id == id && s.mode == "terminal")
+                {
+                    if !self.terminals.contains_key(&id) {
+                        self.bind_terminal(&id, w, cx);
+                    }
+                    if let Some((view, _)) = self.terminals.get(&id) {
+                        view.read(cx).focus_handle(cx).focus(w, cx);
+                    }
+                }
             }
-            None => {}
+            Some(item) => {
+                self.content.active_tab.focus(w, cx);
+                self.activate_workbench_surface(&item, location, w, cx);
+            }
+            None => self.content.chooser.focus(w, cx),
         }
         cx.notify();
     }
 
-    fn load_content_document(
+    pub(super) fn content_workbench(
         &mut self,
-        doc: Content,
-        location: Option<(u32, u32)>,
-        window: &mut Window,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Workbench>> {
+        let id = self.active.clone()?;
+        let scope = self.panel_scope(cx)?;
+        if let Some(wb) = self
+            .session_content()
+            .and_then(|s| s.editor.as_ref())
+            .map(|(e, _)| e.clone())
+            && wb.read(cx).scope() == &scope
+        {
+            return Some(wb);
+        }
+        let (wb, sub) = self.create_workbench(scope.clone(), w, cx)?;
+        let root = self
+            .projects
+            .iter()
+            .find(|p| p.id == scope.project_id)
+            .map(|p| p.path.clone().into());
+        let members = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.project_id.as_ref() == Some(&scope.project_id)
+                    && s.worktree_path == scope.worktree_path
+            })
+            .map(|s| s.id.clone())
+            .collect::<Vec<_>>();
+        wb.update(cx, |wb, cx| {
+            wb.set_panel_host(true);
+            wb.set_project_root(root);
+            wb.set_host_sessions(
+                &self.sessions,
+                &members,
+                Some(id.clone()),
+                &self.store.read(cx).providers.clone(),
+                cx,
+            );
+            wb.set_sessions(members, Some(id.clone()), cx);
+        });
+        let state = self.content.sessions.entry(id).or_default();
+        state.document = None;
+        state.editor = Some((wb.clone(), sub));
+        Some(wb)
+    }
+
+    /// A file opened from the hosted tree/search is already loaded by its owner.
+    pub(super) fn mirror_file_preview(
+        &mut self,
+        path: String,
+        pin: bool,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(id) = self.active.clone() else {
             return;
         };
-        let Some(scope) = self.panel_scope(cx) else {
-            return;
-        };
-        let view = self
-            .content
-            .sessions
-            .get(&id)
-            .and_then(|state| state.editor.as_ref().map(|(editor, _)| editor.clone()));
-        let wb = if let Some(wb) = view.filter(|wb| wb.read(cx).scope() == &scope) {
-            if self.content.sessions[&id].document.as_ref() == Some(&doc) && location.is_none() {
-                return;
+        let state = self.content.sessions.entry(id).or_default();
+        let tab = Content::File { path: path.clone() };
+        if !state.items.contains(&tab) {
+            if let Some(previous) = state.preview.take()
+                && !state
+                    .editor
+                    .as_ref()
+                    .is_some_and(|(wb, _)| wb.read(cx).document_is_dirty(&previous, cx))
+            {
+                state.remove(&Content::File { path: previous });
             }
-            wb
-        } else {
-            let Some((wb, sub)) = self.create_workbench(scope.clone(), window, cx) else {
-                return;
-            };
-            let root = self
-                .projects
-                .iter()
-                .find(|p| p.id == scope.project_id)
-                .map(|p| p.path.clone().into());
-            let members = self
-                .sessions
-                .iter()
-                .filter(|s| {
-                    s.project_id.as_ref() == Some(&scope.project_id)
-                        && s.worktree_path == scope.worktree_path
-                })
-                .map(|s| s.id.clone())
-                .chain(std::iter::once(id.clone()))
-                .collect::<Vec<_>>();
-            wb.update(cx, |wb, cx| {
-                wb.set_project_root(root);
-                wb.set_host_sessions(
-                    &self.sessions,
-                    &members,
-                    Some(id.clone()),
-                    &self.store.read(cx).providers.clone(),
-                    cx,
-                );
-                wb.set_sessions(members, Some(id.clone()), cx);
-            });
-            self.content.sessions.entry(id.clone()).or_default().editor = Some((wb.clone(), sub));
-            wb
-        };
-        wb.update(cx, |wb, cx| match &doc {
-            Content::File { path } => match self.content.sessions[&id].external_files.get(path) {
-                Some(external_id) => wb.open_external_id(external_id.clone(), path.clone(), cx),
-                None => wb.open_file(path.clone(), location, cx),
-            },
-            Content::Diff { path, scope } => wb.open_content_diff(path.clone(), scope, cx),
-            _ => {}
-        });
-        self.content.sessions.entry(id).or_default().document = Some(doc);
+            state.preview = Some(path.clone());
+            state.remove(&Content::Files);
+        }
+        if pin && state.preview.as_ref() == Some(&path) {
+            state.preview = None;
+        }
+        state.document = Some(tab.clone());
+        state.select(tab);
+        state.open = true;
+        self.browser_open = false;
+        self.details_open = false;
+        self.content.menu_open = false;
+        if pin {
+            self.pin_content_document(path, cx);
+        }
+        self.persist_panel();
+        let _ = w;
+        cx.notify();
     }
 
     pub(super) fn close_content_item(
         &mut self,
         item: &Content,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(state) = self
+            .active
+            .as_ref()
+            .and_then(|id| self.content.sessions.get_mut(id))
+        {
+            state.recently_closed.push(item.clone());
+            if state.recently_closed.len() > 20 {
+                state.recently_closed.remove(0);
+            }
+        }
+        // File tabs close through their owning workbench first. That moves a
+        // dirty active buffer into its retained per-scope draft store instead
+        // of silently dropping edits when the outer panel tab disappears.
+        if let Content::File { path } = item
+            && let Some(workbench) = self
+                .active
+                .as_ref()
+                .and_then(|id| self.content.sessions.get(id))
+                .and_then(|state| {
+                    state
+                        .editor
+                        .as_ref()
+                        .map(|(workbench, _)| workbench.clone())
+                })
+        {
+            workbench.update(cx, |workbench, cx| workbench.close_panel_document(path, cx));
+        }
         let Some(state) = self
             .active
             .as_ref()
@@ -547,144 +588,118 @@ impl Shell {
         else {
             return;
         };
-        if !state.items.contains(item) {
-            return;
-        }
         let was_active = state.selected() == Some(item);
-        let (restored_content, return_focus) = if item == &Content::Details {
-            state.close_details()
+        state.remove(item);
+        let focus = if was_active && *item == Content::Details {
+            if let Some(previous) = state.before_details.take()
+                && state.items.contains(&previous)
+            {
+                state.select(previous);
+            }
+            state.details_return_focus.take()
         } else {
-            state.remove(item);
-            (None, None)
+            None
         };
         let empty = state.items.is_empty();
-        self.content.menu_open = false;
         if empty {
-            self.content.opened = None;
-            self.content.dismissed = Some((item.clone(), Instant::now()));
-            self.focus_session(window, cx);
+            state.open = false;
+            state.maximized = false;
         }
+        if let Content::Terminal {
+            session_id: Some(id),
+        } = item
+        {
+            self.release_terminal_from_panel(id, cx);
+        }
+        if let Content::Browser { service } = item {
+            self.close_browser_page(*service, cx);
+        }
+        self.content.menu_open = false;
         if was_active {
-            self.activate_content(None, window, cx);
-            if item == &Content::Details {
-                if restored_content == Some(Content::Browser) {
-                    if let Some((browser, _)) = &self.browser {
-                        browser.update(cx, |browser, cx| browser.focus_current(window, cx));
-                    }
-                } else if let Some(focus) = return_focus.and_then(|handle| handle.upgrade()) {
-                    focus.focus(window, cx);
-                } else if !empty {
-                    self.content.active_tab.focus(window, cx);
-                }
+            self.activate_content(None, w, cx);
+            if let Some(focus) = focus.and_then(|f| f.upgrade()) {
+                focus.focus(w, cx);
+            } else if empty {
+                self.focus_session(w, cx);
             }
         }
+        self.persist_panel();
         cx.notify();
     }
 
-    pub(super) fn content_extent(&self, available: f32, stacked: bool) -> f32 {
-        let ratio = self
-            .session_content()
-            .map(|s| s.ratio.unwrap_or(s.default_ratio))
-            .filter(|r| *r > 0.)
-            .unwrap_or(0.5);
-        bounded_extent(ratio, available, stacked)
-    }
-
-    fn set_content_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
-        if let Some(id) = self.active.clone() {
-            self.content.sessions.entry(id).or_default().ratio = Some(ratio);
+    pub(super) fn panel_width(&self, viewport: f32, workspace: f32) -> f32 {
+        if self.session_content().is_some_and(|s| s.maximized) {
+            return workspace;
         }
-        cx.notify();
-    }
-
-    fn apply_preset(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
-        self.content.menu_open = false;
-        self.content.menu_is_add = false;
-        self.content.menu_button.focus(w, cx);
-        self.set_content_ratio([0.5, 0.63, 0.37][index], cx);
+        if viewport <= 980. {
+            right_panel::sheet_width(viewport)
+        } else {
+            right_panel::inline_width(
+                self.session_content().and_then(|s| s.width).unwrap_or(540.),
+                viewport,
+                workspace,
+            )
+        }
     }
 
     pub(super) fn content_divider(
         &self,
-        extent: f32,
-        stacked: bool,
+        viewport: f32,
+        workspace: f32,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let width = self.content_extent(extent, stacked);
-        let ring = self.p.primary;
-        let handle = self.content.divider.clone();
+    ) -> impl IntoElement {
+        let width = self.panel_width(viewport, workspace);
+        let p = self.p;
         div()
             .id("content-divider")
             .accessibility_id("content-divider")
             .role(Role::Splitter)
             .aria_label(if self.zh {
-                "调整内容窗格"
+                "调整右侧面板宽度"
             } else {
-                "Resize content pane"
+                "Resize right panel"
             })
-            .aria_orientation(if stacked {
-                Orientation::Horizontal
-            } else {
-                Orientation::Vertical
-            })
-            .aria_value(format!("{:.0}%", width / extent * 100.))
-            .track_focus(&handle)
+            .aria_orientation(Orientation::Vertical)
+            .aria_value(format!("{width:.0} px"))
+            .track_focus(&self.content.divider)
             .tab_stop(true)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .rounded_full()
-                    .bg(self.p.border)
-                    .when(stacked, |mark| mark.h(px(2.)).w(px(28.)))
-                    .when(!stacked, |mark| mark.w(px(2.)).h(px(28.))),
-            )
             .absolute()
-            .when(stacked, |edge| {
-                edge.left_0()
-                    .right_0()
-                    .top(px(-4.))
-                    .h(px(8.))
-                    .cursor(CursorStyle::ResizeUpDown)
-            })
-            .when(!stacked, |edge| {
-                edge.top_0()
-                    .bottom_0()
-                    .left(px(-4.))
-                    .w(px(8.))
-                    .cursor(CursorStyle::ResizeLeftRight)
-            })
-            .hover(move |s| s.bg(ring.opacity(0.35)))
-            .active(move |s| s.bg(ring.opacity(0.55)))
-            .focus_visible(move |s| s.border_2().border_color(ring))
+            .left(px(-2.))
+            .top_0()
+            .bottom_0()
+            .w(px(4.))
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(move |s| s.bg(p.border))
+            .focus_visible(move |s| s.bg(p.primary))
+            .active(move |s| s.bg(p.primary))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                    handle.focus(w, cx);
+                    let Some(id) = s.active.clone() else { return };
+                    s.content.divider.focus(w, cx);
                     if e.click_count == 2 {
-                        s.content.drag = None;
-                        s.set_content_ratio(0.5, cx);
+                        s.content.sessions.entry(id).or_default().width = Some(workspace / 2.);
+                        s.persist_panel();
                     } else {
-                        s.content.drag = Some((
-                            f32::from(if stacked { e.position.y } else { e.position.x }),
-                            width,
-                        ));
+                        s.content.drag = Some((id, e.position.x.into(), width));
                     }
-                    cx.stop_propagation();
                     cx.notify();
+                    cx.stop_propagation();
                 }),
             )
             .on_key_down(cx.listener(move |s, e: &KeyDownEvent, _, cx| {
-                let ratio = match e.keystroke.key.as_str() {
-                    "home" => 0.5,
-                    "up" if stacked => (width + 16.) / extent,
-                    "down" if stacked => (width - 16.) / extent,
-                    "left" if !stacked => (width + 16.) / extent,
-                    "right" if !stacked => (width - 16.) / extent,
+                let proposed = match e.keystroke.key.as_str() {
+                    "home" => workspace / 2.,
+                    "left" => width + 16.,
+                    "right" => width - 16.,
                     _ => return,
                 };
-                s.set_content_ratio(bounded_extent(ratio, extent, stacked) / extent, cx);
+                if let Some(id) = s.active.clone() {
+                    s.content.sessions.entry(id).or_default().width =
+                        Some(right_panel::inline_width(proposed, viewport, workspace));
+                    s.persist_panel();
+                    cx.notify();
+                }
                 cx.stop_propagation();
             }))
     }
@@ -692,21 +707,22 @@ impl Shell {
     pub(super) fn track_content_drag(
         &self,
         root: Div,
-        extent: f32,
-        stacked: bool,
+        viewport: f32,
+        workspace: f32,
         cx: &mut Context<Self>,
     ) -> Div {
         root.on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
-            if let Some((origin, width)) = s.content.drag {
-                if e.pressed_button != Some(MouseButton::Left) {
-                    s.content.drag = None;
-                } else {
-                    let current = f32::from(if stacked { e.position.y } else { e.position.x });
-                    s.set_content_ratio(
-                        bounded_extent((width + origin - current) / extent, extent, stacked)
-                            / extent,
-                        cx,
+            if let Some((id, origin, width)) = &s.content.drag {
+                if e.pressed_button == Some(MouseButton::Left) {
+                    let width = right_panel::inline_width(
+                        *width + *origin - f32::from(e.position.x),
+                        viewport,
+                        workspace,
                     );
+                    s.content.sessions.entry(id.clone()).or_default().width = Some(width);
+                } else {
+                    s.content.save(id);
+                    s.content.drag = None;
                 }
                 cx.notify();
             }
@@ -714,150 +730,161 @@ impl Shell {
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|s, _, _, cx| {
-                if s.content.drag.take().is_some() {
+                if let Some((id, _, _)) = s.content.drag.take() {
+                    s.content.save(&id);
                     cx.notify();
                 }
             }),
         )
-        .on_mouse_exit(cx.listener(|s, _, _, cx| {
-            if s.content.drag.take().is_some() {
-                cx.notify();
-            }
-        }))
     }
+}
 
-    fn content_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = self.p;
-        let labels = if self.zh {
-            ["均分", "内容优先", "聊天优先"]
-        } else {
-            ["Equal split", "Wider content", "Wider chat"]
-        };
-        let mut menu = div()
-            .id("content-presets")
-            .accessibility_id("content-presets")
-            .role(Role::Menu)
-            .track_focus(&self.content.menu)
-            .absolute()
-            .right(px(6.))
-            .top(px(32.))
-            .w(px(148.))
-            .p(px(4.))
-            .flex()
-            .flex_col()
-            .bg(p.raised)
-            .rounded(px(8.))
-            .border_1()
-            .border_color(p.border)
-            .shadow_md()
-            .occlude()
-            .on_mouse_down_out(cx.listener(|s, _, _, cx| {
-                s.content.menu_open = false;
-                cx.notify();
-            }))
-            .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                match e.keystroke.key.as_str() {
-                    "escape" => {
-                        s.content.menu_open = false;
-                        s.content.menu_button.focus(w, cx);
+/// Fill the part outside the eight-pixel corner. The strip remains visible through the curve.
+fn tab_foot(left: bool, color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let at = |x: f32, y: f32| {
+                point(
+                    bounds.left() + px(if left { x } else { 8. - x }),
+                    bounds.top() + px(y),
+                )
+            };
+            let mut path = PathBuilder::fill();
+            path.move_to(at(8., 0.));
+            path.cubic_bezier_to(at(0., 8.), at(8., 4.418), at(4.418, 8.));
+            path.line_to(at(0., 9.));
+            path.line_to(at(8., 9.));
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .absolute()
+    .bottom_0()
+    .w(px(8.))
+    .h(px(9.))
+    .when(left, |f| f.left(px(-8.)))
+    .when(!left, |f| f.right(px(-8.)))
+}
+
+#[derive(Clone)]
+struct TabDrag {
+    owner: String,
+    items: Vec<Content>,
+    label: String,
+    p: Palette,
+}
+impl Render for TabDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(9.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .bg(self.p.raised)
+            .text_color(self.p.text)
+            .child(self.label.clone())
+    }
+}
+
+impl Shell {
+    fn panel_tab_label(&self, tab: &Content, cx: &App) -> String {
+        let zh = self.zh;
+        match tab {
+            Content::File { path } | Content::Diff { path, .. } => {
+                path.rsplit(['/', '\\']).next().unwrap_or(path).into()
+            }
+            Content::Browser { service } => self
+                .browser_for_service(*service, cx)
+                .and_then(|b| b.read(cx).tab_title())
+                .unwrap_or_else(|| {
+                    service.map(|port| format!(":{port}")).unwrap_or_else(|| {
+                        if zh {
+                            "浏览器".into()
+                        } else {
+                            "Browser".into()
+                        }
+                    })
+                }),
+            Content::Terminal { session_id } => session_id
+                .as_ref()
+                .and_then(|id| self.sessions.iter().find(|s| s.id == *id))
+                .map(|s| s.title.clone())
+                .unwrap_or_else(|| {
+                    if zh {
+                        "终端".into()
+                    } else {
+                        "Terminal".into()
                     }
-                    "up" => s.content.menu_index = (s.content.menu_index + 2) % 3,
-                    "down" => s.content.menu_index = (s.content.menu_index + 1) % 3,
-                    "enter" | "space" => s.apply_preset(s.content.menu_index, w, cx),
-                    _ => return,
-                }
-                cx.notify();
-                cx.stop_propagation();
-            }));
-        for (i, label) in labels.into_iter().enumerate() {
-            menu = menu.child(
-                pane_button(("pane-preset", i), label.into(), p)
-                    .accessibility_id(format!("pane-preset-{i}"))
-                    .role(Role::MenuItem)
-                    .justify_start()
-                    .when(i == self.content.menu_index, |r| r.bg(p.fill_selected))
-                    .child(label)
-                    .on_click(cx.listener(move |s, _, w, cx| s.apply_preset(i, w, cx))),
-            );
+                }),
+            Content::Files => if zh { "文件" } else { "Files" }.into(),
+            Content::Search => if zh { "搜索" } else { "Search" }.into(),
+            Content::Review => if zh { "审查" } else { "Review" }.into(),
+            Content::Details => {
+                let title = self
+                    .active
+                    .as_ref()
+                    .and_then(|id| self.sessions.iter().find(|s| s.id == *id))
+                    .map(|s| s.title.as_str())
+                    .unwrap_or("");
+                format!(
+                    "{} · {title}",
+                    if zh {
+                        "会话详情"
+                    } else {
+                        "Session details"
+                    }
+                )
+            }
         }
-        deferred(menu.with_animation(
-            "content-menu-fade",
-            Animation::new(Duration::from_millis(120)),
-            |el, progress| el.opacity(progress),
-        ))
-        .into_any_element()
     }
 
-    pub(super) fn render_content(
-        &mut self,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let mut opacity = 1.;
-        if let Some((_, start)) = &self.content.dismissed {
-            opacity = 1. - (start.elapsed().as_secs_f32() / 0.085).min(1.);
-            if opacity == 0. {
-                self.content.dismissed = None;
-                return None;
+    fn panel_tab_icon(&self, tab: &Content, cx: &App) -> AnyElement {
+        let glyph = match tab {
+            Content::Browser { service } => {
+                if let Some(image) = self
+                    .browser_for_service(*service, cx)
+                    .and_then(|b| b.read(cx).tab_favicon())
+                {
+                    return img(image).size(px(14.)).into_any_element();
+                }
+                "globe"
             }
-            w.request_animation_frame();
-        } else if let Some(start) = self.content.opened {
-            opacity = (start.elapsed().as_secs_f32() / 0.15).min(1.);
-            if opacity < 1. {
-                w.request_animation_frame();
-            } else {
-                self.content.opened = None;
-            }
-        }
-        let item = self
-            .selected_content()
-            .cloned()
-            .or_else(|| self.content.dismissed.as_ref().map(|(i, _)| i.clone()))?;
+            Content::Files => "files",
+            Content::File { .. } => "file-text",
+            Content::Diff { .. } | Content::Review => "file-diff",
+            Content::Search => "search",
+            Content::Details => "info",
+            Content::Terminal { .. } => "square-terminal",
+        };
+        layout_icon(glyph, 14., self.p.muted).into_any_element() // ux2-icons
+    }
+
+    fn panel_strip(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
-        let body = match &item {
-            Content::Browser => self
-                .browser
-                .as_ref()
-                .map(|(view, _)| view.clone().into_any_element()),
-            Content::Details => self.render_details(w, cx),
-            _ if self.panel_scope(cx).is_none() => Some(self.folder_prompt(cx)),
-            _ => {
-                if !self.content.closing() {
-                    self.load_content_document(item.clone(), None, w, cx);
-                }
-                self.session_content()
-                    .and_then(|state| state.editor.as_ref())
-                    .map(|(editor, _)| editor.update(cx, |wb, cx| wb.content_body(w, cx)))
-            }
-        }
-        .unwrap_or_else(|| {
-            div()
-                .p(px(12.))
-                .text_color(p.muted)
-                .child(if self.content.closing() {
-                    ""
-                } else if zh {
-                    "正在连接…"
-                } else {
-                    "Connecting…"
-                })
-                .into_any_element()
-        });
-        let state = self.session_content()?;
-        let items = &state.items;
+        let state = self.session_content().unwrap();
+        let owner = self.active.clone().unwrap();
+        let tab_overflow = self.content.tab_overflow.clone();
+        let tabs_scroll = state.tabs_scroll.clone();
         let mut tabs = div()
             .id("content-tabs")
             .accessibility_id("content-tabs")
             .role(Role::TabList)
+            .h_full()
             .flex_1()
             .min_w_0()
+            .px(px(8.))
+            .flex()
+            .items_end()
             .overflow_x_scroll()
             .track_scroll(&state.tabs_scroll)
-            .flex()
-            .items_center()
-            .gap(px(2.))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if s.handle_panel_tab_key(e, w, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 let Some(state) = s.session_content() else {
                     return;
                 };
@@ -870,140 +897,336 @@ impl Shell {
                     "end" => len - 1,
                     _ => return,
                 };
-                let item = state.items[next].clone();
-                s.open_content(item, w, cx);
+                s.open_content(state.items[next].clone(), w, cx);
                 s.content.active_tab.focus(w, cx);
                 cx.stop_propagation();
             }));
-        if items.len() > 1 || item == Content::Details {
-            for (index, entry) in items.iter().enumerate() {
-                let select = entry.clone();
-                let label = self.content_label(entry);
-                tabs = tabs.child(
-                    pane_button(("content-tab", index), label.clone(), p)
-                        .accessibility_id(format!("content-tab-{index}"))
-                        .role(Role::Tab)
-                        .aria_selected(entry == &item)
+        for (index, entry) in state.items.iter().enumerate() {
+            let active = state.current == Some(index);
+            let (select, close, middle, target) =
+                (entry.clone(), entry.clone(), entry.clone(), entry.clone());
+            let menu_target = target.clone();
+            let label = self.panel_tab_label(entry, cx);
+            let tip = match entry {
+                Content::File { path } | Content::Diff { path, .. } => path.clone(),
+                Content::Browser { service } => self
+                    .panel_browser_url(*service, cx)
+                    .unwrap_or_else(|| label.clone()),
+                Content::Terminal {
+                    session_id: Some(id),
+                } => self
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == *id)
+                    .map(|session| format!("{} · {}", session.title, session.id))
+                    .unwrap_or_else(|| label.clone()),
+                _ => label.clone(),
+            };
+            let close_label = format!("{} {label}", if zh { "关闭" } else { "Close" });
+            let drag = TabDrag {
+                owner: owner.clone(),
+                items: if self.content.tab_selection.contains(entry) {
+                    self.content.tab_selection.clone()
+                } else {
+                    vec![entry.clone()]
+                },
+                label: label.clone(),
+                p,
+            };
+            let select_button = Button::new(("select-content", index))
+                .accessibility_label(label.clone())
+                .accessibility_id(format!("content-tab-{index}"))
+                .role(Role::Tab)
+                .aria_selected(active)
+                .tab_stop(active)
+                .when(active, |b| b.track_focus(&self.content.active_tab))
+                .h_full()
+                .min_w_0()
+                .flex_1()
+                .pl(px(9.))
+                .flex()
+                .gap(px(7.))
+                .items_center()
+                .cursor_pointer()
+                .focus_visible(move |b| b.border_2().border_color(p.primary))
+                .tooltip(move |w, cx| crate::tooltip(tip.clone(), w, cx))
+                .child(
+                    div()
+                        .size(px(14.))
+                        .relative()
+                        .top(px(0.5))
                         .flex_none()
-                        .max_w(px(180.))
-                        .tab_stop(entry == &item)
-                        .when(entry == &item, |b| {
-                            b.bg(p.control).track_focus(&self.content.active_tab)
-                        })
-                        .child(icon(entry.glyph(), 13., p.muted))
-                        .child(div().truncate().child(label))
-                        .on_click(
-                            cx.listener(move |s, _, w, cx| s.open_content(select.clone(), w, cx)),
-                        ),
+                        .when(!active, |el| el.opacity(0.85))
+                        .child(self.panel_tab_icon(entry, cx)),
+                )
+                .child(div().truncate().text_size(px(12.)).child(label))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, event: &MouseDownEvent, w, cx| {
+                        s.select_panel_tab(select.clone(), event.modifiers.shift, w, cx);
+                    }),
                 );
-            }
-        } else {
-            tabs = tabs
-                .child(icon(item.glyph(), 14., p.muted))
-                .child(div().truncate().child(self.content_label(&item)));
+            tabs = tabs.child(
+                div()
+                    .id(("panel-tab", index))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .min_w(px(if active { 104. } else { 76. }))
+                    .max_w(px(190.))
+                    .h(px(if active { 33. } else { 32. }))
+                    .rounded_t(px(8.))
+                    .when(active, |t| {
+                        t.bg(p.editor)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tab_foot(true, p.editor))
+                            .child(tab_foot(false, p.editor))
+                    })
+                    .when(!active, |t| {
+                        t.text_color(p.muted).hover(move |b| b.bg(p.soft))
+                    })
+                    .when(
+                        !active
+                            && index + 1 < state.items.len()
+                            && state.current != Some(index + 1),
+                        |t| {
+                            t.child(
+                                div()
+                                    .absolute()
+                                    .right_0()
+                                    .top(px(8.))
+                                    .bottom(px(8.))
+                                    .w(px(1.))
+                                    .bg(p.border),
+                            )
+                        },
+                    )
+                    .on_drag(drag, |tab, _, _, cx| cx.new(|_| tab.clone()))
+                    .on_drop(cx.listener(move |s, drag: &TabDrag, _, cx| {
+                        if s.active.as_ref() == Some(&drag.owner)
+                            && let Some(state) = s.content.sessions.get_mut(&drag.owner)
+                        {
+                            state.reorder_group(&drag.items, &target);
+                            s.persist_panel();
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |s, _, w, cx| {
+                            s.close_panel_tab_items(vec![middle.clone()], w, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, event: &MouseDownEvent, _, cx| {
+                            s.open_panel_tab_menu(menu_target.clone(), event.position, cx);
+                        }),
+                    )
+                    .child(select_button)
+                    .child(
+                        Button::new(("close-content", index))
+                            .accessibility_label(close_label.clone())
+                            .tooltip(move |w, cx| crate::tooltip(close_label.clone(), w, cx))
+                            .size(px(22.))
+                            .mr(px(2.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |b| b.bg(p.fill_hover))
+                            .focus_visible(move |b| b.border_2().border_color(p.primary))
+                            .child(layout_icon("x", 12., p.muted)) // ux2-icons
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.close_panel_tab_items(vec![close.clone()], w, cx);
+                                cx.stop_propagation();
+                            })),
+                    ),
+            );
         }
-        let standalone = items.len() <= 1 && item == Content::Browser;
-        let close = item.clone();
-        let bar = div()
+        let plus = if zh { "打开工具" } else { "Open a tool" };
+        let max = state.maximized;
+        let max_label = match (zh, max) {
+            (true, true) => "还原右侧面板",
+            (true, false) => "最大化右侧面板",
+            (false, true) => "Restore panel",
+            _ => "Maximize panel",
+        };
+        let action = |id: &'static str, label: &'static str, glyph: &'static str| {
+            Button::new(id)
+                .accessibility_id(id)
+                .accessibility_label(label)
+                .tooltip(move |w, cx| crate::tooltip(label, w, cx))
+                .size(px(26.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |b| b.bg(p.fill_hover))
+                .focus_visible(move |b| b.border_2().border_color(p.primary))
+                .child(layout_icon(glyph, 14., p.muted))
+        }; // ux2-icons
+        let show_tab_scroll = self.content.tab_overflow.get();
+        let last_tab = state.items.len().saturating_sub(1);
+        let count = state.items.len();
+        div()
+            .relative()
+            .child(
+                canvas(
+                    move |_, window, _| {
+                        let Some(first) = tabs_scroll.bounds_for_item(0) else {
+                            return;
+                        };
+                        let Some(last) = count
+                            .checked_sub(1)
+                            .and_then(|i| tabs_scroll.bounds_for_item(i))
+                        else {
+                            return;
+                        };
+                        let needed = last.right() - first.left() + px(16.);
+                        let space = tabs_scroll.bounds().size.width
+                            + if show_tab_scroll { px(56.) } else { px(0.) };
+                        let overflow = needed > space + px(0.5);
+                        if tab_overflow.replace(overflow) != overflow {
+                            window.refresh();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size(px(0.)),
+            )
+            .h(px(39.))
+            .pr(px(6.))
             .flex_none()
-            .gap(px(2.))
             .flex()
             .items_center()
-            .when(standalone, |bar| {
-                bar.absolute().right(px(4.)).top_0().h(px(42.))
-            })
-            .when(!standalone, |bar| {
-                bar.h(px(32.))
-                    .px(px(8.))
-                    .bg(p.tabbar)
-                    .border_b_1()
-                    .border_color(p.border)
-                    .child(tabs)
-            })
-            .child(self.render_content_add_button(cx))
-            .child(
-                pane_button(
-                    "content-menu",
-                    if zh {
-                        "窗格比例"
-                    } else {
-                        "Pane proportions"
-                    }
-                    .into(),
-                    p,
+            .gap(px(2.))
+            .bg(p.tabbar)
+            .when(show_tab_scroll, |bar| {
+                bar.child(
+                    action(
+                        "content-tabs-scroll-left",
+                        if zh {
+                            "滚动标签至开头"
+                        } else {
+                            "Scroll tabs to start"
+                        },
+                        "chevron-left",
+                    )
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        if let Some(state) = shell.session_content() {
+                            state.tabs_scroll.scroll_to_item(0);
+                            cx.notify();
+                        }
+                    })),
                 )
-                .accessibility_id("content-menu")
-                .track_focus(&self.content.menu_button)
-                .child(icon("ellipsis", 14., p.muted))
-                .on_click(cx.listener(|s, _, w, cx| {
-                    s.content.menu_open = !s.content.menu_open || s.content.menu_is_add;
-                    s.content.menu_is_add = false;
-                    if s.content.menu_open {
-                        s.content.menu_index = 0;
-                        s.content.menu.focus(w, cx);
-                    }
-                    cx.notify();
-                })),
+                .child(
+                    action(
+                        "content-tabs-scroll-right",
+                        if zh {
+                            "滚动标签至末尾"
+                        } else {
+                            "Scroll tabs to end"
+                        },
+                        "chevron-right",
+                    )
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        if let Some(state) = shell.session_content() {
+                            state.tabs_scroll.scroll_to_item(last_tab);
+                            cx.notify();
+                        }
+                    })),
+                )
+            })
+            .child(tabs)
+            .child(
+                action("content-add", plus, "plus")
+                    .track_focus(&self.content.add_button)
+                    .on_click(cx.listener(|s, _, w, cx| s.open_tool_menu(w, cx))),
             )
             .child(
-                pane_button(
-                    "content-close",
-                    if zh {
-                        "关闭当前内容"
-                    } else {
-                        "Close current item"
-                    }
-                    .into(),
-                    p,
+                action(
+                    "content-maximize",
+                    max_label,
+                    if max { "minimize-2" } else { "maximize-2" },
                 )
-                .accessibility_id("content-close")
-                .child(icon("x", 14., p.muted))
-                .on_click(cx.listener(move |s, _, w, cx| s.close_content_item(&close, w, cx))),
-            );
+                .on_click(cx.listener(|s, _, w, cx| s.maximize_panel(w, cx))),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_content(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.panel_open() {
+            return None;
+        }
+        let item = self.selected_content().cloned();
+        let body = match &item {
+            None => Some(self.tool_chooser(false, cx)),
+            Some(Content::Browser { .. }) => Some(self.ensure_browser(w, cx).into_any_element()),
+            Some(Content::Details) => self.render_details(w, cx),
+            Some(Content::Terminal { session_id }) => {
+                Some(self.render_panel_terminal(session_id.as_deref(), w, cx))
+            }
+            Some(_) if self.panel_scope(cx).is_none() => Some(self.folder_prompt(cx)),
+            Some(item) => self.render_workbench_surface(item, w, cx),
+        }
+        .unwrap_or_else(|| {
+            div()
+                .p(px(14.))
+                .text_color(self.p.muted)
+                .child(if self.zh {
+                    "正在连接…"
+                } else {
+                    "Connecting…"
+                })
+                .into_any_element()
+        });
+        let panel_bounds = self.content.panel_bounds.clone();
         Some(
             div()
                 .id("content-pane")
                 .accessibility_id("content-pane")
                 .role(Role::Pane)
+                .aria_label(if self.zh {
+                    "右侧面板"
+                } else {
+                    "Workspace panel"
+                })
+                .track_focus(&self.content.panel_focus)
+                .relative()
                 .size_full()
                 .overflow_hidden()
-                .bg(p.editor)
+                .flex()
+                .flex_col()
+                .bg(self.p.editor)
                 .border_l_1()
-                .border_color(p.border)
+                .border_color(self.p.border)
                 .child(
-                    div()
-                        .relative()
-                        .left(px(14. * (1. - opacity)))
-                        .opacity(opacity)
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .text_size(px(12.))
-                        .children(if standalone {
-                            vec![
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_hidden()
-                                    .child(body)
-                                    .into_any_element(),
-                                bar.into_any_element(),
-                            ]
-                        } else {
-                            vec![
-                                bar.into_any_element(),
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_hidden()
-                                    .child(body)
-                                    .into_any_element(),
-                            ]
-                        })
-                        .when(self.content.menu_open && !self.content.menu_is_add, |el| {
-                            el.child(self.content_menu(cx))
-                        }),
+                    canvas(
+                        move |bounds, _, _| panel_bounds.set(Some(bounds)),
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
                 )
+                .child(self.panel_strip(cx))
+                .child(div().flex_1().min_h_0().overflow_hidden().child(body))
+                .when(self.content.menu_open, |el| {
+                    el.child(self.tool_chooser(true, cx))
+                })
+                .when_some(self.render_panel_tab_menu(cx), |el, menu| el.child(menu))
+                .when_some(self.render_dirty_panel_close(cx), |el, dialog| {
+                    el.child(dialog)
+                })
                 .into_any_element(),
         )
     }
@@ -1011,59 +1234,53 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{Content, SessionContent, bounded_extent};
-
+    use super::{Content, SessionContent, right_panel};
     #[test]
-    fn split_ratios_fit_both_sides_and_use_wide_displays() {
-        assert_eq!(bounded_extent(0.63, 2000., false), 1260.);
-        assert_eq!(bounded_extent(0.63, 740., false), 380.);
-        assert_eq!(bounded_extent(0.1, 1000., false), 360.);
-        assert_eq!(bounded_extent(0.5, 600., true), 300.);
-    }
-
-    #[test]
-    fn content_selection_and_saved_ratio_belong_to_the_session() {
-        let file = Content::File {
-            path: "src/main.rs".into(),
+    fn split_width_keeps_chat_visible_and_remembers_unclamped_pixels() {
+        let state = SessionContent {
+            width: Some(680.),
+            ..Default::default()
         };
-        let mut pane = SessionContent::default();
-        pane.select(file.clone());
-        assert_eq!(pane.default_ratio, 0.45);
-        pane.ratio = Some(0.62);
-        pane.select(Content::Browser);
-        pane.select(file.clone());
-        assert_eq!(pane.items.len(), 2);
-        pane.remove(&Content::Browser);
-        assert_eq!(pane.selected(), Some(&file));
-        pane.remove(&file);
-        assert_eq!(pane.selected(), None);
-        pane.select(Content::Browser);
-        assert_eq!(pane.ratio, Some(0.62));
-        let mut other = SessionContent::default();
-        other.select(Content::Browser);
-        assert_eq!(other.default_ratio, 0.5);
-        assert_eq!(other.ratio, None);
-    }
-
-    #[test]
-    fn details_are_unique_and_restore_the_previous_content() {
-        let file = Content::File {
-            path: "src/main.rs".into(),
-        };
-        let mut pane = SessionContent::default();
-        pane.select(file.clone());
-        pane.select_details(None);
-        pane.select_details(None);
         assert_eq!(
-            pane.items
-                .iter()
-                .filter(|item| *item == &Content::Details)
-                .count(),
-            1
+            right_panel::inline_width(state.width.unwrap(), 1000., 756.),
+            396.
         );
-        assert_eq!(pane.selected(), Some(&Content::Details));
-        let (previous, _) = pane.close_details();
-        assert_eq!(previous, Some(file.clone()));
-        assert_eq!(pane.selected(), Some(&file));
+        assert_eq!(
+            right_panel::inline_width(state.width.unwrap(), 1600., 1356.),
+            680.
+        );
+    }
+    #[test]
+    fn content_selection_and_saved_width_belong_to_the_session() {
+        let file = Content::File {
+            path: "src/main.rs".into(),
+        };
+        let mut a = SessionContent::default();
+        a.width = Some(623.);
+        a.select(file.clone());
+        a.select(Content::Search);
+        a.select(Content::Details);
+        a.select(Content::Search);
+        a.remove(&Content::Search);
+        assert_eq!(a.selected(), Some(&Content::Details));
+        a.remove(&Content::Details);
+        assert_eq!(a.selected(), Some(&file));
+        let recovered: SessionContent =
+            serde_json::from_value(serde_json::to_value(&a).unwrap()).unwrap();
+        assert_eq!(recovered.width, Some(623.));
+        assert_eq!(recovered.selected(), Some(&file));
+        assert_eq!(SessionContent::default().width, None);
+    }
+    #[test]
+    fn details_are_unique_and_remember_previous_tab_after_reordering() {
+        let mut panel = SessionContent::default();
+        panel.select(Content::Files);
+        panel.select(Content::Search);
+        panel.select_details(None);
+        panel.select_details(None);
+        panel.reorder(&Content::Search, &Content::Files);
+        assert_eq!(panel.before_details, Some(Content::Search));
+        assert_eq!(panel.selected(), Some(&Content::Details));
+        assert_eq!(panel.items.len(), 3);
     }
 }

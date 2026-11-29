@@ -491,7 +491,11 @@ impl Workbench {
         let root_owner = entity.clone();
         // `uniform_list` owns the scrolling viewport. Giving its parent a
         // competing scrollbar prevents it from receiving a usable height.
-        let mut tree = column().flex_1().min_h_0().p(px(6.));
+        // The right-panel body is a non-flex viewport. Make the tree claim
+        // that viewport explicitly before assigning the virtual list its
+        // remaining height. Without this, the list has no measured height and
+        // only the Find file control is visible after root entries load.
+        let mut tree = column().size_full().min_h_0().p(px(6.));
         tree = tree.child(
             self.text_button("open-file-finder", self.t("Find file", "查找文件"))
                 .accessibility_label(self.t("Find file by name", "按文件名查找"))
@@ -503,7 +507,12 @@ impl Workbench {
         tree.id("files-tree")
             .role(Role::Tree)
             .aria_label(self.t("Files", "文件"))
-            .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.control && event.keystroke.key == "p" {
+                    root_owner.update(cx, |this, cx| this.focus_file_finder(window, cx));
+                    cx.stop_propagation();
+                    return;
+                }
                 let (direction, activate) = match event.keystroke.key.as_str() {
                     "up" => (-1, false),
                     "down" => (1, false),
@@ -516,7 +525,8 @@ impl Workbench {
                 cx.stop_propagation();
             }))
             .child(
-                uniform_list("explorer-tree", rows.len(), move |range, _, cx| {
+                div().flex_1().min_h_0().child(
+                    uniform_list("explorer-tree", rows.len(), move |range, _, cx| {
                     let this = entity.read(cx);
                     range
                         .map(|n| {
@@ -579,12 +589,26 @@ impl Workbench {
                                     move |event: &MouseDownEvent, _, cx| {
                                         if !dir && event.click_count == 2 {
                                             double_click_owner.update(cx, |this, cx| {
-                                                this.select_sidebar_file(
-                                                    double_click_path.clone(),
-                                                    None,
-                                                    true,
-                                                    cx,
-                                                )
+                                                if this.sidebar_list {
+                                                    this.select_sidebar_file(
+                                                        double_click_path.clone(),
+                                                        None,
+                                                        true,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    // Keep the editor's document alive and tell a
+                                                    // panel host to turn its preview into a pinned
+                                                    // surface. This is intentionally add-only.
+                                                    this.open_file(double_click_path.clone(), None, cx);
+                                                    if this.panel_host {
+                                                        cx.emit(crate::WorkbenchEvent::PreviewContentFile {
+                                                            path: double_click_path.clone(),
+                                                            location: None,
+                                                            pin: true,
+                                                        });
+                                                    }
+                                                }
                                             });
                                         }
                                     },
@@ -616,8 +640,9 @@ impl Workbench {
                         })
                         .collect()
                 })
-                .track_scroll(&self.file_workspace.tree_scroll)
-                .size_full(),
+                    .track_scroll(&self.file_workspace.tree_scroll)
+                    .size_full(),
+                ),
             )
             .into_any_element()
     }
@@ -2077,6 +2102,133 @@ impl Workbench {
     pub(super) fn dirty(&self, cx: &App) -> bool {
         matches!(&self.detail, Detail::Text(b) if b.state.read(cx).text() != b.saved.as_str())
     }
+
+    /// The panel host uses this before replacing a preview tab. Drafts are
+    /// stored per scope, so an inactive file remains protected as well.
+    pub fn document_is_dirty(&self, path: &str, cx: &App) -> bool {
+        let active = matches!(
+            self.target.as_ref(),
+            Some(Target::File(current)) if current == path
+        ) && self.dirty(cx);
+        let retained = self
+            .drafts
+            .get(&(self.scope.clone(), path.to_owned()))
+            .is_some_and(|buffer| buffer.state.read(cx).text() != buffer.saved.as_str());
+        active || retained
+    }
+
+    /// Closing a panel tab first moves an active unsaved buffer into the
+    /// scope-keyed draft store. A later Files/Search activation can restore it.
+    pub fn close_panel_document(&mut self, path: &str, cx: &mut Context<Self>) {
+        if matches!(self.target.as_ref(), Some(Target::File(current)) if current == path) {
+            self.close_open_file(cx);
+        }
+    }
+
+    /// Starts a normal optimistic write for either the active editor or a
+    /// retained panel draft. Completion is emitted to the panel host; it is
+    /// deliberately not inferred from `busy`, because a later keystroke can
+    /// make a successfully written document dirty again before the response.
+    pub fn save_panel_document(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
+        let buffer = if matches!(self.target.as_ref(), Some(Target::File(current)) if current == path)
+        {
+            match &self.detail {
+                Detail::Text(buffer) => Some(buffer),
+                _ => None,
+            }
+        } else {
+            self.drafts.get(&(self.scope.clone(), path.to_owned()))
+        };
+        let Some(buffer) = buffer else { return false };
+        if self.busy || buffer.readonly || buffer.state.read(cx).text() == buffer.saved.as_str() {
+            return false;
+        }
+
+        let path = path.to_owned();
+        let args = self.scope.params(json!({
+            "path": path,
+            "expectedFingerprint": buffer.fingerprint.clone(),
+            "content": buffer.state.read(cx).value().to_string(),
+            "operationId": uuid::Uuid::new_v4().to_string(),
+        }));
+        self.sequence += 1;
+        let ticket = self.sequence;
+        self.tickets.insert("mutation".into(), ticket);
+        self.busy = true;
+        self.issue = None;
+        self.tickets.remove("detail");
+        self.loaded = None;
+        let request = self.client.call::<Document>("filesystem.write", args);
+        cx.spawn(async move |weak, cx| {
+            let result = request.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.tickets.get("mutation") != Some(&ticket) {
+                    return;
+                }
+                this.tickets.remove("mutation");
+                this.busy = false;
+                match result {
+                    Ok(doc) => {
+                        let buffer = if this.target == Some(Target::File(path.clone())) {
+                            match &mut this.detail {
+                                Detail::Text(buffer) => Some(buffer),
+                                _ => None,
+                            }
+                        } else {
+                            this.drafts.get_mut(&(this.scope.clone(), path.clone()))
+                        };
+                        let clean = if let Some(buffer) = buffer {
+                            buffer.saved = doc.content;
+                            buffer.fingerprint = doc.fingerprint;
+                            buffer.state.read(cx).text() == buffer.saved.as_str()
+                        } else {
+                            false
+                        };
+                        let key = (this.scope.clone(), path.clone());
+                        if clean && this.drafts.contains_key(&key) {
+                            this.drafts.remove(&key);
+                        }
+                        if this.target.is_none() {
+                            this.refresh(cx);
+                        }
+                        cx.emit(WorkbenchEvent::PanelDocumentSaved { path, clean });
+                    }
+                    Err(err) => {
+                        let error = err.to_string();
+                        this.issue_detail = None;
+                        this.show_issue_detail = false;
+                        let message = if error.contains("file_conflict") || error.contains("index_conflict") {
+                            this.t("The file or index changed on disk. Review the current version before trying again.",
+                                "文件或索引已更改，请检查当前版本后重试。").to_owned()
+                        } else if error.contains("binary_file") {
+                            this.t("This file is not supported UTF-8 text.", "此文件不是受支持的 UTF-8 文本.").into()
+                        } else if let Some(compact) = review::compact_git_error(&error) {
+                            this.issue_detail = Some(error);
+                            compact
+                        } else {
+                            error
+                        };
+                        this.issue = Some(message.clone());
+                        cx.emit(WorkbenchEvent::PanelDocumentSaveFailed { path, message });
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+        true
+    }
+
+    /// Explicitly discard panel edits. `leave_detail` normally retains a draft;
+    /// remove that exact scope/path draft only after the user chose Discard.
+    pub fn discard_panel_document(&mut self, path: &str, cx: &mut Context<Self>) {
+        if matches!(self.target.as_ref(), Some(Target::File(current)) if current == path) {
+            self.leave_detail(cx);
+        }
+        self.drafts.remove(&(self.scope.clone(), path.to_owned()));
+        cx.notify();
+    }
+
     pub(super) fn leave_detail(&mut self, cx: &mut Context<Self>) {
         let detail = std::mem::replace(&mut self.detail, Detail::Loading);
         if let (Some(Target::File(path)), Detail::Text(b)) = (self.target.take(), detail)
@@ -2158,7 +2310,14 @@ impl Workbench {
         if let Some(b) = self.drafts.remove(&(self.scope.clone(), path.clone())) {
             self.detail = Detail::Text(b)
         } else {
-            self.read_file(path, cx)
+            self.read_file(path.clone(), cx)
+        }
+        if self.panel_host {
+            cx.emit(WorkbenchEvent::PreviewContentFile {
+                path,
+                location,
+                pin: false,
+            });
         }
         cx.notify()
     }

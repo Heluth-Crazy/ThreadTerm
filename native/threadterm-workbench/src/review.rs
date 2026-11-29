@@ -22,7 +22,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
 use std::collections::{HashMap, HashSet};
-use threadterm_client::Client;
+use threadterm_client::{Client, protocol::RuntimeEvent};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReviewScope {
@@ -245,6 +245,26 @@ impl ReviewView {
         self.tickets.clear();
         self.busy = false;
         self.refresh(cx);
+    }
+
+    /// Runtime updates are filtered to the review's session or worktree.
+    /// Keeping the filter here lets each retained panel review refresh without
+    /// forcing its shell host to understand checkpoint state.
+    pub fn on_runtime_event(&mut self, event: &RuntimeEvent, cx: &mut Context<Self>) {
+        let data = &event.data;
+        let session_update = data["sessionId"].as_str() == Some(&self.session_id)
+            && matches!(
+                event.event.as_str(),
+                "state.changed" | "session.status" | "review.changed"
+            );
+        let git_update = event.event == "state.changed"
+            && data["kind"].as_str() == Some("git")
+            && data["projectId"].as_str() == Some(&self.scope.project_id)
+            && data["worktreePath"].as_str().unwrap_or("")
+                == self.scope.worktree_path.as_deref().unwrap_or("");
+        if session_update || git_update {
+            self.refresh(cx);
+        }
     }
 
     /// Restores keyboard control when the shell switches back to the Git
