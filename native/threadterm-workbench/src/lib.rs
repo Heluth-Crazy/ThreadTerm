@@ -51,6 +51,7 @@ pub struct WorkbenchTheme {
     pub muted: Hsla,
     pub faint: Hsla,
     pub border: Hsla,
+    pub search_marks: Option<[threadterm_mac::MarkColors; 2]>,
     pub hover: Hsla,
     pub selected: Hsla,
     pub accent: Hsla,
@@ -84,6 +85,7 @@ impl Default for WorkbenchTheme {
             muted: rgb(0x98989d).into(),
             faint: rgb(0x85858a).into(),
             border: rgba(0xffffff16).into(),
+            search_marks: None,
             hover: rgba(0xffffff0e).into(),
             selected: rgba(0x0a84ff25).into(),
             accent: rgb(0x0a84ff).into(),
@@ -233,6 +235,7 @@ pub struct Workbench {
     /// The native panel keeps its Files navigator on the right of a file
     /// preview. These are local layout choices for this retained workbench.
     panel_explorer_width: f32,
+    panel_explorer_available_width: f32,
     panel_explorer_collapsed: bool,
     panel_explorer_drag: Option<(f32, f32)>,
     client: Client,
@@ -361,6 +364,7 @@ impl Workbench {
             panel_host: false,
             panel_document_projection: false,
             panel_explorer_width: 256.,
+            panel_explorer_available_width: 0.,
             panel_explorer_collapsed: false,
             panel_explorer_drag: None,
             client,
@@ -761,7 +765,7 @@ impl Workbench {
         if !self.visible {
             return;
         }
-        if !self.strip
+        if (self.view == View::Files || !self.strip)
             && self.view != View::SourceControl
             && self.status.is_none()
             && !self.tickets.contains_key("status-badge")

@@ -399,6 +399,7 @@ impl Workbench {
     }
 
     fn file_finder_ui(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens: mac::Tokens = (&self.theme).into();
         let phase = self.file_finder.phase.clone();
         let paths = match &phase {
             FileFinderPhase::Results { paths, .. } => paths.clone(),
@@ -409,7 +410,7 @@ impl Workbench {
             .size_full()
             .p(px(8.))
             .gap(px(6.))
-            .bg(self.theme.panel)
+            .when(!self.panel_host, |el| el.bg(self.theme.panel))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => this.close_file_finder(window, cx),
@@ -424,18 +425,28 @@ impl Workbench {
                 line()
                     .gap(px(6.))
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.file_finder.input)
-                                .appearance(false)
-                                .bordered(true)
-                                .aria_label(self.t("Find file by name", "按文件名查找")),
-                        ),
+                        mac::field(tokens)
+                            .flex_1()
+                            .child(glyph(Glyph::Search))
+                            .child(
+                                Input::new(&self.file_finder.input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .aria_label(self.t("Find file by name", "按文件名查找")),
+                            ),
                     )
                     .child(
-                        self.text_button("close-file-finder", self.t("Esc", "Esc"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_file_finder(window, cx)
-                            })),
+                        mac::button(
+                            "close-file-finder",
+                            self.t("Back to files (Esc)", "返回文件（Esc）"),
+                            tokens,
+                            mac::ButtonKind::Ghost,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.close_file_finder(window, cx)),
+                        ),
                     ),
             );
         let message = match phase {
@@ -508,12 +519,25 @@ impl Workbench {
         // that viewport explicitly before assigning the virtual list its
         // remaining height. Without this, the list has no measured height and
         // only the Find file control is visible after root entries load.
-        let mut tree = column().size_full().min_h_0().p(px(6.));
-        tree = tree.child(
-            self.text_button("open-file-finder", self.t("Find file", "查找文件"))
-                .accessibility_label(self.t("Find file by name", "按文件名查找"))
-                .on_click(cx.listener(|this, _, window, cx| this.focus_file_finder(window, cx))),
-        );
+        let tokens: mac::Tokens = (&self.theme).into();
+        let mut tree = column()
+            .size_full()
+            .min_h_0()
+            .p(px(6.))
+            .when(!self.panel_host, |el| el.bg(self.theme.panel));
+        let find_name = self.t("Find file by name", "按文件名查找");
+        let find = mac::style_button(
+            gpui_kit::base::Button::new("open-file-finder").accessibility_id("open-file-finder")
+                .accessibility_label(find_name),
+            tokens, mac::ButtonKind::Default,
+        ).flex_1().min_w_0().justify_start()
+            .child(glyph(Glyph::Search))
+            .child(self.t("Find file", "查找文件"))
+            .on_click(cx.listener(|this, _, window, cx| this.focus_file_finder(window, cx)));
+        tree = tree.child(line().flex_none().child(find)
+            .when(self.panel_host && self.panel_document_projection, |head| {
+                head.child(self.explorer_toggle(cx))
+            }));
         if let Some(draft) = create {
             tree = tree.child(self.create_row(draft, cx));
         }
@@ -567,6 +591,20 @@ impl Workbench {
                             let double_click_path = path.clone();
                             let context_owner = owner.clone();
                             let context_path = path.clone();
+                            let change_letter = this.status.as_ref().and_then(|status| {
+                                status.changes.iter().find(|change| change.path == path).map(|change| {
+                                    let letter = if !matches!(change.worktree_status.as_str(), " " | "?") {
+                                        change.worktree_status.clone()
+                                    } else if !matches!(change.index_status.as_str(), " " | "?") {
+                                        change.index_status.clone()
+                                    } else if change.untracked {
+                                        "U".to_owned()
+                                    } else {
+                                        String::new()
+                                    };
+                                    (letter, change.untracked)
+                                })
+                            });
                             this.row(format!("entry/{path}"))
                                 .role(Role::TreeItem)
                                 .aria_label(if dir {
@@ -597,7 +635,7 @@ impl Workbench {
                                         .when(dir, |cell| cell.child(glyph(chevron))),
                                 )
                                 .child(if dir {
-                                    glyph(icon).into_any_element()
+                                    glyph(icon).relative().top(px(2.5)).into_any_element()
                                 } else {
                                     crate::icons::optical::file_row_icon(
                                         &path,
@@ -607,7 +645,15 @@ impl Workbench {
                                         window,
                                     )
                                 })
-                                .child(div().min_w_0().truncate().child(entry.name.clone()))
+                                .child(div().flex_1().min_w_0().truncate().child(entry.name.clone()))
+                                .children(change_letter.map(|(letter, untracked)| {
+                                    div()
+                                        .w(px(16.))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if untracked { this.theme.success } else { this.theme.warning })
+                                        .child(letter)
+                                }))
                                 .when(
                                     this.drafts
                                         .contains_key(&(this.scope.clone(), path.clone())),
@@ -804,6 +850,21 @@ impl Workbench {
             .into_any_element()
     }
 
+    fn explorer_toggle(&self, cx: &mut Context<Self>) -> gpui_kit::base::Button {
+        let (label, icon) = if self.panel_explorer_collapsed {
+            (self.t("Show file explorer", "显示文件资源管理器"), Glyph::ChevronRight)
+        } else {
+            (self.t("Hide file explorer", "隐藏文件资源管理器"), Glyph::ChevronLeft)
+        };
+        mac::icon_button("panel-files-collapse", label, (&self.theme).into(), glyph(icon))
+            .accessibility_id("panel-files-collapse")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.panel_explorer_collapsed = !this.panel_explorer_collapsed;
+                this.panel_explorer_drag = None;
+                cx.notify();
+            }))
+    }
+
     /// The workspace toolbar is intentionally separate from the persistent
     /// explorer header. A file therefore closes as a document, never as the
     /// Files side bar itself.
@@ -814,8 +875,13 @@ impl Workbench {
         let path = target.path().to_owned();
         let previewable = supports_preview(&path);
         let tab_path = path.clone();
+        let full_path = path.clone();
+        let tokens: mac::Tokens = (&self.theme).into();
         line()
-            .h(px(38.))
+            .min_h(px(38.))
+            .flex_wrap()
+            .pt(px(5.))
+            .pb(px(3.))
             .flex_shrink_0()
             .pl(px(12.))
             .pr(px(6.))
@@ -823,49 +889,47 @@ impl Workbench {
             .border_b_1()
             .border_color(self.theme.border)
             .bg(self.theme.background)
+            .when(self.panel_host && self.panel_document_projection && self.panel_explorer_collapsed, |bar| {
+                bar.child(self.explorer_toggle(cx))
+            })
             .child(
                 div()
+                    .id("file-path-label")
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(60.))
                     .truncate()
                     .font_family(self.theme.mono_font.clone())
+                    .tooltip(move |_, cx| mac::tip(full_path.clone(), tokens, cx))
                     .child(path.clone()),
             )
             .when(previewable, |bar| {
                 bar.child(
-                    line()
-                        .bg(self.theme.hover)
-                        .rounded(px(6.))
-                        .gap(px(0.))
+                    mac::segment_track((&self.theme).into())
                         .child(
-                            self.text_button("file-source", self.t("Source", "源代码"))
-                                .w(px(52.))
-                                .h(px(28.))
-                                .selected(!self.file_workspace.preview_mode)
-                                .when(!self.file_workspace.preview_mode, |b| {
-                                    b.bg(self.theme.background)
-                                        .border_1()
-                                        .border_color(self.theme.border)
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.file_workspace.preview_mode = false;
-                                    cx.notify()
-                                })),
+                            mac::segment(
+                                "file-source",
+                                self.t("Source", "源代码"),
+                                (&self.theme).into(),
+                                !self.file_workspace.preview_mode,
+                            )
+                            .w(px(52.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.file_workspace.preview_mode = false;
+                                cx.notify()
+                            })),
                         )
                         .child(
-                            self.text_button("file-preview", self.t("Preview", "预览"))
-                                .w(px(41.))
-                                .h(px(28.))
-                                .selected(self.file_workspace.preview_mode)
-                                .when(self.file_workspace.preview_mode, |b| {
-                                    b.bg(self.theme.background)
-                                        .border_1()
-                                        .border_color(self.theme.border)
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.file_workspace.preview_mode = true;
-                                    cx.notify()
-                                })),
+                            mac::segment(
+                                "file-preview",
+                                self.t("Preview", "预览"),
+                                (&self.theme).into(),
+                                self.file_workspace.preview_mode,
+                            )
+                            .w(px(41.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.file_workspace.preview_mode = true;
+                                cx.notify()
+                            })),
                         ),
                 )
             })
@@ -931,18 +995,17 @@ impl Workbench {
                 self.icon(
                     "send-file-agent",
                     Glyph::Send,
-                    self.t("Send to Agent", "发送给 Agent"),
+                    self.t("Send to agent", "发送到当前会话"),
                 )
                 .tooltip(self.t(
-                    "Send to Agent (Ctrl+L sends selected lines)",
-                    "发送给 Agent（Ctrl+L 发送选中行）",
+                    "Send to the active conversation (Ctrl+L sends selected lines)",
+                    "发送到当前会话（Ctrl+L 发送选中行）",
                 ))
                 .h(px(26.))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.begin_file_context(cx);
                 })),
             )
-            .child(div().w(px(48.)).flex_none())
             .child(
                 self.icon(
                     "reveal-source-control",
@@ -1155,28 +1218,37 @@ impl Workbench {
             .border_t_1()
             .border_color(self.theme.border)
             .child(
-                div().flex_1().min_w_0().child(
+                mac::field((&self.theme).into()).flex_1().child(
                     Input::new(&address)
+                        .appearance(false)
+                        .bordered(false)
+                        .flex_1()
+                        .min_w_0()
                         .aria_label(self.t("Development preview address", "开发服务地址")),
                 ),
             )
             .child(
-                self.text_button("preview-address", self.t("Preview address", "预览地址"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(url) = development_preview_url(&address.read(cx).value()) {
-                            this.issue = None;
-                            cx.emit(WorkbenchEvent::PreviewAddress(url));
-                        } else {
-                            this.issue = Some(
-                                this.t(
-                                    "Use an HTTP or HTTPS address.",
-                                    "请输入 HTTP 或 HTTPS 地址。",
-                                )
-                                .to_owned(),
-                            );
-                            cx.notify();
-                        }
-                    })),
+                mac::button(
+                    "preview-address",
+                    self.t("Preview address", "预览地址"),
+                    (&self.theme).into(),
+                    mac::ButtonKind::Default,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(url) = development_preview_url(&address.read(cx).value()) {
+                        this.issue = None;
+                        cx.emit(WorkbenchEvent::PreviewAddress(url));
+                    } else {
+                        this.issue = Some(
+                            this.t(
+                                "Use an HTTP or HTTPS address.",
+                                "请输入 HTTP 或 HTTPS 地址。",
+                            )
+                            .to_owned(),
+                        );
+                        cx.notify();
+                    }
+                })),
             )
             .into_any_element()
     }

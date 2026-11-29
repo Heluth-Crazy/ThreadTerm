@@ -1159,11 +1159,12 @@ impl Shell {
             raised: p.raised,
             control: p.control,
             on_accent: p.on_accent,
-            panel: if p.dark && p.bg == Palette::dark().bg { rgb(0x232325).into() } else if !p.dark && p.bg == Palette::light().bg { rgb(0xf6f6f8).into() } else { p.bg }, // parity-p3
+            panel: p.inspector,
             text: p.text,
             muted: p.muted,
             faint: p.faint,
             border: p.border,
+            search_marks: p.search_marks,
             hover: p.fill_hover,
             selected: p.fill_selected,
             accent: p.primary,
@@ -1660,7 +1661,7 @@ impl Render for Shell {
         };
         let inline_overview = self.layout_overview(chat_width, body_height - drawer_height - 24.);
         let mut side = if show_panel {
-            self.render_content(window, cx, picture.as_ref(), modal_panel)
+            self.render_content(width, window, cx, picture.as_ref(), modal_panel)
         } else {
             None
         };
@@ -1843,7 +1844,6 @@ impl Render for Shell {
                         .flex_none()
                         .h_full()
                         .w(px(width))
-                        .when(picture.is_none(), |panel| panel.bg(p.editor))
                         .child(side)
                         .when(!maximized, |panel| {
                             panel.child(self.content_divider(viewport, workspace_width, cx))

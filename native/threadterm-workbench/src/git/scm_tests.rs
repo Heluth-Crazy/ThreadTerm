@@ -1,6 +1,7 @@
 use super::{
-    commit_diff_params, compare_diff_params, compare_files_params, selected_commit_payload,
-    status_selection_paths,
+    PlainCommitDecision, StagedSnapshot, commit_diff_params, compare_diff_params,
+    compare_files_params, plain_commit_decision, selected_commit_guidance, selected_commit_payload,
+    staged_snapshot, status_selection_paths,
 };
 use crate::{
     model::{Pair, Status},
@@ -69,6 +70,51 @@ fn selected_commit_payload_requires_a_supported_snapshot_and_staged_selection() 
     assert!(
         selected_commit_payload(&status, Some(&HashSet::from(["working.rs".into()])), "x")
             .is_none()
+    );
+}
+
+#[test]
+fn old_git_keeps_an_index_fingerprint_for_plain_commit_preflight() {
+    let mut status = status(
+        json!([{"path":"staged.rs","indexStatus":"M","worktreeStatus":" ","untracked":false}]),
+    );
+    let snapshot = status.selected_commit.as_mut().unwrap();
+    snapshot["supported"] = json!(false);
+    snapshot["gitVersion"] = json!("2.33.0");
+    snapshot["unsupportedReason"] = json!("git_hook_run_unavailable");
+    assert_eq!(
+        staged_snapshot(&status),
+        StagedSnapshot::Fingerprint("b".repeat(64))
+    );
+    assert!(
+        selected_commit_guidance(&status, crate::Language::English)
+            .unwrap()
+            .contains("2.36")
+    );
+    assert!(
+        selected_commit_guidance(&status, crate::Language::Chinese)
+            .unwrap()
+            .contains("2.36")
+    );
+}
+
+#[test]
+fn plain_commit_decision_refuses_same_status_letter_with_new_index_content() {
+    let before = status(
+        json!([{"path":"staged.rs","indexStatus":"M","worktreeStatus":" ","untracked":false}]),
+    );
+    let mut after = status(
+        json!([{"path":"staged.rs","indexStatus":"M","worktreeStatus":" ","untracked":false}]),
+    );
+    after.selected_commit.as_mut().unwrap()["indexFingerprint"] = json!("c".repeat(64));
+    let displayed = staged_snapshot(&before);
+    assert_eq!(
+        plain_commit_decision(&displayed, &before),
+        PlainCommitDecision::Commit
+    );
+    assert_eq!(
+        plain_commit_decision(&displayed, &after),
+        PlainCommitDecision::Refresh
     );
 }
 

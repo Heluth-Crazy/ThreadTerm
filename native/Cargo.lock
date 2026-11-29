@@ -7120,6 +7120,7 @@ dependencies = [
  "serde",
  "serde_json",
  "threadterm-client",
+ "threadterm-mac",
  "url",
  "uuid",
 ]

@@ -340,7 +340,7 @@ impl Shell {
 
     /// Copy shown below the embedded preview. It is computed at render time so
     /// a browser restored for another session cannot retain its former owner.
-    pub(super) fn browser_source_line(&self, cx: &App) -> String {
+    pub(super) fn browser_source_line(&self, cx: &App) -> (String, String) {
         let session = self
             .active
             .as_ref()
@@ -348,12 +348,13 @@ impl Shell {
         let session_title = session
             .map(|session| session.title.as_str())
             .unwrap_or(if self.zh { "此会话" } else { "this session" });
+        let destination = if self.zh {
+            format!("反馈发给「{session_title}」")
+        } else {
+            format!("Feedback goes to {session_title}")
+        };
         let Some(scope) = self.panel_scope(cx) else {
-            return if self.zh {
-                format!("反馈发给「{session_title}」")
-            } else {
-                format!("Feedback goes to {session_title}")
-            };
+            return (String::new(), destination);
         };
         let project = self
             .projects
@@ -362,11 +363,7 @@ impl Shell {
             .map(|project| project.name.as_str())
             .unwrap_or_default();
         let branch = self.branch_name(&scope);
-        if self.zh {
-            format!("来自 {project} / {branch} · 反馈发给「{session_title}」")
-        } else {
-            format!("From {project} / {branch} · Feedback goes to {session_title}")
-        }
+        (format!("{project} / {branch}"), destination)
     }
 
     pub(super) fn browser_scope(&self, cx: &App) -> BrowserScope {

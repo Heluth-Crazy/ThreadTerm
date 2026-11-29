@@ -26,9 +26,15 @@
       "raised": "#FFFFFF",
       "control": "#FFFFFF",
       "composer": "#FFFFFF",
+      "searchMatchBackground": "#FFDE8B",
+      "searchMatchForeground": "#21180A",
+      "searchMatchActiveBackground": "#EEA52B",
+      "searchMatchActiveForeground": "#21180A",
       "terminalBackground": "#FCFCFC",
       "terminalForeground": "#18181B",
-      "terminalCursor": "#26384E"
+      "terminalCursor": "#26384E",
+      "terminalSelection": "#253F63",
+      "terminalSelectionOpacity": 20
     },
     "syntax": {
       "keyword": "#B12251",
@@ -86,9 +92,15 @@
       "raised": "#111111",
       "control": "#111111",
       "composer": "#111111",
+      "searchMatchBackground": "#8C6C1F",
+      "searchMatchForeground": "#F5F5F5",
+      "searchMatchActiveBackground": "#EEA52B",
+      "searchMatchActiveForeground": "#21180A",
       "terminalBackground": "#000000",
       "terminalForeground": "#F5F5F5",
-      "terminalCursor": "#B4CBFF"
+      "terminalCursor": "#B4CBFF",
+      "terminalSelection": "#B4CBFF",
+      "terminalSelectionOpacity": 25
     },
     "syntax": {
       "keyword": "#FF678D",

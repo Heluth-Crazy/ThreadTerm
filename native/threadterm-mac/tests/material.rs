@@ -2,6 +2,24 @@ use gpui_kit::{Hsla, black, px, rgb, white};
 use threadterm_mac::{Elevation, Tokens};
 
 #[test]
+fn stock_inspectors_and_status_labels_use_readable_ink() {
+    for (dark, rgb_value) in [(false, 0xf6f6f8), (true, 0x232325)] {
+        let background = threadterm_mac::inspector(dark);
+        assert_eq!(background, Hsla::from(rgb(rgb_value)));
+        let tokens = Tokens::neutral(dark);
+        assert_eq!(threadterm_mac::label_ink(tokens.text, background), tokens.text);
+        let ink = threadterm_mac::label_ink(tokens.faint, background);
+        let luminance = |color: Hsla| {
+            let rgb = color.to_rgb();
+            let linear = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+            0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+        };
+        let (a, b) = (luminance(ink), luminance(background));
+        assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
+    }
+}
+
+#[test]
 fn destructive_control_keeps_white_label_contrast_across_presets() {
     for danger in [rgb(0xd70015), rgb(0xff453a), rgb(0xffcfcf)] {
         let t = Tokens {

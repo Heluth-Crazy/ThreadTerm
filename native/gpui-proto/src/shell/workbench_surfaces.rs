@@ -256,6 +256,7 @@ impl Shell {
     pub(super) fn render_workbench_surface(
         &mut self,
         item: &Content,
+        panel_width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -281,7 +282,10 @@ impl Shell {
                 // can activate them, so initialize their retained document.
                 self.load_content_document(item.clone(), None, window, cx);
                 self.content_workbench(window, cx).map(|workbench| {
-                    workbench.update(cx, |workbench, cx| workbench.panel_body(window, cx))
+                    workbench.update(cx, |workbench, cx| {
+                        workbench.set_panel_available_width(panel_width);
+                        workbench.panel_body(window, cx)
+                    })
                 })
             }
             Content::Review => {

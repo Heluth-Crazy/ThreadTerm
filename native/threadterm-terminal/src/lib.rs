@@ -14,10 +14,11 @@ use alacritty_terminal::{
 use futures::channel::oneshot;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-pub use screen::TerminalTheme;
+pub use screen::{TerminalChrome, TerminalTheme};
 use serde_json::json;
 use std::sync::Arc;
 use threadterm_client::{Client, Endpoint, protocol::Session as RuntimeSession};
+use threadterm_mac as mac;
 use uuid::Uuid;
 use worker::{Command, GridSize, Session, Worker};
 
@@ -32,6 +33,26 @@ const FONT_SIZE: f32 = 13.;
 const HEIGHT: f32 = 20.;
 const FAMILY: &str = "Cascadia Code";
 const CJK_FAMILY: &str = "Microsoft YaHei UI";
+
+fn mac_tokens(theme: TerminalTheme) -> mac::Tokens {
+    let chrome = theme.chrome();
+    let color = |value| rgb(value).into();
+    mac::Tokens {
+        dark: chrome.dark,
+        surface: color(chrome.footer),
+        raised: color(chrome.footer),
+        control: color(chrome.control),
+        text: color(chrome.text),
+        muted: color(chrome.muted),
+        faint: color(chrome.muted),
+        border: color(chrome.control_edge),
+        hover: color(chrome.control_hover),
+        selected: color(chrome.control_hover),
+        accent: color(theme.cursor()),
+        on_accent: white(),
+        danger: color(theme.cursor()),
+    }
+}
 
 pub enum TerminalEvent {
     OpenLink(String),
@@ -83,6 +104,10 @@ fn can_continue_session(ended: bool, action: FooterAction, rerunning: bool) -> b
     ended && action != FooterAction::None && !rerunning
 }
 
+fn opens_context_menu(ended: bool, mode: TermMode, shift: bool, button: MouseButton) -> bool {
+    button == MouseButton::Right && (ended || !mode.intersects(TermMode::MOUSE_MODE) || shift)
+}
+
 fn retry_operation_id(next: &mut Option<String>, generate: impl FnOnce() -> String) -> String {
     next.get_or_insert_with(generate).clone()
 }
@@ -128,6 +153,7 @@ pub struct TerminalView {
     rerunning: bool,
     rerun_error: Option<String>,
     retry_operation_id: Option<String>,
+    context_menu: Option<Point<Pixels>>,
     _frames: Task<()>,
 }
 
@@ -220,6 +246,7 @@ impl TerminalView {
             rerunning: false,
             rerun_error: None,
             retry_operation_id: None,
+            context_menu: None,
             _frames: task,
         }
     }
@@ -469,6 +496,12 @@ impl TerminalView {
     fn down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         let (x, y, side) = self.hit(e.position);
+        if opens_context_menu(self.ended, self.mode(), e.modifiers.shift, e.button) {
+            self.context_menu = Some(e.position);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if e.button == MouseButton::Left
             && (e.modifiers.control || e.modifiers.platform)
             && let Some(row) = self.screen.as_ref().and_then(|s| s.rows.get(y))
@@ -570,7 +603,19 @@ impl TerminalView {
         })
         .detach()
     }
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.input(keys::paste(&text, self.mode()))
+        }
+    }
     fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.is_some() && e.keystroke.key == "escape" {
+            self.context_menu = None;
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if !self.composition.text.is_empty() {
             return;
         }
@@ -584,9 +629,7 @@ impl TerminalView {
         } else if self.ended {
             return;
         } else if s.modifiers.control && s.modifiers.shift && s.key.eq_ignore_ascii_case("v") {
-            if let Some(t) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.input(keys::paste(&t, self.mode()))
-            }
+            self.paste_clipboard(cx)
         } else if let Some(data) = keys::key(s, self.mode()) {
             self.input(data)
         } else {
@@ -616,6 +659,8 @@ impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let pre = view.clone();
+        let chrome = self.theme.chrome();
+        let tokens = mac_tokens(self.theme);
         let mut root = div()
             .id("terminal")
             .track_focus(&self.focus)
@@ -704,34 +749,26 @@ impl Render for TerminalView {
                     "New with same config"
                 }
             } else if self.zh {
-                "重新执行"
+                "重新运行命令"
             } else {
                 "Run again"
             };
             root = root.child(
                 div()
                     .id("terminal-ended-banner")
-                    .h(px(44.))
+                    .h(px(38.))
                     .flex_none()
                     // The desktop banner is asymmetric: 16px left for its status
                     // content and 10px right so the action lands at x=1345.
                     .pl(px(16.))
                     .pr(px(10.))
-                    .py(px(7.))
+                    .py(px(6.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .border_t_1()
-                    .border_color(rgb(if self.theme == TerminalTheme::Dark {
-                        0x404042
-                    } else {
-                        0xdedee0
-                    }))
-                    .bg(rgb(if self.theme == TerminalTheme::Dark {
-                        0x252527
-                    } else {
-                        0xf5f5f7
-                    }))
+                    .border_color(rgb(chrome.footer_edge))
+                    .bg(rgb(chrome.footer))
                     .text_size(px(12.))
                     .when(
                         !(self.released && self.action == FooterAction::Resume),
@@ -739,18 +776,14 @@ impl Render for TerminalView {
                             this.child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(self.theme.foreground()))
+                                    .text_color(rgb(chrome.text))
                                     .child(title),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_color(rgb(if self.theme == TerminalTheme::Dark {
-                                        0xa1a1a6
-                                    } else {
-                                        0x6e6e73
-                                    }))
+                                    .text_color(rgb(chrome.muted))
                                     .child(detail.to_owned()),
                             )
                         },
@@ -761,55 +794,59 @@ impl Render for TerminalView {
                     )
                     .when(self.action != FooterAction::None, |this| {
                         this.child(
-                            div()
-                                .id("terminal-rerun")
-                                .accessibility_id("terminal-rerun")
-                                .role(Role::Button)
-                                .aria_label(action)
-                                .focusable()
-                                .tab_stop(!self.rerunning)
-                                .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
-                                    if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                                        this.continue_session(cx);
-                                        cx.stop_propagation();
-                                    }
-                                }))
-                                .h(px(28.))
-                                .px(px(12.))
-                                .rounded(px(6.))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .border_1()
-                                .border_color(rgb(if self.theme == TerminalTheme::Dark {
-                                    0x55575a
-                                } else {
-                                    0xc7c7cc
-                                }))
-                                .bg(rgb(if self.theme == TerminalTheme::Dark {
-                                    0x3a3a3c
-                                } else {
-                                    0xffffff
-                                }))
-                                .text_color(rgb(self.theme.foreground()))
-                                .when(!self.rerunning, |this| {
-                                    this.cursor_pointer()
-                                        .hover(|this| {
-                                            this.bg(rgb(if self.theme == TerminalTheme::Dark {
-                                                0x48484a
-                                            } else {
-                                                0xf0f0f2
-                                            }))
-                                        })
-                                        .on_click(
-                                            cx.listener(|view, _, _, cx| view.continue_session(cx)),
-                                        )
-                                })
-                                .when(self.rerunning, |this| this.opacity(0.6))
-                                .child(action),
+                            mac::button("terminal-rerun", action, tokens, mac::ButtonKind::Ghost)
+                                .disabled(self.rerunning)
+                                .on_click(cx.listener(|view, _, _, cx| view.continue_session(cx))),
                         )
                     }),
             );
+        }
+        if let Some(position) = self.context_menu {
+            let copy = if self.zh { "复制" } else { "Copy" };
+            let paste = if self.zh { "粘贴" } else { "Paste" };
+            root = root.child(deferred(
+                anchored()
+                    .position(position)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        mac::menu(tokens)
+                            .id("terminal-context-menu")
+                            .role(Role::Menu)
+                            .w(px(168.))
+                            .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                                view.context_menu = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                mac::menu_item("terminal-context-copy", copy, tokens, false, false)
+                                    .child(copy)
+                                    .child(mac::shortcut("Ctrl+C", tokens, false))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.copy(false, cx);
+                                        view.context_menu = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                mac::menu_item(
+                                    "terminal-context-paste",
+                                    paste,
+                                    tokens,
+                                    false,
+                                    self.ended,
+                                )
+                                .child(paste)
+                                .child(mac::shortcut("Ctrl+Shift+V", tokens, false))
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.paste_clipboard(cx);
+                                        view.context_menu = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            ));
         }
         if self.hint_settings.1
             && let Some(url) = self
@@ -890,9 +927,11 @@ impl Render for TerminalView {
 #[cfg(test)]
 mod terminal_surface_tests {
     use super::{
-        FAMILY, FooterAction, HEIGHT, can_continue_session, recorded_geometry, retry_operation_id,
-        terminal_surface_state,
+        FAMILY, FooterAction, HEIGHT, can_continue_session, opens_context_menu, recorded_geometry,
+        retry_operation_id, terminal_surface_state,
     };
+    use alacritty_terminal::term::TermMode;
+    use gpui_kit::MouseButton;
 
     #[test]
     fn matches_the_desktop_terminal_grid_metrics() {
@@ -994,6 +1033,40 @@ mod terminal_surface_tests {
         assert!(!can_continue_session(false, FooterAction::Rerun, false));
         assert!(!can_continue_session(true, FooterAction::None, false));
         assert!(!can_continue_session(true, FooterAction::Rerun, true));
+    }
+
+    #[test]
+    fn context_menu_preserves_terminal_mouse_reporting() {
+        assert!(opens_context_menu(
+            false,
+            TermMode::empty(),
+            false,
+            MouseButton::Right,
+        ));
+        assert!(!opens_context_menu(
+            false,
+            TermMode::MOUSE_MODE,
+            false,
+            MouseButton::Right,
+        ));
+        assert!(opens_context_menu(
+            false,
+            TermMode::MOUSE_MODE,
+            true,
+            MouseButton::Right,
+        ));
+        assert!(opens_context_menu(
+            true,
+            TermMode::MOUSE_MODE,
+            false,
+            MouseButton::Right,
+        ));
+        assert!(!opens_context_menu(
+            true,
+            TermMode::empty(),
+            false,
+            MouseButton::Left,
+        ));
     }
 
     #[test]

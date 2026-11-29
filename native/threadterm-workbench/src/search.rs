@@ -2,9 +2,10 @@ use super::*;
 use crate::ui::{column, glyph, line, toggle};
 use gpui_kit::{
     assets::IconName as Glyph,
-    component::{Selectable, Sizable, input::Input},
+    component::{Sizable, input::Input},
     prelude::FluentBuilder,
 };
+use threadterm_mac as mac;
 
 #[derive(Default)]
 pub(super) struct SearchState {
@@ -12,6 +13,7 @@ pub(super) struct SearchState {
     scroll: ScrollHandle, // ux-w1: retained across sidebar view switches
     phase: SearchPhase,
     selected: Option<SearchRow>,
+    show_error_details: bool,
 }
 
 /// A stable identity for a keyboard-addressable result row. Search results may
@@ -39,6 +41,7 @@ impl SearchState {
     fn begin(&mut self, query: &str) -> u64 {
         self.revision += 1;
         self.selected = None;
+        self.show_error_details = false;
         self.phase = if query.trim().is_empty() {
             SearchPhase::Idle
         } else {
@@ -57,6 +60,32 @@ impl SearchState {
         };
         true
     }
+}
+
+fn search_error_message(error: &str, language: Language) -> String {
+    let zh = language == Language::Chinese;
+    if error.contains("invalid_search_pattern") || error.contains("regex parse error") {
+        return if zh {
+            "搜索表达式无效。请检查正则表达式后重试。"
+        } else {
+            "The search expression is invalid. Check the regular expression and try again."
+        }
+        .into();
+    }
+    if error.contains("invalid_glob") {
+        return if zh {
+            "包含或排除规则无效。请检查规则后重试。"
+        } else {
+            "The include or exclude pattern is invalid. Check it and try again."
+        }
+        .into();
+    }
+    if zh {
+        "搜索失败。请调整条件后重试。"
+    } else {
+        "Search failed. Adjust the criteria and try again."
+    }
+    .into()
 }
 
 pub(super) struct ResultMenu {
@@ -264,13 +293,8 @@ impl Workbench {
         if let Some(menu) = self.search_menu.as_ref().filter(|m| m.row == id) {
             let first = path.to_string();
             let second = path.to_string();
-            let tokens = (&self.theme).into();
-            let action = |id: &'static str, label: &'static str| {
-                threadterm_mac::menu_item(id, label, tokens, false, false)
-                    .accessibility_id(id)
-                    .child(label)
-            };
-            let panel = threadterm_mac::menu(tokens)
+            let tokens: mac::Tokens = (&self.theme).into();
+            let panel = mac::menu(tokens)
                 .id("result-context-menu")
                 .accessibility_id("result-context-menu")
                 .aria_label(self.t("Search result actions", "搜索结果操作"))
@@ -286,19 +310,27 @@ impl Workbench {
                     }
                 }))
                 .child(
-                    action(
+                    mac::menu_item(
                         "result-show-files",
                         self.t("Reveal in Files", "在文件中显示"),
+                        tokens,
+                        false,
+                        false,
                     )
+                    .child(self.t("Reveal in Files", "在文件中显示"))
                     .on_click(
                         cx.listener(move |this, _, w, cx| this.reveal_result(&first, false, w, cx)),
                     ),
                 )
                 .child(
-                    action(
+                    mac::menu_item(
                         "result-show-system",
                         self.t("Reveal in Explorer", "在资源管理器中显示"),
+                        tokens,
+                        false,
+                        false,
                     )
+                    .child(self.t("Reveal in Explorer", "在资源管理器中显示"))
                     .on_click(
                         cx.listener(move |this, _, w, cx| this.reveal_result(&second, true, w, cx)),
                     ),
@@ -319,6 +351,7 @@ impl Workbench {
     }
 
     pub(super) fn search_ui(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let tokens: mac::Tokens = (&self.theme).into();
         let mut toggles = line().flex_none().gap(px(1.));
         for (i, (label, tip)) in [
             ("Aa", self.t("Match case", "区分大小写")),
@@ -329,17 +362,11 @@ impl Workbench {
         .enumerate()
         {
             toggles = toggles.child(
-                self.text_button(("search-option", i), label)
+                mac::segment(("search-option", i), label, tokens, self.options[i])
                     .accessibility_label(tip)
-                    .tooltip(tip)
-                    .selected(self.options[i])
+                    .tooltip(move |_, cx| mac::tip(tip, tokens, cx))
                     .w(px(24.))
-                    .h(px(22.))
                     .p_0()
-                    .rounded(px(5.))
-                    .when(self.options[i], |b| {
-                        b.bg(self.theme.selected).text_color(self.theme.accent)
-                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.options[i] = !this.options[i];
                         this.queue_search(cx);
@@ -347,22 +374,15 @@ impl Workbench {
             );
         }
         let frame = |state: &Entity<InputState>, label: &'static str, height: f32| {
-            let focused = state.focus_handle(cx).is_focused(window);
-            line()
+            let focused =
+                state.focus_handle(cx).is_focused(window) && window.last_input_was_keyboard();
+            mac::field(tokens)
                 .w_full()
                 .h(px(height))
                 .flex_none()
                 .pl(px(10.))
                 .pr(px(4.))
-                .rounded(px(9.))
-                .bg(self.theme.background)
-                .border_1()
-                .when(focused, |field| field.border_2())
-                .border_color(if focused {
-                    self.theme.accent
-                } else {
-                    self.theme.border
-                })
+                .when(focused, |field| mac::focus_ring(field, tokens))
                 .child(
                     div().flex_1().min_w_0().child(
                         Input::new(state)
@@ -390,13 +410,20 @@ impl Workbench {
             .gap(px(6.))
             .child(field)
             .child(
-                line().h(px(15.)).flex_none().child(
-                    self.text_button(
+                line().h(px(24.)).flex_none().child(
+                    mac::button(
                         "filters",
                         self.t("Files to include / exclude", "包含 / 排除的文件"),
+                        tokens,
+                        mac::ButtonKind::Ghost,
                     )
-                    .h(px(15.))
-                    .p_0()
+                    .h(px(24.))
+                    .px(px(4.))
+                    .child(glyph(if self.filters {
+                        Glyph::ChevronDown
+                    } else {
+                        Glyph::ChevronRight
+                    }))
                     .aria_expanded(self.filters)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.filters = !this.filters;
@@ -414,7 +441,6 @@ impl Workbench {
         }
         let mut content = column()
             .size_full()
-            .pr(px(11.))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if !this.query.read(cx).focus_handle(cx).is_focused(window) {
                     return;
@@ -448,8 +474,39 @@ impl Workbench {
                 return content.child(self.note(label)).into_any_element();
             }
             SearchPhase::Error(msg) => {
+                let summary = search_error_message(msg, self.lang);
+                let details = self.search.show_error_details;
                 return content
-                    .child(self.note(msg.clone()).text_color(self.theme.danger))
+                    .child(
+                        column()
+                            .child(self.note(summary).text_color(self.theme.danger))
+                            .child(
+                                mac::button(
+                                    "search-error-details",
+                                    self.t("Details", "详情"),
+                                    tokens,
+                                    mac::ButtonKind::Ghost,
+                                )
+                                .mx(px(14.))
+                                .self_start()
+                                .aria_expanded(details)
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.search.show_error_details =
+                                            !this.search.show_error_details;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .when(details, |panel| {
+                                panel.child(
+                                    self.note(msg.clone())
+                                        .font_family(self.theme.mono_font.clone())
+                                        .text_size(px(11.))
+                                        .text_color(self.theme.muted),
+                                )
+                            }),
+                    )
                     .into_any_element();
             }
             SearchPhase::Results(result) => result,
@@ -558,51 +615,59 @@ impl Workbench {
                 };
                 let pos = (hit.line, hit.column);
                 let (before, matched, after) = hit.fragments();
-                let preview = format!("{before}{matched}{after}");
-                let label = format!("{path}:{}:{} {preview}", pos.0, pos.1);
-                let text = StyledText::new(preview).with_highlights([(
-                    before.len()..before.len() + matched.len(),
-                    HighlightStyle {
-                        background_color: Some(self.theme.warning.opacity(0.26)),
-                        ..Default::default()
-                    },
-                )]);
+                let label = format!("{path}:{}:{} {before}{matched}{after}", pos.0, pos.1);
+                let current = self.search.selected.as_ref() == Some(&match_selection);
+                let marks = self.theme.search_marks.map(|marks| marks[usize::from(current)]);
+                let colors = marks.unwrap_or_else(|| {
+                    let fill = if current {
+                        self.theme.accent.opacity(if self.theme.dark { 0.30 } else { 0.18 })
+                    } else {
+                        self.theme.warning.opacity(0.26)
+                    };
+                    let background = self.theme.panel.alpha(1.).blend(fill);
+                    mac::MarkColors {
+                        background,
+                        foreground: mac::label_ink(self.theme.text, background),
+                    }
+                });
                 tree = tree.child(
-                    self.result_row(
-                        format!("hit/{path}/{i}"),
-                        &path,
-                        self.search.selected.as_ref() == Some(&match_selection),
-                        cx,
-                    )
-                    .aria_label(label)
-                    .aria_level(2)
-                    .h(px(24.))
-                    .pl(px(24.))
-                    .pr(px(6.))
-                    .font_family(self.theme.mono_font.clone())
-                    .text_size(px(11.5))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(24.))
-                            .text_right()
-                            .text_color(self.theme.faint)
-                            .child(pos.0.to_string()),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(self.theme.muted)
-                            .child(text),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.search.selected = Some(SearchRow::Match {
-                            path: path.clone(),
-                            index: i,
-                        });
-                        this.open_file(path.clone(), Some(pos), cx)
-                    })),
+                    self.result_row(format!("hit/{path}/{i}"), &path, current, cx)
+                        .aria_label(label)
+                        .aria_level(2)
+                        .h(px(24.))
+                        .pl(px(24.))
+                        .pr(px(6.))
+                        .font_family(self.theme.mono_font.clone())
+                        .text_size(px(11.5))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(24.))
+                                .text_right()
+                                .text_color(self.theme.faint)
+                                .child(pos.0.to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(self.theme.muted)
+                                .child(div().flex_none().child(before.to_owned()))
+                                .when(!matched.is_empty(), |el| {
+                                    el.child(mac::match_mark(colors).child(matched.to_owned()))
+                                })
+                                .child(div().min_w_0().truncate().child(after.to_owned())),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.search.selected = Some(SearchRow::Match {
+                                path: path.clone(),
+                                index: i,
+                            });
+                            this.open_file(path.clone(), Some(pos), cx)
+                        })),
                 );
             }
         }
@@ -634,7 +699,10 @@ fn scoped_location(root: &std::path::Path, relative: &str) -> Option<std::path::
 
 #[cfg(test)]
 mod tests {
-    use super::{SearchPhase, SearchResult, SearchRow, SearchState, next_search_row_index};
+    use super::{
+        Language, SearchPhase, SearchResult, SearchRow, SearchState, next_search_row_index,
+        search_error_message,
+    };
 
     #[test]
     fn sidebar_search_selection_moves_over_visible_rows() {
@@ -680,5 +748,14 @@ mod tests {
             })
         ));
         assert!(matches!(state.phase, SearchPhase::Idle));
+    }
+
+    #[test]
+    fn hides_regex_parser_internals_in_chinese() {
+        let message = search_error_message(
+            "filesystem.search: invalid_request: invalid_search_pattern: regex parse error",
+            Language::Chinese,
+        );
+        assert_eq!(message, "搜索表达式无效。请检查正则表达式后重试。");
     }
 }

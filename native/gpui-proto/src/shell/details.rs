@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use threadterm_client::protocol::Session;
+use threadterm_mac as mac;
 use super::content::Content;
 
 use super::Shell;
@@ -218,6 +219,8 @@ impl Shell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let p = self.p;
+        let tokens: mac::Tokens = p.into();
         self.detail_state
             .intent_focus
             .get_or_insert_with(|| cx.focus_handle());
@@ -225,13 +228,12 @@ impl Shell {
             let room=room.read(cx);
             let summary=room.summary()?;
             let mut list=div().id("group-session-details").size_full().overflow_y_scroll().p(px(16.))
-                .bg(self.p.editor).flex().flex_col().gap(px(8.)).child(div().font_weight(FontWeight::SEMIBOLD).child(room.title.clone()))
+                .flex().flex_col().gap(px(8.)).child(div().font_weight(FontWeight::SEMIBOLD).child(room.title.clone()))
                 .child(div().text_size(px(12.)).text_color(self.p.muted).child(if self.zh {"群聊成员"}else{"Group members"}));
             for (i,member) in summary.members.iter().enumerate(){
                 let id=member.session_id.clone();
-                list=list.child(gpui_kit::base::Button::new(("details-member",i)).accessibility_label(member.handle.clone())
-                    .h(px(32.)).px(px(8.)).rounded(px(8.)).flex().items_center().gap(px(9.))
-                    .hover({let p=self.p;move |r|r.bg(p.fill_hover)})
+                list=list.child(mac::list_row(("details-member",i), tokens, false)
+                    .aria_label(member.handle.clone())
                     .child(crate::tile(&member.provider,16.,&self.p))
                     .child(div().text_size(px(13.)).child(member.handle.clone()))
                     .on_click(cx.listener(move|s,_,w,cx|s.open_session(id.clone(),w,cx))));
@@ -239,7 +241,7 @@ impl Shell {
             return Some(list.into_any_element());
         }
         let session = self.active_session()?;
-        let p = self.p;
+        let panel = p.inspector;
         let zh = self.zh;
         let t = move |en: &'static str, cn: &'static str| if zh { cn } else { en };
         let root = session
@@ -259,7 +261,7 @@ impl Shell {
                 .text_size(px(11.))
                 .line_height(px(15.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.faint)
+                .text_color(mac::label_ink(p.muted, panel))
                 .child(label)
         };
         let block = || {
@@ -273,33 +275,10 @@ impl Shell {
                 .flex_col()
         };
         let button = |id: &'static str, glyph: &'static str, label: &'static str, on: bool| {
-            gpui_kit::base::Button::new(id)
-                .accessibility_id(id)
-                .accessibility_label(label)
-                .h(px(26.))
-                .flex_none()
-                .px(px(8.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(if on { p.primary } else { p.border })
-                .bg(if on {
-                    p.primary.opacity(0.10)
-                } else {
-                    p.control
-                })
-                .text_color(if on { p.primary } else { p.text })
-                .flex()
-                .justify_center()
-                .items_center()
-                .gap(px(4.))
-                .text_size(px(12.5))
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.fill_hover))
-                .active(move |s| s.bg(p.fill_selected))
-                .focus_visible(move |s| s.border_2().border_color(p.primary))
-                .when(!glyph.is_empty(), |b| {
-                    b.child(icon(glyph, 13., if on { p.primary } else { p.text }))
-                })
+            mac::style_button(gpui_kit::base::Button::new(id).accessibility_id(id).accessibility_label(label),
+                tokens, if on { mac::ButtonKind::Primary } else { mac::ButtonKind::Ghost })
+                .self_start()
+                .when(!glyph.is_empty(), |b| b.child(icon(glyph, 13., if on { p.on_accent } else { p.text })))
                 .child(label)
         };
         let (state, ink) = match crate::sidebar::attention(&session) {
@@ -315,13 +294,13 @@ impl Shell {
                 div().mt(px(9.)).h(px(20.)).flex().child(
                     div()
                         .px(px(7.))
-                        .rounded(px(10.))
-                        .bg(ink.opacity(0.11))
+                        .rounded_full()
+                        .bg(panel.blend(ink.opacity(0.11)))
                         .flex()
                         .items_center()
                         .gap(px(4.))
                         .text_size(px(11.5))
-                        .text_color(ink)
+                        .text_color(mac::label_ink(ink, panel.blend(ink.opacity(0.11))))
                         .child(div().size(px(6.)).rounded_full().bg(ink))
                         .child(state),
                 ),
@@ -336,9 +315,15 @@ impl Shell {
             )
             .child(
                 div()
+                    .id("details-worktree-path")
                     .mt(px(4.))
                     .line_height(px(15.))
                     .font_family(crate::MONO_FONT)
+                    .truncate()
+                    .tooltip({
+                        let path = root.clone();
+                        move |_, cx| mac::tip(path.clone(), tokens, cx)
+                    })
                     .text_size(px(11.5))
                     .text_color(p.muted)
                     .child(display_path(&root)),
@@ -437,21 +422,17 @@ impl Shell {
                             .child(doc.title.unwrap_or(doc.path)),
                     )
                     .child(
-                        gpui_kit::base::Button::new(format!("details-unpin-{remove}"))
-                            .accessibility_label(t("Unpin", "取消固定"))
-                            .hover(move |s| s.bg(p.fill_hover))
-                            .active(move |s| s.bg(p.fill_selected))
-                            .focus_visible(move |s| s.border_2().border_color(p.primary))
+                        mac::icon_button(
+                            format!("details-unpin-{remove}"),
+                            t("Unpin", "取消固定"),
+                            tokens,
+                            icon("x", 12., p.muted),
+                        )
                             .size(px(22.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 cx.stop_propagation();
                                 s.unpin_document(id.clone(), remove.clone(), cx);
-                            }))
-                            .child(icon("x", 12., p.muted)),
+                            })),
                     )
             }))
             .when_some(
@@ -469,7 +450,7 @@ impl Shell {
                 },
                 session.followed,
             )
-            .mt(px(16.))
+            .mt(px(8.))
             .on_click({
                 let id = session.id.clone();
                 let followed = session.followed;
@@ -492,35 +473,8 @@ impl Shell {
         );
         let live = active(&session);
         let toggle = |id: &'static str, glyph: &'static str, label: &'static str, on: bool| {
-            gpui_kit::base::Button::new(id)
-                .accessibility_id(id)
-                .accessibility_label(label)
+            button(id, glyph, label, on)
                 .selected(on)
-                .flex_1()
-                .min_w_0()
-                .h(px(52.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(if on { p.primary } else { p.border })
-                .bg(if on {
-                    p.primary.opacity(0.10)
-                } else {
-                    p.control
-                })
-                .text_color(if on { p.primary } else { p.text })
-                .flex()
-                .flex_col()
-                .justify_center()
-                .items_center()
-                .gap(px(4.))
-                .text_size(px(11.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.fill_hover))
-                .active(move |s| s.bg(p.fill_selected))
-                .focus_visible(move |s| s.border_2().border_color(p.primary))
-                .child(icon(glyph, 14., if on { p.primary } else { p.text }))
-                .child(label)
         };
         let choices = [
             ("none", t("No tags", "无标签")),
@@ -540,7 +494,7 @@ impl Shell {
             .child(heading(t("Organize", "整理")))
             .child(
                 div()
-                    .mt(px(18.))
+                    .mt(px(10.))
                     .flex()
                     .gap(px(6.))
                     .child(
@@ -596,17 +550,13 @@ impl Shell {
             )
             // ux-w4: the runtime stores one legacy intent value. Display it as
             // an editable tag alongside the other organization controls.
-            .child(div().mt(px(10.)).flex().items_center().child(
-                div()
-                    .id("details-intent")
+            .child(div().relative().mt(px(10.)).flex().self_start().items_center().child(
+                mac::style_button(div().id("details-intent"), tokens, mac::ButtonKind::Ghost)
                     .accessibility_id("details-intent")
                     .role(Role::ComboBox)
                     .aria_label(format!("{} · {}", t("Tags", "标签"), choices[index].1))
                     .aria_expanded(open)
                     .tab_index(0)
-                    .h(px(24.))
-                    .px(px(8.))
-                    .rounded(px(12.))
                     .gap(px(5.))
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
@@ -615,9 +565,6 @@ impl Shell {
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .hover(move |s| s.bg(p.primary.opacity(0.18)))
-                    .active(move |s| s.bg(p.primary.opacity(0.24)))
-                    .focus_visible(move |s| s.border_2().border_color(p.primary))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.detail_state.intent_menu_open = !open;
                         s.detail_state.intent_index = index;
@@ -666,47 +613,35 @@ impl Shell {
                     .child(icon(if index == 0 { "plus" } else { "tag" }, 12., if index == 0 { p.muted } else { p.primary }))
                     .child(if index == 0 { t("Add tag", "添加标签") } else { choices[index].1 })
                     .child(icon("chevron-down", 10., p.muted)),
-            ))
+            )
             .when(open, |el| {
-                el.child(
-                    div()
+                el.child(div().absolute().top_0().left_0().child(deferred(
+                    anchored().anchor(Anchor::TopLeft)
+                    .offset(point(px(0.), px(mac::BUTTON_HEIGHT + 3.)))
+                    .snap_to_window_with_margin(px(8.)).child(
+                    mac::menu(tokens)
+                        .w(px(168.))
                         .id("details-intent-menu")
                         .accessibility_id("details-intent-menu")
                         .role(Role::ListBox)
-                        .rounded(px(6.))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.border)
-                        .p(px(4.))
                         .on_mouse_down_out(cx.listener(|s, _, _, cx| {
                             s.detail_state.intent_menu_open = false;
                             cx.notify();
                         }))
                         .children(choices.into_iter().enumerate().map(|(i, (value, label))| {
-                            div()
-                                .id(format!("details-intent-{value}"))
+                            mac::menu_item(format!("details-intent-{value}"), label, tokens, i == self.detail_state.intent_index, false)
                                 .accessibility_id(format!("details-tag-{value}"))
                                 .role(Role::ListBoxOption)
                                 .aria_selected(i == index)
-                                .h(px(24.))
-                                .px(px(8.))
-                                .rounded(px(4.))
-                                .flex()
-                                .items_center()
-                                .text_size(px(12.))
-                                .when(i == self.detail_state.intent_index, |r| {
-                                    r.bg(p.fill_selected)
-                                })
-                                .cursor_pointer()
-                                .hover(move |r| r.bg(p.fill_hover))
+                                .child(mac::check(i == index))
+                                .child(label)
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.detail_state.intent_menu_open = false;
                                     s.organize_active(json!({"intent":value}), cx);
                                 }))
-                                .child(label)
                         })),
-                )
-            })
+                )).with_priority(2)))
+            }))
             .when(session.mode == "chat", |el| {
                 el.child(
                     button(
@@ -746,11 +681,6 @@ impl Shell {
                 .size_full()
                 .flex()
                 .flex_col()
-                .bg(if p.dark {
-                    p.raised
-                } else {
-                    rgb(0xf6f6f8).into()
-                })
                 .text_color(p.text)
                 .child(
                     div()
@@ -762,7 +692,7 @@ impl Shell {
                         .pb(px(12.))
                         .flex()
                         .flex_col()
-                        .gap(px(16.))
+                        .gap(px(0.))
                         .child(information)
                         .child(plans)
                         .child(following)

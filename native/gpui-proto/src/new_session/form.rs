@@ -1,4 +1,3 @@
-use threadterm_mac as mac;
 use super::*;
 use crate::chat::model_menu;
 use gpui_kit::component::input::InputEvent;

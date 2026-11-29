@@ -7,6 +7,7 @@ use gpui_kit::{
 };
 use serde::Deserialize;
 use std::collections::HashSet;
+use threadterm_mac as mac;
 
 #[derive(Default)]
 pub(crate) struct ScmState {
@@ -654,29 +655,44 @@ impl Workbench {
     }
     fn scm_composer(&self, status: &Status, cx: &mut Context<Self>) -> AnyElement {
         let staged: Vec<_> = git::staged_changes(status).collect();
+        let selected_commit = !self.scm.selected_staged.is_empty();
         let disabled = self.busy
             || !self.status_fresh
             || staged.is_empty()
-            || git::commit_snapshot(status).is_none();
-        let commit = self
-            .text_button(
-                "commit",
-                if self.scm.selected_staged.is_empty() {
-                    self.t("Commit all staged", "提交全部暂存")
-                } else {
-                    self.t("Commit selected", "提交所选")
-                },
-            )
-            .primary()
-            .w(px(86.))
-            .bg(self.theme.accent)
-            .text_color(rgb(0xffffff))
-            .h(px(24.))
-            .opacity(if disabled { 0.45 } else { 1. })
-            .disabled(disabled)
-            .on_click(cx.listener(|this, _, _, cx| this.commit(cx)));
+            || (selected_commit && git::commit_snapshot(status).is_none());
+        let selected_guidance = selected_commit
+            .then(|| git::selected_commit_guidance(status, self.lang))
+            .flatten();
+        let selected_tooltip = selected_guidance.map(|guidance| {
+            let diagnostic = status
+                .selected_commit
+                .as_ref()
+                .and_then(|snapshot| snapshot["unsupportedReason"].as_str())
+                .unwrap_or_default();
+            if diagnostic.is_empty() {
+                guidance.to_owned()
+            } else {
+                format!("{guidance} ({diagnostic})")
+            }
+        });
+        let commit = mac::button(
+            "commit",
+            if selected_commit {
+                self.t("Commit selected", "提交所选")
+            } else {
+                self.t("Commit all staged", "提交全部暂存")
+            },
+            (&self.theme).into(),
+            mac::ButtonKind::Primary,
+        )
+        .disabled(disabled)
+        .when_some(selected_tooltip, |button, tooltip| {
+            let tokens: mac::Tokens = (&self.theme).into();
+            button.tooltip(move |_, cx| mac::tip(tooltip.clone(), tokens, cx))
+        })
+        .on_click(cx.listener(|this, _, _, cx| this.commit(cx)));
         let more = self.commit_menu(
-            !staged.is_empty() && !disabled,
+            !staged.is_empty() && self.status_fresh && !self.busy,
             status.upstream.is_none(),
             self.status_fresh,
             cx,
@@ -706,6 +722,13 @@ impl Workbench {
                     .child(more),
             );
         let mut body = column().mx(px(10.)).flex_none().child(field);
+        if let Some(guidance) = selected_guidance {
+            body = body.child(
+                self.note(guidance)
+                    .id("selected-commit-guidance")
+                    .accessibility_id("selected-commit-guidance"),
+            );
+        }
         if !staged.is_empty() {
             let included: Vec<_> = staged
                 .iter()
