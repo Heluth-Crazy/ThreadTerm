@@ -18,11 +18,13 @@ use crate::icon;
 use crate::new_session::DraftScope;
 use crate::palette::Palette;
 use crate::store::operation_id;
+use threadterm_mac as mac;
 
 /// What a right-click opened: a session, a project or a branch (worktree path), and where.
 #[derive(Clone)]
 pub enum MenuTarget {
     Session(String),
+    Tab(String),
     Project(String),
     Branch {
         project_id: String,
@@ -292,43 +294,6 @@ pub fn display_path(path: &str) -> String {
         .to_owned()
 }
 
-/// The menu edge is painted outside its padding, matching the desktop's half-pixel shadow.
-pub(super) fn menu_fill(p: Palette) -> Hsla {
-    match crate::palette::packed(p.raised) {
-        0xf5f5f7 => rgba(0xf4f4f6eb).into(),
-        0x2a2a2c => rgba(0x28282aeb).into(),
-        _ => p.raised.opacity(0.92),
-    }
-}
-
-pub(super) fn menu_shadow(p: Palette, palette: bool) -> Vec<BoxShadow> {
-    let (drop, blur, spread, alpha) = if palette {
-        (24., 70., -10., 0.4)
-    } else {
-        (12., 34., -6., 0.28)
-    };
-    vec![
-        BoxShadow {
-            color: if p.dark {
-                rgba(0xffffff1f).into()
-            } else {
-                rgba(0x00000024).into()
-            },
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(0.),
-            spread_radius: px(0.5),
-            inset: false,
-        },
-        BoxShadow {
-            color: hsla(0., 0., 0., alpha),
-            offset: point(px(0.), px(drop)),
-            blur_radius: px(blur),
-            spread_radius: px(spread),
-            inset: false,
-        },
-    ]
-}
-
 fn frame(id: &'static str, viewport: Size<Pixels>, p: Palette) -> Stateful<Div> {
     menu_frame(id, p)
         .max_w((viewport.width - px(16.)).max(px(0.)))
@@ -336,18 +301,12 @@ fn frame(id: &'static str, viewport: Size<Pixels>, p: Palette) -> Stateful<Div> 
 }
 
 fn menu_frame(id: &'static str, p: Palette) -> Stateful<Div> {
-    div()
+    mac::menu(p.into())
         .id(id)
         .accessibility_id(id)
         .role(Role::Menu)
         .w(px(280.))
         .overflow_y_scroll()
-        .p(px(5.))
-        .rounded(px(9.))
-        .bg(menu_fill(p))
-        .shadow(menu_shadow(p, false))
-        .flex()
-        .flex_col()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
@@ -357,6 +316,10 @@ fn opens_above(y: Pixels, height: Pixels, viewport: Pixels) -> bool {
     height > below && above > below
 }
 
+fn close_other_tabs_enabled(tab_count: usize) -> bool {
+    tab_count > 1
+}
+
 fn item(
     key: &str,
     glyph: &str,
@@ -364,56 +327,63 @@ fn item(
     p: Palette,
     danger: bool,
     disabled: bool,
-) -> Stateful<Div> {
-    let color: Hsla = if danger { rgb(0xff453a).into() } else { p.text };
-    div()
-        .id(SharedString::from(format!("menu-{key}")))
-        .accessibility_id(SharedString::from(format!("menu-{key}")))
-        .role(Role::MenuItem)
-        .aria_label(SharedString::from(label.to_owned()))
-        .h(px(24.))
-        .flex_none()
-        .pl(px(8.))
-        .pr(px(10.))
-        .rounded(px(5.))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .text_size(px(13.))
-        .text_color(color)
-        .when(disabled, |this| this.opacity(0.45))
-        .when(!disabled, |this| {
-            this.cursor_pointer()
-                .focusable()
-                .tab_stop(true)
-                .hover(move |s| s.bg(p.fill_hover))
-                .active(move |s| s.bg(p.fill_selected))
-                .focus_visible(move |s| s.border_2().border_color(p.primary))
-        })
-        .child(icon(glyph, 13., if danger { color } else { p.muted }))
-        .child(SharedString::from(label.to_owned()))
+) -> gpui_kit::base::Button {
+    item_with_state(key, glyph, label, p, danger, disabled, false)
+}
+
+fn item_with_state(
+    key: &str,
+    glyph: &str,
+    label: &str,
+    p: Palette,
+    danger: bool,
+    disabled: bool,
+    active: bool,
+) -> gpui_kit::base::Button {
+    let t: mac::Tokens = p.into();
+    // The supplied danger token is a button fill. Menu ink needs a darker
+    // light-theme red and a brighter dark-theme red to keep 4.5:1 on both
+    // opaque menu materials.
+    let danger_ink = if p.dark {
+        p.danger.blend(white().opacity(0.25))
+    } else {
+        t.danger_fill()
+    };
+    let color = if active {
+        p.on_accent
+    } else if danger {
+        danger_ink
+    } else {
+        p.text
+    };
+    let icon_color = if danger { danger_ink } else { p.muted };
+    let icon = icon(glyph, 15., icon_color);
+    let icon = if disabled {
+        icon
+    } else {
+        mac::menu_ink(icon, icon_color, active)
+    };
+    mac::menu_item(
+        SharedString::from(format!("menu-{key}")),
+        SharedString::from(label.to_owned()),
+        t,
+        active,
+        disabled,
+    )
+    .accessibility_id(SharedString::from(format!("menu-{key}")))
+    .aria_label(SharedString::from(label.to_owned()))
+    .text_color(color)
+    .gap(px(9.))
+    .child(icon)
+    .child(SharedString::from(label.to_owned()))
 }
 
 fn separator(p: Palette) -> Div {
-    div()
-        .flex_none()
-        .mx(px(9.))
-        .my(px(5.))
-        .h(px(1.))
-        .bg(p.border)
+    mac::separator(p.into())
 }
 
 fn label(text: String, p: Palette) -> Div {
-    div()
-        .flex_none()
-        .px(px(9.))
-        .pt(px(5.))
-        .pb(px(2.))
-        .truncate()
-        .text_size(px(11.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.muted)
-        .child(SharedString::from(text))
+    mac::menu_header(text, p.into()).truncate()
 }
 
 fn note(text: &str, p: Palette) -> Div {
@@ -440,10 +410,11 @@ enum SessionAction {
     Archive,
     Stop,
     StopArchive,
+    Repair,
     Delete,
 }
 
-const SESSION_ACTIONS: [SessionAction; 13] = {
+const SESSION_ACTIONS: [SessionAction; 14] = {
     use SessionAction::*;
     [
         Open,
@@ -458,6 +429,7 @@ const SESSION_ACTIONS: [SessionAction; 13] = {
         Archive,
         Stop,
         StopArchive,
+        Repair,
         Delete,
     ]
 };
@@ -518,29 +490,41 @@ pub fn session_menu(shell: &Shell, session_id: &str, cx: &mut Context<Shell>) ->
                 "Stop and archive…",
                 "",
             ),
+            Repair => (
+                "repair",
+                "wrench",
+                "修复原生历史…",
+                "Repair native history…",
+                "",
+            ),
             Delete => ("delete", "trash-2", "删除记录…", "Delete record…", ""),
         };
-        if matches!(action, Run | Archive | Delete) {
+        if matches!(action, Run | Archive | Repair | Delete) {
             card = card.child(separator(p));
         }
         let id = session.id.clone();
         let disabled = (action == Stop && !live(session))
+            || (action == Repair
+                && (session.mode != "chat" || shell.store.read(cx).epoch(&id).is_none()))
             || (action == Run
                 && session.project_id.is_none()
                 && !shell.chosen_folders.contains_key(&id));
         card = card.child(
-            item(
+            item_with_state(
                 key,
                 glyph,
                 if shell.zh { cn } else { en },
                 p,
                 action == Delete,
                 disabled,
+                shell.menu_index == Some(index),
             )
-            .when(shell.menu_index == Some(index), |b| b.bg(p.fill_selected))
             .when(!shortcut.is_empty(), |b| {
-                b.child(div().flex_1())
-                    .child(div().text_size(px(11.)).text_color(p.faint).child(shortcut))
+                b.child(div().flex_1()).child(mac::shortcut(
+                    shortcut,
+                    p.into(),
+                    shell.menu_index == Some(index),
+                ))
             })
             .when(!disabled, |b| {
                 b.on_click(cx.listener(move |shell, _, window, cx| {
@@ -560,6 +544,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.open_catalogue_menu(MenuTarget::Session(id.to_owned()), at, cx);
+    }
+
+    pub(super) fn open_tab_menu(&mut self, id: &str, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.open_catalogue_menu(MenuTarget::Tab(id.to_owned()), at, cx);
     }
 
     fn apply_session_menu_action(
@@ -626,6 +614,7 @@ impl Shell {
             ),
             Stop => {}
             StopArchive => self.begin_stop_and_archive(s.id, cx),
+            Repair => self.repair_chat(s.id, cx),
             Delete => {
                 self.dialog = Some(Dialog::Delete {
                     active: live(&s),
@@ -635,6 +624,11 @@ impl Shell {
                     issue: None,
                 })
             }
+        }
+        if self.dialog.is_some() {
+            // Input sheets select their field first; the non-input sheets
+            // begin on their first enabled action instead of the covered page.
+            self.cycle_catalogue_dialog_focus(false, window, cx);
         }
         cx.notify();
     }
@@ -646,8 +640,17 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.dialog.is_some() {
-            if e.keystroke.key == "tab" && let Some(Dialog::Handoff(view)) = &self.dialog {
-                view.update(cx, |view, cx| view.cycle_focus(e.keystroke.modifiers.shift, window, cx));
+            if e.keystroke.key == "tab"
+                && let Some(Dialog::Handoff(view)) = &self.dialog
+            {
+                view.update(cx, |view, cx| {
+                    view.cycle_focus(e.keystroke.modifiers.shift, window, cx)
+                });
+                cx.stop_propagation();
+                return true;
+            }
+            if e.keystroke.key == "tab" {
+                self.cycle_catalogue_dialog_focus(e.keystroke.modifiers.shift, window, cx);
                 cx.stop_propagation();
                 return true;
             }
@@ -745,6 +748,54 @@ impl Shell {
         cx.notify();
         true
     }
+
+    /// `tab_group` orders the sheet relative to its neighbours but is not a
+    /// modal trap. Keep the small generic-sheet control set explicit so Tab
+    /// and Shift+Tab never reach the obscured catalogue.
+    fn cycle_catalogue_dialog_focus(
+        &self,
+        backwards: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = self.dialog.as_ref() else { return };
+        let mut controls = Vec::with_capacity(3);
+        match dialog {
+            Dialog::AddProject { path, input, busy, .. } => {
+                if path.is_empty() && !busy { controls.push(self.dialog_action_focus.clone()); }
+                controls.push(input.read(cx).focus_handle(cx));
+                controls.push(self.dialog_cancel_focus.clone());
+                if !path.is_empty() && !busy { controls.push(self.dialog_primary_focus.clone()); }
+            }
+            Dialog::Rename { input, busy, .. } => {
+                controls.push(input.read(cx).focus_handle(cx));
+                controls.push(self.dialog_cancel_focus.clone());
+                if !busy { controls.push(self.dialog_primary_focus.clone()); }
+            }
+            Dialog::Discover { .. } => {
+                controls.push(self.dialog_action_focus.clone());
+                controls.push(self.dialog_cancel_focus.clone());
+            }
+            Dialog::Delete { busy, .. }
+            | Dialog::StopAndArchive { busy, .. }
+            | Dialog::CatalogueVisibility { busy, .. }
+            | Dialog::Repair { busy, .. } => {
+                controls.push(self.dialog_cancel_focus.clone());
+                if !busy { controls.push(self.dialog_primary_focus.clone()); }
+            }
+            Dialog::Handoff(_) => return,
+        }
+        let Some(next) = (!controls.is_empty()).then(|| {
+            let active = controls.iter().position(|handle| handle.is_focused(window));
+            match (active, backwards) {
+                (Some(index), true) => (index + controls.len() - 1) % controls.len(),
+                (Some(index), false) => (index + 1) % controls.len(),
+                (None, true) => controls.len() - 1,
+                (None, false) => 0,
+            }
+        }) else { return };
+        controls[next].focus(window, cx);
+    }
 }
 
 impl Shell {
@@ -769,7 +820,9 @@ impl Shell {
                 "session.processes",
                 json!({"projectId": project_id, "worktreePath": path}),
             )),
-            MenuTarget::Session(_) => None,
+            // A tab menu is intentionally local: it must not fetch or expose
+            // the broader catalogue-management action set.
+            MenuTarget::Session(_) | MenuTarget::Tab(_) => None,
         };
         self.menu = Some((target, at));
         if let Some((method, params)) = request {
@@ -981,8 +1034,26 @@ impl Shell {
         cx.notify();
     }
 
-    /// 添加项目: pick a folder (`prompt_for_paths`), then confirm its name in the dialog.
-    pub(super) fn add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Add-project starts in the app sheet. Folder selection is a progressive
+    /// action, so the owner window stays visually continuous until the user asks.
+    pub(crate) fn add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.save_project(cx);
+            }
+        });
+        self.dialog = Some(Dialog::AddProject {
+            path: String::new(),
+            input,
+            busy: false,
+            issue: None,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn choose_project_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -1004,24 +1075,20 @@ impl Shell {
                     .next()
                     .unwrap_or_default()
                     .to_owned();
-                let input = cx.new(|cx| {
-                    let mut state = InputState::new(window, cx);
-                    state.set_value(name, window, cx);
-                    state
-                });
-                input.update(cx, |input, cx| input.focus(window, cx));
-                let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
-                        this.save_project(cx);
-                    }
-                });
-                this.dialog = Some(Dialog::AddProject {
-                    path,
+                if let Some(Dialog::AddProject {
+                    path: selected,
                     input,
-                    busy: false,
-                    issue: None,
-                    _sub: sub,
-                });
+                    issue,
+                    ..
+                }) = this.dialog.as_mut()
+                {
+                    *selected = path;
+                    *issue = None;
+                    input.update(cx, |input, cx| {
+                        input.set_value(name, window, cx);
+                        input.focus(window, cx);
+                    });
+                }
                 cx.notify();
             });
         })
@@ -1036,6 +1103,20 @@ impl Shell {
             return;
         };
         if *busy {
+            return;
+        }
+        if path.is_empty() {
+            if let Some(Dialog::AddProject { issue, .. }) = self.dialog.as_mut() {
+                *issue = Some(
+                    if self.zh {
+                        "请先选择项目文件夹。"
+                    } else {
+                        "Choose a project folder first."
+                    }
+                    .into(),
+                );
+            }
+            cx.notify();
             return;
         }
         *busy = true;
@@ -1468,6 +1549,57 @@ impl Shell {
             MenuTarget::Session(id) => session_menu(self, &id, cx)
                 .max_w((viewport.width - px(16.)).max(px(0.)))
                 .max_h((viewport.height - px(16.)).max(px(0.))),
+            MenuTarget::Tab(id) => {
+                let close_tab = id.clone();
+                let close_others = id.clone();
+                let other_tabs = close_other_tabs_enabled(self.tabs.len());
+                mac::menu(p.into())
+                    .id("workspace-tab-menu")
+                    .accessibility_id("workspace-tab-menu")
+                    .role(Role::Menu)
+                    .aria_label(t("Tab actions", "标签操作"))
+                    .w(px(220.))
+                    .child(
+                        mac::menu_item(
+                            "workspace-tab-close",
+                            t("Close tab", "关闭标签"),
+                            p.into(),
+                            false,
+                            false,
+                        )
+                        .child(mac::menu_ink(icon("x", 13., p.muted), p.muted, false))
+                        .child(t("Close tab", "关闭标签"))
+                        .on_click(cx.listener(
+                            move |shell, _, window, cx| {
+                                shell.menu = None;
+                                shell.close_tab(&close_tab, window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        mac::menu_item(
+                            "workspace-tab-close-others",
+                            t("Close other tabs", "关闭其他标签"),
+                            p.into(),
+                            false,
+                            !other_tabs,
+                        )
+                        .child(mac::menu_ink(icon("x", 13., p.muted), p.muted, false))
+                        .child(t("Close other tabs", "关闭其他标签"))
+                        .on_click(cx.listener(
+                            move |shell, _, window, cx| {
+                                if !close_other_tabs_enabled(shell.tabs.len()) {
+                                    return;
+                                }
+                                let tabs = shell.tabs.clone();
+                                shell.menu = None;
+                                for tab in tabs.into_iter().filter(|tab| tab != &close_others) {
+                                    shell.close_tab(&tab, window, cx);
+                                }
+                            },
+                        )),
+                    )
+            }
             MenuTarget::Project(id) => {
                 let project = self.projects.iter().find(|p| p.id == id)?.clone();
                 let local_machine = self.machine.is_none();
@@ -1567,9 +1699,10 @@ impl Shell {
                         this.store.update(cx, |store, cx| store.reload_soon(cx));
                         cx.notify();
                     })))
-                    .child(item("discover-worktrees", "git-branch", t("Discover existing worktrees", "发现已有分支工作树"), p, false, false).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(item("discover-worktrees", "git-branch", t("Discover existing worktrees", "发现已有分支工作树"), p, false, false).on_click(cx.listener(move |this, _, window, cx| {
                         this.menu = None;
                         this.dialog = Some(Dialog::Discover { project_id: discover_project.clone(), path: discover_path.clone(), worktrees: discover_worktrees.clone() });
+                        this.cycle_catalogue_dialog_focus(false, window, cx);
                         cx.notify();
                     })))
                     .child(
@@ -1991,34 +2124,41 @@ impl Shell {
     ) -> Option<AnyElement> {
         let dialog = self.dialog.as_ref()?;
         let viewport = window.viewport_size();
-        let inset = px(140.).min(viewport.height * 0.13);
+        let inset = px(mac::SHEET_TOP);
         let p = self.p;
+        let tokens: mac::Tokens = p.into();
         let zh = self.zh;
         let t = |en: &'static str, cn: &'static str| if zh { cn } else { en };
         let button = |id: &'static str, text: &'static str, primary: bool, danger: bool| {
-            div()
-                .id(id)
-                .accessibility_id(id)
-                .role(Role::Button)
-                .aria_label(text)
-                .focusable()
-                .tab_stop(true)
-                .hover(move |s| s.bg(p.fill_hover))
-                .active(move |s| s.bg(p.fill_selected))
-                .focus_visible(move |s| s.border_2().border_color(p.primary))
-                .h(px(28.))
-                .px(px(12.))
-                .rounded(px(7.))
-                .flex()
-                .items_center()
-                .text_size(px(12.5))
-                .cursor_pointer()
-                .map(|this| match (primary, danger) {
-                    (_, true) => this.bg(rgb(0xff453a)).text_color(rgb(0xffffff)),
-                    (true, _) => this.bg(p.primary).text_color(rgb(0xffffff)),
-                    _ => this.bg(p.control).text_color(p.text),
-                })
-                .child(text)
+            let focus = match id {
+                "dialog-cancel" => self.dialog_cancel_focus.clone(),
+                "dialog-choose-folder" => self.dialog_action_focus.clone(),
+                _ => self.dialog_primary_focus.clone(),
+            };
+            let enabled = match (id, dialog) {
+                ("dialog-add", Dialog::AddProject { path, busy, .. }) => !path.is_empty() && !busy,
+                (_, Dialog::Rename { busy, .. }
+                    | Dialog::Delete { busy, .. }
+                    | Dialog::StopAndArchive { busy, .. }
+                    | Dialog::CatalogueVisibility { busy, .. }
+                    | Dialog::Repair { busy, .. }) if id != "dialog-cancel" => !busy,
+                _ => true,
+            };
+            mac::button(
+                id,
+                text,
+                tokens,
+                if danger {
+                    mac::ButtonKind::Destructive
+                } else if primary {
+                    mac::ButtonKind::Primary
+                } else {
+                    mac::ButtonKind::Default
+                },
+            )
+            .accessibility_id(id)
+            .aria_label(text)
+            .when(enabled, |button| button.focusable(true).track_focus(&focus).tab_stop(true))
         };
         let (title, body, footer): (&str, AnyElement, AnyElement) = match dialog {
             Dialog::AddProject { path, input, busy, issue, .. } => (
@@ -2029,7 +2169,13 @@ impl Shell {
                     .gap(px(8.))
                     .child(div().text_size(px(12.)).text_color(p.muted).child(t("Choose a local directory. No command is started automatically.", "选择本地目录，不会自动运行命令。")))
                     .child(div().text_size(px(11.5)).text_color(p.faint).child(t("Directory", "目录路径")))
-                    .child(div().font_family(crate::MONO_FONT).text_size(px(12.)).text_color(p.text).child(SharedString::from(display_path(path))))
+                    .when(path.is_empty(), |body| body.child(
+                        button("dialog-choose-folder", t("Choose folder…", "选择文件夹…"), false, false)
+                            .on_click(cx.listener(|this, _, window, cx| this.choose_project_folder(window, cx))),
+                    ))
+                    .when(!path.is_empty(), |body| body.child(
+                        div().font_family(crate::MONO_FONT).text_size(px(12.)).text_color(p.text).child(SharedString::from(display_path(path))),
+                    ))
                     .child(div().text_size(px(11.5)).text_color(p.faint).child(t("Name", "名称")))
                     .child(Input::new(input))
                     .when_some(issue.clone(), |this, issue| this.child(div().text_size(px(12.)).text_color(rgb(0xff453a)).child(SharedString::from(issue))))
@@ -2037,12 +2183,14 @@ impl Shell {
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, _, cx| {
+                    .child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, window, cx| {
                         this.dialog = None;
+                        this.restore_focus(window, cx);
                         cx.notify();
                     })))
                     .child(
                         button("dialog-add", if *busy { t("Adding…", "正在添加…") } else { t("Add project", "添加项目") }, true, false)
+                            .disabled(path.is_empty() || *busy)
                             .on_click(cx.listener(|this, _, _, cx| this.save_project(cx))),
                     )
                     .into_any_element(),
@@ -2054,14 +2202,16 @@ impl Shell {
                     .flex_col()
                     .gap(px(8.))
                     .child(div().text_size(px(12.)).text_color(p.muted).child(t("Update the display name in ThreadTerm.", "更新 ThreadTerm 中的显示名称。")))
+                    .child(div().text_size(px(11.5)).text_color(p.faint).child(t("Name", "名称")))
                     .child(Input::new(input))
                     .when_some(issue.clone(), |this, issue| this.child(div().text_size(px(12.)).text_color(rgb(0xff453a)).child(SharedString::from(issue))))
                     .into_any_element(),
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, _, cx| {
+                    .child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, window, cx| {
                         this.dialog = None;
+                        this.restore_focus(window, cx);
                         cx.notify();
                     })))
                     .child(button("dialog-save", t("Save", "保存"), true, false).when(*busy, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| this.save_rename(cx))))
@@ -2095,8 +2245,9 @@ impl Shell {
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, _, cx| {
+                    .child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, window, cx| {
                         this.dialog = None;
+                        this.restore_focus(window, cx);
                         cx.notify();
                     })))
                     .child(button("dialog-catalogue-visibility", if *busy { t("Working…", "正在处理…") } else if *visibility == "archived" { t("Archive", "归档") } else { if sessions.is_empty() { t("Delete", "删除") } else { t("End sessions and delete", "结束会话并删除") } }, *visibility == "archived", *visibility == "removed").when(*busy, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| this.apply_catalogue_visibility(cx))))
@@ -2105,8 +2256,13 @@ impl Shell {
             Dialog::Discover { project_id, path, worktrees } => (
                 t("Discover existing worktrees", "发现已有分支工作树"),
                 div()
+                    .id("discover-worktrees-list")
+                    .track_focus(&self.dialog_action_focus)
+                    .tab_stop(true)
                     .flex()
                     .flex_col()
+                    .max_h(px(300.))
+                    .overflow_y_scroll()
                     .gap(px(6.))
                     .text_size(px(12.5))
                     .text_color(p.text)
@@ -2121,8 +2277,9 @@ impl Shell {
                             .on_click(cx.listener(move |this, _, _, cx| this.open_catalogue(scope.clone(), cx)))
                     }))
                     .into_any_element(),
-                div().flex().justify_end().child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, _, cx| {
+                div().flex().justify_end().child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, window, cx| {
                     this.dialog = None;
+                    this.restore_focus(window, cx);
                     cx.notify();
                 }))).into_any_element(),
             ),
@@ -2142,8 +2299,9 @@ impl Shell {
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, _, cx| {
+                    .child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, window, cx| {
                         this.dialog = None;
+                        this.restore_focus(window, cx);
                         cx.notify();
                     })))
                     .child(button("dialog-repair", if *busy { t("Repairing…", "正在修复…") } else { t("Repair", "修复") }, true, false).when(*busy, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| this.confirm_repair(cx))))
@@ -2184,8 +2342,9 @@ impl Shell {
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, _, cx| {
+                    .child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, window, cx| {
                         this.dialog = None;
+                        this.restore_focus(window, cx);
                         cx.notify();
                     })))
                     .child(button("dialog-stop-and-archive", if *busy { t("Stopping…", "正在停止…") } else { t("Stop and archive", "停止并归档") }, false, true).when(*busy, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| this.confirm_stop_and_archive(cx))))
@@ -2219,8 +2378,9 @@ impl Shell {
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, _, cx| {
+                    .child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, window, cx| {
                         this.dialog = None;
+                        this.restore_focus(window, cx);
                         cx.notify();
                     })))
                     .child(
@@ -2232,18 +2392,15 @@ impl Shell {
             ),
         };
         Some(
-            div()
+            mac::scrim()
                 .id("dialog-scrim")
-                .absolute()
-                .inset_0()
-                .bg(hsla(0., 0., 0., 0.35))
                 .flex()
                 .justify_center()
                 .items_start()
                 .pt(inset)
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, window, cx| {
                         let busy = matches!(
                             this.dialog,
                             Some(
@@ -2257,45 +2414,57 @@ impl Shell {
                         );
                         if !busy {
                             this.dialog = None;
+                            this.restore_focus(window, cx);
                             cx.notify();
                         }
                     }),
                 )
-                .child(
-                    div()
-                        .id("dialog")
-                        .w(px(400.))
+                .child(mac::sheet_slide(
+                    "catalogue-dialog-slide",
+                    mac::dialog("dialog", title, tokens)
+                        // Keep keyboard traversal inside the active sheet.
+                        .tab_group()
+                        .w(px(560.))
                         .max_w((viewport.width - px(24.)).max(px(0.)))
                         .max_h((viewport.height - inset - px(12.)).max(px(0.)))
                         .overflow_y_scroll()
-                        .p(px(18.))
-                        .rounded(px(12.))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.border)
-                        .flex()
-                        .flex_col()
                         .gap(px(14.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
-                            div().flex().justify_between().items_center()
-                                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
-                                .when(matches!(dialog, Dialog::Handoff(_)), |el| el.child(
-                                    div().id("handoff-close").accessibility_id("handoff-close").role(Role::Button).aria_label(t("Close", "关闭"))
-                                        .size(px(24.)).flex().items_center().justify_center().rounded(px(5.))
-                                        .cursor_pointer().hover(move |s| s.bg(p.fill_hover))
-                                        .child(icon("x", 14., p.muted))
-                                        .on_click(cx.listener(|shell, _, w, cx| shell.close_handoff(w, cx)))
-                                )),
+                            mac::dialog_header()
+                                .child(
+                                    div()
+                                        .text_size(px(15.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(title),
+                                )
+                                .when(matches!(dialog, Dialog::Handoff(_)), |el| {
+                                    el.child(
+                                        div()
+                                            .id("handoff-close")
+                                            .accessibility_id("handoff-close")
+                                            .role(Role::Button)
+                                            .aria_label(t("Close", "关闭"))
+                                            .size(px(24.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(5.))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(p.fill_hover))
+                                            .child(icon("x", 14., p.muted))
+                                            .on_click(cx.listener(|shell, _, w, cx| {
+                                                shell.close_handoff(w, cx)
+                                            })),
+                                    )
+                                }),
                         )
-                        .child(body)
-                        .when(!matches!(dialog, Dialog::Handoff(_)), |el| el.child(div().flex().justify_end().child(footer))),
-                )
-                .with_animation(
-                    "catalogue-dialog-fade",
-                    Animation::new(Duration::from_millis(120)),
-                    |dialog, t| dialog.opacity(t),
-                )
+                        .child(mac::dialog_body().child(body))
+                        .when(!matches!(dialog, Dialog::Handoff(_)), |el| {
+                            el.child(mac::dialog_footer().child(footer))
+                        }),
+                ))
                 .into_any_element(),
         )
     }
@@ -2306,18 +2475,22 @@ impl Shell {
         let p = self.p;
         let neutral = self.neutral_notice;
         Some(
-            div().id("shell-notice").accessibility_id("shell-notice")
-                .role(if neutral { Role::Status } else { Role::Alert }).aria_label(issue.clone())
+            mac::popover(p.into())
+                .id("shell-notice")
+                .accessibility_id("shell-notice")
+                .role(if neutral { Role::Status } else { Role::Alert })
+                .aria_label(issue.clone())
                 .absolute()
                 .left(px(260.))
                 .bottom(px(16.))
                 .max_w(px(420.))
                 .px(px(12.))
                 .py(px(8.))
-                .rounded(px(8.))
-                .bg(p.raised)
-                .border_1()
-                .border_color(if neutral { p.border } else { rgb(0xff453a).into() })
+                .border_color(if neutral {
+                    p.border
+                } else {
+                    rgb(0xff453a).into()
+                })
                 .text_size(px(12.5))
                 .text_color(p.text)
                 .child(SharedString::from(issue))
@@ -2328,7 +2501,10 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{chat_markdown, display_path, idle_menu_label, markdown_title, release_blocked};
+    use super::{
+        chat_markdown, close_other_tabs_enabled, display_path, idle_menu_label, markdown_title,
+        release_blocked,
+    };
     use threadterm_client::protocol::{ChatItem, Session};
 
     fn session(value: serde_json::Value) -> Session {
@@ -2365,6 +2541,13 @@ mod tests {
             .as_deref(),
             Some("The session is not running.")
         );
+    }
+
+    #[test]
+    fn tab_context_only_enables_close_others_when_membership_has_another_tab() {
+        assert!(!close_other_tabs_enabled(0));
+        assert!(!close_other_tabs_enabled(1));
+        assert!(close_other_tabs_enabled(2));
     }
 
     #[test]

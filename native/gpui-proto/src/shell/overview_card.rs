@@ -775,17 +775,16 @@ impl Shell {
             }
         }
         if self.overview.customize_open {
-            let mut menu = div()
+            let tokens = p.into();
+            let title = if zh { "显示的行" } else { "Visible rows" };
+            let mut menu = threadterm_mac::menu(tokens)
                 .id("overview-customize")
+                .accessibility_id("overview-customize")
+                .role(Role::Menu)
+                .aria_label(title)
+                .w(px(180.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .mx(px(8.))
-                .mt(px(4.))
-                .p(px(6.))
-                .rounded(px(8.))
-                .bg(p.soft)
-                .text_size(px(12.))
-                .text_color(p.muted)
-                .child(if zh { "显示的行" } else { "Visible rows" });
+                .child(threadterm_mac::menu_header(title, tokens));
             for (row_kind, label) in [
                 (OverviewRow::Workspace, if zh { "项目" } else { "Project" }),
                 (OverviewRow::Editor, if zh { "编辑器" } else { "Editor" }),
@@ -812,16 +811,10 @@ impl Shell {
             ] {
                 let shown = self.overview.shows(row_kind);
                 menu = menu.child(
-                    div()
-                        .id(SharedString::from(format!("overview-row-{label}")))
-                        .h(px(28.))
-                        .px(px(6.))
-                        .rounded(px(5.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(p.fill_hover))
+                    threadterm_mac::menu_item(SharedString::from(format!("overview-row-{label}")), label,
+                        tokens, false, false)
+                        .role(Role::MenuItemCheckBox)
+                        .aria_toggled(if shown { Toggled::True } else { Toggled::False })
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             if !shell.overview.hidden.insert(row_kind) {
                                 shell.overview.hidden.remove(&row_kind);
@@ -831,24 +824,13 @@ impl Shell {
                                 .save(shell.catalogue_preferences_root.as_deref());
                             cx.notify();
                         }))
-                        .child(label)
-                        .child(crate::icon(
-                            if shown { "check" } else { "eye-off" },
-                            14.,
-                            p.muted,
-                        )),
+                        .child(div().flex_1().child(label))
+                        .child(threadterm_mac::check(shown)),
                 );
             }
-            menu = menu.child(
-                div()
-                    .id("overview-restore-defaults")
-                    .h(px(28.))
-                    .mt(px(4.))
-                    .px(px(6.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .text_color(p.primary)
-                    .hover(move |style| style.bg(p.fill_hover))
+            let restore = if zh { "恢复默认" } else { "Restore defaults" };
+            menu = menu.child(threadterm_mac::separator(tokens)).child(
+                threadterm_mac::menu_item("overview-restore-defaults", restore, tokens, false, false)
                     .on_click(cx.listener(|shell, _, _, cx| {
                         shell.overview.hidden.clear();
                         shell
@@ -856,16 +838,12 @@ impl Shell {
                             .save(shell.catalogue_preferences_root.as_deref());
                         cx.notify();
                     }))
-                    .child(if zh {
-                        "恢复默认"
-                    } else {
-                        "Restore defaults"
-                    }),
+                    .child(restore),
             );
             customize_menu = Some(menu.into_any_element());
         }
         let max_height = (self.overview.available_height - 24.).max(MIN_CARD_HEIGHT);
-        let card = div()
+        let card = threadterm_mac::elevated(div(), threadterm_mac::Elevation::Card, p.into())
             .id("session-overview-card")
             .accessibility_id("session-overview-card")
             .role(Role::Group)
@@ -876,11 +854,9 @@ impl Shell {
             .w(px(CARD_WIDTH))
             .max_h(px(max_height))
             .overflow_y_scroll()
-            .rounded(px(16.))
-            .bg(p.raised.opacity(0.94))
-            .border_1()
-            .border_color(p.border)
-            .shadow_md()
+            .rounded(px(threadterm_mac::radius::OVERVIEW))
+            .bg(p.raised.alpha(1.))
+            .occlude()
             .text_color(p.text)
             .track_focus(&overview_focus)
             .tab_stop(true)
@@ -905,12 +881,7 @@ impl Shell {
                     cx.notify();
                 }),
             )
-            .child(body)
-            .with_animation(
-                "overview-card-fade",
-                Animation::new(std::time::Duration::from_millis(150)),
-                |element, progress| element.opacity(progress),
-            );
+            .child(body);
         let mut overlay = div().absolute().inset_0().child(card);
         if let (Some(menu), Some(at)) = (customize_menu, self.overview.customize_anchor) {
             overlay = overlay

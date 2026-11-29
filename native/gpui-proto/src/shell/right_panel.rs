@@ -246,52 +246,19 @@ impl Shell {
                 ][i]
             };
             rows = rows.child(
-                div()
-                    .id(("choose-tool", i))
+                threadterm_mac::menu_item(("choose-tool", i), label, p.into(), i == self.content.tool_index, reason.is_some())
                     .accessibility_id(format!("choose-tool-{key}"))
-                    .role(Role::MenuItem)
-                    .aria_description(description)
-                    .aria_keyshortcuts(key.to_uppercase())
-                    .aria_label(
-                        reason
-                            .map(|r| format!("{label} · {r}"))
-                            .unwrap_or_else(|| label.into()),
-                    )
-                    .h(px(32.))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .when(i == self.content.tool_index, |b| b.bg(p.fill_selected))
-                    .when_some(reason, |b, r| {
-                        b.opacity(0.5)
-                            .tooltip(move |w, cx| crate::tooltip(r, w, cx))
-                    })
-                    .when(reason.is_none(), |b| {
-                        b.cursor_pointer()
-                            .hover(move |b| b.bg(p.fill_hover))
-                            .tooltip(move |w, cx| crate::tooltip(description, w, cx))
-                    })
+                    .aria_description(description).aria_keyshortcuts(key.to_uppercase())
+                    .focusable(false)
+                    .when(!popup, |row| row.h(px(32.)))
+                    .tooltip(move |w, cx| crate::tooltip(reason.unwrap_or(description), w, cx))
                     .on_click(cx.listener(move |s, _, w, cx| s.choose_tool(i, w, cx)))
                     .child(
-                        div().size(px(16.)).flex_none().relative()
-                            .top(px(if zh && i > 0 { 0.5 } else { 1.5 }))
-                            .child(crate::icons::tool_icon(glyph, 16., p.muted)),
+                        threadterm_mac::menu_ink(crate::icon(glyph, 16., p.muted), p.muted, i == self.content.tool_index),
                     )
                     .child(div().flex_1().text_size(px(13.)).child(label))
                     .child(
-                        div()
-                            .w(px(20.))
-                            .h(px(20.))
-                            .rounded(px(4.))
-                            .bg(p.soft)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.))
-                            .text_color(p.muted)
-                            .child(key.to_uppercase()),
+                        threadterm_mac::shortcut(key.to_uppercase(), p.into(), i == self.content.tool_index),
                     ),
             );
         }
@@ -318,18 +285,8 @@ impl Shell {
         }
         if popup {
             return deferred(
-                div()
-                    .absolute()
-                    .right(px(6.))
-                    .top(px(37.))
-                    .w(px(242.))
-                    .p(px(6.))
-                    .bg(p.raised)
-                    .shadow_md()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(p.border)
-                    .occlude()
+                threadterm_mac::menu(p.into())
+                    .absolute().right(px(6.)).top(px(37.)).w(px(242.))
                     .on_mouse_down_out(cx.listener(|s, _, _, cx| {
                         s.content.menu_open = false;
                         cx.notify();

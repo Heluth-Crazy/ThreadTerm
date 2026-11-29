@@ -140,7 +140,8 @@ impl Shell {
         let crumb_button = |id: &'static str, name: String| {
             Button::new(id)
                 .accessibility_id(id)
-                .accessibility_label(name)
+                .accessibility_label(name.clone())
+                .tooltip(move |window, cx| crate::tooltip(name.clone(), window, cx))
                 .h(px(28.))
                 .min_w_0()
                 .max_w(px(270.))
@@ -286,8 +287,7 @@ impl Shell {
             .border_color(p.border)
             .flex()
             .items_center()
-            .window_control_area(WindowControlArea::Drag)
-            .child(breadcrumb)
+            .child(breadcrumb.child(div().flex_1().h(px(SESSION_HEADER_HEIGHT)).window_control_area(WindowControlArea::Drag)))
             .child(toggles)
             .child(caption)
     }

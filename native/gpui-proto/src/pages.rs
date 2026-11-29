@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use serde_json::{Value, json};
 use threadterm_client::protocol::{ChatItem, InboxItem, Session};
+use threadterm_mac as mac;
 
 use crate::palette::Palette;
 use crate::shell::Shell;

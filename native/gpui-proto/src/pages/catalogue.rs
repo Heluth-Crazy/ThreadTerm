@@ -156,6 +156,7 @@ pub struct TerminalsPage {
     // Menus take focus so Escape can dismiss them consistently. Keep the
     // invoking control so dismissal returns keyboard users to where they were.
     layer_return_focus: Option<WeakFocusHandle>,
+    history_close_focus: FocusHandle,
     search: Entity<InputState>,
     scope: CatalogScope,
     layout: CatalogLayout,
@@ -230,6 +231,7 @@ impl TerminalsPage {
             row_anchors: HashMap::new(),
             keyboard_row: None,
             layer_return_focus: None,
+            history_close_focus: cx.focus_handle(),
             search,
             scope: CatalogScope::All,
             // A dense one-session-per-row list is the primary catalogue. Cards
@@ -432,7 +434,7 @@ impl TerminalsPage {
     }
 
     fn has_top_layer(&self) -> bool {
-        self.popup.is_some() || self.card_menu.is_some()
+        self.popup.is_some() || self.card_menu.is_some() || self.history.is_some()
     }
     fn select_filter(
         &mut self,
@@ -481,8 +483,15 @@ impl TerminalsPage {
             self.history = None;
         } else {
             self.inspected = None;
+            self.remember_layer_focus(window, cx);
             let (store, p) = (self.store.clone(), self.p);
             self.history = Some(cx.new(|cx| CatalogHistory::new(store, p, window, cx)));
+            let close_focus = self.history_close_focus.clone();
+            cx.on_next_frame(window, move |page, window, cx| {
+                if page.history.is_some() {
+                    close_focus.focus(window, cx);
+                }
+            });
         }
         self.popup = None;
         cx.notify();
@@ -1099,11 +1108,18 @@ impl TerminalsPage {
         label: &'static str,
         value: String,
         options: Vec<FilterOption>,
+        compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.p;
         let page = cx.weak_entity();
         let open = self.popup == Some(kind);
+        let accessible_label = format!("{label}: {value}");
+        let visible_value = if compact {
+            accessible_label.clone()
+        } else {
+            value
+        };
         let mut button = div()
             .id(id)
             .relative()
@@ -1111,16 +1127,22 @@ impl TerminalsPage {
                 CatalogPopup::Directory => 138.,
                 _ => 112.,
             }))
+            .when(compact, |filter| filter.w_full())
             .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(5.))
-            .child(div().text_size(px(11.)).text_color(p.muted).child(label))
+            .when(!compact, |filter| {
+                filter
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(div().text_size(px(11.)).text_color(p.muted).child(label))
+            })
+            .when(compact, |filter| filter.flex().items_center())
             .child(
                 div()
                     .id(SharedString::from(format!("{id}-trigger")))
                     .accessibility_id(format!("{id}-trigger"))
                     .role(Role::Button)
+                    .aria_label(accessible_label)
                     .tab_stop(true)
                     .h(px(24.))
                     .px(px(8.))
@@ -1148,29 +1170,20 @@ impl TerminalsPage {
                             .truncate()
                             .text_size(px(12.))
                             .text_color(p.text)
-                            .child(value),
+                            .child(visible_value),
                     )
                     .child(icon("chevron-down", 11., p.muted)),
             );
         if open {
-            let mut menu = div()
+            let mut menu = mac::menu(p.into())
                 .id(SharedString::from(format!("{id}-menu")))
                 .accessibility_id(format!("{id}-menu"))
-                .occlude()
                 .absolute()
-                .top(px(48.))
+                .top(px(if compact { 30. } else { 48. }))
                 .left_0()
                 .w(px(230.))
                 .max_h(px(280.))
                 .overflow_y_scroll()
-                .p(px(5.))
-                .rounded(px(9.))
-                .bg(p.raised)
-                .border_1()
-                .border_color(p.border)
-                .shadow_md()
-                .flex()
-                .flex_col()
                 .gap(px(2.))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                     if event.keystroke.key.as_str() == "escape" {
@@ -1187,42 +1200,26 @@ impl TerminalsPage {
                 let option_accessibility_id =
                     format!("{id}-option-{}", pick.as_deref().unwrap_or("all"));
                 menu = menu.child(
-                    div()
-                        .id(SharedString::from(format!(
+                    mac::menu_item(SharedString::from(format!(
                             "{id}-{}",
                             pick.as_deref().unwrap_or("all")
-                        )))
-                        .h(px(28.))
-                        .px(px(8.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .text_size(px(12.))
-                        .cursor_pointer()
-                        .active(move |style| style.bg(p.fill_selected))
-                        .focus_visible(move |style| style.border_2().border_color(p.primary))
-                        .when(option.selected, |row| {
-                            row.bg(p.fill_selected).text_color(p.text)
-                        })
-                        .when(!option.selected, |row| {
-                            row.text_color(p.muted)
-                                .hover(move |style| style.bg(p.fill_hover))
-                        })
-                        .role(Role::Button)
-                        .tab_stop(true)
+                        )),
+                        option.label.clone(),
+                        p.into(),
+                        option.selected,
+                        false,
+                    )
                         .accessibility_id(option_accessibility_id)
                         .on_click(move |_, _, cx| {
                             let _ = page
                                 .update(cx, |page, cx| page.select_filter(kind, pick.clone(), cx));
                         })
-                        .child(div().w(px(14.)).when(option.selected, |mark| {
-                            mark.child(icon("check", 12., p.primary))
-                        }))
+                        .child(mac::check(option.selected))
                         .child(div().flex_1().min_w_0().truncate().child(option.label)),
                 );
             }
-            button = button.child(deferred(crate::fade_overlay("catalogue-filter-open", menu)).with_priority(3));
+            button = button.child(deferred(crate::fade_overlay("catalogue-filter-open", menu)).with_priority(3),
+            );
         }
         button.into_any_element()
     }
@@ -1232,22 +1229,13 @@ impl TerminalsPage {
             return None;
         }
         let (p, zh, page) = (self.p, self.store.read(cx).zh(), cx.weak_entity());
-        let mut menu = div()
+        let mut menu = mac::menu(p.into())
             .id("terminal-page-menu")
             .accessibility_id("terminal-page-menu")
-            .occlude()
             .absolute()
             .top(px(38.))
             .right_0()
             .w(px(230.))
-            .p(px(5.))
-            .rounded(px(9.))
-            .bg(p.raised)
-            .border_1()
-            .border_color(p.border)
-            .shadow_md()
-            .flex()
-            .flex_col()
             .gap(px(2.))
             .on_click(|_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -1310,7 +1298,8 @@ impl TerminalsPage {
                 let _ = page.update(cx, |page, cx| page.toggle_history(window, cx));
             }),
         );
-        Some(deferred(crate::fade_overlay("catalogue-menu-open", menu)).with_priority(4).into_any_element())
+        Some(deferred(crate::fade_overlay("catalogue-menu-open", menu)).with_priority(4).into_any_element(),
+        )
     }
 
     fn render_card_menu(&self, session: &Session, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1322,13 +1311,12 @@ impl TerminalsPage {
             self.selected.contains(&session.id),
             self.busy.contains(&session.id),
         );
-        let mut menu = div()
+        let mut menu = mac::menu(p.into())
             .id(SharedString::from(format!(
                 "terminal-card-menu-{}",
                 session.id
             )))
             .accessibility_id(format!("terminal-card-menu-{}", session.id))
-            .occlude()
             .absolute()
             .right_0()
             .when(self.card_menu_above, |menu| menu.bottom(px(34.)))
@@ -1336,14 +1324,6 @@ impl TerminalsPage {
             .w(px(210.))
             .max_h(px(220.))
             .overflow_y_scroll()
-            .p(px(5.))
-            .rounded(px(9.))
-            .bg(p.raised)
-            .border_1()
-            .border_color(p.border)
-            .shadow_md()
-            .flex()
-            .flex_col()
             .gap(px(2.))
             .on_click(|_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -1483,7 +1463,8 @@ impl TerminalsPage {
                 }
             }),
         );
-        Some(deferred(crate::fade_overlay("catalogue-menu-open", menu)).with_priority(4).into_any_element())
+        Some(deferred(crate::fade_overlay("catalogue-menu-open", menu)).with_priority(4).into_any_element(),
+        )
     }
 
     fn render_inspector(
@@ -1781,7 +1762,9 @@ impl TerminalsPage {
                 .flex()
                 .items_start()
                 .gap(px(8.))
-                .when(self.layout == CatalogLayout::List, |head| head.w(px(300.)))
+                .when(self.layout == CatalogLayout::List, |head| {
+                    head.flex_1().min_w_0()
+                })
                 .child(
                     div()
                         .flex_1()
@@ -2064,13 +2047,14 @@ impl TerminalsPage {
                 })
                 .when(self.layout == CatalogLayout::List, |card| {
                     card.w_full()
-                        .min_h(px(48.))
+                        .min_h(px(58.))
                         .px(px(12.))
                         .py(px(8.))
                         .rounded(px(7.))
                         .flex()
-                        .items_center()
-                        .gap(px(10.))
+                        .flex_col()
+                        .items_stretch()
+                        .gap(px(4.))
                 })
                 .bg(if inspected || keyboard_active {
                     p.fill_selected
@@ -2145,7 +2129,21 @@ impl TerminalsPage {
                         .child(if zh { "目录不可用；历史仍可阅读，重新定位后才可继续。" } else { "Working directory is unavailable; history remains readable and can continue after relocation." })))
                     .child(actions)
             } else {
-                card.child(head)
+                card.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(head)
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(p.faint)
+                                .child(catalog_date(&session.updated_at, zh)),
+                        )
+                        .child(actions),
+                )
                     .when_some(preview_value, |card, preview_value| {
                         card.child(
                             div()
@@ -2153,7 +2151,7 @@ impl TerminalsPage {
                                 .accessibility_id(preview_id)
                                 .role(Role::Label)
                                 .aria_label(preview_value.clone())
-                                .flex_1()
+                                .w_full()
                                 .min_w_0()
                                 .truncate()
                                 .text_size(px(12.5))
@@ -2161,13 +2159,6 @@ impl TerminalsPage {
                                 .child(preview_value),
                         )
                     })
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(p.faint)
-                            .child(catalog_date(&session.updated_at, zh)),
-                    )
-                    .child(actions)
             };
             rows = rows.child(card);
         }
@@ -2426,6 +2417,8 @@ impl Render for TerminalsPage {
             });
         }
         let p = self.p;
+        let search_focus_visible = self.search.read(cx).focus_handle(cx).is_focused(window)
+            && window.last_input_was_keyboard();
         let snapshot_sessions = self
             .store
             .read(cx)
@@ -2611,6 +2604,13 @@ impl Render for TerminalsPage {
             store.projects.clone(),
             store.trees.clone(),
         );
+        let fresh_catalogue = projects.is_empty()
+            && self.search.read(cx).value().trim().is_empty()
+            && self.project.is_none()
+            && self.directory.is_none()
+            && self.status.is_none()
+            && self.intent.is_none()
+            && self.scope == CatalogScope::All;
         let group_rows = (!groups.is_empty())
             .then(|| self.render_group_rows(&groups, row_order.clone(), zh, cx));
 
@@ -2624,12 +2624,14 @@ impl Render for TerminalsPage {
             .and_then(|id| snapshot_sessions.iter().find(|session| &session.id == id))
             .cloned();
         let history = self.history.clone();
+        let close_history = cx.weak_entity();
         let sidebar = self
             .shell
             .upgrade()
             .map(|shell| shell.read(cx).catalog_sidebar_width())
             .unwrap_or(0.);
         let width = f32::from(window.viewport_size().width);
+        let compact_filters = width < 1100.;
         let stacked = width < 1200.;
         let rail_height = px((f32::from(window.viewport_size().height) * 0.42).max(180.));
         let rail = if stacked {
@@ -2647,14 +2649,19 @@ impl Render for TerminalsPage {
             div()
                 .id("terminal-scope-filters")
                 .accessibility_id("terminal-scope-filters")
-                .min_h(px(36.))
+                .min_h(px(if compact_filters { 30. } else { 36. }))
                 .pl(px(35.))
                 .pr(px(46.))
-                .pb(px(8.))
-                .flex()
+                .pb(px(if compact_filters { 0. } else { 8. }))
+                .when(compact_filters, |chips| {
+                    chips.flex().overflow_x_scroll().items_center().gap(px(6.))
+                })
+                .when(!compact_filters, |chips| {
+                    chips.flex()
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.))
+                })
                 .children(catalogue_scope_options(zh).into_iter().map(
                     |(scope, scope_id, label)| {
                         let selected = selected_scope == scope;
@@ -2663,6 +2670,7 @@ impl Render for TerminalsPage {
                             .id(SharedString::from(format!("terminal-scope-{scope_id}")))
                             .accessibility_id(format!("terminal-scope-{scope_id}"))
                             .role(Role::Button)
+                            .aria_label(label)
                             .tab_stop(true)
                             .h(px(26.))
                             .px(px(10.))
@@ -2702,7 +2710,7 @@ impl Render for TerminalsPage {
                 .flex_col()
                 .child(
                     div()
-                        .h(px(56.))
+                        .h(px(if compact_filters { 48. } else { 56. }))
                         .flex_none()
                         .pl(px(
                             if self
@@ -2762,56 +2770,69 @@ impl Render for TerminalsPage {
                                     crate::icon_button("terminal-page-options", "ellipsis", &p)
                                         .accessibility_id("terminal-page-options")
                                         .role(Role::Button)
-                                        .on_click(move |_, window, cx| {
+                                        .aria_label(if zh { "更多选项" } else { "More options" })
+                                    .tooltip(move |window, cx| {
+                                        crate::tooltip(
+                                            if zh { "更多选项" } else { "More options" },
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .on_click(move |_, window, cx| {
                                             let _ = header_page.update(cx, |page, cx| {
                                                 page.toggle_popup(CatalogPopup::Page, window, cx)
                                             });
                                         }),
                                 )
-                                .when_some(self.render_page_menu(cx), |root, menu| {
-                                    root.child(menu)
-                                }),
+                                .when_some(self.render_page_menu(cx), |root, menu| root.child(menu)),
                         ),
                 )
                 .child(scope_chips)
                 .child(
                     div()
-                        .min_h(px(72.))
+                        .min_h(px(if compact_filters { 60. } else { 72. }))
                         .flex_none()
                         .pl(px(35.))
                         .pr(px(46.))
-                        .pb(px(10.))
-                        .flex()
+                        .pb(px(if compact_filters { 4. } else { 10. }))
+                        .when(compact_filters, |filters| {
+                        filters.grid().grid_cols(3).gap(px(8.))
+                    })
+                    .when(!compact_filters, |filters| {
+                        filters.flex()
                         .flex_wrap()
                         .items_end()
                         .gap(px(12.))
-                        .child(
+                    })
+                    .child(
                             div()
                                 .w(px(280.))
+                            .when(compact_filters, |search| search.w_full())
                                 .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .child(div().text_size(px(11.)).text_color(p.muted).child(if zh {
-                                    "搜索"
-                                } else {
-                                    "Search"
-                                }))
-                                .child(
-                                    div()
-                                        .h(px(32.))
-                                        .px(px(9.))
-                                        .rounded(px(8.))
-                                        .bg(p.control)
-                                        .border_1()
-                                        .border_color(p.border)
+                                .when(!compact_filters, |search| {
+                                    search
                                         .flex()
-                                        .items_center()
+                                        .flex_col()
+                                        .gap(px(3.))
+                                        .child(div().text_size(px(11.)).text_color(p.muted).child(if zh {
+                                            "搜索"
+                                        } else {
+                                            "Search"
+                                        }))
+                                })
+                                .child(
+                                mac::field(p.into()).w_full()
+                                        .px(px(9.))
                                         .gap(px(7.))
+                                    .when(search_focus_visible, |field| {
+                                        mac::focus_ring(field, p.into())
+                                    })
                                         .child(icon("search", 14., p.muted))
                                         .child(
                                             div().flex_1().min_w_0().child(
                                                 Input::new(&self.search)
                                                     .appearance(false)
+                                                    .w_full()
                                                     .accessibility_id("terminal-search"),
                                             ),
                                         ),
@@ -2823,7 +2844,8 @@ impl Render for TerminalsPage {
                             if zh { "项目" } else { "Project" },
                             project_label,
                             project_options,
-                            cx,
+                        compact_filters,
+                        cx,
                         ))
                         .child(self.render_filter(
                             CatalogPopup::Directory,
@@ -2831,6 +2853,7 @@ impl Render for TerminalsPage {
                             if zh { "目录" } else { "Directory" },
                             directory_label,
                             directory_options,
+                        compact_filters,
                             cx,
                         ))
                         .child(self.render_filter(
@@ -2839,7 +2862,8 @@ impl Render for TerminalsPage {
                             if zh { "状态" } else { "Status" },
                             status_label,
                             status_options,
-                            cx,
+                        compact_filters,
+                        cx,
                         ))
                         .child(self.render_filter(
                             CatalogPopup::Intent,
@@ -2847,26 +2871,28 @@ impl Render for TerminalsPage {
                             if zh { "标签" } else { "Tags" },
                             intent_label,
                             intent_options,
-                            cx,
+                        compact_filters,
+                        cx,
                         ))
                         .child(
                             div()
                                 .w(px(82.))
+                            .when(compact_filters, |display| display.w_full())
                                 .flex_none()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .child(div().text_size(px(11.)).text_color(p.muted).child(if zh {
-                                    "显示方式"
-                                } else {
-                                    "Display"
-                                }))
+                                .when(!compact_filters, |display| {
+                                    display
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.))
+                                        .child(div().text_size(px(11.)).text_color(p.muted).child(if zh {
+                                            "显示方式"
+                                        } else {
+                                            "Display"
+                                        }))
+                                })
                                 .child(
-                                    div()
-                                        .h(px(28.))
-                                        .p(px(2.))
-                                        .rounded(px(7.))
-                                        .bg(p.soft)
+                                mac::segment_track(p.into())
+                                        .h(px(if compact_filters { 24. } else { 28. }))
                                         .flex()
                                         .child(layout_button(
                                             "terminal-cards",
@@ -2920,8 +2946,8 @@ impl Render for TerminalsPage {
                                     format!("已选 {selected_count} 项")
                                 } else {
                                     format!("{selected_count} selected")
-                                },
-                            ))
+                                }),
+                        )
                             .child(
                                 action_button(
                                     "terminal-bulk-follow",
@@ -2990,22 +3016,44 @@ impl Render for TerminalsPage {
 
         if sessions.is_empty() && groups.is_empty() {
             let empty_page = cx.weak_entity();
+            let empty_shell = self.shell.clone();
             let search = self.search.clone();
             let searching = self.preview_pending;
             content = content.child(
-                div().mt(px(45.)).flex().justify_center().child(
+                div().mt(px(24.)).flex().justify_center().child(
                     div()
-                        .w(px(440.))
-                        .p(px(24.))
-                        .rounded(px(10.))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.border)
+                        .id("catalogue-search-status")
+                        .role(Role::Status)
+                        .aria_label(if searching {
+                            if zh {
+                                "正在搜索消息，标题结果会立即出现，正文结果会在后台逐批加入。"
+                            } else {
+                                "Searching messages. Title results appear immediately and message matches arrive in batches."
+                            }
+                        } else if fresh_catalogue {
+                            if zh { "添加项目以开始" } else { "Add a project to get started" }
+                        } else if zh {
+                            "没有匹配会话"
+                        } else {
+                            "No matching sessions"
+                        })
+                        .max_w(px(440.))
+                        .px(px(16.))
                         .flex()
                         .flex_col()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(if searching && zh {
+                        .child(div().flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .font_weight(FontWeight::SEMIBOLD).when(searching, |heading| {
+                                    heading.child(running_spinner("catalogue-search", p))
+                                })
+                                .child(if fresh_catalogue && zh {
+                                    "添加一个项目以开始"
+                                } else if fresh_catalogue {
+                                    "Add a project to get started"
+                                } else if searching && zh {
                             "正在搜索消息…"
                         } else if searching {
                             "Searching messages…"
@@ -3013,21 +3061,39 @@ impl Render for TerminalsPage {
                             "没有匹配会话"
                         } else {
                             "No matching sessions"
-                        }))
+                        }),
+                        )
                         .child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
-                            if searching {
+                            if fresh_catalogue {
+                                "选择电脑上的项目文件夹，即可开始新的会话。"
+                            } else if searching {
                                 "标题结果会立即出现；正文结果会在后台逐批加入。"
                             } else {
                                 "清除筛选，或选择其他项目和目录。"
                             }
                         } else {
-                            if searching {
+                            if fresh_catalogue {
+                                "Choose a project folder on this computer to start a new session."
+                            } else if searching {
                                 "Title results appear immediately; message matches are added in bounded batches."
                             } else {
                                 "Clear filters or choose another project and directory."
                             }
                         }))
-                        .when(!searching, |empty| empty.child(
+                        .when(fresh_catalogue, |empty| empty.child(
+                            mac::button(
+                                "catalogue-empty-add-project",
+                                if zh { "添加项目" } else { "Add project" },
+                                p.into(),
+                                mac::ButtonKind::Primary,
+                            )
+                            .on_click(move |_, window, cx| {
+                                let _ = empty_shell.update(cx, |shell, cx| {
+                                    shell.add_project(window, cx);
+                                });
+                            }),
+                        ))
+                        .when(!fresh_catalogue && !searching, |empty| empty.child(
                             action_button(
                                 "terminal-clear-filters",
                                 if zh { "清除筛选" } else { "Clear filters" },
@@ -3065,8 +3131,12 @@ impl Render for TerminalsPage {
             .when(stacked, |page| page.flex_col())
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key.as_str() == "escape" {
-                    this.popup = None;
-                    this.card_menu = None;
+                    if this.history.is_some() {
+                        this.history = None;
+                    } else {
+                        this.popup = None;
+                        this.card_menu = None;
+                    }
                     cx.notify();
                 }
             }))
@@ -3085,43 +3155,59 @@ impl Render for TerminalsPage {
                 root.child(self.render_inspector(&session, stacked.then_some(rail_height), cx))
             })
             .when_some(history, |root, history| {
+                let close_button = close_history.clone();
+                let title = if zh { "本机历史" } else { "Native history" };
                 root.child(
-                    div()
-                        .when(!stacked, |rail| {
-                            rail.w(px(360.)).h_full().pt(px(44.)).border_l_1()
-                        })
-                        .when(stacked, |rail| rail.w_full().h(rail_height).border_t_1())
-                        .flex_none()
-                        .border_color(p.border)
-                        .child(history),
+                    mac::scrim()
+                        .id("catalog-history-scrim").flex()
+                        .justify_center()
+                        .items_start().pt(px(mac::SHEET_TOP))
+                        .on_click(cx.listener(move |page, _, _, cx| {
+                            page.history = None;
+                            cx.notify();
+                        }))
+                        .child(mac::sheet_slide(
+                            "catalog-history-sheet-in",
+                            mac::dialog("catalog-history-sheet", title, p.into())
+                                .w(px(680.)).max_w_full().h(px(620.)).max_h_full()
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                                    mac::dialog_header()
+                        .child(title).child(
+                                        mac::icon_button(
+                                            "catalog-history-close",
+                                            if zh {
+                                                "关闭本机历史"
+                                            } else {
+                                                "Close native history"
+                                            },
+                                            p.into(),
+                                            icon("x", 14., p.muted),
+                                        )
+                                        .track_focus(&self.history_close_focus)
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                let _ = close_button.update(cx, |page, cx| {
+                                                    page.history = None;
+                                                    cx.notify();
+                                                });
+                                            },
+                                        ),
+                                    ),
+                                )
+                                .child(div().min_h_0().flex_1()
+                        .child(history)),
+                        )),
                 )
             })
     }
 }
 
-fn menu_row(id: SharedString, label: &str, selected: bool, p: Palette) -> Stateful<Div> {
+fn menu_row(id: SharedString, label: &str, selected: bool, p: Palette) -> gpui_kit::base::Button {
     let accessibility_id = id.clone();
-    div()
-        .id(id)
+    mac::menu_item(id, label, p.into(), selected, false)
         .accessibility_id(accessibility_id)
-        .role(Role::Button)
-        .tab_stop(true)
-        .h(px(28.))
-        .px(px(8.))
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .gap(px(7.))
-        .text_size(px(12.))
-        .cursor_pointer()
-        .hover(move |style| style.bg(p.fill_hover))
-        .active(move |style| style.bg(p.fill_selected))
-        .focus_visible(move |style| style.border_2().border_color(p.primary))
-        .child(
-            div()
-                .w(px(14.))
-                .when(selected, |mark| mark.child(icon("check", 12., p.primary))),
-        )
+        .child(mac::check(selected))
         .child(label.to_owned())
 }
 fn action_button(
@@ -3197,6 +3283,7 @@ fn layout_button(
         .id(id)
         .accessibility_id(id)
         .role(Role::Button)
+        .aria_label(label)
         .tab_stop(true)
         .flex_1()
         .h_full()
@@ -3206,7 +3293,13 @@ fn layout_button(
         .justify_center()
         .text_size(px(10.5))
         .cursor_pointer()
-        .when(selected, |button| button.bg(p.control).text_color(p.text))
+        .when(selected, |button| {
+            mac::elevated(
+                button.bg(p.control).text_color(p.text),
+                mac::Elevation::Card,
+                p.into(),
+            )
+        })
         .when(!selected, |button| button.text_color(p.muted))
         .active(move |style| style.bg(p.fill_selected))
         .focus_visible(move |style| style.border_2().border_color(p.primary))

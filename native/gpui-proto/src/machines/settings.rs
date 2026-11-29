@@ -4,6 +4,7 @@ use crate::settings::widgets::{card as settings_card, toggle};
 fn card(p: Palette) -> Div { settings_card(p).gap(px(8.)) }
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder as _;
+use threadterm_mac as mac;
 
 pub(super) fn button(
     id: impl Into<SharedString>,
@@ -11,8 +12,8 @@ pub(super) fn button(
     p: Palette,
 ) -> Stateful<Div> {
     let id = id.into();
-    div()
-        .id(id.clone()).accessibility_id(id.to_string()).role(Role::Button)
+    mac::style_button(div().id(id.clone()), p.into(), mac::ButtonKind::Default)
+        .accessibility_id(id.to_string()).role(Role::Button)
         .flex_none()
         .rounded(px(6.))
         .bg(p.control)
@@ -21,7 +22,6 @@ pub(super) fn button(
         .text_size(px(12.))
         .text_color(p.text)
         .cursor_pointer()
-        .hover(move |s| s.bg(p.fill_hover))
         .child(label.into())
 }
 pub(super) fn state(link: &Link, zh: bool) -> &'static str {

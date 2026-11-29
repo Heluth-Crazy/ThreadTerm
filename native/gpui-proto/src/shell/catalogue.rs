@@ -512,6 +512,7 @@ impl Shell {
                 Some(path.clone()),
             ),
             MenuTarget::Session(_) => unreachable!("sessions have settle and manage actions"),
+            MenuTarget::Tab(_) => unreachable!("tabs never render catalogue row actions"),
         };
         let focused = keyboard && self.catalogue_state.selected_row.as_deref() == Some(key.as_str());
         let button = |action: &str, title: &'static str| {

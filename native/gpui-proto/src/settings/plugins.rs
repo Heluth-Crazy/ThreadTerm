@@ -32,7 +32,7 @@ impl Dialog {
                 )),
             );
         let header = card(p).child(row().child(labels(tr(zh,"插件","Plugins"),tr(zh,"从此目录安装用户插件。启用插件前会显示它可能运行的命令。","Install user plugins in this directory. ThreadTerm shows commands a plugin may run before you enable it."),p)).child(actions)).child(hint(string(&data,"directory").to_owned(),p));
-        let mut body=column().child(self.indexed_card("plugin-list", header));
+        let mut body = column().child(self.indexed_card("plugin-list", header));
         for plugin in items(&data["plugins"]) {
             let id = string(plugin, "id").to_owned();
             let on = plugin["enabled"] == true;

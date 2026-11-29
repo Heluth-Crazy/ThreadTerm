@@ -93,7 +93,7 @@ impl Shell {
         let p = self.p;
         let id = id.clone();
         Some(
-            div()
+            threadterm_mac::popover(p.into())
                 .id("follow-progress")
                 .accessibility_id("follow-progress")
                 .role(Role::Button)
@@ -105,17 +105,12 @@ impl Shell {
                 .max_w(px(420.))
                 .px(px(12.))
                 .py(px(7.))
-                .rounded(px(8.))
-                .bg(p.raised)
-                .border_1()
-                .border_color(p.border)
-                .shadow_md()
                 .text_size(px(12.5))
                 .text_color(p.text)
                 .cursor_pointer()
-                .hover(move |s| s.bg(p.fill_hover))
-                .active(move |s| s.bg(p.fill_selected))
-                .focus_visible(move |s| s.border_2().border_color(p.primary))
+                .hover(move |s| s.bg(threadterm_mac::Tokens::from(p).menu_fill().blend(p.fill_hover)))
+                .active(move |s| s.bg(threadterm_mac::Tokens::from(p).menu_fill().blend(p.fill_selected)))
+                .focus_visible(move |s| threadterm_mac::focus_ring(s, p.into()))
                 .on_click(cx.listener(move |shell, _, w, cx| {
                     shell.progress_notice = None;
                     shell.open_session(id.clone(), w, cx);

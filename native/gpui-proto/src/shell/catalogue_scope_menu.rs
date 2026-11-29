@@ -7,6 +7,7 @@
 use super::*;
 use crate::icon;
 use serde_json::json;
+use threadterm_mac as mac;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CatalogueFold {
@@ -63,25 +64,11 @@ impl Shell {
             .unwrap_or(7);
 
         let row = move |id: SharedString, label: String, selected: bool| {
-            div()
-                .id(id.clone())
+            mac::menu_item(id.clone(), label.clone(), p.into(), selected, false)
                 .accessibility_id(id)
-                .role(Role::MenuItem)
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(move |s| s.border_2().border_color(p.primary))
                 .aria_label(label.clone())
-                .h(px(24.))
-                .px(px(8.))
-                .rounded(px(5.))
-                .flex()
-                .items_center()
-                .gap(px(9.))
-                .cursor_pointer()
-                .when(selected, move |element| element.bg(p.fill_selected))
-                .hover(move |element| element.bg(p.fill_hover))
         };
-        let divider = || div().h(px(1.)).my(px(4.)).bg(p.border);
+        let divider = || mac::separator(p.into());
 
         let at = self
             .catalogue_state
@@ -94,7 +81,7 @@ impl Shell {
                 .position(at)
                 .snap_to_window_with_margin(px(8.))
                 .child(
-                    div()
+                    mac::menu(p.into())
                         .id("catalog-scope-menu")
                         .accessibility_id("catalog-scope-menu")
                         .role(Role::Menu)
@@ -106,12 +93,6 @@ impl Shell {
                         .max_h(px(400.).min(viewport.height - px(16.)))
                         .max_w(viewport.width - px(16.))
                         .overflow_y_scroll()
-                        .p(px(5.))
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(p.border)
-                        .bg(p.control)
-                        .shadow_md()
                         .child(
                             row(
                                 "catalog-add-project".into(),
@@ -160,73 +141,77 @@ impl Shell {
                             .child(icon("folder", 14., p.muted))
                             .child(div().min_w_0().truncate().child(project_name))
                         }))
-                        .when(self.catalogue_state.mode == super::sidebar_modes::SidebarMode::Worktree, |menu| menu
-                        .child(divider())
-                        .child(
-                            div()
-                                .px(px(8.))
-                                .py(px(3.))
-                                .text_size(px(11.))
-                                .text_color(p.muted)
-                                .child(if zh {
-                                    "目录显示"
-                                } else {
-                                    "Catalogue display"
-                                }),
-                        )
-                        .child(
-                            row(
-                                "catalog-fold-collapse".into(),
-                                if zh { "全部收起" } else { "Collapse all" }.into(),
-                                false,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.apply_catalogue_fold(CatalogueFold::Collapse, cx);
-                            }))
-                            .child(icon("chevron-right", 14., p.muted))
-                            .child(if zh {
-                                "全部收起"
-                            } else {
-                                "Collapse all"
-                            }),
-                        )
-                        .child(
-                            row(
-                                "catalog-fold-current".into(),
-                                if zh {
-                                    "只展开当前"
-                                } else {
-                                    "Expand current only"
-                                }
-                                .into(),
-                                false,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.apply_catalogue_fold(CatalogueFold::Current, cx);
-                            }))
-                            .child(icon("target", 14., p.muted))
-                            .child(if zh {
-                                "只展开当前"
-                            } else {
-                                "Expand current only"
-                            }),
-                        )
-                        .child(
-                            row(
-                                "catalog-fold-expand".into(),
-                                if zh { "全部展开" } else { "Expand all" }.into(),
-                                false,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.apply_catalogue_fold(CatalogueFold::Expand, cx);
-                            }))
-                            .child(icon("chevron-down", 14., p.muted))
-                            .child(if zh {
-                                "全部展开"
-                            } else {
-                                "Expand all"
-                            }),
-                        )
+                        .when(
+                            self.catalogue_state.mode
+                                == super::sidebar_modes::SidebarMode::Worktree,
+                            |menu| {
+                                menu.child(divider())
+                                    .child(
+                                        div()
+                                            .px(px(8.))
+                                            .py(px(3.))
+                                            .text_size(px(11.))
+                                            .text_color(p.muted)
+                                            .child(if zh {
+                                                "目录显示"
+                                            } else {
+                                                "Catalogue display"
+                                            }),
+                                    )
+                                    .child(
+                                        row(
+                                            "catalog-fold-collapse".into(),
+                                            if zh { "全部收起" } else { "Collapse all" }.into(),
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.apply_catalogue_fold(CatalogueFold::Collapse, cx);
+                                        }))
+                                        .child(icon("chevron-right", 14., p.muted))
+                                        .child(if zh {
+                                            "全部收起"
+                                        } else {
+                                            "Collapse all"
+                                        }),
+                                    )
+                                    .child(
+                                        row(
+                                            "catalog-fold-current".into(),
+                                            if zh {
+                                                "只展开当前"
+                                            } else {
+                                                "Expand current only"
+                                            }
+                                            .into(),
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.apply_catalogue_fold(CatalogueFold::Current, cx);
+                                        }))
+                                        .child(icon("target", 14., p.muted))
+                                        .child(if zh {
+                                            "只展开当前"
+                                        } else {
+                                            "Expand current only"
+                                        }),
+                                    )
+                                    .child(
+                                        row(
+                                            "catalog-fold-expand".into(),
+                                            if zh { "全部展开" } else { "Expand all" }.into(),
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.apply_catalogue_fold(CatalogueFold::Expand, cx);
+                                        }))
+                                        .child(icon("chevron-down", 14., p.muted))
+                                        .child(if zh {
+                                            "全部展开"
+                                        } else {
+                                            "Expand all"
+                                        }),
+                                    )
+                            },
                         )
                         .child(divider())
                         .child(

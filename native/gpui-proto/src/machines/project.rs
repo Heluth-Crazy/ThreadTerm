@@ -1,6 +1,7 @@
 use super::*;
 use gpui_kit::{component::input::Input, prelude::FluentBuilder as _};
 use settings::button;
+use threadterm_mac as mac;
 
 #[derive(serde::Deserialize, Default)]
 struct DirectoryList {
@@ -107,12 +108,13 @@ impl Render for ProjectForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let zh = self.store.read(cx).zh();
         let p = self.p;
-        div()
-            .id("host-project-form")
+        mac::dialog(
+            "host-project-form",
+            if zh { "添加项目" } else { "Add project" },
+            p.into(),
+        )
             .on_click(|_, _, cx| cx.stop_propagation())
             .w(px(390.))
-            .rounded(px(10.))
-            .bg(p.raised)
             .p(px(18.))
             .flex()
             .flex_col()
@@ -168,16 +170,12 @@ impl Render for ProjectForm {
     }
 }
 pub fn project_overlay(form: Entity<ProjectForm>, cx: &mut Context<Shell>) -> impl IntoElement {
-    div()
+    mac::scrim()
         .id("host-project-scrim")
-        .occlude()
-        .absolute()
-        .inset_0()
-        .bg(hsla(0., 0., 0., 0.35))
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(110.))
+        .pt(px(mac::SHEET_TOP))
         .on_click(cx.listener(|s, _, _, cx| {
             s.project_form = None;
             cx.notify();

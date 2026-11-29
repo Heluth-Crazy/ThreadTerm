@@ -42,7 +42,7 @@ impl Dialog {
                 "The composer's + menu and right-click menu insert these snippets at the caret.",
             ),
             p,
-            ));
+        ));
         for (i, m) in list.iter().enumerate() {
             let mut r = row().child(labels(m.title.clone(), m.text.clone(), p));
             for (action, cn, en) in [
@@ -102,7 +102,7 @@ impl Dialog {
                     p,
                 ))
             }
-            c = c.child(
+            c = c.child(row().child(div().flex_1()).child(
                 button("quick-add", tr(zh, "添加快捷消息", "Add quick message"), p).when(
                     list.len() < 50,
                     |v| {
@@ -119,7 +119,7 @@ impl Dialog {
                         }))
                     },
                 ),
-            );
+            ));
         }
         self.indexed_card("quick-add", c)
     }

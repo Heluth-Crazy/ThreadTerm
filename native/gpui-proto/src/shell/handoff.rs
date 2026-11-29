@@ -10,6 +10,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use serde_json::{Value, json};
 use std::{collections::HashMap, time::Duration};
 use threadterm_client::protocol::Session;
+use threadterm_mac as mac;
 
 fn tr(zh: bool, en: &'static str, cn: &'static str) -> &'static str {
     if zh { cn } else { en }
@@ -478,49 +479,37 @@ impl HandoffDialog {
         cx: &mut Context<Self>,
     ) -> gpui_kit::base::Button {
         let p = self.p;
+        let tokens: mac::Tokens = p.into();
         let handle = (id != "handoff-pair")
             .then(|| self.handles.get(&action))
             .flatten()
             .cloned();
         let small = matches!(action, Control::Send(_) | Control::Retry);
-        gpui_kit::base::Button::new(SharedString::from(id.clone()))
-            .focusable(handle.is_some())
-            .accessibility_id(SharedString::from(id))
-            .role(Role::Button)
-            .aria_label(label.to_string())
-            .flex_none()
-            .h(px(if small { 24. } else { 28. }))
-            .px(px(if small { 8. } else { 10. }))
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(12.))
-            .text_color(if primary { p.on_accent } else { p.primary })
-            .when(primary, |el| el.bg(p.primary))
-            .when(action == Control::Done, |el| {
-                el.bg(p.control).text_color(p.text)
-            })
-            .hover(move |s| {
-                if primary {
-                    s.opacity(0.88)
-                } else {
-                    s.bg(p.fill_hover)
-                }
-            })
-            .when_some(handle.clone(), |el, h| el.track_focus(&h).tab_stop(true))
-            .focus_visible(move |el| {
-                el.border_1()
-                    .border_color(if primary { p.on_accent } else { p.primary })
-            })
-            .cursor_pointer()
-            .child(label.to_string())
-            .on_click(cx.listener(move |v, _, w, cx| {
-                if let Some(h) = &handle {
-                    h.focus(w, cx);
-                }
-                v.activate(action.clone(), w, cx);
-            }))
+        mac::button(
+            SharedString::from(id.clone()),
+            label,
+            tokens,
+            if primary {
+                mac::ButtonKind::Primary
+            } else if action == Control::Manage {
+                mac::ButtonKind::Ghost
+            } else {
+                mac::ButtonKind::Default
+            },
+        )
+        .focusable(handle.is_some())
+        .accessibility_id(SharedString::from(id))
+        .aria_label(label.to_string())
+        .h(px(if small { 24. } else { mac::BUTTON_HEIGHT }))
+        .px(px(if small { 8. } else { 10. }))
+        .text_size(px(12.))
+        .when_some(handle.clone(), |el, h| el.track_focus(&h).tab_stop(true))
+        .on_click(cx.listener(move |v, _, w, cx| {
+            if let Some(h) = &handle {
+                h.focus(w, cx);
+            }
+            v.activate(action.clone(), w, cx);
+        }))
     }
 }
 

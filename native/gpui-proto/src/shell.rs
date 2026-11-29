@@ -190,6 +190,11 @@ pub struct Shell {
     menu_idle: Option<String>,
     /// The rename or delete dialog a menu opened.
     dialog: Option<Dialog>,
+    /// Stable tab stops for generic catalogue sheets. Handoff owns its richer
+    /// control set and keeps its dedicated focus cycle.
+    dialog_action_focus: FocusHandle,
+    dialog_cancel_focus: FocusHandle,
+    dialog_primary_focus: FocusHandle,
     /// A refused menu action, shown for a few seconds.
     menu_issue: Option<String>,
     neutral_notice: bool,
@@ -436,6 +441,9 @@ impl Shell {
             menu_height: Default::default(),
             menu_idle: None,
             dialog: None,
+            dialog_action_focus: cx.focus_handle().tab_stop(true),
+            dialog_cancel_focus: cx.focus_handle().tab_stop(true),
+            dialog_primary_focus: cx.focus_handle().tab_stop(true),
             menu_issue: None,
             neutral_notice: false,
             menu_issue_task: None,
@@ -1133,6 +1141,9 @@ impl Shell {
         WorkbenchTheme {
             dark: p.dark,
             background: p.editor,
+            raised: p.raised,
+            control: p.control,
+            on_accent: p.on_accent,
             panel: if p.dark && p.bg == Palette::dark().bg { rgb(0x232325).into() } else if !p.dark && p.bg == Palette::light().bg { rgb(0xf6f6f8).into() } else { p.bg }, // parity-p3
             text: p.text,
             muted: p.muted,
@@ -1822,7 +1833,7 @@ impl Render for Shell {
             });
         let root = self.track_content_drag(div(), viewport, workspace_width, cx);
         self.track_drawer_resize(root,body_height,cx)
-            .key_context("ThreadTerm")
+            .key_context(if self.dialog.is_some() { "ThreadTerm CatalogueSheet" } else { "ThreadTerm" })
             .relative()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.remember_focus(window, cx);
@@ -1966,13 +1977,14 @@ impl Render for Shell {
             )
             .when_some(menu, |this, menu| this.child(menu))
             .when_some(dialog, |this, dialog| this.child(dialog))
+            .when_some(self.render_dirty_panel_close(cx), |root, dialog| root.child(dialog))
             .when_some(self.render_notifications(cx), |this, popover| {
                 this.child(popover)
             })
             .when_some(self.render_command(window, cx), |this, command| {
                 this.child(command)
             })
-            .when_some(self.render_config(cx), |this, config| this.child(config))
+            .when_some(self.render_config(window, cx), |this, config| this.child(config))
             .when_some(self.render_progress(cx), |el, notice| el.child(notice)) // ux-w1
             .when_some(self.archive_notice(cx), |el, notice| el.child(notice)) // ux-w1
             .when_some(issue, |this, issue| this.child(issue))
@@ -1982,7 +1994,7 @@ impl Render for Shell {
             .when_some(self.render_header_branch_menu(window, cx), |root, menu| {
                 root.child(menu)
             })
-            .when_some(self.render_run_editor(cx), |this, editor| {
+            .when_some(self.render_run_editor(window, cx), |this, editor| {
                 this.child(editor)
             })
             .when_some(self.render_run_menu(window, cx), |this, menu| {
@@ -1994,21 +2006,18 @@ impl Render for Shell {
                     .or_else(|| self.picker.clone().map(Into::into)),
                 |this, picker| {
                     this.child(
-                        div()
+                        threadterm_mac::scrim()
                             .id("picker-scrim")
-                            .occlude()
-                            .absolute()
-                            .inset_0()
-                            .bg(hsla(0., 0., 0., 0.35))
                             .flex()
                             .justify_center()
-                            .pt(px(120.))
+                            .items_start()
+                            .pt(px(threadterm_mac::SHEET_TOP))
                             .on_click(cx.listener(|this, _, _, cx| this.close_picker(cx)))
                             .child(
-                                div()
+                                threadterm_mac::sheet_slide("new-session-sheet-in", div()
                                     .id("picker")
                                     .on_click(|_, _, cx| cx.stop_propagation())
-                                    .child(picker),
+                                    .child(picker)),
                             ),
                     )
                 },

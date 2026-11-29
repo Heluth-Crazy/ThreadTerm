@@ -21,6 +21,7 @@ use threadterm_client::protocol::{Session, group::GroupSummary};
 
 use super::{Page, Shell};
 use crate::{icon, sidebar};
+use threadterm_mac as mac;
 
 actions!(threadterm, [OpenCommand]);
 
@@ -749,8 +750,8 @@ impl Shell {
         let zh = self.zh;
         let rows = self.visible(cx);
         let active = command.active.min(rows.len().saturating_sub(1));
-        let selection_bg: Hsla = rgb(if p.dark { 0x243b55 } else { 0xe8f1ff }).into();
-        let selection_fg: Hsla = rgb(if p.dark { 0xd9e9ff } else { 0x173b64 }).into();
+        let selection_bg = p.primary;
+        let selection_fg = p.on_accent;
         let mut list = div()
             .id("command-results")
             .accessibility_id("command-results")
@@ -809,20 +810,16 @@ impl Shell {
                     .flex_none()
                     .h(px(34.))
                     .px(px(10.))
-                    .rounded(px(7.))
+                    .rounded(px(8.))
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .when(!disabled, |b| b.cursor_pointer())
                     .when(disabled, |b| b.opacity(0.5))
-                    .border_l_2()
-                    .border_color(transparent_black())
                     .when(selected, |row| {
-                        row.bg(selection_bg)
-                            .border_color(p.primary)
-                            .text_color(selection_fg)
+                        row.bg(selection_bg).text_color(selection_fg)
                     })
-                    .active(move |style| style.bg(p.fill_selected))
+                    .active(move |style| style.bg(selection_bg).text_color(selection_fg))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered
                             && let Some(command) = this.command.as_mut()
@@ -838,13 +835,13 @@ impl Shell {
                     .map(|this| match &entry.provider {
                         Some(provider) => this.child(crate::settings::terminal_icons::mark(
                             provider,
-                            16.,
+                            18.,
                             p,
                             &self.store.read(cx).settings,
                         )),
                         None => this.child({
                             let color = if selected { selection_fg } else { p.muted };
-                            let glyph = tool_icon(entry.glyph, 16., color);
+                            let glyph = tool_icon(entry.glyph, 18., color);
                             // In these 13 px Chinese tool labels, the ink centre sits
                             // one pixel above the midpoint of the 34 px menu row.
                             if zh
@@ -927,24 +924,18 @@ impl Shell {
                 .flex()
                 .justify_center()
                 .items_start()
-                // The desktop CSS anchors at 13% then translates the dialog in
-                // its overlay. Its measured 900px capture is y=225, which is
-                // the equivalent direct GPUI placement.
-                .pt(window.viewport_size().height * 0.25)
+                // Spotlight stays near the top of the window, independent of
+                // the dialog/sheet anchor below the toolbar.
+                .pt(window.viewport_size().height * 0.13)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| this.close_command(cx)),
                 )
                 .child(
-                    div()
+                    mac::palette(p.into())
                         .id("command")
                         .w(px(620.).min(window.viewport_size().width - px(32.)))
                         .max_h(px(560.))
-                        .rounded(px(14.))
-                        .bg(super::menus::menu_fill(p))
-                        .shadow(super::menus::menu_shadow(p, true))
-                        .flex()
-                        .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                             match event.keystroke.key.as_str() {
@@ -971,12 +962,6 @@ impl Shell {
                                 .items_center()
                                 .border_b_1()
                                 .border_color(p.border)
-                                .when(
-                                    command.input.read(cx).focus_handle(cx).is_focused(window),
-                                    |field| {
-                                        field.border_b_2().border_color(p.primary.opacity(0.45))
-                                    },
-                                )
                                 .child(
                                     div().flex_1().min_w_0().child(
                                         Input::new(&command.input)
@@ -994,7 +979,7 @@ impl Shell {
                         .child(
                             div()
                                 .h(px(32.))
-                                .px(px(14.))
+                                .px(px(20.))
                                 .border_t_1()
                                 .border_color(p.border)
                                 .flex()
@@ -1008,11 +993,6 @@ impl Shell {
                                 .child(foot(if zh { "Enter 打开" } else { "Enter Open" }))
                                 .child(foot(if zh { "Esc 关闭" } else { "Esc Close" })),
                         ),
-                )
-                .with_animation(
-                    "command-appear",
-                    Animation::new(std::time::Duration::from_millis(120)),
-                    |overlay, progress| overlay.opacity(progress),
                 )
                 .into_any_element(),
         )
@@ -1087,7 +1067,7 @@ impl Shell {
                     }),
                 )
                 .child(
-                    div()
+                    mac::popover(p.into())
                         .id("notifications")
                         .accessibility_id("notifications")
                         .role(Role::Menu)
@@ -1097,11 +1077,6 @@ impl Shell {
                         .top(px(54.))
                         .w(px(340.))
                         .p(px(5.))
-                        .rounded(px(9.))
-                        .bg(super::menus::menu_fill(p))
-                        .shadow(super::menus::menu_shadow(p, false))
-                        .flex()
-                        .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()

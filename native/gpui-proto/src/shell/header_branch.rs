@@ -1,5 +1,6 @@
 use super::*;
 use gpui_kit::component::input::{Input, InputState};
+use threadterm_mac as mac;
 
 pub(super) struct HeaderBranchMenu {
     scope: WbScope,
@@ -180,7 +181,11 @@ impl Shell {
                                 ))
                             })
                             .collect();
-                        menu.active = menu.branches.iter().position(|(name, _)| Some(name) == menu.current.as_ref()).unwrap_or(0);
+                        menu.active = menu
+                            .branches
+                            .iter()
+                            .position(|(name, _)| Some(name) == menu.current.as_ref())
+                            .unwrap_or(0);
                         menu.scroll.scroll_to_item(menu.active + 1);
                     }
                     Err(error) => menu.issue = Some(error.to_string()),
@@ -201,18 +206,8 @@ impl Shell {
         let zh = self.zh;
         let scope = menu.scope.clone();
         let at = menu.anchor;
-        let row = |id: SharedString| {
-            div()
-                .id(id)
-                .h(px(28.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .gap(px(7.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.fill_hover))
-                .active(move |s| s.bg(p.fill_selected))
+        let row = |id: SharedString, label: SharedString, active: bool| {
+            mac::menu_item(id, label, p.into(), active, false)
         };
         let branches = &menu.branches;
         let branch_input = menu.branch.clone();
@@ -242,7 +237,7 @@ impl Shell {
                         .position(at)
                         .snap_to_window_with_margin(px(8.))
                         .child(
-                            div()
+                            mac::menu(p.into())
                                 .id("header-branch-menu")
                                 .w(px(320.))
                                 .max_h(height)
@@ -250,10 +245,6 @@ impl Shell {
                                 .track_scroll(&scroll)
                                 .track_focus(&list_focus)
                                 .tab_stop(true)
-                                .p(px(6.))
-                                .rounded(px(9.))
-                                .bg(p.control)
-                                .shadow_md()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .capture_key_down(cx.listener(
                                     move |this, event: &KeyDownEvent, window, cx| {
@@ -301,8 +292,6 @@ impl Shell {
                                         cx.stop_propagation();
                                     },
                                 ))
-                                .flex()
-                                .flex_col()
                                 .gap(px(4.))
                                 .child(
                                     div()
@@ -323,15 +312,19 @@ impl Shell {
                                     )
                                 })
                                 .children(branches.iter().enumerate().map(|(index, (name, _))| {
-                                    row(SharedString::from(format!("header-branch-{name}")))
-                                        .accessibility_id(format!("header-branch-{name}"))
-                                        .role(Role::MenuItem)
-                                        .aria_label(name.clone())
-                                        .when(active == index, |row| row.bg(p.fill_selected))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.activate_header_branch(index, window, cx)
-                                        }))
-                                        .child(icon(
+                                    row(
+                                        SharedString::from(format!("header-branch-{name}")),
+                                        name.clone().into(),
+                                        active == index,
+                                    )
+                                    .accessibility_id(format!("header-branch-{name}"))
+                                    .role(Role::MenuItem)
+                                    .aria_label(name.clone())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.activate_header_branch(index, window, cx)
+                                    }))
+                                    .child(mac::menu_ink(
+                                        icon(
                                             if menu.current.as_ref() == Some(name) {
                                                 "check"
                                             } else {
@@ -339,10 +332,13 @@ impl Shell {
                                             },
                                             13.,
                                             p.muted,
-                                        ))
-                                        .child(name.clone())
+                                        ),
+                                        p.muted,
+                                        active == index,
+                                    ))
+                                    .child(name.clone())
                                 }))
-                                .child(div().h(px(1.)).my(px(3.)).bg(p.border))
+                                .child(mac::separator(p.into()))
                                 .child(
                                     div()
                                         .px(px(6.))
@@ -372,24 +368,37 @@ impl Shell {
                                     )
                                 })
                                 .child(
-                                    row("header-create-worktree".into())
-                                        .role(Role::Button)
-                                        .accessibility_id("header-create-worktree")
-                                        .focusable()
-                                        .tab_stop(true)
-                                        .focus_visible(move |style| {
-                                            style.border_2().border_color(p.primary)
-                                        })
-                                        .opacity(if creating { 0.5 } else { 1. })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.create_header_worktree(scope.clone(), cx)
-                                        }))
-                                        .child(icon("plus", 13., p.muted))
-                                        .child(if zh {
+                                    row(
+                                        "header-create-worktree".into(),
+                                        if zh {
                                             "新建工作树"
                                         } else {
                                             "Create worktree"
-                                        }),
+                                        }
+                                        .into(),
+                                        false,
+                                    )
+                                    .role(Role::Button)
+                                    .accessibility_id("header-create-worktree")
+                                    .focusable(true)
+                                    .tab_stop(true)
+                                    .focus_visible(move |style| {
+                                        style.border_2().border_color(p.primary)
+                                    })
+                                    .opacity(if creating { 0.5 } else { 1. })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.create_header_worktree(scope.clone(), cx)
+                                    }))
+                                    .child(mac::menu_ink(
+                                        icon("plus", 13., p.muted),
+                                        p.muted,
+                                        false,
+                                    ))
+                                    .child(if zh {
+                                        "新建工作树"
+                                    } else {
+                                        "Create worktree"
+                                    }),
                                 )
                                 .with_animation(
                                     "header-branch-fade",

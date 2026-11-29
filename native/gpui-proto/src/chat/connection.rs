@@ -219,18 +219,13 @@ impl ChatView {
                 .when(details_open && !raw_details.is_empty(), |s| {
                     s.child(
                         deferred(
-                            div()
+                            threadterm_mac::popover(p.into())
                                 .absolute()
                                 .top_full()
                                 .right(px(0.))
                                 .mt(px(4.))
                                 .w(px(360.))
                                 .p(px(10.))
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(p.border)
-                                .bg(p.raised)
-                                .shadow_md()
                                 .text_size(px(11.5))
                                 .text_color(p.muted)
                                 .on_key_down(cx.listener({
@@ -314,8 +309,8 @@ impl ChatView {
             .flex_none()
             .child(trigger)
             .when(open, |d| {
-                let mut card = div()
-                    .id("connection-details")
+                let mut card = threadterm_mac::popover(p.into())
+                    .id("connection-details").aria_label(if zh { "连接详情" } else { "Connection details" })
                     .occlude()
                     .role(Role::Dialog)
                     .p(px(12.))
@@ -323,11 +318,6 @@ impl ChatView {
                     .flex()
                     .flex_col()
                     .gap(px(7.))
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.control)
-                    .rounded(px(12.))
-                    .shadow_md()
                     .text_size(px(12.))
                     .text_color(p.text)
                     .on_mouse_down_out(cx.listener(|s, _, _, cx| {

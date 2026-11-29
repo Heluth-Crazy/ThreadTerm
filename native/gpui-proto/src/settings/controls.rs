@@ -1,4 +1,5 @@
 use super::*;
+use threadterm_mac as mac;
 impl Dialog {
     pub(super) fn controls(&mut self, zh: bool, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = self.p;
@@ -46,8 +47,8 @@ impl Dialog {
             .when(highlighted, |button| {
                 button.border_2().border_color(p.primary)
             })
-            .w(px(190.))
-            .min_h(px(32.))
+            .w(px(154.))
+            .min_h(px(26.))
             .justify_start()
             .on_click(cx.listener(move |s, _, w, cx| {
                 s.popup = Some(key.into());
@@ -56,6 +57,7 @@ impl Dialog {
             }));
             shortcuts = shortcuts.child(
                 row()
+                    .min_h(px(42.))
                     .when(key == "showMainWindow", |row| {
                         row.pb(px(12.)).border_b_1().border_color(p.border)
                     })
@@ -71,27 +73,35 @@ impl Dialog {
                 let mut next = note.clone();
                 next[id] = json!(!on);
                 let name = tr(zh, cn, en);
-                row().child(name.to_owned()).child(self.settings_toggle(
-                    id,
-                    name,
-                    on,
-                    json!({"notifications":next}),
-                    enabled,
-                    cx,
-                ))
+                row()
+                    .min_h(px(42.))
+                    .child(name.to_owned())
+                    .child(self.settings_toggle(
+                        id,
+                        name,
+                        on,
+                        json!({"notifications":next}),
+                        enabled,
+                        cx,
+                    ))
             };
         let notifications=card(p).child(labels(tr(zh,"通知","Notifications"),tr(zh,"ThreadTerm 在后台时显示；点击通知会打开对应会话。你在 ThreadTerm 里时，由待处理和应用内提醒告诉你。","Shown while ThreadTerm is in the background; click one to open its session. While you are in ThreadTerm, the inbox and in-app banners tell you instead."),p))
             .child(switch("native","允许系统通知","Allow system notifications",false,true,cx))
+            .child(mac::inset_separator(p.into()))
             .child(switch("attention","需要你处理（批准、等待、失败）","Needs your attention (approvals, waiting, failures)",true,native,cx))
+            .child(mac::inset_separator(p.into()))
             .child(switch("completed","完成（回复、终端结束）","Finished (replies, ended terminals)",true,native,cx))
+            .child(mac::inset_separator(p.into()))
             .child(switch("sound","播放提示音","Play a sound",false,native,cx))
             .child(div().flex().child(button("test-notification",tr(zh,"发送测试通知","Send test notification"),p).on_click(cx.listener(move|s,_,_,cx|{
                 let sent = native && s.shell.upgrade().is_some_and(|sh| sh.read(cx).test_notification("ThreadTerm",tr(zh,"测试通知","Test notification")));
                 s.issue=Some(tr(zh,if sent{"测试通知已发送。"}else{"未发送测试通知。"},if sent{"Test notification sent."}else{"Test notification was not sent."}).into());cx.notify()
             }))));
         let island=card(p).child(labels(tr(zh,"任务岛","Task island"),tr(zh,"ThreadTerm 在后台时，在屏幕顶部显示运行中和需要你处理的任务。","While ThreadTerm is in the background, the top of the screen shows what is running and what needs you."),p))
-            .child(switch("island","任务岛","Task island",true,true,cx)).child(switch("islandAlert","需要你处理时展开提醒","Expand when something needs you",true,true,cx))
+            .child(switch("island","任务岛","Task island",true,true,cx)).child(mac::inset_separator(p.into())).child(switch("islandAlert","需要你处理时展开提醒","Expand when something needs you",true,true,cx))
+            .child(mac::inset_separator(p.into()))
             .child(switch("islandToasts","任务岛显示时也弹出系统通知","Also show system notifications while the island is on",false,native,cx))
+            .child(mac::inset_separator(p.into()))
             .child(switch("taskbarBadge","任务栏图标显示运行和待处理状态","Show running and needs-you on the taskbar icon",true,true,cx));
         let light = settings.lightweight_mode;
         let title = tr(zh, "轻量模式", "Lightweight mode");
@@ -111,41 +121,80 @@ impl Dialog {
         let login_start = crate::desktop_preferences::login_start_enabled().unwrap_or(false);
         let login_anchor = self.scroll_anchor("login-start");
         let login_highlighted = self.target_is("login-start");
-        let login_toggle = toggle("login-start", tr(zh,"登录时启动","Start at sign-in"), login_start, p)
-            .anchor_scroll(Some(login_anchor))
-            .when(login_highlighted, |d| d.bg(p.primary.opacity(0.28)).border_2().border_color(p.primary))
-            .on_click(cx.listener(move |s,_,_,cx| {
-                match crate::desktop_preferences::set_login_start(!login_start) {
-                    Ok(()) => s.issue = None,
-                    Err(error) => s.issue = Some(error.to_string()),
-                }
-                cx.notify();
-            }));
+        let login_toggle = toggle(
+            "login-start",
+            tr(zh, "登录时启动", "Start at sign-in"),
+            login_start,
+            p,
+        )
+        .anchor_scroll(Some(login_anchor))
+        .when(login_highlighted, |d| {
+            d.bg(p.primary.opacity(0.28))
+                .border_2()
+                .border_color(p.primary)
+        })
+        .on_click(cx.listener(move |s, _, _, cx| {
+            match crate::desktop_preferences::set_login_start(!login_start) {
+                Ok(()) => s.issue = None,
+                Err(error) => s.issue = Some(error.to_string()),
+            }
+            cx.notify();
+        }));
         let start_anchor = self.scroll_anchor("start-in-tray");
         let start_highlighted = self.target_is("start-in-tray");
         let start_root = native_root.clone();
-        let start_toggle = toggle("start-in-tray", tr(zh,"启动到托盘","Start in tray"), desktop.start_in_tray, p)
-            .anchor_scroll(Some(start_anchor))
-            .when(start_highlighted, |d| d.bg(p.primary.opacity(0.28)).border_2().border_color(p.primary))
-            .when_some(start_root, |d, root| d.on_click(cx.listener(move |s,_,_,cx| {
-                match crate::desktop_preferences::Preferences::update(&root, crate::desktop_preferences::Preference::StartInTray, !desktop.start_in_tray) {
+        let start_toggle = toggle(
+            "start-in-tray",
+            tr(zh, "启动到托盘", "Start in tray"),
+            desktop.start_in_tray,
+            p,
+        )
+        .anchor_scroll(Some(start_anchor))
+        .when(start_highlighted, |d| {
+            d.bg(p.primary.opacity(0.28))
+                .border_2()
+                .border_color(p.primary)
+        })
+        .when_some(start_root, |d, root| {
+            d.on_click(cx.listener(move |s, _, _, cx| {
+                match crate::desktop_preferences::Preferences::update(
+                    &root,
+                    crate::desktop_preferences::Preference::StartInTray,
+                    !desktop.start_in_tray,
+                ) {
                     Ok(_) => s.issue = None,
                     Err(error) => s.issue = Some(error.to_string()),
                 }
                 cx.notify();
-            })));
+            }))
+        });
         let close_anchor = self.scroll_anchor("close-to-tray");
         let close_highlighted = self.target_is("close-to-tray");
-        let close_toggle = toggle("close-to-tray", tr(zh,"关闭到托盘","Close to tray"), desktop.close_to_tray, p)
-            .anchor_scroll(Some(close_anchor))
-            .when(close_highlighted, |d| d.bg(p.primary.opacity(0.28)).border_2().border_color(p.primary))
-            .when_some(native_root, |d, root| d.on_click(cx.listener(move |s,_,_,cx| {
-                match crate::desktop_preferences::Preferences::update(&root, crate::desktop_preferences::Preference::CloseToTray, !desktop.close_to_tray) {
+        let close_toggle = toggle(
+            "close-to-tray",
+            tr(zh, "关闭到托盘", "Close to tray"),
+            desktop.close_to_tray,
+            p,
+        )
+        .anchor_scroll(Some(close_anchor))
+        .when(close_highlighted, |d| {
+            d.bg(p.primary.opacity(0.28))
+                .border_2()
+                .border_color(p.primary)
+        })
+        .when_some(native_root, |d, root| {
+            d.on_click(cx.listener(move |s, _, _, cx| {
+                match crate::desktop_preferences::Preferences::update(
+                    &root,
+                    crate::desktop_preferences::Preference::CloseToTray,
+                    !desktop.close_to_tray,
+                ) {
                     Ok(_) => s.issue = None,
                     Err(error) => s.issue = Some(error.to_string()),
                 }
                 cx.notify();
-            })));
+            }))
+        });
         let startup = card(p)
             .child(labels(tr(zh,"启动与托盘","Startup & tray"),tr(zh,"这些选项只保存在这台电脑上。启动到托盘只在登录启动时生效。","These choices are saved only on this computer. Start in tray applies to sign-in launches."),p))
             .child(row().child(tr(zh,"登录时启动","Start at sign-in")).child(login_toggle))

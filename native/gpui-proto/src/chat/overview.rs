@@ -1240,7 +1240,7 @@ impl ChatView {
                     ),
             );
         }
-        div()
+        threadterm_mac::popover(p.into())
             .id("overview-message-popover")
             .accessibility_id("overview-message-popover")
             .role(Role::Dialog)
@@ -1250,18 +1250,6 @@ impl ChatView {
                 "Message navigation"
             })
             .w(px(width))
-            .rounded(px(12.))
-            .border_1()
-            .border_color(p.border)
-            .bg(if p.dark { p.raised } else { p.control })
-            .shadow(vec![BoxShadow {
-                color: hsla(0., 0., 0., 0.18),
-                offset: point(px(0.), px(6.)),
-                blur_radius: px(20.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
-            .occlude()
             .when_some(
                 self.overview.message_navigation_focus.as_ref(),
                 |popover, focus| {

@@ -105,6 +105,7 @@ pub struct RunState {
     editor: Option<RunEditor>,
     recents: BTreeMap<RunScope, Vec<String>>,
     failures: BTreeMap<RunScope, (RunEntry, String)>,
+    expanded_error: Option<(RunScope, String)>,
     /// A stop/restart is in flight for this scope.  Keeping it distinct from a
     /// launch prevents a double click from sending two ordered mutations.
     control: Option<(RunScope, u64)>,
@@ -293,6 +294,7 @@ impl RunState {
     }
     pub(super) fn dismiss(&mut self) {
         self.menu = None;
+        self.expanded_error = None;
         self.search = None;
     }
     /// Scope changes invalidate every result whose user intent belonged to the
@@ -1387,15 +1389,7 @@ impl Shell {
                     };
                     if previous != Some(group) {
                         list = list.child(
-                            div()
-                                .h(px(22.))
-                                .flex_none()
-                                .px(px(8.))
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.))
-                                .text_color(p.muted)
-                                .child(group.to_owned()),
+                            threadterm_mac::menu_header(group.to_owned(), p.into()),
                         );
                         previous = Some(group);
                     }
@@ -1431,21 +1425,9 @@ impl Shell {
                         _ => ("▶", p.text),
                     };
                     list = list.child(
-                        div()
-                            .id(format!("run-{i}"))
-                            .accessibility_id(format!("run-{i}"))
-                            .role(Role::ListBoxOption)
-                            .aria_label(entry.name.clone())
-                            .aria_selected(active)
-                            .h(px(27.))
-                            .flex_none()
-                            .px(px(8.))
-                            .rounded(px(5.))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .cursor_pointer()
-                            .when(active, |el| el.bg(p.fill_selected))
+                        threadterm_mac::menu_item(SharedString::from(format!("run-{i}")), entry.name.clone(), p.into(), active, false)
+                            .accessibility_id(format!("run-{i}")).role(Role::ListBoxOption)
+                            .aria_selected(active).focusable(false)
                             .on_hover(cx.listener(move |s, on: &bool, _, cx| {
                                 if *on
                                     && let Some(search) = &mut s.runs.search
@@ -1463,7 +1445,8 @@ impl Shell {
                                     .flex_none()
                                     .w(px(14.))
                                     .text_size(px(12.))
-                                    .text_color(color)
+                                    .text_color(if active { white() } else { color })
+                                    .group_hover("mac-menu-row", |s| s.text_color(white()))
                                     .child(mark),
                             )
                             .child(
@@ -1482,7 +1465,8 @@ impl Shell {
                                     .truncate()
                                     .font_family(crate::MONO_FONT)
                                     .text_size(px(11.))
-                                    .text_color(p.muted)
+                                    .text_color(if active { white() } else { p.muted })
+                                    .group_hover("mac-menu-row", |s| s.text_color(white()))
                                     .child(entry.command.clone()),
                             ),
                     );
@@ -1497,24 +1481,11 @@ impl Shell {
                 }
             }
         }
-        let footer_button = |id: &'static str| {
-            div()
-                .id(id)
-                .accessibility_id(id)
-                .role(Role::Button)
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(move |style| style.border_2().border_color(p.primary))
+        let footer_button = |id: &'static str, label: &'static str, glyph| {
+            threadterm_mac::menu_item(id, label, p.into(), false, false)
                 .flex_1()
-                .h(px(24.))
-                .px(px(6.))
-                .rounded(px(5.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.fill_hover))
-                .active(move |s| s.bg(p.fill_selected))
+                .child(threadterm_mac::menu_ink(icon(glyph, 12., p.muted), p.muted, false))
+                .child(label)
         };
         // Operational actions sit ahead of the filtered picker.  A launch
         // failure intentionally omits this strip: its first actionable row is
@@ -1532,47 +1503,23 @@ impl Shell {
             let tip = shortcut
                 .map(|key| format!("{label} · {key}"))
                 .unwrap_or_else(|| label.clone());
-            div()
-                .id(id)
-                .accessibility_id(id)
-                .role(Role::Button)
-                .aria_label(tip.clone())
+            threadterm_mac::button(id, label, p.into(), threadterm_mac::ButtonKind::Ghost)
+                .accessibility_id(id).accessibility_label(tip.clone()).flex_1().px(px(4.)).text_size(px(11.))
                 .tooltip(move |w, cx| crate::tooltip(tip.clone(), w, cx))
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(move |style| style.border_2().border_color(p.primary))
-                .flex_1()
-                .h(px(26.))
-                .px(px(4.))
-                .rounded(px(5.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_size(px(11.))
-                .hover(move |style| style.bg(p.fill_hover))
-                .active(move |style| style.bg(p.fill_selected))
-                .child(label)
         };
         let at = self
             .run_anchor
             .get()
             .map(|b| point(b.left(), b.bottom() + px(5.)))
             .unwrap_or(point(px(8.), px(46.)));
-        let card = div()
-            .id("run-menu")
+        let card = threadterm_mac::menu(p.into())
+            .id("run-menu").role(Role::Menu)
             .accessibility_id("run-menu")
             .track_focus(&menu_focus)
             .tab_stop(true)
             .w(px(360.).min(window.viewport_size().width - px(16.)))
             .max_h((window.viewport_size().height - px(16.)).min(px(488.)))
-            .p(px(5.))
-            .flex()
-            .flex_col()
             .text_size(px(12.))
-            .bg(super::menus::menu_fill(p))
-            .rounded(px(9.))
-            .shadow(super::menus::menu_shadow(p, false))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .capture_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
                 let key = e.keystroke.key.as_str();
@@ -1602,16 +1549,9 @@ impl Shell {
             .when(show_search, |card| {
                 card.when_some(search, |card, search| {
                     card.child(
-                        div()
-                            .flex_none()
-                            .h(px(21.))
-                            .mb(px(5.))
-                            .border_1()
-                            .border_color(p.primary.opacity(0.68))
-                            .rounded(px(6.))
-                            .bg(p.control)
-                            .flex()
-                            .items_center()
+                        threadterm_mac::field(p.into()).flex_none().mb(px(5.))
+                            .when(window.last_input_was_keyboard() && search.input.read(cx).focus_handle(cx).is_focused(window),
+                                |el| threadterm_mac::focus_ring(el, p.into()))
                             .child(
                                 Input::new(&search.input)
                                     .appearance(false)
@@ -1712,24 +1652,12 @@ impl Shell {
                     .border_color(p.border)
                     .flex()
                     .child(
-                        footer_button("run-new-command")
-                            .on_click(cx.listener(|s, _, w, cx| s.open_run_editor(w, cx)))
-                            .child(icon("plus", 12., p.muted))
-                            .child(if zh {
-                                "新建命令…"
-                            } else {
-                                "New command…"
-                            }),
+                        footer_button("run-new-command", if zh { "新建命令…" } else { "New command…" }, "plus")
+                            .on_click(cx.listener(|s, _, w, cx| s.open_run_editor(w, cx))),
                     )
                     .child(
-                        footer_button("run-open-view")
-                            .on_click(cx.listener(|s, _, w, cx| s.open_run_menu(w, cx)))
-                            .child(icon("play", 12., p.muted))
-                            .child(if zh {
-                                "选择命令"
-                            } else {
-                                "Choose command"
-                            }),
+                        footer_button("run-open-view", if zh { "选择命令" } else { "Choose command" }, "play")
+                            .on_click(cx.listener(|s, _, w, cx| s.open_run_menu(w, cx))),
                     ),
             );
         Some(
@@ -1809,11 +1737,18 @@ impl Shell {
             })
             .map(|session| session.id.clone());
         let has_output_session = output_session.is_some();
+        let detail = (scope.clone(), reason.clone());
+        let expanded = self.runs.expanded_error.as_ref() == Some(&detail);
+        let summary = if zh {
+            format!("{label}，请重试或查看输出。")
+        } else {
+            format!("{label}. Retry or view the output.")
+        };
         div()
             .id("run-error")
             .accessibility_id("run-error")
             .role(Role::Alert)
-            .aria_label(format!("{label} · {reason}"))
+            .aria_label(summary.clone())
             .px(px(10.))
             .py(px(10.))
             .flex()
@@ -1823,84 +1758,80 @@ impl Shell {
                 div()
                     .text_size(px(12.5))
                     .text_color(p.danger)
-                    .child(format!("{label} · {reason}")),
+                    .child(summary),
             )
+            .child(
+                threadterm_mac::button(
+                    "run-error-details",
+                    if zh { "详情" } else { "Details" },
+                    p.into(),
+                    threadterm_mac::ButtonKind::Ghost,
+                )
+                .aria_expanded(expanded)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.runs.expanded_error = if expanded { None } else { Some(detail.clone()) };
+                    cx.notify();
+                })),
+            )
+            .when(expanded, |el| {
+                el.child(div().text_color(p.muted).text_size(px(12.)).child(reason))
+            })
             .child(
                 div()
                     .flex()
                     .gap(px(6.))
                     .child(
-                        div()
-                            .id("run-retry")
-                            .accessibility_id("run-retry")
-                            .role(Role::Button)
-                            .focusable()
-                            .tab_stop(true)
-                            .focus_visible(move |style| style.border_2().border_color(p.primary))
-                            .aria_label(if zh { "重试" } else { "Retry" })
-                            .flex_1()
-                            .h(px(26.))
-                            .rounded(px(5.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(p.fill_hover))
-                            .active(move |style| style.bg(p.fill_selected))
-                            .on_click(cx.listener(move |this, _, _, cx| match retry.clone() {
-                                Some(entry) => this.run(scope.clone(), entry, cx),
-                                None => {
-                                    this.runs.next_ticket += 1;
-                                    let ticket = this.runs.next_ticket;
-                                    this.runs.menu = Some(RunMenu {
-                                        scope: scope.clone(),
-                                        ticket,
-                                        view: RunMenuView::Loading,
-                                    });
-                                    this.load_run_entries(scope.clone(), Some(ticket), cx);
-                                    cx.notify();
-                                }
-                            }))
-                            .child(if zh { "重试" } else { "Retry" }),
+                        threadterm_mac::button(
+                            "run-retry",
+                            if zh { "重试" } else { "Retry" },
+                            p.into(),
+                            threadterm_mac::ButtonKind::Default,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(move |this, _, _, cx| match retry.clone() {
+                            Some(entry) => this.run(scope.clone(), entry, cx),
+                            None => {
+                                this.runs.next_ticket += 1;
+                                let ticket = this.runs.next_ticket;
+                                this.runs.menu = Some(RunMenu {
+                                    scope: scope.clone(),
+                                    ticket,
+                                    view: RunMenuView::Loading,
+                                });
+                                this.load_run_entries(scope.clone(), Some(ticket), cx);
+                                cx.notify();
+                            }
+                        })),
                     )
                     .child(
-                        div()
-                            .id("run-view-output")
-                            .accessibility_id("run-view-output")
-                            .role(Role::Button)
-                            .focusable()
-                            .tab_stop(true)
-                            .focus_visible(move |style| style.border_2().border_color(p.primary))
-                            .aria_label(if zh { "查看输出" } else { "View output" })
-                            .flex_1()
-                            .h(px(26.))
-                            .rounded(px(5.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(p.fill_hover))
-                            .active(move |style| style.bg(p.fill_selected))
-                            .when_some(output_session, |button, session_id| {
-                                button.on_click(cx.listener(move |this, _, window, cx| {
-                                    this.runs.dismiss();
-                                    this.open_run_output(session_id.clone(), window, cx);
-                                }))
-                            })
-                            .when(!has_output_session, |button| {
-                                button
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.runs.dismiss();
-                                        this.open_run_menu(window, cx);
-                                    }))
-                            })
-                            .child(if zh { "查看输出" } else { "View output" }),
+                        threadterm_mac::button(
+                            "run-view-output",
+                            if zh { "查看输出" } else { "View output" },
+                            p.into(),
+                            threadterm_mac::ButtonKind::Default,
+                        )
+                        .flex_1()
+                        .when_some(output_session, |button, session_id| {
+                            button.on_click(cx.listener(move |this, _, window, cx| {
+                                this.runs.dismiss();
+                                this.open_run_output(session_id.clone(), window, cx);
+                            }))
+                        })
+                        .when(!has_output_session, |button| {
+                            button.on_click(cx.listener(|this, _, window, cx| {
+                                this.runs.dismiss();
+                                this.open_run_menu(window, cx);
+                            }))
+                        }),
                     ),
             )
             .into_any_element()
     }
-
-    pub(super) fn render_run_editor(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_run_editor(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let editor = self.runs.editor.as_ref()?;
         let p = self.p;
         let zh = self.zh;
@@ -1908,54 +1839,46 @@ impl Shell {
             ("task", if zh { "任务" } else { "Task" }),
             ("service", if zh { "服务" } else { "Service" }),
         ];
-        let actions = div()
-            .mt(px(6.))
-            .flex()
-            .justify_end()
-            .gap(px(8.))
+        let title = if zh { "新建命令" } else { "New command" };
+        let save = match (zh, editor.busy) {
+            (true, true) => "正在保存…",
+            (false, true) => "Saving…",
+            (true, false) => "保存",
+            (false, false) => "Save",
+        };
+        let actions = threadterm_mac::dialog_footer()
+            .p_0()
             .child(
-                div()
-                    .id("run-editor-cancel")
-                    .h(px(28.))
-                    .px(px(10.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .hover(move |v| v.bg(p.fill_hover))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.runs.editor = None;
-                        cx.notify();
-                    }))
-                    .child(if zh { "取消" } else { "Cancel" }),
+                threadterm_mac::button(
+                    "run-editor-cancel",
+                    if zh { "取消" } else { "Cancel" },
+                    p.into(),
+                    threadterm_mac::ButtonKind::Default,
+                )
+                .disabled(editor.busy)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.runs.editor = None;
+                    cx.notify();
+                })),
             )
             .child(
-                div()
-                    .id("run-editor-save")
-                    .h(px(28.))
-                    .px(px(10.))
-                    .rounded(px(5.))
-                    .bg(p.primary)
-                    .text_color(p.on_accent)
-                    .cursor_pointer()
-                    .opacity(if editor.busy { 0.5 } else { 1. })
-                    .on_click(cx.listener(|this, _, _, cx| this.save_run_editor(cx)))
-                    .child(if editor.busy {
-                        if zh { "正在保存…" } else { "Saving…" }
-                    } else if zh {
-                        "保存"
-                    } else {
-                        "Save"
-                    }),
+                threadterm_mac::button(
+                    "run-editor-save",
+                    save,
+                    p.into(),
+                    threadterm_mac::ButtonKind::Primary,
+                )
+                .disabled(editor.busy)
+                .on_click(cx.listener(|this, _, _, cx| this.save_run_editor(cx))),
             );
-        let form = div()
-            .id("run-editor")
+        let form = threadterm_mac::dialog("run-editor", title, p.into())
             .w(px(480.))
-            .max_h(px(620.))
+            .max_w_full()
+            .max_h(
+                (window.viewport_size().height - px(threadterm_mac::SHEET_TOP + 12.)).max(px(1.)),
+            )
             .overflow_y_scroll()
             .p(px(16.))
-            .rounded(px(10.))
-            .bg(p.raised)
-            .border_1()
-            .border_color(p.border)
             .on_click(|_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
@@ -1984,46 +1907,42 @@ impl Shell {
             }))
             .child(Input::new(&editor.cwd))
             .child(
-                div()
-                    .flex()
-                    .gap(px(6.))
-                    .children(kinds.into_iter().map(|(kind, label)| {
-                        let selected = editor.kind == kind;
-                        div()
-                            .id(SharedString::from(format!("run-kind-{kind}")))
-                            .h(px(26.))
-                            .px(px(9.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .bg(if selected { p.fill_selected } else { p.soft })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(editor) = this.runs.editor.as_mut() {
-                                    editor.kind = kind.into();
-                                }
-                                cx.notify();
-                            }))
-                            .child(label)
-                    })),
+                threadterm_mac::segment_track(p.into()).children(kinds.into_iter().map(
+                    |(kind, label)| {
+                        threadterm_mac::segment(
+                            SharedString::from(format!("run-kind-{kind}")),
+                            label,
+                            p.into(),
+                            editor.kind == kind,
+                        )
+                        .disabled(editor.busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(editor) = this.runs.editor.as_mut() {
+                                editor.kind = kind.into();
+                            }
+                            cx.notify();
+                        }))
+                    },
+                )),
             )
             .when_some(editor.issue.clone(), |el, issue| {
                 el.child(div().text_size(px(12.)).text_color(p.danger).child(issue))
             })
             .child(actions);
         Some(
-            div()
+            threadterm_mac::scrim()
                 .id("run-editor-scrim")
-                .absolute()
-                .inset_0()
-                .bg(hsla(0., 0., 0., 0.35))
                 .flex()
                 .items_start()
                 .justify_center()
-                .pt(px(110.))
+                .pt(px(threadterm_mac::SHEET_TOP))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.runs.editor = None;
-                    cx.notify();
+                    if this.runs.editor.as_ref().is_some_and(|form| !form.busy) {
+                        this.runs.editor = None;
+                        cx.notify();
+                    }
                 }))
-                .child(form)
+                .child(threadterm_mac::sheet_slide("run-editor-in", form))
                 .into_any_element(),
         )
     }

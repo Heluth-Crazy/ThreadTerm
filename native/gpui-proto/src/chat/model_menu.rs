@@ -770,24 +770,14 @@ pub(crate) fn render<H: Host>(host: &H, window: &mut Window, cx: &mut Context<H>
                 input.marked_text_range(window, cx).is_some()
             })
     });
-    let mut menu = div()
-        .id("model-menu")
+    let mut menu = threadterm_mac::menu(p.into()).id("model-menu")
         .when(!composing, |el| el.key_context("ChatModelKeys"))
         .accessibility_id("model-menu")
         .role(Role::Group)
         .w(px(300.))
         .max_w_full()
         .max_h(max_height)
-        .p(px(6.))
-        .flex()
-        .flex_col()
         .gap(px(3.))
-        .rounded(px(10.))
-        .bg(p.raised)
-        .border_1()
-        .border_color(p.border)
-        .shadow_lg()
-        .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .capture_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
             if key(this, e, w, cx) {
@@ -803,20 +793,9 @@ pub(crate) fn render<H: Host>(host: &H, window: &mut Window, cx: &mut Context<H>
         }));
     if page != Page::Main && !repair {
         menu = menu.child(
-            div()
-                .id("model-menu-back")
+            threadterm_mac::menu_item("model-menu-back", tr(zh, "返回会话选项", "Back to session options"), p.into(), false, false)
                 .accessibility_id("model-menu-back")
-                .role(Role::Button)
-                .aria_label(tr(zh, "返回会话选项", "Back to session options"))
-                .h(px(28.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(9.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.fill_hover))
-                .text_size(px(12.))
-                .child(icon("arrow-left", 14., p.muted))
+                .child(threadterm_mac::menu_ink(icon("arrow-left", 14., p.muted), p.muted, false))
                 .child(tr(zh, "返回会话选项", "Back to session options"))
                 .on_click(
                     cx.listener(|this, _, w, cx| apply(this, Action::Open(Page::Main), w, cx)),
@@ -824,17 +803,9 @@ pub(crate) fn render<H: Host>(host: &H, window: &mut Window, cx: &mut Context<H>
         );
     } else if let Some(input) = &host.menu().search {
         menu = menu.child(
-            div()
-                .flex_none()
-                .h(px(28.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(9.))
-                .rounded(px(6.))
-                .bg(p.bg)
-                .border_1()
-                .border_color(p.border)
+            threadterm_mac::field(p.into()).flex_none().gap(px(9.))
+                .when(window.last_input_was_keyboard() && input.read(cx).focus_handle(cx).is_focused(window),
+                    |frame| threadterm_mac::focus_ring(frame, p.into()))
                 .child(icon("search", 14., p.muted).relative().top(px(0.5)))
                 .child(
                     div().flex_1().min_w_0().child(
@@ -892,13 +863,7 @@ pub(crate) fn render<H: Host>(host: &H, window: &mut Window, cx: &mut Context<H>
             .collect();
         if section.layout == Layout::Segmented {
             children.push(
-                div()
-                    .h(px(30.))
-                    .p(px(2.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.))
-                    .bg(p.soft)
+                threadterm_mac::segment_track(p.into())
                     .children(entries)
                     .into_any_element(),
             );
@@ -963,29 +928,11 @@ fn model_row<H: Host>(host: &H, row: &Row, layout: Layout, cx: &mut Context<H>) 
     let provider = source.provider.to_owned();
     let icon_offset =
         super::model_icon_offset(&row.title, if layout == Layout::Models { 1.5 } else { 0.5 });
-    let mut el = div()
-        .id(SharedString::from(id.clone()))
-        .accessibility_id(id.clone())
-        .role(Role::Button)
-        .aria_label(format!("{} {}", row.title, row.summary).trim().to_owned())
-        .focusable()
-        .tab_stop(true)
-        .min_w_0()
-        .rounded(px(5.))
-        .flex()
-        .items_center()
-        .gap(px(9.))
-        .text_size(px(12.))
-        .text_color(p.text)
-        .when(compact, |s| s.flex_1().h(px(26.)).justify_center())
-        .when(!compact, |s| s.flex_none().h(px(30.)).px(px(8.)))
-        .when(active, |s| s.bg(p.fill_selected))
-        .when(compact && row.selected, |s| {
-            s.bg(p.raised).text_color(p.primary)
-        })
-        .hover(move |s| s.bg(p.fill_hover))
-        .focus_visible(move |s| s.border_1().border_color(p.primary))
-        .cursor_pointer()
+    let mut el = threadterm_mac::menu_item(SharedString::from(id.clone()),
+        format!("{} {}", row.title, row.summary).trim().to_owned(), p.into(), active, false)
+        .accessibility_id(id.clone()).role(Role::Button).min_w_0()
+        .when(compact, |s| s.flex_1().px(px(4.)).rounded(px(threadterm_mac::radius::SEGMENT)).justify_center())
+        .when(compact && row.selected && !active, |s| s.bg(p.control).text_color(p.primary))
         .on_click(cx.listener(move |this, _, w, cx| {
             this.menu_mut().active = Some(id.clone());
             apply(this, action.clone(), w, cx);
@@ -1001,7 +948,7 @@ fn model_row<H: Host>(host: &H, row: &Row, layout: Layout, cx: &mut Context<H>) 
         );
     }
     if let Some(glyph) = row.glyph {
-        el = el.child(icon(glyph, 14., p.muted));
+        el = el.child(threadterm_mac::menu_ink(icon(glyph, 14., p.muted), p.muted, active));
     }
     el = el.child(
         div()
@@ -1012,22 +959,18 @@ fn model_row<H: Host>(host: &H, row: &Row, layout: Layout, cx: &mut Context<H>) 
     );
     if row.recommended {
         el = el.child(
-            div()
+            threadterm_mac::menu_ink(div(), p.muted, active)
                 .rounded_full()
                 .px(px(5.))
                 .text_size(px(11.))
-                .text_color(p.muted)
                 .bg(p.soft)
                 .child(tr(zh, "推荐", "Recommended")),
         );
     }
     if !row.summary.is_empty() {
         el = el.child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_size(px(11.))
-                .text_color(p.muted)
+            threadterm_mac::menu_ink(div(), p.muted, active)
+                .min_w_0().truncate().text_size(px(11.))
                 .child(row.summary.clone()),
         );
     }
@@ -1048,7 +991,7 @@ fn model_row<H: Host>(host: &H, row: &Row, layout: Layout, cx: &mut Context<H>) 
                     .child(div().size(px(10.)).rounded_full().bg(p.on_accent)),
             );
     } else if matches!(row.action, Action::Open(_)) {
-        el = el.child(icon("chevron-right", 14., p.muted));
+        el = el.child(threadterm_mac::menu_ink(icon("chevron-right", 14., p.muted), p.muted, active));
     } else {
         el = el.role(Role::RadioButton).aria_toggled(if row.selected {
             Toggled::True
@@ -1057,7 +1000,7 @@ fn model_row<H: Host>(host: &H, row: &Row, layout: Layout, cx: &mut Context<H>) 
         });
         if row.selected && !compact {
             el = el.child(
-                icon("check", 14., p.primary)
+                threadterm_mac::menu_ink(icon("check", 14., p.primary), p.primary, active)
                     .relative()
                     .top(icon_offset),
             );

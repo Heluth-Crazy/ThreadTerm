@@ -44,7 +44,24 @@ impl Render for WorkbenchLanding {
         let p = self.p;
         let store = self.store.read(cx);
         let zh = store.zh();
-        let content =
+        let content = if store.loaded && store.projects.is_empty() && store.sessions.is_empty() {
+            let shell = self.shell.clone();
+            let title = if zh {
+                "选择项目目录"
+            } else {
+                "Choose project directory"
+            };
+            div().my_auto().max_w_full().flex().flex_col().items_center().gap(px(12.))
+                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD)
+                    .child(if zh { "欢迎使用 ThreadTerm" } else { "Welcome to ThreadTerm" }))
+                .child(div().text_size(px(13.)).text_color(p.muted)
+                    .child(if zh { "选择一个本地目录以开始。选择目录不会运行命令。" }
+                        else { "Choose a local directory to get started. Choosing a directory runs no commands." }))
+                .child(threadterm_mac::button("welcome-choose-project", title, p.into(), threadterm_mac::ButtonKind::Primary)
+                    .accessibility_id("welcome-choose-project").on_click(move |_, window, cx| {
+                        let _ = shell.update(cx, |s, cx| s.add_project(window, cx));
+                    }))
+        } else {
             div()
                 .w(px(680.))
                 .max_w_full()
@@ -55,7 +72,8 @@ impl Render for WorkbenchLanding {
                 .flex()
                 .flex_col()
                 .child(self.draft.clone())
-                .child(self.session_summary(cx));
+                .child(self.session_summary(cx))
+        };
         div()
             .id("workbench-landing")
             .accessibility_id("workbench-landing")
