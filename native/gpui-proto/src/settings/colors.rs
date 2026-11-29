@@ -25,6 +25,25 @@ fn normalize(s: &str) -> Option<String> {
         format!("#{s}")
     })
 }
+// The release runtime stores only six-digit custom colours. Leaving a
+// translucent preset border inherited preserves its alpha on every surface.
+fn edit_token(tokens: &mut Value, key: &str, input: &str) -> bool {
+    if let Some(value) = normalize(input) {
+        tokens[key] = json!(value);
+        return true;
+    }
+    if key == "border"
+        && let Some(base) = tokens["base"].as_str().and_then(theme::preset)
+        && let Some(border) = base.colors["border"].as_str()
+        && border.len() == 9
+        && input.trim().eq_ignore_ascii_case(border)
+        && let Some(map) = tokens.as_object_mut()
+    {
+        map.remove(key);
+        return true;
+    }
+    false
+}
 fn copy_name(name: &str, themes: &Value) -> String {
     let root = name.split(" (custom").next().unwrap_or(name);
     (1..)
@@ -83,7 +102,10 @@ fn color_pack(text: &str) -> anyhow::Result<Value> {
             "Invalid theme name"
         );
         for (k, _, _, _) in ROLES {
-            if (k == "sidebar" || k == "editor") && theme[k].is_null() {
+            if theme[k].is_null()
+                && (matches!(k, "sidebar" | "editor")
+                    || (k == "border" && theme["base"].as_str().and_then(theme::preset).is_some()))
+            {
                 continue;
             }
             anyhow::ensure!(
@@ -101,9 +123,7 @@ impl Dialog {
             return;
         }
         for (key, _, _, _) in ROLES {
-            if let Some(value) = normalize(&self.value(&format!("color-{key}"), cx)) {
-                tokens[key] = json!(value);
-            }
+            edit_token(&mut tokens, key, &self.value(&format!("color-{key}"), cx));
         }
         let mut settings = self.store.read(cx).settings.clone();
         settings
@@ -226,13 +246,12 @@ impl Dialog {
             return;
         }
         for (k, _, _, _) in ROLES {
-            let Some(v) = normalize(&self.value(&format!("color-{k}"), cx)) else {
+            if !edit_token(&mut tokens, k, &self.value(&format!("color-{k}"), cx)) {
                 self.issue =
                     Some(tr(zh, "请输入 #rrggbb 或 #rgb。", "Enter #rrggbb or #rgb.").into());
                 cx.notify();
                 return;
-            };
-            tokens[k] = json!(v)
+            }
         }
         themes[&name] = tokens;
         self.patch_then(
@@ -272,8 +291,9 @@ impl Dialog {
         for (key, _, cn, en) in ROLES {
             let id = format!("color-{key}");
             let input = self.field(&id, "", w, cx);
-            let color = normalize(input.read(cx).value().as_ref())
-                .and_then(|c| theme::hex(&c))
+            let color = theme::surface_color(input.read(cx).value().as_ref())
+                .map(crate::palette::packed)
+                .or_else(|| normalize(input.read(cx).value().as_ref()).and_then(|v| theme::hex(&v)))
                 .unwrap_or_default();
             let picker = self
                 .color_pickers
@@ -574,6 +594,15 @@ impl Dialog {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copied_preset_border_can_remain_translucent_or_be_overridden() {
+        let mut tokens = super::json!({"base":"code-blue-dark", "border":"#010203"});
+        assert!(super::edit_token(&mut tokens, "border", "#ffffff14"));
+        assert!(tokens.get("border").is_none());
+        assert!(super::edit_token(&mut tokens, "border", "#141414"));
+        assert_eq!(tokens["border"], "#141414");
+        assert!(!super::edit_token(&mut tokens, "border", "#112233aa"));
+    }
     use super::{color_pack, export_color_pack, json, normalize};
     #[test]
     fn exported_colors_do_not_leave_dangling_background_references() {
