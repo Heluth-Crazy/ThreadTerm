@@ -113,6 +113,37 @@ struct FilterOption {
     selected: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BrowseFilters {
+    scope: CatalogScope,
+    project: Option<String>,
+    directory: Option<String>,
+    status: Option<String>,
+    intent: Option<String>,
+}
+
+impl BrowseFilters {
+    fn capture(
+        scope: CatalogScope,
+        project: Option<String>,
+        directory: Option<String>,
+        status: Option<String>,
+        intent: Option<String>,
+    ) -> Self {
+        Self {
+            scope,
+            project,
+            directory,
+            status,
+            intent,
+        }
+    }
+
+    fn global_search() -> Self {
+        Self::capture(CatalogScope::All, None, None, None, None)
+    }
+}
+
 pub struct TerminalsPage {
     store: Entity<Store>,
     shell: WeakEntity<Shell>,
@@ -132,6 +163,7 @@ pub struct TerminalsPage {
     directory: Option<String>,
     status: Option<String>,
     intent: Option<String>,
+    saved_search_filters: Option<BrowseFilters>, // ux2-d
     popup: Option<CatalogPopup>,
     card_menu: Option<String>,
     card_menu_above: bool,
@@ -183,6 +215,7 @@ impl TerminalsPage {
             }),
             cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.restore_browse_filters_if_search_cleared(cx);
                     this.restart_search(cx);
                 }
             }),
@@ -206,6 +239,7 @@ impl TerminalsPage {
             directory: None,
             status: None,
             intent: None,
+            saved_search_filters: None,
             popup: None,
             card_menu: None,
             card_menu_above: false,
@@ -237,11 +271,39 @@ impl TerminalsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.scope = CatalogScope::All;
+        let filters = BrowseFilters::capture(
+            self.scope,
+            self.project.clone(),
+            self.directory.clone(),
+            self.status.clone(),
+            self.intent.clone(),
+        );
+        if self.saved_search_filters.is_none() {
+            self.saved_search_filters = Some(filters);
+        }
+        self.apply_browse_filters(BrowseFilters::global_search());
         self.search
             .update(cx, |input, cx| input.set_value(query, window, cx));
         self.restart_search(cx);
         cx.notify();
+    }
+
+    fn restore_browse_filters_if_search_cleared(&mut self, cx: &mut Context<Self>) {
+        if !self.search.read(cx).value().is_empty() {
+            return;
+        }
+        let Some(filters) = self.saved_search_filters.take() else {
+            return;
+        };
+        self.apply_browse_filters(filters);
+    }
+
+    fn apply_browse_filters(&mut self, filters: BrowseFilters) {
+        self.scope = filters.scope;
+        self.project = filters.project;
+        self.directory = filters.directory;
+        self.status = filters.status;
+        self.intent = filters.intent;
     }
 
     /// Starts a new search epoch. Empty queries intentionally do no transcript
@@ -378,6 +440,7 @@ impl TerminalsPage {
         value: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.saved_search_filters = None;
         match popup {
             CatalogPopup::Project => {
                 self.project = value;
@@ -394,6 +457,7 @@ impl TerminalsPage {
         cx.notify();
     }
     fn set_scope(&mut self, scope: CatalogScope, cx: &mut Context<Self>) {
+        self.saved_search_filters = None;
         self.scope = scope;
         self.popup = None;
         self.selected.clear();
@@ -1313,39 +1377,38 @@ impl TerminalsPage {
                 });
             }),
         );
-        for (name, label, patch) in [
-            (
-                "pin",
-                if session.pinned {
-                    if zh { "取消固定" } else { "Unpin" }
-                } else if zh {
-                    "固定"
-                } else {
-                    "Pin"
-                },
-                json!({"pinned": !session.pinned}),
-            ),
-            (
-                "bookmark",
-                if session.bookmarked {
+        {
+            let label = if session.pinned {
+                if zh { "取消固定" } else { "Unpin" }
+            } else if zh {
+                "固定到侧栏"
+            } else {
+                "Pin to sidebar"
+            };
+            let patch = json!({"pinned": !session.pinned});
+            let (page, session) = (page.clone(), session.clone());
+            menu = menu.child(
+                menu_row("terminal-pin".into(), label, false, p)
+                    .when(busy, |row| row.opacity(0.4))
+                    .on_click(move |_, _, cx| {
+                        if !busy {
+                            let _ = page.update(cx, |page, cx| {
+                                page.organize(session.clone(), patch.clone(), cx)
+                            });
+                        }
+                    }),
+            );
+        }
+        if session.bookmarked {
+            let (page, session) = (page.clone(), session.clone());
+            menu = menu.child(
+                menu_row(
+                    "terminal-remove-bookmark".into(),
                     if zh {
                         "移除书签"
                     } else {
                         "Remove bookmark"
-                    }
-                } else if zh {
-                    "书签"
-                } else {
-                    "Bookmark"
-                },
-                json!({"bookmarked": !session.bookmarked}),
-            ),
-        ] {
-            let (page, session) = (page.clone(), session.clone());
-            menu = menu.child(
-                menu_row(
-                    SharedString::from(format!("terminal-{name}")),
-                    label,
+                    },
                     false,
                     p,
                 )
@@ -1353,18 +1416,18 @@ impl TerminalsPage {
                 .on_click(move |_, _, cx| {
                     if !busy {
                         let _ = page.update(cx, |page, cx| {
-                            page.organize(session.clone(), patch.clone(), cx)
+                            page.organize(session.clone(), json!({"bookmarked": false}), cx)
                         });
                     }
                 }),
             );
         }
         let (archive_page, archive_session) = (page.clone(), session.clone());
-        let active = catalog_active(session) && !session.archived;
+        let archived = self.store.read(cx).page_visibility(session) == "archived";
         menu = menu.child(
             menu_row(
                 "terminal-archive".into(),
-                if session.archived {
+                if archived {
                     if zh { "取消归档" } else { "Unarchive" }
                 } else if zh {
                     "归档"
@@ -1374,12 +1437,24 @@ impl TerminalsPage {
                 false,
                 p,
             )
-            .when(active || busy, |row| row.opacity(0.4))
+            .when(busy, |row| row.opacity(0.4))
             .on_click(move |_, _, cx| {
-                if !active && !busy {
-                    let patch = json!({"archived": !archive_session.archived});
+                if !busy {
                     let _ = archive_page.update(cx, |page, cx| {
-                        page.organize(archive_session.clone(), patch, cx)
+                        if page.card_menu.as_deref() != Some(&archive_session.id) {
+                            return;
+                        }
+                        page.card_menu = None;
+                        let shell = page.shell.clone();
+                        let id = archive_session.id.clone();
+                        let _ = shell.update(cx, |shell, cx| {
+                            if archived {
+                                shell.unsettle(&id, cx); // ux2-d
+                            } else {
+                                shell.settle(&id, cx); // ux2-d
+                            }
+                        });
+                        cx.notify();
                     });
                 }
             }),
@@ -1391,9 +1466,9 @@ impl TerminalsPage {
                 if session.followed {
                     if zh { "取消关注" } else { "Unfollow" }
                 } else if zh {
-                    "关注"
+                    "关注关键进展"
                 } else {
-                    "Follow"
+                    "Follow key updates"
                 },
                 session.followed,
                 p,
@@ -2961,6 +3036,7 @@ impl Render for TerminalsPage {
                             )
                             .on_click(move |_, window, cx| {
                                 let _ = empty_page.update(cx, |page, cx| {
+                                    page.saved_search_filters = None;
                                     page.project = None;
                                     page.directory = None;
                                     page.status = None;
@@ -3869,9 +3945,9 @@ fn catalog_date(value: &str, zh: bool) -> String {
 #[cfg(test)]
 pub(super) mod tests {
     use super::{
-        CatalogPreview, CatalogScope, catalog_summary, catalogue_scope_options, chat_preview,
-        clean_output, group_preview_page, intent_label, latest_line, matching_sentence,
-        search_epoch_matches, status_word_for_kinds,
+        BrowseFilters, CatalogPreview, CatalogScope, catalog_summary, catalogue_scope_options,
+        chat_preview, clean_output, group_preview_page, intent_label, latest_line,
+        matching_sentence, search_epoch_matches, status_word_for_kinds,
     };
     use crate::widgets_status::StatusWord;
     use serde_json::json;
@@ -3942,6 +4018,26 @@ pub(super) mod tests {
         assert!(search_epoch_matches(7, "needle", 7, "needle"));
         assert!(!search_epoch_matches(8, "needle", 7, "needle"));
         assert!(!search_epoch_matches(7, "new", 7, "needle"));
+    }
+
+    #[test]
+    fn palette_searches_both_projects_and_preserves_the_browse_filter_for_return() {
+        let browse = BrowseFilters::capture(
+            CatalogScope::Chat,
+            Some("project-a".into()),
+            Some("d:/work/a".into()),
+            Some("idle".into()),
+            Some("fix".into()),
+        );
+        let global = BrowseFilters::global_search();
+
+        assert_eq!(global.project, None, "project-b must remain searchable");
+        assert_eq!(global.scope, CatalogScope::All);
+        assert_eq!(global.directory, None);
+        assert_eq!(global.status, None);
+        assert_eq!(global.intent, None);
+        assert_eq!(browse.project.as_deref(), Some("project-a"));
+        assert_eq!(browse.scope, CatalogScope::Chat);
     }
 
     #[test]

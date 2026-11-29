@@ -171,7 +171,8 @@ impl Shell {
 
     /// Archive the session and its delegated group without touching their processes.
     /// A running process stays available after its catalogue row moves to 已归档.
-    pub(super) fn settle(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn settle(&mut self, id: &str, cx: &mut Context<Self>) {
+        // ux2-d
         self.archive(group(id, &self.sessions), None, cx);
     }
 
@@ -277,7 +278,8 @@ impl Shell {
     }
 
     /// Restore an archived group to the tree without changing its processes.
-    pub(super) fn unsettle(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn unsettle(&mut self, id: &str, cx: &mut Context<Self>) {
+        // ux2-d
         let ids = self
             .settle_notice
             .as_ref()

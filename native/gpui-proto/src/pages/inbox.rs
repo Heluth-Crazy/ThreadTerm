@@ -1070,11 +1070,7 @@ impl Render for InboxPage {
                     Some(session)
                 })
                 .collect::<Vec<_>>();
-            let acceptance_ids = sessions
-                .iter()
-                .filter(|session| !session.archived && store.acceptance_pending(session))
-                .map(|session| session.id.clone())
-                .collect::<HashSet<_>>();
+            let acceptance_ids = store.pending_delivery_ids();
             let stalls = store
                 .inbox_items
                 .iter()
@@ -1222,7 +1218,7 @@ impl Render for InboxPage {
                     root.child(self.notice_record_dialog(item, zh, cx))
                 });
         }
-        if pending_total == 0 {
+        if pending_total == 0 && current.is_empty() && new_count == 0 {
             let running = sessions
                 .iter()
                 .filter(|s| {
@@ -1281,12 +1277,7 @@ impl Render for InboxPage {
         // arriving record from moving a row underneath the pointer.
         let mut decisions: Vec<_> = current
             .iter()
-            .filter(|item| {
-                matches!(
-                    item.kind.as_str(),
-                    "approval" | "waiting" | "attention" | "question" | "quiet"
-                )
-            })
+            .filter(|item| counts_as_pending_decision(item))
             .cloned()
             .collect();
         let mut errors: Vec<_> = current
@@ -1433,28 +1424,7 @@ impl InboxPage {
         let title = inbox_title(self.store.read(cx), session.as_ref(), &item.title);
         let scope = session
             .as_ref()
-            .and_then(|session| {
-                let project = session.project_id.as_ref().and_then(|id| {
-                    self.store
-                        .read(cx)
-                        .projects
-                        .iter()
-                        .find(|project| &project.id == id)
-                        .map(|project| project.name.clone())
-                });
-                Some(match (project, session.worktree_path.clone()) {
-                    (Some(project), Some(path)) => format!(
-                        "{project} / {}",
-                        std::path::Path::new(&path)
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or(&path)
-                    ),
-                    (Some(project), None) => project,
-                    (None, Some(path)) => path,
-                    (None, None) => String::new(),
-                })
-            })
+            .map(|session| inbox_scope(self.store.read(cx), session))
             .unwrap_or_default();
         div()
             .id(SharedString::from(format!("inbox-activity-{}", item.id)))
@@ -1551,6 +1521,11 @@ impl InboxPage {
     fn notice_record_dialog(&self, item: InboxItem, zh: bool, cx: &mut Context<Self>) -> Deferred {
         let p = self.p;
         let close = cx.weak_entity();
+        let diagnostic = self
+            .notice_summaries
+            .get(&item.id)
+            .filter(|s| !s.is_empty())
+            .cloned();
         deferred(crate::fade_overlay("inbox-record-open",
             div()
                 .absolute()
@@ -1595,6 +1570,19 @@ impl InboxPage {
                                 .text_color(p.muted)
                                 .child(item.session_id.clone()),
                         )
+                        .when_some(diagnostic, |panel, text| {
+                            panel.child(
+                                div()
+                                    .id("inbox-error-diagnostic")
+                                    .max_h(px(180.))
+                                    .overflow_y_scroll()
+                                    .p(px(8.))
+                                    .bg(p.soft)
+                                    .text_size(px(12.))
+                                    .text_color(p.text)
+                                    .child(text),
+                            )
+                        })
                         .child(
                             div().flex().justify_end().child(
                                 div()
@@ -1661,6 +1649,8 @@ impl InboxPage {
         div()
             .h(px(42.))
             .mb(px(4.))
+            // The shell reserves this top-right region for native caption controls.
+            .pr(px(138.))
             .flex_none()
             .flex()
             .items_center()
@@ -1784,6 +1774,11 @@ impl InboxPage {
         let open = item.session_id.clone();
         let item_id = item.id.clone();
         let open_selector = SharedString::from(format!("open-inbox-{item_id}"));
+        let diagnostic = self
+            .notice_summaries
+            .get(&item.id)
+            .is_some_and(|raw| !raw.is_empty())
+            .then(|| item.clone());
         let session = self.store.read(cx).session(&item.session_id).cloned();
         let provider_id = session
             .as_ref()
@@ -1823,7 +1818,7 @@ impl InboxPage {
             .notice_summaries
             .get(&item.id)
             .filter(|summary| !summary.is_empty())
-            .cloned()
+            .map(|summary| error_recovery_summary(summary, zh))
             .unwrap_or_else(|| match (item.kind.as_str(), zh) {
                 ("quiet", true) => "Agent 一段时间没有输出，请查看是否需要继续等待。".into(),
                 ("quiet", false) => {
@@ -1965,7 +1960,15 @@ impl InboxPage {
                                     })
                                     .on_click({
                                         let shell = self.shell.clone();
+                                        let page = cx.weak_entity();
                                         move |_, w, cx| {
+                                            if let Some(item) = &diagnostic {
+                                                let _ = page.update(cx, |page, cx| {
+                                                    page.notice_detail = Some(item.clone());
+                                                    cx.notify();
+                                                });
+                                                return;
+                                            }
                                             let _ = shell.update(cx, |shell, cx| {
                                                 if let Some(group_id) = &group_id {
                                                     shell.open_group(group_id, w, cx);
@@ -2695,6 +2698,20 @@ impl InboxPage {
                                     .child(title),
                             )
                             .child(status_word(StatusWord::Accept, zh, p))
+                            .when(archived_for_inbox(self.store.read(cx), &child), |row| {
+                                row.child(
+                                    div()
+                                        .h(px(18.))
+                                        .px(px(6.))
+                                        .rounded_full()
+                                        .bg(p.soft)
+                                        .text_size(px(10.))
+                                        .text_color(p.muted)
+                                        .flex()
+                                        .items_center()
+                                        .child(if zh { "已归档" } else { "Archived" }),
+                                )
+                            })
                             .when(!scope.is_empty(), |row| {
                                 row.child(
                                     div()
@@ -3435,16 +3452,60 @@ fn error_summary(items: &[ChatItem], inbox: &InboxItem) -> Option<String> {
         .find(|part| part.kind == "error")?
         .text
         .as_deref()?;
-    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.is_empty() {
-        return None;
+    let diagnostic = text.trim();
+    (!diagnostic.is_empty()).then(|| diagnostic.to_owned())
+}
+
+/// Keep raw provider output in the session and record views. The inbox itself
+/// leads with a short recoverable state instead of an HTTP envelope or JSON.
+fn error_recovery_summary(raw: &str, zh: bool) -> String {
+    let normalized = raw.to_ascii_lowercase();
+    if normalized.contains("quota")
+        || normalized.contains("额度不足")
+        || normalized.contains("insufficient credits")
+    {
+        return if zh {
+            "额度不足，本轮未完成。".into()
+        } else {
+            "The quota is exhausted. This run did not finish.".into()
+        };
     }
-    let mut chars = compact.chars();
-    let mut clipped = chars.by_ref().take(180).collect::<String>();
-    if chars.next().is_some() {
-        clipped.push('…');
+    if normalized.contains("rate limit")
+        || normalized.contains("too many requests")
+        || normalized.starts_with("429")
+    {
+        return if zh {
+            "请求过于频繁，请稍后重试。".into()
+        } else {
+            "Too many requests. Try again later.".into()
+        };
     }
-    Some(clipped)
+    if normalized.contains("sign in")
+        || normalized.contains("unauthenticated")
+        || normalized.contains("authentication")
+    {
+        return if zh {
+            "需要重新登录，本轮未完成。".into()
+        } else {
+            "Sign in again to retry this run.".into()
+        };
+    }
+    if zh {
+        "这一轮执行失败，请查看错误详情。".into()
+    } else {
+        "This run failed. Open the details for the error.".into()
+    }
+}
+
+fn counts_as_pending_decision(item: &InboxItem) -> bool {
+    matches!(
+        item.kind.as_str(),
+        "approval" | "waiting" | "attention" | "question" | "quiet"
+    )
+}
+
+fn archived_for_inbox(store: &Store, session: &Session) -> bool {
+    store.page_visibility(session) == "archived"
 }
 
 fn approval_receipts_from_page(
@@ -3680,7 +3741,10 @@ pub(super) mod tests {
     use serde_json::json;
     use threadterm_client::protocol::{ChatItem, InboxItem, Session};
 
-    use super::{exact_pending_approval, inbox_title, session_time, stabilize_inbox_order};
+    use super::{
+        archived_for_inbox, exact_pending_approval, inbox_title,
+        session_time, stabilize_inbox_order,
+    };
     fn session(id: &str, parent: Option<&str>, state: &str) -> Session {
         serde_json::from_value(json!({"id":id,"title":id,"provider":"codex","mode":"chat","status":"idle","delegation":parent.map(|p|json!({"id":id,"parentSessionId":p,"state":state}))})).unwrap()
     }
@@ -3713,6 +3777,36 @@ pub(super) mod tests {
             .accepted_delegations
             .insert("child".to_owned());
         assert_eq!(store.pending_count(), 0);
+    }
+
+    #[test]
+    fn pending_badge_counts_decisions_and_deliveries_but_not_ordinary_errors() {
+        let parent = session("parent", None, "");
+        let child = session("child", Some("parent"), "completed");
+        let mut store = crate::store::Store::fixture(vec![], vec![parent, child]);
+        store.inbox_items = serde_json::from_value(json!([
+            {"id":"approval-1","sessionId":"parent","kind":"approval"},
+            {"id":"answer-1","sessionId":"parent","kind":"question"},
+            {"id":"error-1","sessionId":"parent","kind":"error"},
+            {"id":"error-2","sessionId":"parent","kind":"retry_exhausted"}
+        ]))
+        .unwrap();
+
+        assert_eq!(store.pending_count(), 3);
+    }
+
+    #[test]
+    fn archived_delegated_delivery_stays_in_the_pending_predicate() {
+        let parent = session("parent", None, "");
+        let child = session("child", Some("parent"), "completed");
+        let mut store = crate::store::Store::fixture(vec![], vec![parent, child]);
+        store
+            .visibility
+            .insert(("session".into(), "child".into()), "archived".into());
+
+        assert!(archived_for_inbox(&store, store.session("child").unwrap()));
+        assert!(store.acceptance_pending(store.session("child").unwrap()));
+        assert_eq!(store.pending_count(), 1);
     }
 
     #[test]
@@ -4163,10 +4257,9 @@ impl Store {
         self.inbox = self.pending_work_count();
     }
 
-    /// The single count used by the inbox page, session sidebar badge and the
-    /// sessions tab. It includes unresolved decisions and delegated work waiting
-    /// for acceptance, never read state alone.
-    pub fn pending_count(&self) -> usize {
+    // An archived delivery still needs its parent for the acceptance action.
+    // Use precisely the same eligible IDs in the badge and the list.
+    fn pending_delivery_ids(&self) -> HashSet<String> {
         let parents: HashSet<_> = self
             .sessions
             .iter()
@@ -4177,8 +4270,7 @@ impl Store {
             })
             .map(|s| &s.id)
             .collect();
-        let acceptances = self
-            .sessions
+        self.sessions
             .iter()
             .filter(|s| {
                 self.page_visibility(s) != "removed"
@@ -4186,12 +4278,18 @@ impl Store {
                         parents.contains(&d.parent_session_id) && self.acceptance_pending(s)
                     })
             })
-            .count();
-        self.inbox_items
+            .map(|s| s.id.clone())
+            .collect()
+    }
+
+    /// The shared badge for unresolved decisions and deliveries awaiting acceptance.
+    pub fn pending_count(&self) -> usize {
+        let decisions = self
+            .inbox_items
             .iter()
-            .filter(|i| self.needs_attention(i))
-            .count()
-            + acceptances
+            .filter(|item| self.needs_attention(item) && counts_as_pending_decision(item))
+            .count();
+        decisions + self.pending_delivery_ids().len()
     }
 
     pub(crate) fn pending_work_count(&self) -> usize {
@@ -4296,7 +4394,7 @@ pub(super) mod receipt_tests {
 
     use super::{
         ApprovalAttention, ArchiveReceipt, InboxReceipts, approval_attention_from_item,
-        approval_receipts_from_page, error_summary,
+        approval_receipts_from_page, error_recovery_summary, error_summary,
     };
     use threadterm_client::protocol::{ChatItem, InboxItem, Session};
 
@@ -4525,7 +4623,19 @@ pub(super) mod receipt_tests {
         .unwrap();
         assert_eq!(
             error_summary(&items, &inbox).as_deref(),
-            Some("sign in again")
+            Some("sign in   again")
+        );
+    }
+
+    #[test]
+    fn error_recovery_summary_keeps_provider_details_out_of_the_inbox_row() {
+        assert_eq!(
+            error_recovery_summary("400: {\"error\": \"quota exhausted\"}", true),
+            "额度不足，本轮未完成。"
+        );
+        assert_eq!(
+            error_recovery_summary("Internal error", false),
+            "This run failed. Open the details for the error."
         );
     }
 
@@ -4544,13 +4654,17 @@ pub(super) mod receipt_tests {
             }))
             .unwrap(),
         ];
-        assert_eq!(store.pending_count(), 2, "one error plus one acceptance");
+        assert_eq!(
+            store.pending_count(),
+            1,
+            "errors stay actionable but off the badge"
+        );
 
         store
             .inbox_receipts
             .accepted_delegations
             .insert("child".into());
-        assert_eq!(store.pending_count(), 1);
+        assert_eq!(store.pending_count(), 0);
         store.inbox_receipts.archive.insert(
             "child".into(),
             ArchiveReceipt {
@@ -4560,8 +4674,12 @@ pub(super) mod receipt_tests {
                 error: Some("archive failed".into()),
             },
         );
-        assert_eq!(store.pending_count(), 2, "archive retry remains actionable");
+        assert_eq!(store.pending_count(), 1, "archive retry remains actionable");
         store.inbox_receipts.dismissed_errors.insert("error".into());
-        assert_eq!(store.pending_count(), 1, "dismissal removes only the error");
+        assert_eq!(
+            store.pending_count(),
+            1,
+            "dismissing an error does not change the badge"
+        );
     }
 }
