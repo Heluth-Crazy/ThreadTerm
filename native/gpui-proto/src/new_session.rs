@@ -51,6 +51,21 @@ pub(crate) fn await_provider_detection(client: threadterm_client::Client, cx: &m
     .detach();
 }
 
+// ux-stub (W3): shared draft entry for all session-creation controls.
+#[derive(Clone, Debug, Default)]
+pub struct DraftScope {
+    pub machine: Option<String>,
+    pub project_id: Option<String>,
+    pub worktree_path: Option<String>,
+    pub agent: Option<String>,
+}
+
+impl Shell {
+    pub fn open_new_draft(&mut self, scope: DraftScope, window: &mut Window, cx: &mut Context<Self>) {
+        self.landing_new_session(scope.project_id, scope.worktree_path, scope.agent, String::new(), window, cx);
+    }
+}
+
 pub struct NewSession {
     store: Entity<Store>,
     shell: WeakEntity<Shell>,
@@ -583,6 +598,7 @@ impl Render for NewSession {
         let locked = self.busy || self.pending_created.is_some();
         div()
             .id("new-session-form")
+            .accessibility_id("new-session-form") // ux-w1: scoped draft opened from a branch.
             .role(Role::Dialog)
             .w(px(448.))
             .max_w(px((f32::from(window.viewport_size().width) - 32.).max(260.)))

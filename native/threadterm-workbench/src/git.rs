@@ -1,6 +1,40 @@
 use super::*;
 use crate::scm_ui::ScmSurface;
 
+/// Reconstructs the complete HEAD -> working-tree pair from the two views the
+/// runtime intentionally exposes: HEAD -> index and index -> working tree.
+/// This is also used by the review sidebar so its counts and opened diff share
+/// exactly the same endpoints.
+pub(crate) async fn branch_pair(
+    client: Client,
+    scope: Scope,
+    path: String,
+    original_path: Option<String>,
+) -> anyhow::Result<Pair> {
+    // A rename no longer has a HEAD blob at `path`. Read the old endpoint
+    // through the status row's original name, then the editable endpoint
+    // through its current name. Copies are safe for the same reason: only the
+    // staged pair's old endpoint is used below.
+    let head_path = original_path.unwrap_or_else(|| path.clone());
+    let staged: Pair = client
+        .call(
+            "git.diff",
+            scope.params(json!({"path": head_path, "staged": true})),
+        )
+        .await?;
+    let unstaged: Pair = client
+        .call(
+            "git.diff",
+            scope.params(json!({"path": path, "staged": false})),
+        )
+        .await?;
+    Ok(Pair {
+        old_text: staged.old_text,
+        new_text: unstaged.new_text,
+        binary: staged.binary || unstaged.binary,
+    })
+}
+
 fn selected_commit_payload(
     status: &Status,
     selected_staged: &HashSet<String>,
@@ -336,6 +370,30 @@ impl Workbench {
         self.read_diff(target, cx)
     }
     pub(super) fn read_diff(&mut self, target: Target, cx: &mut Context<Self>) {
+        if let Target::GitBranch(path) = target {
+            let original_path = self
+                .status
+                .as_ref()
+                .and_then(|status| status.changes.iter().find(|change| change.path == path))
+                .and_then(|change| change.original_path.clone());
+            let read = branch_pair(self.client.clone(), self.scope.clone(), path, original_path);
+            let compute = cx.background_spawn(async move {
+                let pair = read.await?;
+                Ok::<_, anyhow::Error>((!pair.binary).then(|| pair.rows()))
+            });
+            self.request(
+                "detail",
+                compute,
+                |this, rows, _| {
+                    this.detail = match rows {
+                        Some(rows) => Detail::Diff(rows),
+                        None => Detail::Notice(this.t("Binary file", "二进制文件").into()),
+                    }
+                },
+                cx,
+            );
+            return;
+        }
         let (method, params) = match target {
             Target::Git(path, staged) => (
                 "git.diff",
@@ -373,6 +431,7 @@ impl Workbench {
                 }
                 ("review.diff", args)
             }
+            Target::GitBranch(_) => unreachable!("handled above"),
             _ => return,
         };
         let read = self.client.call::<Pair>(method, params);

@@ -231,9 +231,9 @@ impl Shell {
                                 .text_size(px(11.))
                                 .text_color(p.muted)
                                 .child(if zh {
-                                    "自动收尾"
+                                    "自动归档"
                                 } else {
-                                    "Settle automatically"
+                                    "Archive automatically"
                                 }),
                         )
                         .children([3_i64, 7, 14, 30, 0].into_iter().map(|days| {

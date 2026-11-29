@@ -259,7 +259,7 @@ impl Shell {
             .and_then(|view| view.update(cx, |view, cx| view.header_overview(cx)));
         // The width each tab would get: the bar less its padding, ＋ and the overview chip.
         let workbench = self.workspace_workbench(cx);
-        let file_active = workbench.as_ref().is_some_and(|wb| wb.read(cx).file_is_active());
+        let file_active = !self.content_file && workbench.as_ref().is_some_and(|wb| wb.read(cx).file_is_active()); // ux-stub (W2)
         let count = self.tabs.len().max(1) as f32;
         let narrow = (room - 24. - 36. - if overview.is_some() { 120. } else { 0. }) / count < 110.;
         let tabs: Vec<AnyElement> = self
@@ -290,13 +290,15 @@ impl Shell {
                         .and_then(|index| self.tabs.get(index + 1))
                         .is_some_and(|next| self.active.as_deref() != Some(next.as_str()));
                 let quiet_close = narrow && !active;
-                let (open, context, close) = (id.clone(), id.clone(), id.clone());
+                let (open, context, close, details) = (id.clone(), id.clone(), id.clone(), id.clone());
                 div()
                     .id(SharedString::from(format!("tab-{}", id)))
                     .accessibility_id(format!("workspace-tab-{id}"))
                     .role(Role::Tab)
                     .aria_selected(active)
                     .aria_label(title.clone())
+                    .focusable()
+                    .tab_stop(true)
                     .group("tab")
                     .h(px(if active { 33. } else { 32. }))
                     .when(!active, |tab| tab.mb(px(1.)))
@@ -312,6 +314,7 @@ impl Shell {
                     .relative()
                     .when(active, |this| this.bg(p.bg))
                     .when(!active, |this| this.hover(move |s| s.bg(p.fill_hover)))
+                    .focus_visible(move |tab| tab.border_2().border_color(p.primary))
                     .flex()
                     .items_center()
                     .gap(px(7.))
@@ -325,11 +328,28 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_session(open.clone(), window, cx)
                     }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        let key = &event.keystroke;
+                        if key.key == "enter"
+                            && key.modifiers.alt
+                            && !key.modifiers.control
+                            && !key.modifiers.shift
+                            && this.sessions.iter().any(|session| session.id == details)
+                        {
+                            this.open_session_details(&details, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            this.panes.tab_menu = Some((context.clone(), event.position));
-                            cx.notify();
+                            if this.sessions.iter().any(|session| session.id == context) { // ux-w1
+                                this.open_session_menu(&context, event.position, cx);
+                            } else {
+                                this.panes.tab_menu = Some((context.clone(), event.position));
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
                         }),
                     )
                     .child(provider.map_or_else(

@@ -20,6 +20,7 @@ mod palette;
 mod group;
 mod shell;
 mod sidebar;
+mod widgets_status; // ux-w1
 mod store;
 mod stress;
 mod tiles;
@@ -221,8 +222,6 @@ fn main() {
 
     gpui_kit::application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
-        // Ctrl K opens the command palette from anywhere in the window (`App.tsx`).
-        cx.bind_keys([KeyBinding::new("ctrl-k", shell::OpenCommand, None)]);
         apply_theme(&palette, cx);
         if island {
             island::open(island_demo, cx);

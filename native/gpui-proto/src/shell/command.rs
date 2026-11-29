@@ -252,8 +252,8 @@ impl Shell {
         out.push(Entry {
             key: "browser".into(),
             group: t("Workspace", "工作区"),
-            label: t("Browser", "浏览器").into(),
-            detail: t("Open web pages in the side panel", "在侧栏打开网页").into(),
+            label: t("Open browser", "打开浏览器").into(),
+            detail: t("Open a page beside the session · Ctrl+Alt+/", "在会话旁打开网页 · Ctrl+Alt+/").into(),
             glyph: "globe",
             provider: None,
             tone: None,
@@ -402,16 +402,16 @@ impl Shell {
             Action::Terminals => self.show_page(Page::Terminals, window, cx),
             Action::Inbox => self.show_page(Page::Inbox, window, cx),
             Action::Settings => self.open_settings("appearance", window, cx),
+            // ux-stub (W4): palette entries use the same routes as the sidebar controls.
             Action::Panel(view) => {
-                if self.panel_view(cx) != Some(view) {
-                    self.toggle_panel(view, window, cx);
-                }
+                let view = match view {
+                    WbView::Files => super::SidebarView::Files,
+                    WbView::Search => super::SidebarView::Search,
+                    WbView::SourceControl | WbView::AgentChanges => super::SidebarView::Git,
+                };
+                self.show_sidebar_view(view, window, cx);
             }
-            Action::Browser => {
-                if !self.browser_open {
-                    self.toggle_browser(window, cx);
-                }
-            }
+            Action::Browser => self.open_content(super::content::Content::Browser, window, cx),
             // A project: show it in the sidebar and open its most recent session.
             Action::Project(id) => {
                 self.closed_projects.remove(&id);

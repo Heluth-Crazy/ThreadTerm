@@ -45,7 +45,74 @@ impl TabHistory {
     }
 }
 
+/// GPUI text inputs and editors share the Input context. The PTY consumes key
+/// chords itself, including those that happen to match shell shortcuts.
+fn input_context(contexts: &[KeyContext]) -> bool {
+    contexts.iter().any(|context| {
+        context.contains("Input") || context.contains("NumberInput") || context.contains("Terminal")
+    })
+}
+
 impl Shell {
+    pub(super) fn input_owns_shortcuts(&self, window: &Window) -> bool {
+        if input_context(&window.context_stack()) {
+            return true;
+        }
+        #[cfg(windows)]
+        if self.browser_open {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO, IsChild};
+            if let Ok(handle) = HasWindowHandle::window_handle(window)
+                && let RawWindowHandle::Win32(hwnd) = handle.as_raw()
+            {
+                let mut info = GUITHREADINFO::default();
+                info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+                // WebView2 owns a child HWND outside GPUI's focus tree.
+                return unsafe { GetGUIThreadInfo(0, &mut info) != 0
+                    && IsChild(hwnd.hwnd.get() as _, info.hwndFocus) != 0 };
+            }
+        }
+        false
+    }
+
+    pub(super) fn entry_shortcut(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let m = event.keystroke.modifiers;
+        if !m.control || m.platform || self.input_owns_shortcuts(window) {
+            return false;
+        }
+        match (m.alt, m.shift, event.keystroke.key.as_str()) {
+            (true, false, "b") => self.toggle_sidebar_by_user(),
+            (true, false, "/" | "slash") if self.active.is_some() => {
+                self.open_content(content::Content::Browser, window, cx);
+            }
+            (false, false, "k") => self.open_command(window, cx),
+            (false, false, "p") => self.show_file_finder(window, cx),
+            _ => return self.sidebar_shortcut(event, window, cx),
+        }
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    /// Open the same run picker as the header using the branch that was clicked.
+    pub(super) fn run_here(
+        &mut self,
+        project: String,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        self.open_catalogue(
+            WbScope {
+                project_id: project,
+                worktree_path: Some(path),
+            },
+            cx,
+        );
+        self.open_run_menu(window, cx);
+    }
+
     pub(super) fn cycle_tab(&mut self, reverse: bool, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self
             .active
@@ -85,6 +152,8 @@ impl Shell {
     pub(super) fn remember_focus(&mut self, w: &Window, cx: &App) {
         if !self.covered()
             && !self.overlay_visible
+            && self.menu.is_none()
+            && self.dialog.is_none()
             && let Some(handle) = w.focused(cx)
             && handle != self.focus
         {
@@ -128,7 +197,15 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::TabHistory;
+    use super::{input_context, KeyContext, TabHistory};
+    #[test]
+    fn text_editor_and_terminal_keep_application_chords() {
+        for name in ["Input", "Input mode=editor", "NumberInput", "Terminal"] {
+            assert!(input_context(&[KeyContext::parse(name).unwrap()]));
+        }
+        assert!(!input_context(&[KeyContext::parse("SessionTree").unwrap()]));
+        assert!(!input_context(&[]));
+    }
     #[test]
     fn closing_uses_recency_even_after_closing_an_inactive_tab() {
         let mut history = TabHistory::default();

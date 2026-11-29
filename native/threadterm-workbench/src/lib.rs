@@ -5,11 +5,13 @@ mod files;
 mod git;
 mod model;
 pub mod panel_size;
+pub mod review; // ux-stub (W4)
 mod scm_actions;
 mod scm_compare;
 mod scm_rows;
 mod scm_ui;
 mod search;
+pub mod sidebar; // ux-w1
 pub mod switcher;
 mod ui;
 
@@ -88,6 +90,8 @@ enum Target {
         path: String,
     },
     Git(String, bool),
+    /// Whole working-tree review, including staged plus unstaged changes.
+    GitBranch(String),
     Compare {
         path: String,
         original_path: Option<String>,
@@ -114,6 +118,7 @@ impl Target {
             | Self::External { path: p, .. }
             | Self::File(p)
             | Self::Git(p, _)
+            | Self::GitBranch(p)
             | Self::Review { path: p, .. } => p,
         }
     }
@@ -162,6 +167,8 @@ pub enum WorkbenchEvent {
 pub struct Workbench {
     /// The host draws the view switcher itself (the app's header tool group): hide the panel's own strip.
     strip: bool,
+    sidebar_list: bool, // ux-w1
+    sidebar_focus: FocusHandle,
     client: Client,
     scope: Scope,
     lang: Language,
@@ -186,6 +193,7 @@ pub struct Workbench {
     filters: bool,
     options: [bool; 3],
     search: search::SearchState,
+    file_finder: files::FileFinderState,
     search_menu: Option<search::ResultMenu>,
     project_root: Option<std::path::PathBuf>,
     file_workspace: files::FileWorkspaceState,
@@ -223,11 +231,12 @@ impl Workbench {
         let tr = |en, zh| if lang == Language::Chinese { zh } else { en };
         let mut input =
             |label: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(label));
-        let query = input(tr("Search in files", "在文件中搜索"));
+        let query = input(tr("Search current worktree", "搜索当前工作树的文件内容"));
         let include = input(tr("e.g. src, *.ts", "例如 src, *.ts"));
         let exclude = input(tr("e.g. dist, *.min.js", "例如 dist, *.min.js"));
         let page_percent = input("0–100");
         let stash_message = input(tr("Message (optional)", "说明（可选）"));
+        let file_finder = files::FileFinderState::new(window, lang, cx);
         let message = cx.new(|cx| {
             TextareaState::new(window, cx).rows(2).placeholder(tr(
                 "Message (Ctrl+Enter to commit)",
@@ -251,6 +260,13 @@ impl Workbench {
                 }
             }),
         );
+        subs.push(
+            cx.subscribe(&file_finder.input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.queue_file_finder(cx)
+                }
+            }),
+        );
         subs.push(cx.subscribe(&message, |this, _, event: &InputEvent, cx| {
             if matches!(
                 event,
@@ -269,6 +285,8 @@ impl Workbench {
         }));
         let mut this = Self {
             strip: true,
+            sidebar_list: false, // ux-w1
+            sidebar_focus: cx.focus_handle(),
             client,
             scope,
             lang,
@@ -293,6 +311,7 @@ impl Workbench {
             filters: false,
             options: [false; 3],
             search: Default::default(),
+            file_finder,
             search_menu: None,
             project_root: None,
             file_workspace: Default::default(),
@@ -349,6 +368,7 @@ impl Workbench {
         self.review_files = None;
         self.checkpoint = None;
         self.tree = Tree::default();
+        self.file_finder.reset();
         self.status = None;
         self.branches = None;
         self.search.clear();

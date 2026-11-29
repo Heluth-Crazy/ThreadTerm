@@ -88,7 +88,7 @@ impl Shell {
         let Some(scope) = scope.filter(|_| self.store.read(cx).client().is_some()) else {
             return;
         };
-        self.header_git = Some((scope.clone(), None, 0));
+        self.header_git = Some((scope.clone(), None, Vec::new()));
         let req = self
             .store
             .read(cx)
@@ -98,10 +98,13 @@ impl Shell {
             let _ = this.update(cx, |s, cx| {
                 match result {
                     Ok(result) => {
-                        if let Some((target, branch, count)) = &mut s.header_git
+                        if let Some((target, branch, paths)) = &mut s.header_git
                             && target == &scope
                         {
-                            *count = result["changes"].as_array().map_or(0, Vec::len);
+                            let mut seen = std::collections::HashSet::new();
+                            *paths = result["changes"].as_array().into_iter().flatten()
+                                .filter_map(|change| change["path"].as_str())
+                                .filter(|path| seen.insert(*path)).map(str::to_owned).collect();
                             *branch = result["branch"].as_str().map(str::to_owned);
                             cx.notify();
                         }
@@ -293,6 +296,8 @@ impl Shell {
                 .id(id.clone())
                 .accessibility_id(id)
                 .role(Role::Button)
+                .focusable().tab_stop(true) // ux-w1
+                .active(move |b| b.bg(p.fill_selected)).focus_visible(move |b| b.border_2().border_color(p.primary))
                 .flex()
                 .items_center()
                 .min_h(px(28.))
@@ -351,8 +356,14 @@ impl Shell {
                                 .w_full()
                                 .gap(px(6.))
                                 .aria_label(accessible)
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    if let Some(id) = &session
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    if session.is_none() && s.active.is_none() { // ux-w1: no session to attach a folder to yet
+                                        s.choosing_folder = false;
+                                        let mut draft = s.active_draft_scope(cx);
+                                        draft.project_id = Some(scope.project_id.clone());
+                                        draft.worktree_path = scope.worktree_path.clone();
+                                        s.open_new_draft(draft, w, cx);
+                                    } else if let Some(id) = &session
                                         && s.active.as_ref() == Some(id)
                                     {
                                         s.chosen_folders.insert(id.clone(), scope.clone());

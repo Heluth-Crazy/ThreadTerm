@@ -128,6 +128,17 @@ pub fn operation_id() -> String {
 }
 
 impl Store {
+    // ux-stub (W4): the page owns the unresolved-work predicate.
+    pub fn pending_count(&self) -> usize { self.pending_work_count() }
+    // ux-stub (W4): default 全部会话 membership.
+    pub(crate) fn catalogue_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|session| self.current_terminal(session) && session.group.is_none())
+            .count()
+            + self.groups.len()
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mut this = Self::empty();
         this.connect(cx);
@@ -308,6 +319,17 @@ impl Store {
         }));
     }
 
+    /// User-initiated retry from the sidebar's disconnected-runtime row.
+    pub fn retry_connection(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.link, Link::Failed { .. }) {
+            // Replacing the pending retry task cancels its backoff loop before a
+            // user request starts a fresh attempt. Peer profiles stay peer-only
+            // in `connect`, so this never launches a local runtime for them.
+            self.connecting.take();
+            self.connect(cx);
+        }
+    }
+
     fn on_connected(&mut self, client: Client, mut events: futures::channel::mpsc::UnboundedReceiver<Incoming>, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
@@ -351,6 +373,8 @@ impl Store {
     fn on_closed(&mut self, reason: String, cx: &mut Context<Self>) {
         eprintln!("runtime connection closed: {reason}");
         self.client = None;
+        // ux-w1: a previously bootstrapped runtime can be started again after it exits.
+        self.started_runtime = false;
         self.link = Link::Failed { reason, retrying: true };
         let ids: Vec<String> = self.leases.keys().cloned().collect();
         for id in ids {
@@ -461,6 +485,7 @@ impl Store {
         self.settings = snapshot.settings;
         self.providers = snapshot.providers;
         self.sessions = snapshot.sessions;
+        self.project_live_archive(); // ux-w1
         self.inbox = self.pending_work_count(); // parity-p4
     }
 
@@ -617,7 +642,9 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use super::operation_id;
+    use super::{Store, operation_id};
+    use crate::sidebar::ProjectRow;
+    use threadterm_client::protocol::Session;
 
     #[test]
     fn operation_ids_are_uuid_shaped_and_distinct() {
@@ -627,5 +654,37 @@ mod tests {
         assert_eq!(a.len(), 36);
         assert_eq!(&a[14..15], "4");
         assert!(a.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
+    }
+
+    #[test]
+    fn catalogue_count_matches_all_sessions_membership() {
+        let session = |id: &str| -> Session {
+            serde_json::from_value(serde_json::json!({
+                "id":id,"title":id,"provider":"codex","mode":"chat","status":"idle"
+            })).unwrap()
+        };
+        let mut member = session("member");
+        member.group = Some(serde_json::from_value(serde_json::json!({"id":"g","handle":"@g"})).unwrap());
+        let mut reviewed = session("reviewed");
+        reviewed.code_review = Some(serde_json::json!({}));
+        let mut archived = session("archived");
+        archived.archived = true;
+        let mut store = Store::fixture(vec![ProjectRow { id:"p".into(), name:"P".into(), path:"D:/p".into(), git:false, pinned:false }], vec![session("plain"), member, reviewed, archived]);
+        store.groups.push(serde_json::from_value(serde_json::json!({"id":"g","title":"G","projectId":"p","worktreePath":"D:/p","updatedAt":"","members":[]})).unwrap());
+        assert_eq!(store.catalogue_count(), 2);
+    }
+
+    #[test]
+    fn archived_session_keeps_its_pending_approval_count() {
+        let mut archived: Session = serde_json::from_value(serde_json::json!({
+            "id":"archived","title":"Archived","provider":"codex","mode":"chat","status":"idle","archived":true
+        })).unwrap();
+        archived.archived = true;
+        let mut store = Store::fixture(Vec::new(), vec![archived]);
+        store.inbox_items = serde_json::from_value(serde_json::json!([
+            {"id":"approval-1","sessionId":"archived","kind":"approval","read":true}
+        ])).unwrap();
+        assert!(store.needs_attention(&store.inbox_items[0]));
+        assert_eq!(store.pending_count(), 1);
     }
 }

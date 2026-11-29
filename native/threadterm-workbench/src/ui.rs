@@ -258,6 +258,10 @@ impl Render for Workbench {
             self.clear_message = false;
             self.message.update(cx, |s, cx| s.set_value("", window, cx));
         }
+        if self.sidebar_list {
+            // ux-w1: a retained list with its document shown by the host
+            return self.sidebar_body(window, cx).into_any_element();
+        }
         self.prepare_editor(window, cx);
         let mut strip = line().h(px(42.)).flex_shrink_0().gap(px(2.));
         for (i, (view, name)) in [
@@ -427,5 +431,6 @@ impl Render for Workbench {
                 cx.stop_propagation()
             }
         }))
+        .into_any_element() // ux-w1
     }
 }

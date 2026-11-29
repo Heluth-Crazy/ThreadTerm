@@ -1,0 +1,597 @@
+//! The left navigation shares the selected session's folder with the content pane.
+//! Each list owns its inputs and scrolling, including while another segment is visible.
+use super::content::Content;
+use super::*;
+use crate::new_session::DraftScope;
+use threadterm_client::protocol::RuntimeEvent;
+use threadterm_workbench::{
+    review::{ReviewEvent, ReviewView},
+    sidebar::{FileSelection, RevealInFiles},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SidebarView {
+    #[default]
+    Sessions,
+    Files,
+    Search,
+    Git,
+}
+
+impl SidebarView {
+    fn shortcut(key: &str) -> Option<Self> {
+        match key.to_ascii_lowercase().as_str() {
+            "1" | "!" => Some(Self::Sessions),
+            "e" => Some(Self::Files),
+            "f" => Some(Self::Search),
+            "g" => Some(Self::Git),
+            _ => None,
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct ListScope {
+    folder: WbScope,
+    session: Option<String>,
+    epoch: String,
+    principal: String,
+    chinese: bool,
+}
+
+#[derive(Default)]
+pub(super) struct SidebarViews {
+    pub(super) selected: SidebarView,
+    owner: Option<ListScope>,
+    files: Option<Entity<Workbench>>,
+    search: Option<Entity<Workbench>>,
+    review: Option<Entity<ReviewView>>,
+}
+
+impl SidebarViews {
+    pub(super) fn runtime_event(&self, event: &RuntimeEvent, cx: &mut App) {
+        for list in [&self.files, &self.search].into_iter().flatten() {
+            list.update(cx, |list, cx| list.on_runtime_event(event, cx));
+        }
+        if let Some(review) = &self.review
+            && (event.event.starts_with("git.")
+                || event.event.starts_with("review.")
+                || (event.event == "state.changed"
+                    && self.owner.as_ref().is_some_and(|owner| {
+                        event.data["projectId"].as_str() == Some(&owner.folder.project_id)
+                            || (event.data["sessionId"].is_string()
+                                && event.data["sessionId"].as_str() == owner.session.as_deref())
+                    })))
+        {
+            review.update(cx, |review, cx| review.refresh(cx));
+        }
+    }
+
+    pub(super) fn set_palette(&self, palette: Palette, cx: &mut App) {
+        for list in [&self.files, &self.search].into_iter().flatten() {
+            list.update(cx, |list, cx| {
+                list.set_theme(Shell::panel_theme(&palette), cx)
+            });
+        }
+        if let Some(review) = &self.review {
+            review.update(cx, |review, cx| {
+                review.set_theme(Shell::panel_theme(&palette), cx)
+            });
+        }
+    }
+
+    fn element(&self) -> Option<AnyElement> {
+        match self.selected {
+            SidebarView::Sessions => None,
+            SidebarView::Files => self.files.clone().map(IntoElement::into_any_element),
+            SidebarView::Search => self.search.clone().map(IntoElement::into_any_element),
+            SidebarView::Git => self.review.clone().map(IntoElement::into_any_element),
+        }
+    }
+}
+
+impl Shell {
+    pub fn show_sidebar_view(
+        &mut self,
+        view: SidebarView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_collapsed || self.sidebar_is_rail() {
+            self.show_sidebar_by_user();
+        }
+        self.sidebar_views.selected = view;
+        self.choosing_folder = false;
+        self.prepare_sidebar_view(window, cx);
+        match view {
+            SidebarView::Sessions => self.catalogue_state.tree_focus.focus(window, cx),
+            SidebarView::Files => {
+                if let Some(list) = &self.sidebar_views.files {
+                    list.update(cx, |list, cx| list.focus_sidebar(window, cx));
+                }
+            }
+            SidebarView::Search => {
+                if let Some(list) = &self.sidebar_views.search {
+                    list.update(cx, |list, cx| list.focus_search(window, cx));
+                }
+            }
+            SidebarView::Git => {
+                if let Some(review) = &self.sidebar_views.review {
+                    review.update(cx, |review, cx| {
+                        // The Git entry and header review shortcut always begin
+                        // at the worktree scope. Refreshes and renders preserve
+                        // a scope the person chose inside the review surface.
+                        review.select_working_tree(cx);
+                        review.focus_sidebar(window, cx);
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn sidebar_entry_description(&self, view: SidebarView, pending: usize, cx: &App) -> String {
+        use SidebarView::*;
+        let description = match (view, self.zh) {
+            (Sessions, true) => return format!("会话：聊天、终端、群聊 · {pending} 项需要我"),
+            (Sessions, false) => return format!("Sessions: chats, terminals and groups · {pending} need attention"),
+            (Files, true) => "浏览当前工作树的文件 · Ctrl+Shift+E",
+            (Files, false) => "Browse current worktree files · Ctrl+Shift+E",
+            (Search, true) => "搜索当前工作树的文件内容 · Ctrl+Shift+F",
+            (Search, false) => "Search current worktree contents · Ctrl+Shift+F",
+            (Git, true) => "审查工作区改动 · Ctrl+Shift+G",
+            (Git, false) => "Review working tree changes · Ctrl+Shift+G",
+        };
+        if let Some(scope) = self.panel_scope(cx)
+            && let Some(project) = self.projects.iter().find(|p| p.id == scope.project_id)
+        {
+            format!("{description} · {} › {}", project.name, self.branch_name(&scope))
+        } else {
+            description.into()
+        }
+    }
+
+    pub(super) fn show_file_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_sidebar_view(SidebarView::Files, window, cx);
+        if let Some(list) = &self.sidebar_views.files {
+            list.update(cx, |list, cx| list.focus_file_finder(window, cx));
+        }
+    }
+
+    pub(super) fn sidebar_shortcut(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let m = e.keystroke.modifiers;
+        if !m.control || !m.shift || m.alt || m.platform || self.covered() {
+            return false;
+        }
+        let Some(view) = SidebarView::shortcut(&e.keystroke.key) else {
+            return false;
+        };
+        self.show_sidebar_view(view, window, cx);
+        cx.stop_propagation();
+        true
+    }
+
+    pub(super) fn active_draft_scope(&self, cx: &App) -> DraftScope {
+        let folder = self.panel_scope(cx);
+        DraftScope {
+            machine: Some(self.machine.as_ref().map_or("local", |m| &m.id).to_owned()),
+            project_id: folder.as_ref().map(|f| f.project_id.clone()),
+            worktree_path: folder.and_then(|f| f.worktree_path),
+            agent: self
+                .active
+                .as_ref()
+                .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
+                .map(|s| s.provider.clone()),
+        }
+    }
+
+    pub(super) fn prepare_sidebar_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.sidebar_views.selected;
+        if view == SidebarView::Sessions {
+            return;
+        }
+        let client = self.store.read(cx).client();
+        let owner = self
+            .panel_scope(cx)
+            .zip(client.as_ref())
+            .map(|(folder, client)| ListScope {
+                folder,
+                session: self.active.clone(),
+                epoch: client.epoch.clone(),
+                principal: client.principal.clone(),
+                chinese: self.zh,
+            });
+        if owner != self.sidebar_views.owner {
+            self.sidebar_views = SidebarViews {
+                selected: view,
+                owner,
+                ..Default::default()
+            };
+        }
+        let Some(owner) = &self.sidebar_views.owner else {
+            return;
+        };
+        let scope = owner.folder.clone();
+        let session = owner.session.clone();
+        let Some(client) = client else { return };
+        let lang = if self.zh {
+            WbLanguage::Chinese
+        } else {
+            WbLanguage::English
+        };
+        if view == SidebarView::Git {
+            let Some(session_id) = session else { return };
+            if self.sidebar_views.review.is_none() {
+                let review = cx.new(|cx| {
+                    ReviewView::new(
+                        client,
+                        scope,
+                        session_id,
+                        lang,
+                        Self::panel_theme(&self.p),
+                        window,
+                        cx,
+                    )
+                });
+                cx.subscribe_in(
+                    &review,
+                    window,
+                    |shell, sender, event: &ReviewEvent, window, cx| {
+                        if shell.sidebar_views.selected == SidebarView::Git
+                            && shell.sidebar_views.review.as_ref() == Some(&sender)
+                            && shell.sidebar_target_is_current(cx)
+                        {
+                            match event {
+                                ReviewEvent::OpenDiff { path, scope } => shell.open_content(
+                                    Content::Diff {
+                                        path: path.clone(),
+                                        scope: scope.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                ),
+                                ReviewEvent::Rerun { entry_id } => {
+                                    shell.rerun_review(entry_id, cx);
+                                }
+                                ReviewEvent::ShowHistory | ReviewEvent::Sync => {
+                                    if shell.panel_view(cx) != Some(WbView::SourceControl) {
+                                        shell.toggle_panel(WbView::SourceControl, window, cx);
+                                    }
+                                    if let Some(panel) = shell.workspace_workbench(cx) {
+                                        panel.update(cx, |panel, cx| match event {
+                                            ReviewEvent::ShowHistory => {
+                                                panel.open_review_history(cx)
+                                            }
+                                            ReviewEvent::Sync => panel.open_review_sync(cx),
+                                            _ => unreachable!(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
+                .detach();
+                self.sidebar_views.review = Some(review);
+            }
+            return;
+        }
+
+        let (slot, workbench_view) = if view == SidebarView::Files {
+            (&mut self.sidebar_views.files, WbView::Files)
+        } else {
+            (&mut self.sidebar_views.search, WbView::Search)
+        };
+        if slot.is_some() {
+            return;
+        }
+        let root = self
+            .projects
+            .iter()
+            .find(|p| p.id == scope.project_id)
+            .map(|p| p.path.clone().into());
+        let list = cx.new(|cx| {
+            let mut list = Workbench::new_sidebar(
+                client,
+                scope,
+                workbench_view,
+                lang,
+                Self::panel_theme(&self.p),
+                window,
+                cx,
+            );
+            list.set_project_root(root);
+            list.set_sessions(session.clone(), session, cx);
+            list
+        });
+        cx.subscribe_in(
+            &list,
+            window,
+            |shell, sender, file: &FileSelection, window, cx| {
+                let active = match shell.sidebar_views.selected {
+                    SidebarView::Files => &shell.sidebar_views.files,
+                    SidebarView::Search => &shell.sidebar_views.search,
+                    _ => return,
+                };
+                if active.as_ref() != Some(&sender) || !shell.sidebar_target_is_current(cx) {
+                    return;
+                }
+                if let Some(id) = shell.active.clone()
+                    && (shell.page != Page::Session || shell.catalogue_scope.is_some())
+                {
+                    shell.open_session(id, window, cx);
+                }
+                shell.open_document_at(file.path.clone(), file.location, window, cx);
+                if file.pin && let Some(panel) = shell.workspace_workbench(cx) {
+                    panel.update(cx, |panel, cx| panel.pin_document_if_unpinned(file.path.clone(), cx));
+                }
+            },
+        )
+        .detach();
+        if view == SidebarView::Search {
+            cx.subscribe_in(
+                &list,
+                window,
+                |shell, sender, event: &RevealInFiles, window, cx| {
+                    if shell.sidebar_views.selected == SidebarView::Search
+                        && shell.sidebar_views.search.as_ref() == Some(&sender)
+                        && shell.sidebar_target_is_current(cx)
+                    {
+                        shell.show_sidebar_view(SidebarView::Files, window, cx);
+                        if let Some(files) = &shell.sidebar_views.files {
+                            files.update(cx, |files, cx| files.reveal_tree_path(&event.path, cx));
+                        }
+                    }
+                },
+            )
+            .detach();
+        }
+        *slot = Some(list);
+    }
+
+    /// Session snapshots retain the command that produced current work. This
+    /// appears immediately, then the review entity refreshes it from the
+    /// authoritative run history for the selected worktree.
+    fn sidebar_target_is_current(&self, cx: &App) -> bool {
+        self.sidebar_views.owner.as_ref().is_some_and(|o| {
+            o.session == self.active
+                && Some(o.folder.clone()) == self.panel_scope(cx)
+                && self.store.read(cx).client().is_some_and(|client| {
+                    client.epoch == o.epoch && client.principal == o.principal
+                })
+        })
+    }
+
+    pub(super) fn sidebar_jump(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.p;
+        let label = if self.zh {
+            "搜索会话和命令"
+        } else {
+            "Search sessions and commands"
+        };
+        div()
+            .id("sidebar-jump")
+            .accessibility_id("command-search")
+            .role(Role::Button)
+            .aria_label(label)
+            .focusable()
+            .tab_stop(true)
+            .flex_none()
+            .h(px(28.))
+            .mx(px(10.))
+            .mt(px(6.))
+            .mb(px(8.))
+            .px(px(8.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.control)
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill_hover))
+            .active(move |s| s.bg(p.fill_selected))
+            .focus_visible(move |s| s.border_2().border_color(p.primary))
+            .on_click(cx.listener(|shell, _, window, cx| shell.open_command(window, cx)))
+            .child(icon("search", 14., p.muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(p.text)
+                    .child(label),
+            )
+            .child(div().text_size(px(11.)).text_color(p.faint).child("Ctrl K"))
+    }
+
+    pub(super) fn sidebar_segments(
+        &self,
+        pending: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.p;
+        let zh = self.zh;
+        div()
+            .id("sidebar-segments")
+            .role(Role::TabList)
+            .flex()
+            .flex_none()
+            .mx(px(10.))
+            .mb(px(6.))
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(8.))
+            .bg(p.fill_selected)
+            .children(
+                [
+                    (
+                        SidebarView::Sessions,
+                        "sidebar-view-sessions",
+                        "会话",
+                        "Sessions",
+                    ),
+                    (SidebarView::Files, "sidebar-view-files", "文件", "Files"),
+                    (SidebarView::Search, "sidebar-view-search", "搜索", "Search"),
+                    (SidebarView::Git, "sidebar-view-git", "Git", "Git"),
+                ]
+                .into_iter()
+                .map(|(view, id, cn, en)| {
+                    let selected = view == self.sidebar_views.selected;
+                    let label = if zh { cn } else { en };
+                    let tooltip = self.sidebar_entry_description(view, pending, cx);
+                    div()
+                        .id(id)
+                        .accessibility_id(id)
+                        .role(Role::Tab)
+                        .aria_label(label)
+                        .aria_selected(selected)
+                        .focusable()
+                        .tab_stop(true)
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(3.))
+                        .rounded(px(6.))
+                        .text_size(px(13.))
+                        .text_color(p.muted)
+                        .cursor_pointer()
+                        .when(selected, |b| {
+                            b.bg(p.control)
+                                .text_color(p.text)
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .hover(move |s| s.bg(p.fill_hover))
+                        .active(move |s| s.bg(p.fill_selected))
+                        .focus_visible(move |s| s.border_2().border_color(p.primary))
+                        .tooltip(move |window, cx| crate::tooltip(tooltip.clone(), window, cx))
+                        .on_click(cx.listener(move |shell, _, window, cx| {
+                            shell.show_sidebar_view(view, window, cx)
+                        }))
+                        .child(label)
+                        .when(
+                            view == SidebarView::Sessions && pending > 0 && !selected,
+                            |b| b.child(pending_badge(pending, p)),
+                        )
+                }),
+            )
+    }
+
+    pub(super) fn sidebar_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(scope) = self.panel_scope(cx) else {
+            return self.folder_prompt(cx);
+        };
+        let p = self.p;
+        let project = self
+            .projects
+            .iter()
+            .find(|p| p.id == scope.project_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("sidebar-folder")
+                    .accessibility_id("sidebar-folder")
+                    .role(Role::Region)
+                    .h(px(26.))
+                    .flex_none()
+                    .mx(px(14.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_color(p.muted)
+                    .text_size(px(12.))
+                    .child(div().min_w_0().truncate().child(project))
+                    .child(icon("chevron-right", 11., p.muted))
+                    .child(icon("git-branch", 12., p.muted))
+                    .child(div().min_w_0().truncate().child(self.branch_name(&scope))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.sidebar_views.element().unwrap_or_else(|| {
+                        div()
+                            .p(px(12.))
+                            .text_color(p.muted)
+                            .child(if self.zh {
+                                "等待运行时连接…"
+                            } else {
+                                "Waiting for the runtime…"
+                            })
+                            .into_any_element()
+                    })),
+            )
+            .with_animation(
+                ("sidebar-view-slide", self.sidebar_views.selected as usize),
+                Animation::new(std::time::Duration::from_millis(150)),
+                |view, t| view.relative().left(px(-6. * (1. - t))).opacity(t),
+            )
+            .into_any_element()
+    }
+}
+
+pub(super) fn pending_badge(n: usize, p: Palette) -> Div {
+    div()
+        .flex_none()
+        .h(px(16.))
+        .px(px(5.))
+        .rounded(px(8.))
+        .flex()
+        .items_center()
+        .bg(rgba(0xff9f0a29))
+        .text_color(rgb(if p.dark { 0xffcb7d } else { 0x8a5300 }))
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(pending_badge_label(n))
+}
+
+pub(super) fn pending_badge_label(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        100.. => "99+".into(),
+        _ => n.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SidebarView, pending_badge_label};
+    #[test]
+    fn shortcuts_select_the_four_sidebar_views() {
+        for (key, view) in [
+            ("!", SidebarView::Sessions),
+            ("1", SidebarView::Sessions),
+            ("E", SidebarView::Files),
+            ("f", SidebarView::Search),
+            ("g", SidebarView::Git),
+        ] {
+            assert_eq!(SidebarView::shortcut(key), Some(view));
+        }
+        assert_eq!(SidebarView::shortcut("k"), None);
+    }
+
+    #[test]
+    fn attention_badges_hide_zero_and_cap_large_counts() {
+        assert_eq!(pending_badge_label(0), "");
+        assert_eq!(pending_badge_label(7), "7");
+        assert_eq!(pending_badge_label(99), "99");
+        assert_eq!(pending_badge_label(100), "99+");
+    }
+}
