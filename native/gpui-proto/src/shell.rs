@@ -1492,13 +1492,6 @@ impl Render for Shell {
         // 待处理, 所有终端, 设置 and 电脑 replace the session area (`App.tsx` routes): no tabs, tools or side panel.
         let on_session = self.page == Page::Session && self.catalogue_scope.is_none();
         let catalog_page = matches!(self.page, Page::Inbox | Page::Terminals);
-        let viewport = f32::from(window.viewport_size().width);
-        let expanded_width = (viewport - 244.).max(1.);
-        let has_content = on_session && !self.fullscreen &&
-            (self.selected_content().is_some() || self.runs.panel_scope.is_some() || self.content.closing());
-        self.update_sidebar_rail(has_content, expanded_width - self.content_extent(expanded_width, false));
-        let workspace_width = (viewport - self.catalog_sidebar_width()).max(1.);
-        let compact = workspace_width < 850.;
         let side = if on_session && !self.fullscreen {
             if self.runs.panel_scope.is_some() {
                 self.render_run_view(cx)
@@ -1508,6 +1501,12 @@ impl Render for Shell {
         } else {
             None
         };
+        let viewport = f32::from(window.viewport_size().width);
+        let expanded_width = (viewport - 244.).max(1.);
+        let session_width = expanded_width - self.content_extent(expanded_width, false);
+        self.update_sidebar_rail(side.is_some(), session_width);
+        let workspace_width = (viewport - self.catalog_sidebar_width()).max(1.);
+        let compact = workspace_width < 850.;
         let stacked = workspace_width < 720.;
         let extent = if stacked {
             (f32::from(window.viewport_size().height) - header::header_height(compact) - SESSION_TAB_BAR_HEIGHT)
