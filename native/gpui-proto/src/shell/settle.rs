@@ -11,11 +11,61 @@ use serde_json::{Value, json};
 use threadterm_client::protocol::Session;
 
 use super::Shell;
-use crate::store::operation_id;
+use crate::store::{Store, operation_id};
 use crate::{icon, tile};
 
 /// `SETTLED_PAGE`.
 const PAGE: usize = 10;
+
+impl Store {
+    // ux2-d: a completed inbox delivery and the ordinary archive command share
+    // the same catalogue operation, including compatibility with a live process.
+    pub(crate) async fn archive_catalogue_member(
+        store: &Entity<Store>,
+        id: &str,
+        previously_archived: bool,
+        rows: &[Value],
+        keep_process: bool,
+        cx: &mut AsyncApp,
+    ) -> Result<bool, String> {
+        let row = rows
+            .iter()
+            .find(|r| r["kind"] == "session" && r["id"] == id);
+        if previously_archived
+            || row.is_some_and(|r| matches!(r["visibility"].as_str(), Some("archived" | "removed")))
+            || store.read_with(cx, |store, _| store.has_live_archive(id))
+        {
+            return Ok(false);
+        }
+        let request = store.read_with(cx, |store, _| {
+            let revision = row
+                .and_then(|row| row["revision"].as_i64())
+                .or_else(|| store.session(id).map(|s| s.organization_revision))
+                .unwrap_or_default();
+            store.request(
+                "catalog.visibility.update",
+                json!({
+                    "kind":"session","id":id,"visibility":"archived",
+                    "expectedRevision":revision,"operationId":operation_id()
+                }),
+            )
+        });
+        match request.await {
+            Ok(_) => Ok(true),
+            Err(error)
+                if keep_process
+                    && error
+                        .message
+                        .contains("end_active_sessions_before_changing_catalog_visibility") =>
+            {
+                store
+                    .update(cx, |store, cx| store.change_live_archive(id, true, cx))
+                    .map(|()| true)
+            }
+            Err(error) => Err(error.message),
+        }
+    }
+}
 
 /// `sessionWorking`: a turn runs, or it waits for someone.
 pub fn working(session: &Session) -> bool {
@@ -213,7 +263,10 @@ impl Shell {
             let rows = match list.await {
                 Ok(value) if value.is_array() => value.as_array().unwrap().clone(),
                 result => {
-                    let message = result.err().map(|e| e.message).unwrap_or_else(|| "Invalid catalogue response".into());
+                    let message = result
+                        .err()
+                        .map(|e| e.message)
+                        .unwrap_or_else(|| "Invalid catalogue response".into());
                     let _ = this.update(cx, |shell, cx| shell.show_issue(message, cx));
                     return;
                 }
@@ -221,43 +274,39 @@ impl Shell {
             let mut archived = Vec::new();
             let mut failures = Vec::new();
             for (id, legacy_archived) in members {
-                let row = rows.iter().find(|row| {
-                    row.get("kind").and_then(Value::as_str) == Some("session")
-                        && row.get("id").and_then(Value::as_str) == Some(id.as_str())
-                });
-                if legacy_archived || row.is_some_and(|r| matches!(r["visibility"].as_str(), Some("archived" | "removed")))
-                    || store.read_with(cx, |store, _| store.has_live_archive(&id)) {
-                    continue;
-                }
-                let revision = row
-                    .and_then(|row| row.get("revision").and_then(Value::as_i64))
-                    .or_else(|| store.read_with(cx, |store, _| store.session(&id).map(|session| session.organization_revision)))
-                    .unwrap_or(0);
-                let request = store.read_with(cx, |store, _| store.request(
-                    "catalog.visibility.update",
-                    json!({"kind":"session","id":id,"visibility":"archived","expectedRevision":revision,"operationId":operation_id()}),
-                ));
-                match request.await {
-                    Ok(_) => archived.push(id),
-                    Err(error) if stop_confirmation.is_none() && error.message.contains("end_active_sessions_before_changing_catalog_visibility") => {
-                        match store.update(cx, |store, cx| store.change_live_archive(&id, true, cx)) {
-                            Ok(()) => archived.push(id),
-                            Err(reason) => failures.push(reason),
-                        }
-                    }
-                    Err(error) => failures.push(error.message),
+                match Store::archive_catalogue_member(
+                    &store,
+                    &id,
+                    legacy_archived,
+                    &rows,
+                    stop_confirmation.is_none(),
+                    cx,
+                )
+                .await
+                {
+                    Ok(true) => archived.push(id),
+                    Ok(false) => {}
+                    Err(reason) => failures.push(reason),
                 }
             }
             store.update(cx, |store, cx| store.reload_soon(cx));
             let _ = this.update(cx, |this, cx| {
                 if !archived.is_empty() {
                     let text = if zh {
-                        if stop_confirmation == Some(true) { format!("已停止进程并归档「{}」", root.title) } else if has_live_process && stop_confirmation.is_none() { format!("已归档「{}」· 进程仍在运行", root.title) } else { format!("已归档「{}」", root.title) }
+                        if stop_confirmation == Some(true) {
+                            format!("已停止进程并归档「{}」", root.title)
+                        } else if has_live_process && stop_confirmation.is_none() {
+                            format!("已归档「{}」· 进程仍在运行", root.title)
+                        } else {
+                            format!("已归档「{}」", root.title)
+                        }
                     } else if stop_confirmation == Some(true) {
                         format!("Stopped processes and archived “{}”", root.title)
                     } else if has_live_process && stop_confirmation.is_none() {
                         format!("Archived “{}” · process is still running", root.title)
-                    } else { format!("Archived “{}”", root.title) };
+                    } else {
+                        format!("Archived “{}”", root.title)
+                    };
                     this.settle_notice = Some((archived, text));
                     this.settle_notice_task = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(Duration::from_secs(6)).await;
@@ -268,12 +317,17 @@ impl Shell {
                     }));
                 }
                 if !failures.is_empty() {
-                    let message = if zh { "部分会话未能归档，未归档的会话仍保留在列表中。" } else { "Some sessions could not be archived and remain in the list." };
+                    let message = if zh {
+                        "部分会话未能归档，未归档的会话仍保留在列表中。"
+                    } else {
+                        "Some sessions could not be archived and remain in the list."
+                    };
                     this.show_issue(message.to_owned(), cx);
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
 

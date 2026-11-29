@@ -21,37 +21,8 @@ fn notice_menu_item(id: String, label: &str, p: Palette) -> Stateful<Div> {
         .child(label.to_owned())
 }
 
-/// Keep transport/runtime details out of the acceptance row.  A release refusal
-/// is deliberately recoverable: opening the delegated session leads to the
-/// existing stop flow, rather than stopping live work from an inbox click.
-fn needs_release_for_archive(session: &Session) -> bool {
-    !session.read_only && !matches!(session.status.as_str(), "exited" | "interrupted" | "error")
-}
-
 fn acceptance_archive_error(message: &str, zh: bool) -> String {
     let lower = message.to_lowercase();
-    if lower.contains("session_release_blocked")
-        || lower.contains("working or waiting")
-        || lower.contains("pending request")
-        || lower.contains("queued messages")
-    {
-        return if zh {
-            "子任务仍在进行。请打开子任务，停止或处理待办后再归档。"
-        } else {
-            "This delegated session is still active. Open it, stop it or handle its pending work, then archive again."
-        }
-        .into();
-    }
-    if lower.contains("end_session_before_archiving")
-        || lower.contains("session_release_unavailable")
-    {
-        return if zh {
-            "子任务尚未结束。请打开子任务并停止它，然后再归档。"
-        } else {
-            "This delegated session has not ended yet. Open it, stop it, then archive again."
-        }
-        .into();
-    }
     if lower.contains("revision_conflict") {
         return if zh {
             "子任务刚刚更新。请重试归档。"
@@ -786,62 +757,38 @@ impl InboxPage {
                 None => Ok(Value::Null),
             };
             let result = match decision_result {
-                Err(error) => Err(error),
+                Err(error) => Err(error.message),
                 Ok(_) if accepting => {
-                    let _ = store.update(cx, |store, _| store.mark_accept_succeeded(&id));
-                    // A completed delegated chat is normally idle, not ended.  The
-                    // runtime admission lock makes this release safe: it refuses
-                    // live activity, pending requests and queued work instead of
-                    // killing them.  Use its returned revision for the archive so
-                    // we never organize against the pre-release snapshot.
-                    let release = store.read_with(cx, |store, _| {
+                    store.update(cx, |store, _| store.mark_accept_succeeded(&id));
+                    // An already archived delivery only needs the decision. Look up
+                    // catalogue revisions before moving any other accepted delivery.
+                    let list = store.read_with(cx, |store, _| {
                         store
-                            .session(&id)
-                            .is_none_or(needs_release_for_archive)
-                            .then(|| {
-                                store.request(
-                                    "session.releaseResources",
-                                    json!({"sessionId": id.clone(), "operationId": operation_id()}),
-                                )
-                            })
+                            .needs_delivery_archive(&id)
+                            .then(|| store.request("catalog.visibility.list", json!({})))
                     });
-                    let released = match release {
-                        Some(release) => release.await,
-                        None => Ok(Value::Null),
-                    };
-                    match released {
-                        Err(error) => Err(error),
-                        Ok(released) => {
-                            let archive = store.read_with(cx, |store, _| {
-                                let revision = released["organizationRevision"]
-                                    .as_i64()
-                                    .or_else(|| {
-                                        store
-                                            .session(&id)
-                                            .map(|session| session.organization_revision)
-                                    })
-                                    .unwrap_or_default();
-                                store.request(
-                                    "session.organize",
-                                    json!({
-                                        "sessionId": id.clone(),
-                                        "archived": true,
-                                        "expectedRevision": revision,
-                                        "operationId": operation_id(),
-                                    }),
+                    match list {
+                        None => Ok(()),
+                        Some(request) => match request.await {
+                            Ok(value) => match value.as_array() {
+                                Some(rows) => Store::archive_catalogue_member(
+                                    &store, &id, false, rows, true, cx,
                                 )
-                            });
-                            archive.await
-                        }
+                                .await
+                                .map(|_| ()),
+                                None => Err("Invalid catalogue response".into()),
+                            },
+                            Err(error) => Err(error.message),
+                        },
                     }
                 }
-                Ok(_) => Ok(Value::Null),
+                Ok(_) => Ok(()),
             };
             if accepting {
                 let _ = store.update(cx, |store, _| match &result {
                     Ok(_) => store.mark_archive_succeeded(&id),
                     Err(error) => {
-                        store.mark_archive_failed(&id, acceptance_archive_error(&error.message, zh))
+                        store.mark_archive_failed(&id, acceptance_archive_error(error, zh))
                     }
                 });
             }
@@ -852,7 +799,7 @@ impl InboxPage {
                     // receipt on their row.  Duplicating the transport error in
                     // `failures` used to expose the same raw code twice.
                     if !accepting {
-                        page.failures.insert(id.clone(), error.message);
+                        page.failures.insert(id.clone(), error);
                     }
                 } else {
                     if decision == "send_back" {
@@ -1463,11 +1410,6 @@ impl InboxPage {
                     }
                 }
             }))
-            .child(div().size(px(8.)).rounded_full().bg(if was_read {
-                p.faint.opacity(0.4)
-            } else {
-                color
-            }))
             .child(
                 div()
                     .flex_1()
@@ -1479,7 +1421,14 @@ impl InboxPage {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(7.))
+                            .gap(px(6.))
+                            .child(div().mr(px(3.)).size(px(8.)).flex_none().rounded_full().bg(
+                                if was_read {
+                                    p.faint.opacity(0.4)
+                                } else {
+                                    color
+                                },
+                            ))
                             .child(
                                 div()
                                     .truncate()
@@ -1506,6 +1455,7 @@ impl InboxPage {
                     )
                     .child(
                         div()
+                            .ml(px(17.))
                             .truncate()
                             .text_size(px(11.5))
                             .text_color(p.muted)
@@ -1777,7 +1727,7 @@ impl InboxPage {
         let diagnostic = self
             .notice_summaries
             .get(&item.id)
-            .is_some_and(|raw| !raw.is_empty())
+            .is_some_and(|raw| status == StatusWord::Error && !raw.is_empty())
             .then(|| item.clone());
         let session = self.store.read(cx).session(&item.session_id).cloned();
         let provider_id = session
@@ -1817,12 +1767,19 @@ impl InboxPage {
         let summary = self
             .notice_summaries
             .get(&item.id)
-            .filter(|summary| !summary.is_empty())
+            .filter(|summary| status == StatusWord::Error && !summary.is_empty())
             .map(|summary| error_recovery_summary(summary, zh))
             .unwrap_or_else(|| match (item.kind.as_str(), zh) {
                 ("quiet", true) => "Agent 一段时间没有输出，请查看是否需要继续等待。".into(),
                 ("quiet", false) => {
                     "The agent has been quiet; check whether it should keep waiting.".into()
+                }
+                (_, _) if status == StatusWord::Answer && !item.title.trim().is_empty() => {
+                    item.title.clone()
+                }
+                (_, true) if status == StatusWord::Answer => "打开会话查看待回答的问题。".into(),
+                (_, false) if status == StatusWord::Answer => {
+                    "Open the session to answer the question.".into()
                 }
                 ("retry_exhausted", true) => "自动重试已经用完，请查看这一轮并决定下一步。".into(),
                 ("retry_exhausted", false) => {
@@ -1854,8 +1811,8 @@ impl InboxPage {
             .py(px(11.))
             .flex()
             .items_start()
-            .gap(px(10.))
-            .child(div().pt(px(1.)).child(tile(&provider_id, 18., &p)))
+            .gap(px(9.))
+            .child(div().pt(px(2.)).child(tile(&provider_id, 16., &p)))
             .child(
                 div()
                     .flex_1()
@@ -2679,7 +2636,6 @@ impl InboxPage {
             .flex_wrap()
             .items_center()
             .gap(px(9.))
-            .child(tile(&child.provider, 18., &p))
             .child(
                 div()
                     .flex_1()
@@ -2690,9 +2646,15 @@ impl InboxPage {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(7.))
+                            .gap(px(6.))
+                            .child(div().mr(px(3.)).flex_none().child(tile(
+                                &child.provider,
+                                16.,
+                                &p,
+                            )))
                             .child(
                                 div()
+                                    .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .truncate()
                                     .child(title),
@@ -2726,6 +2688,7 @@ impl InboxPage {
                     .when_some(archive_error.clone().or(outcome), |root, outcome| {
                         root.child(
                             div()
+                                .pl(px(25.))
                                 .text_size(px(11.))
                                 .text_color(if archive_error.is_some() {
                                     p.danger
@@ -4239,6 +4202,11 @@ impl Store {
         })
     }
 
+    fn needs_delivery_archive(&self, id: &str) -> bool {
+        self.session(id)
+            .is_some_and(|session| self.page_visibility(session) == "active")
+    }
+
     fn begin_accept_archive(&mut self, session: &Session) -> String {
         self.inbox_receipts.begin_archive(session, operation_id())
     }
@@ -4448,16 +4416,18 @@ pub(super) mod receipt_tests {
     }
 
     #[test]
-    fn archive_releases_live_chats_and_directly_organizes_history() {
-        let mut child = session("child", Some("parent"), "completed");
-        assert!(super::needs_release_for_archive(&child));
-        child.read_only = true;
-        assert!(!super::needs_release_for_archive(&child));
-        child.read_only = false;
-        for ended in ["exited", "error", "interrupted"] {
-            child.status = ended.into();
-            assert!(!super::needs_release_for_archive(&child));
-        }
+    fn acceptance_moves_idle_sessions_only_when_they_are_still_in_the_catalogue() {
+        let child = session("child", Some("parent"), "completed");
+        let mut store = crate::store::Store::fixture(Vec::new(), vec![child]);
+        assert!(store.needs_delivery_archive("child"));
+        store
+            .visibility
+            .insert(("session".into(), "child".into()), "archived".into());
+        assert!(!store.needs_delivery_archive("child"));
+        store
+            .visibility
+            .insert(("session".into(), "child".into()), "removed".into());
+        assert!(!store.needs_delivery_archive("child"));
     }
 
     #[test]
