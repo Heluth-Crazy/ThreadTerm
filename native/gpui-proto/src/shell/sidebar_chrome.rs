@@ -183,6 +183,7 @@ impl Shell {
                 }]
             });
         let hub = self.computers.clone();
+        let trigger = &self.machine_switcher_anchor;
 
         div()
             .h(px(46.))
@@ -195,7 +196,7 @@ impl Shell {
             .text_size(px(12.5))
             .relative()
             .child(
-                div()
+                trigger.track(mac::menu_trigger(div()
                     .id("machine-switcher")
                     .accessibility_id("machine-switcher")
                     .track_focus(&self.machine_switcher_focus.clone().tab_stop(true))
@@ -262,7 +263,7 @@ impl Shell {
                         },
                         13.,
                         p.muted,
-                    )),
+                    )), self.machine_switcher_open)),
             )
             .child(
                 sidebar_icon_button("open-settings", if zh { "设置" } else { "Settings" }, "settings", p)
@@ -270,18 +271,17 @@ impl Shell {
                         shell.open_settings("appearance", window, cx)
                     })),
             )
-            .when(self.machine_switcher_open, |footer| {
+            .when_some(trigger.bounds().filter(|_| self.machine_switcher_open), |footer, bounds| {
                 footer.child(
-                    threadterm_mac::popover(p.into())
+                    deferred(mac::menu_above(bounds, mac::MenuAlignment::Leading).child(
+                    mac::menu(p.into())
                         .id("machine-switcher-menu")
                         .accessibility_id("machine-switcher-menu")
                         .role(Role::Menu)
                         .aria_label(if zh { "切换电脑" } else { "Switch computer" })
-                        .absolute()
-                        .bottom(px(42.))
-                        .left(px(8.))
                         .w(px(210.))
-                        .p(px(threadterm_mac::MENU_PADDING))
+                        .max_h(px(340.))
+                        .overflow_y_scroll()
                         .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
                             shell.machine_switcher_open = false;
                             cx.notify();
@@ -319,6 +319,7 @@ impl Shell {
                                     "Offline"
                                 })
                         })),
+                    )),
                 )
             })
     }

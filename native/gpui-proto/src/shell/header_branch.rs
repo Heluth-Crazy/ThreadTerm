@@ -4,7 +4,7 @@ use threadterm_mac as mac;
 
 pub(super) struct HeaderBranchMenu {
     scope: WbScope,
-    anchor: Point<Pixels>,
+    anchor: Bounds<Pixels>,
     branches: Vec<(String, Option<String>)>,
     loading: bool,
     branch: Entity<InputState>,
@@ -115,7 +115,7 @@ impl Shell {
     pub(super) fn open_header_branch_menu(
         &mut self,
         scope: WbScope,
-        at: Point<Pixels>,
+        anchor: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -137,7 +137,7 @@ impl Shell {
         let owner = branch.entity_id();
         self.header_branch = Some(HeaderBranchMenu {
             scope: scope.clone(),
-            anchor: at,
+            anchor,
             branches: Vec::new(),
             loading: true,
             branch,
@@ -205,7 +205,7 @@ impl Shell {
         let p = self.p;
         let zh = self.zh;
         let scope = menu.scope.clone();
-        let at = menu.anchor;
+        let anchor = menu.anchor;
         let row = |id: SharedString, label: SharedString, active: bool| {
             mac::menu_item(id, label, p.into(), active, false)
         };
@@ -233,9 +233,7 @@ impl Shell {
                     }),
                 )
                 .child(deferred(
-                    anchored()
-                        .position(at)
-                        .snap_to_window_with_margin(px(8.))
+                    mac::menu_below(anchor, mac::MenuAlignment::Leading)
                         .child(
                             mac::menu(p.into())
                                 .id("header-branch-menu")

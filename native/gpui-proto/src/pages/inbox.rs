@@ -381,6 +381,7 @@ pub struct InboxPage {
     rules_saving: bool,
     rules_issue: Option<String>,
     notice_menu: Option<String>,
+    notice_menu_bounds: Option<Bounds<Pixels>>,
     notice_detail: Option<InboxItem>,
     answer_item: Option<String>,
     tab: InboxTab,
@@ -483,6 +484,7 @@ impl InboxPage {
             rules_saving: false,
             rules_issue: None,
             notice_menu: None,
+            notice_menu_bounds: None,
             notice_detail: None,
             answer_item: None,
             tab: InboxTab::Pending,
@@ -1679,7 +1681,7 @@ impl InboxPage {
                 )
             })
             .child(
-                div()
+                mac::menu_trigger(div()
                     .id("inbox-rules")
                     .accessibility_id("inbox-rules")
                     .role(Role::Button)
@@ -1699,7 +1701,7 @@ impl InboxPage {
                         crate::tooltip(if zh { "规则" } else { "Rules" }, window, cx)
                     })
                     .on_click(cx.listener(|page, _, window, cx| page.open_rules(window, cx)))
-                    .child(icon("settings", 14., p.muted)),
+                    .child(icon("settings", 14., p.muted)), self.rules_open),
             )
             .child(
                 mac::segment_track(p.into())
@@ -2002,34 +2004,26 @@ impl InboxPage {
         let read = item.id.clone();
         let session = item.session_id.clone();
         let key = read.clone();
-        let trigger = div()
-            .id(SharedString::from(format!("notice-menu-{read}")))
-            .accessibility_id(format!("notice-menu-{read}"))
-            .role(Role::Button)
-            .aria_label(if zh { "更多操作" } else { "More actions" })
-            .tab_stop(true)
-            .size(px(24.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .hover(move |s| s.bg(p.fill_hover))
-            .active(move |s| s.bg(p.fill_selected))
-            .focus_visible(move |s| s.border_2().border_color(p.primary))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(icon("ellipsis", 14., p.muted))
+        let bounds = mac::MenuTrigger::default();
+        let trigger = bounds.track(mac::menu_trigger(mac::icon_button(
+            format!("notice-menu-{read}"),
+            if zh { "更多操作" } else { "More actions" },
+            p.into(),
+            icon("ellipsis", 14., p.muted),
+        ).accessibility_id(format!("notice-menu-{read}")).size(px(24.)), open))
             .on_click(cx.listener(move |page, _, window, cx| {
                 let opening = page.notice_menu.as_deref() != Some(key.as_str());
                 if opening {
                     page.remember_layer_focus(window, cx);
                 }
                 page.notice_menu = opening.then(|| key.clone());
+                page.notice_menu_bounds = bounds.bounds();
                 cx.notify();
             }));
-        div().relative().child(trigger).when(open,|root| {
+        div().relative().child(trigger).when_some(self.notice_menu_bounds.filter(|_| open), |root, bounds| {
             let one=read.clone(); let group=session.clone(); let detail=item.clone();
             let menu=mac::menu(p.into()).id("inbox-notice-actions").accessibility_id("inbox-notice-actions").role(Role::Menu)
-                .absolute().right_0().top(px(25.)).w(px(190.))
+                .w(px(190.))
                 .on_mouse_down_out(cx.listener(|page,_,_,cx|{page.notice_menu=None;cx.notify();}))
                 .child(notice_menu_item(format!("notice-read-{read}"),if zh {"标为已读"} else {"Mark read"},p)
                     .on_click(cx.listener(move |page,_,_,cx|page.notice_change(one.clone(),"inbox.read",json!({"ids":[one],"operationId":operation_id()}),cx))))
@@ -2044,7 +2038,8 @@ impl InboxPage {
                     .on_click(cx.listener(move |page,_,_,cx|page.notice_change(session.clone(),"session.update",json!({"sessionId":session,"followed":!followed,"operationId":operation_id()}),cx))))
                 .child(notice_menu_item(format!("notice-record-{read}"),if zh {"查看记录详情"} else {"Record details"},p)
                     .on_click(cx.listener(move |page,_,_,cx|{page.notice_detail=Some(detail.clone());page.notice_menu=None;cx.notify();})));
-            root.child(deferred(crate::fade_overlay("inbox-actions-open", menu)))
+            root.child(deferred(mac::menu_below(bounds, mac::MenuAlignment::Trailing)
+                .child(crate::fade_overlay("inbox-actions-open", menu))))
         })
     }
 

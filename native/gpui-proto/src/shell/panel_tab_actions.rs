@@ -120,25 +120,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.content.tab_menu = Some(item);
-        // Pointer coordinates are window-relative; this menu is a child of
-        // the panel, so retain a panel-local anchor to avoid a displaced menu
-        // when the drawer is narrow or the panel is docked on the right.
-        self.content.tab_menu_position = Some(
-            self.content
-                .panel_bounds
-                .get()
-                .map(|bounds| point(position.x - bounds.left(), position.y - bounds.top()))
-                .unwrap_or(position),
-        );
+        self.content.tab_menu_position = Some(position);
         cx.notify();
     }
 
     pub(super) fn render_panel_tab_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let target = self.content.tab_menu.clone()?;
-        let position = self
-            .content
-            .tab_menu_position
-            .unwrap_or(point(px(8.), px(39.)));
+        let position = self.content.tab_menu_position?;
         let tokens = self.p.into();
         let zh = self.zh;
         let selected = if self.content.tab_selection.is_empty() {
@@ -203,9 +191,6 @@ impl Shell {
             .accessibility_id("panel-tab-menu")
             .role(Role::Menu)
             .aria_label(if zh { "侧边面板标签操作" } else { "Side panel tab actions" })
-            .absolute()
-            .left(position.x)
-            .top(position.y)
             .w(px(220.))
             .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
                 shell.content.tab_menu = None;
@@ -242,7 +227,7 @@ impl Shell {
                     })),
             );
         }
-        Some(menu.into_any_element())
+        Some(deferred(mac::context_menu(position).child(menu)).into_any_element())
     }
 
     pub(super) fn render_dirty_panel_close(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

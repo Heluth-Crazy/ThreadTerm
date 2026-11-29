@@ -5,8 +5,7 @@ use gpui_kit::base::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::cell::{Cell, OnceCell};
-use std::rc::Rc;
+use std::cell::OnceCell;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 enum Page {
@@ -254,7 +253,7 @@ fn catalogue(
 #[derive(Default)]
 pub(crate) struct State {
     focus: OnceCell<FocusHandle>,
-    trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
+    trigger_bounds: threadterm_mac::MenuTrigger,
     search: Option<Entity<InputState>>,
     subscription: Option<Subscription>,
     page: Page,
@@ -268,8 +267,8 @@ impl State {
         self.focus.get_or_init(|| cx.focus_handle().tab_stop(true))
     }
 
-    pub(crate) fn bounds(&self) -> Bounds<Pixels> {
-        self.trigger_bounds.get()
+    pub(crate) fn bounds(&self) -> Option<Bounds<Pixels>> {
+        self.trigger_bounds.bounds()
     }
 
     pub(super) fn applying(&mut self, label: String) {
@@ -522,17 +521,12 @@ pub(crate) fn trigger<H: Host>(
                 .relative()
                 .top(offset),
         );
-    let bounds = host.menu().trigger_bounds.clone();
-    div()
+    host.menu()
+        .trigger_bounds
+        .track(threadterm_mac::menu_trigger(control, open))
         .min_w_0()
         .max_w(px(260.))
         .flex()
-        .on_children_prepainted(move |children, _, _| {
-            if let Some(first) = children.first() {
-                bounds.set(*first);
-            }
-        })
-        .child(control)
         .into_any_element()
 }
 
@@ -752,7 +746,9 @@ pub(crate) fn render<H: Host>(host: &H, window: &mut Window, cx: &mut Context<H>
     let source = host.source(cx);
     let (p, zh) = (source.palette, source.zh);
     let repair = source.repair;
-    let trigger = host.menu().bounds();
+    let Some(trigger) = host.menu().bounds() else {
+        return div().into_any_element();
+    };
     // Leave the trigger and its 4 px gap clear even when neither side fits the full menu.
     let space = trigger.top().max(window.viewport_size().height - trigger.bottom());
     let max_height = (space - px(12.)).clamp(px(0.), px(390.));
@@ -779,7 +775,7 @@ pub(crate) fn render<H: Host>(host: &H, window: &mut Window, cx: &mut Context<H>
             }
         }))
         .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
-            if this.menu().bounds().contains(&event.position) {
+            if this.menu().bounds().is_some_and(|bounds| bounds.contains(&event.position)) {
                 return;
             }
             this.set_open(false);

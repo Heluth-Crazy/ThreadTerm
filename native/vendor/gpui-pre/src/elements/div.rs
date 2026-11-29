@@ -760,6 +760,11 @@ impl Interactivity {
         self.tooltip_show_delay = Some(delay);
     }
 
+    /// Dismiss the tooltip on trigger press and keep it hidden while its popup is open.
+    pub fn tooltip_trigger(&mut self, open: bool) {
+        self.tooltip_trigger_open = Some(open);
+    }
+
     /// Block the mouse from all interactions with elements behind this element's hitbox. Typically
     /// `block_mouse_except_scroll` should be preferred.
     ///
@@ -2275,6 +2280,7 @@ pub struct Interactivity {
     pub(crate) hover_listener_mode: HoverListenerMode,
     pub(crate) tooltip_builder: Option<TooltipBuilder>,
     pub(crate) tooltip_show_delay: Option<Duration>,
+    pub(crate) tooltip_trigger_open: Option<bool>,
     pub(crate) window_control: Option<WindowControlArea>,
     pub(crate) hitbox_behavior: HitboxBehavior,
     pub(crate) tab_index: Option<isize>,
@@ -2461,7 +2467,12 @@ impl Interactivity {
                     }
                     if let Some(active_tooltip) = element_state.active_tooltip.as_ref() {
                         if self.tooltip_builder.is_some() {
-                            self.tooltip_id = set_tooltip_on_window(active_tooltip, window);
+                            if self.tooltip_trigger_open == Some(true) {
+                                let blocked = bounds.contains(&window.mouse_position());
+                                *active_tooltip.borrow_mut() = blocked.then_some(ActiveTooltip::Blocked);
+                            } else {
+                                self.tooltip_id = set_tooltip_on_window(active_tooltip, window);
+                            }
                         } else {
                             // If there is no longer a tooltip builder, remove the active tooltip.
                             if let Some(long_press_tooltip_active) =
@@ -3307,6 +3318,34 @@ impl Interactivity {
                     .get_or_insert_with(Default::default)
                     .clone();
 
+                let tooltip_suppressed = self.tooltip_trigger_open == Some(true);
+                if self.tooltip_trigger_open.is_some() {
+                    let state = active_tooltip.clone();
+                    let hitbox = hitbox.clone();
+                    let source_bounds = hitbox.bounds;
+                    window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
+                        if phase.capture() && hitbox.is_hovered(window) {
+                            clear_active_tooltip(&state, window);
+                            *state.borrow_mut() = Some(ActiveTooltip::Blocked);
+                        }
+                    });
+                    let state = active_tooltip.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, _| {
+                        if phase.capture()
+                            && !source_bounds.contains(&event.position)
+                            && matches!(*state.borrow(), Some(ActiveTooltip::Blocked))
+                        {
+                            state.borrow_mut().take();
+                        }
+                    });
+                    let state = active_tooltip.clone();
+                    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, _| {
+                        if phase.capture() && matches!(*state.borrow(), Some(ActiveTooltip::Blocked)) {
+                            state.borrow_mut().take();
+                        }
+                    });
+                }
+
                 let tooltip_is_hoverable = tooltip_builder.hoverable;
                 let build_tooltip = Rc::new(move |window: &mut Window, cx: &mut App| {
                     Some(((tooltip_builder.build)(window, cx), tooltip_is_hoverable))
@@ -3316,7 +3355,8 @@ impl Interactivity {
                     let pending_mouse_down = pending_mouse_down.clone();
                     let source_bounds = hitbox.bounds;
                     move |window: &Window| {
-                        !window.last_input_was_keyboard()
+                        !tooltip_suppressed
+                            && !window.last_input_was_keyboard()
                             && pending_mouse_down.borrow().is_none()
                             && source_bounds.contains(&window.mouse_position())
                     }
@@ -3324,7 +3364,7 @@ impl Interactivity {
                 let check_is_hovered = Rc::new({
                     let hitbox = hitbox.clone();
                     move |window: &Window| {
-                        pending_mouse_down.borrow().is_none() && hitbox.is_hovered(window)
+                        !tooltip_suppressed && pending_mouse_down.borrow().is_none() && hitbox.is_hovered(window)
                     }
                 });
                 register_tooltip_mouse_handlers(
@@ -3762,6 +3802,8 @@ pub struct ElementHoverState {
 }
 
 pub(crate) enum ActiveTooltip {
+    /// A popup trigger was pressed and the pointer has not left it.
+    Blocked,
     /// Currently delaying before showing the tooltip.
     WaitingForShow { _task: Task<()> },
     /// Tooltip is visible, element was hovered or for hoverable tooltips, the tooltip was hovered.
@@ -3783,7 +3825,7 @@ pub(crate) fn clear_active_tooltip(
 ) {
     match active_tooltip.borrow_mut().take() {
         None => {}
-        Some(ActiveTooltip::WaitingForShow { .. }) => {}
+        Some(ActiveTooltip::Blocked | ActiveTooltip::WaitingForShow { .. }) => {}
         Some(ActiveTooltip::Visible { .. }) => window.refresh(),
         Some(ActiveTooltip::WaitingForHide { .. }) => window.refresh(),
     }
@@ -3795,7 +3837,7 @@ pub(crate) fn clear_active_tooltip_if_not_hoverable(
 ) {
     let should_clear = match active_tooltip.borrow().as_ref() {
         None => false,
-        Some(ActiveTooltip::WaitingForShow { .. }) => false,
+        Some(ActiveTooltip::Blocked | ActiveTooltip::WaitingForShow { .. }) => false,
         Some(ActiveTooltip::Visible { is_hoverable, .. }) => !is_hoverable,
         Some(ActiveTooltip::WaitingForHide { .. }) => false,
     };
@@ -3811,7 +3853,7 @@ pub(crate) fn set_tooltip_on_window(
 ) -> Option<TooltipId> {
     let tooltip = match active_tooltip.borrow().as_ref() {
         None => return None,
-        Some(ActiveTooltip::WaitingForShow { .. }) => return None,
+        Some(ActiveTooltip::Blocked | ActiveTooltip::WaitingForShow { .. }) => return None,
         Some(ActiveTooltip::Visible { tooltip, .. }) => tooltip.clone(),
         Some(ActiveTooltip::WaitingForHide { tooltip, .. }) => tooltip.clone(),
     };
@@ -3950,6 +3992,7 @@ fn handle_tooltip_mouse_move(
                 Action::None
             }
         }
+        Some(ActiveTooltip::Blocked) => Action::None,
         Some(ActiveTooltip::WaitingForShow { .. }) => {
             let is_hovered = check_is_hovered(window);
             if is_hovered {
@@ -4105,7 +4148,7 @@ fn handle_tooltip_check_visible_and_update(
                 Action::None
             }
         }
-        None | Some(ActiveTooltip::WaitingForShow { .. }) => Action::None,
+        None | Some(ActiveTooltip::Blocked | ActiveTooltip::WaitingForShow { .. }) => Action::None,
     };
 
     match action {

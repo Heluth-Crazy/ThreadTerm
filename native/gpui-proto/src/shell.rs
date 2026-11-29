@@ -183,13 +183,12 @@ pub struct Shell {
     inbox_page: Option<Entity<InboxPage>>,
     terminals_page: Option<Entity<TerminalsPage>>,
     /// A right-click menu (`shell/menus.rs`): a session's, project's or branch's, and where it opened.
-    menu: Option<(MenuTarget, Point<Pixels>)>,
+    menu: Option<(MenuTarget, threadterm_mac::MenuPosition)>,
     menu_index: Option<usize>, // ux-w1
     menu_scroll: ScrollHandle,
     menu_focus: FocusHandle,
     menu_needs_focus: bool,
     menu_request: u64,
-    menu_height: std::rc::Rc<std::cell::Cell<Pixels>>,
     menu_idle: Option<String>,
     /// The rename or delete dialog a menu opened.
     dialog: Option<Dialog>,
@@ -218,6 +217,7 @@ pub struct Shell {
     sidebar_rail: sidebar_chrome::SidebarRailState,
     /// D19 bottom-row computer chooser.
     machine_switcher_open: bool,
+    machine_switcher_anchor: mac::MenuTrigger,
     machine_switcher_selection: usize,
     machine_switcher_focus: FocusHandle,
     /// The window's root focus, so Ctrl K reaches the shell when nothing inside has focus.
@@ -266,7 +266,7 @@ pub struct Shell {
     /// Where 运行 was last drawn (window coordinates): its menu opens under it.
     preview_servers: preview_servers::PreviewServers,
     run_list_focus: FocusHandle,
-    run_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    run_anchor: mac::MenuTrigger,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -448,7 +448,6 @@ impl Shell {
             menu_focus: cx.focus_handle(),
             menu_needs_focus: false,
             menu_request: 0,
-            menu_height: Default::default(),
             menu_idle: None,
             dialog: None,
             dialog_action_focus: cx.focus_handle().tab_stop(true),
@@ -469,6 +468,7 @@ impl Shell {
             sidebar_collapsed: false,
             sidebar_rail: Default::default(),
             machine_switcher_open: false,
+            machine_switcher_anchor: mac::MenuTrigger::default(),
             machine_switcher_selection: 0,
             machine_switcher_focus: cx.focus_handle(),
             focus: cx.focus_handle(),

@@ -795,9 +795,7 @@ impl Workbench {
                 }),
             )
             .child(deferred(
-                anchored()
-                    .position(menu.position)
-                    .snap_to_window_with_margin(px(8.))
+                mac::context_menu(menu.position)
                     .child(
                         mac::menu(tokens)
                             .id("file-tree-context-menu")
@@ -996,7 +994,13 @@ impl Workbench {
                     .anchor(Anchor::TopRight)
                     .offset(px(4.))
                     .flex_none()
-                    .trigger(mac::icon_button("file-actions-more", label, tokens, glyph(Glyph::Ellipsis)))
+                    .trigger_with(move |open, _, _| {
+                        mac::menu_trigger(
+                            mac::icon_button("file-actions-more", label, tokens, glyph(Glyph::Ellipsis)),
+                            open,
+                        )
+                        .into_any_element()
+                    })
                     .content(move |_, _, cx| {
                         mac::menu(tokens)
                             .id("file-actions-menu")

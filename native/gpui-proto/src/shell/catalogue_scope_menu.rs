@@ -70,16 +70,14 @@ impl Shell {
         };
         let divider = || mac::separator(p.into());
 
-        let at = self
+        let position = self
             .catalogue_state
             .scope_anchor
             .get()
-            .map(|bounds| point(bounds.left(), bounds.bottom() + px(2.)))
-            .unwrap_or(point(px(10.), px(160.)));
+            .map(|bounds| mac::MenuPosition::Below(bounds, mac::MenuAlignment::Leading))
+            .unwrap_or_else(|| mac::MenuPosition::Context(point(px(10.), px(160.))));
         deferred(
-            anchored()
-                .position(at)
-                .snap_to_window_with_margin(px(8.))
+            position.anchor()
                 .child(
                     mac::menu(p.into())
                         .id("catalog-scope-menu")

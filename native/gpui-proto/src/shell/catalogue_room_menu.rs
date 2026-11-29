@@ -3,19 +3,24 @@ use super::*;
 use threadterm_mac as mac;
 
 pub(super) struct RoomMenu {
-    id: String,
-    anchor: Point<Pixels>,
+    pub(super) id: String,
+    anchor: mac::MenuPosition,
     selected: usize,
 }
 
 impl Shell {
-    pub(super) fn open_group_menu(&mut self, id: &str, at: Point<Pixels>, cx: &mut Context<Self>) {
+    pub(super) fn open_group_menu(
+        &mut self,
+        id: &str,
+        at: impl Into<mac::MenuPosition>,
+        cx: &mut Context<Self>,
+    ) {
         self.menu = None;
         self.catalogue_state.scope_open = false;
         self.catalogue_state.selected_row = Some(format!("group-row-{id}"));
         self.catalogue_state.room_menu = Some(RoomMenu {
             id: id.to_owned(),
-            anchor: at,
+            anchor: at.into(),
             selected: 0,
         });
         self.menu_needs_focus = true;
@@ -78,9 +83,8 @@ impl Shell {
         ];
         Some(
             deferred(
-                anchored()
-                    .position(menu.anchor)
-                    .snap_to_window_with_margin(px(8.))
+                menu.anchor
+                    .anchor()
                     .child(
                         mac::menu(p.into())
                             .id("catalogue-room-menu")

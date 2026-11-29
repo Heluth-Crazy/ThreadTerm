@@ -445,6 +445,7 @@ impl Shell {
         let run_icon = crate::icons::tool_icon(glyph, 16., if failure.is_some() && !starting { p.danger } else { p.muted });
         let separator = div().absolute().left_0().h(px(16.)).w(px(1.)).bg(t.hairline())
             .invisible().group_hover("overview-run-menu", |style| style.visible());
+        let run_anchor = &self.run_anchor;
         Some(
             div()
                 .id("overview-run")
@@ -453,7 +454,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .child(
-                    threadterm_mac::style_button(
+                    mac::menu_trigger(mac::style_button(
                         gpui_kit::base::Button::new("overview-run-main")
                             .accessibility_id("overview-run-main")
                             .accessibility_label(action_tip.clone()),
@@ -467,15 +468,18 @@ impl Shell {
                         }
                     }))
                     .child(run_icon)
-                    .child(div().min_w_0().truncate().child(label)),
+                    .child(div().min_w_0().truncate().child(label)), self.overview.customize_open),
                 )
                 .child(
-                    threadterm_mac::icon_button("overview-run-menu", menu_tip, t, crate::icon("chevron-down", 14., p.muted))
+                    run_anchor.track(mac::menu_trigger(
+                    mac::icon_button("overview-run-menu", menu_tip, t, crate::icon("chevron-down", 14., p.muted))
                         .accessibility_id("overview-run-menu")
                         .group("overview-run-menu")
                         .relative().size(px(32.))
                         .child(separator)
                         .on_click(cx.listener(|shell, _, window, cx| shell.open_run_menu(window, cx))),
+                    self.runs.menu.is_some() || self.overview.customize_open,
+                    )),
                 )
                 .into_any_element(),
         )
@@ -1482,11 +1486,14 @@ impl Shell {
                 .accessibility_id(id).accessibility_label(tip.clone()).flex_1().px(px(4.)).text_size(px(11.))
                 .tooltip(move |w, cx| crate::tooltip(tip.clone(), w, cx))
         };
-        let at = self
+        let position = self
             .run_anchor
-            .get()
-            .map(|b| point(b.left(), b.bottom() + px(5.)))
-            .unwrap_or(point(px(8.), px(46.)));
+            .bounds()
+            .map(|bounds| threadterm_mac::MenuPosition::Below(
+                bounds,
+                threadterm_mac::MenuAlignment::Leading,
+            ))
+            .unwrap_or_else(|| threadterm_mac::MenuPosition::Context(point(px(8.), px(46.))));
         let card = threadterm_mac::menu(p.into())
             .id("run-menu").role(Role::Menu)
             .accessibility_id("run-menu")
@@ -1649,9 +1656,7 @@ impl Shell {
                     }),
                 )
                 .child(deferred(
-                    anchored()
-                        .position(at)
-                        .snap_to_window_with_margin(px(8.))
+                    position.anchor()
                         .child(card.with_animation(
                             "run-menu-fade",
                             Animation::new(std::time::Duration::from_millis(120)),

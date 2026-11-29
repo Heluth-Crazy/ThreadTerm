@@ -21,7 +21,7 @@ use crate::store::operation_id;
 use threadterm_mac as mac;
 
 /// What a right-click opened: a session, a project or a branch (worktree path), and where.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum MenuTarget {
     Session(String),
     Tab(String),
@@ -310,12 +310,6 @@ fn menu_frame(id: &'static str, p: Palette) -> Stateful<Div> {
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
-fn opens_above(y: Pixels, height: Pixels, viewport: Pixels) -> bool {
-    let above = y - px(8.);
-    let below = viewport - y - px(8.);
-    height > below && above > below
-}
-
 fn close_other_tabs_enabled(tab_count: usize) -> bool {
     tab_count > 1
 }
@@ -540,13 +534,18 @@ impl Shell {
     pub(super) fn open_session_menu(
         &mut self,
         id: &str,
-        at: Point<Pixels>,
+        at: impl Into<mac::MenuPosition>,
         cx: &mut Context<Self>,
     ) {
         self.open_catalogue_menu(MenuTarget::Session(id.to_owned()), at, cx);
     }
 
-    pub(super) fn open_tab_menu(&mut self, id: &str, at: Point<Pixels>, cx: &mut Context<Self>) {
+    pub(super) fn open_tab_menu(
+        &mut self,
+        id: &str,
+        at: impl Into<mac::MenuPosition>,
+        cx: &mut Context<Self>,
+    ) {
         self.open_catalogue_menu(MenuTarget::Tab(id.to_owned()), at, cx);
     }
 
@@ -802,11 +801,10 @@ impl Shell {
     pub(super) fn open_catalogue_menu(
         &mut self,
         target: MenuTarget,
-        at: Point<Pixels>,
+        at: impl Into<mac::MenuPosition>,
         cx: &mut Context<Self>,
     ) {
         self.menu_request = self.menu_request.wrapping_add(1);
-        self.menu_height.set(px(0.));
         self.menu_index = None;
         self.menu_scroll.scroll_to_top_of_item(0);
         self.menu_needs_focus = true;
@@ -824,7 +822,7 @@ impl Shell {
             // the broader catalogue-management action set.
             MenuTarget::Session(_) | MenuTarget::Tab(_) => None,
         };
-        self.menu = Some((target, at));
+        self.menu = Some((target, at.into()));
         if let Some((method, params)) = request {
             let result = self.store.read(cx).request(method, params);
             cx.spawn(async move |this, cx| {
@@ -1775,20 +1773,20 @@ impl Shell {
                     .child(item("delete-project", "trash-2", t("Delete", "删除"), p, true, false).on_click(cx.listener(move |this, _, _, cx| {
                         this.confirm_catalogue_visibility("project", remove_project.clone(), remove_title.clone(), "removed", Some(remove_project.clone()), None, cx);
                     })))
-                    .child(separator(p))
-                    .child(label(t("Archived branches", "归档的分支").to_owned(), p))
-                    .when(archived_trees.is_empty(), |card| card.child(note(t("No archived branches", "暂无归档的分支"), p)))
-                    .children(archived_trees.into_iter().map(|(worktree, name)| {
-                        item(&format!("restore-branch-{worktree}"), "git-branch", &name, p, false, false)
-                            .child(div().flex_1())
-                            .child(t("Restore", "恢复"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = None;
-                                this.set_visibility("worktree", vec![worktree.clone()], "active", cx);
-                                cx.notify();
+                    .when(!archived_trees.is_empty(), |card| {
+                        card.child(separator(p))
+                            .child(label(t("Archived branches", "归档的分支").to_owned(), p))
+                            .children(archived_trees.into_iter().map(|(worktree, name)| {
+                                item(&format!("restore-branch-{worktree}"), "git-branch", &name, p, false, false)
+                                    .child(div().flex_1())
+                                    .child(t("Restore", "恢复"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.menu = None;
+                                        this.set_visibility("worktree", vec![worktree.clone()], "active", cx);
+                                        cx.notify();
+                                    }))
                             }))
-                    }))
-                    .child(note(t("Local catalogue only; files and Agent CLI history are retained.", "仅本应用归档，不影响磁盘或 Agent CLI"), p))
+                    })
             }
             MenuTarget::Branch {
                 project_id,
@@ -2011,40 +2009,11 @@ impl Shell {
                     }),
                 )
                 .child(deferred(
-                    anchored()
-                        .anchor(
-                            if opens_above(at.y, self.menu_height.get(), viewport.height) {
-                                Anchor::BottomLeft
-                            } else {
-                                Anchor::TopLeft
-                            },
-                        )
-                        .position(at)
-                        .snap_to_window_with_margin(px(8.))
-                        .child(
-                            div()
-                                .relative()
-                                .child(card.with_animation(
-                                    "catalogue-menu-fade",
-                                    Animation::new(Duration::from_millis(120)),
-                                    |card, t| card.opacity(t),
-                                ))
-                                .child({
-                                    let height = self.menu_height.clone();
-                                    canvas(
-                                        move |bounds, window, _| {
-                                            if height.replace(bounds.size.height)
-                                                != bounds.size.height
-                                            {
-                                                window.refresh();
-                                            }
-                                        },
-                                        |_, _, _, _| {},
-                                    )
-                                    .absolute()
-                                    .inset_0()
-                                }),
-                        ),
+                    at.anchor().child(card.with_animation(
+                        "catalogue-menu-fade",
+                        Animation::new(Duration::from_millis(120)),
+                        |card, t| card.opacity(t),
+                    )),
                 ))
                 .into_any_element(),
         )
@@ -2548,15 +2517,6 @@ mod tests {
         assert!(!close_other_tabs_enabled(0));
         assert!(!close_other_tabs_enabled(1));
         assert!(close_other_tabs_enabled(2));
-    }
-
-    #[test]
-    fn menu_flips_only_when_it_would_overflow_and_has_more_space_above() {
-        use gpui_kit::px;
-        assert!(!super::opens_above(px(510.), px(200.), px(900.)));
-        assert!(super::opens_above(px(510.), px(440.), px(900.)));
-        assert!(super::opens_above(px(889.), px(310.), px(900.)));
-        assert!(!super::opens_above(px(20.), px(890.), px(900.)));
     }
 
     #[test]

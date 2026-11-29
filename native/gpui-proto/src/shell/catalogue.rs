@@ -238,7 +238,11 @@ impl Shell {
             .ml(px(10.))
             .mr(px(10.))
             .pl(px(36. + 16. * depth as f32))
-            .pr(px(50.))
+            // The trailing actions are absolute overlays. Reserving their width
+            // clipped titles before the in-flow status pill, even when actions
+            // were hidden. Keep the title flexible up to that pill and let the
+            // hover controls cover the pill area without changing row geometry.
+            .pr(px(4.))
             .rounded(px(6.))
             .relative()
             .flex()
@@ -477,26 +481,21 @@ impl Shell {
         target: MenuTarget,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
-        let measured = bounds.clone();
+        let trigger = mac::MenuTrigger::default();
+        let open = self.menu.as_ref().is_some_and(|(current, _)| current == &target);
         let p = self.p;
-        button
+        trigger.track(mac::menu_trigger(button, open))
             .focusable()
             .tab_stop(true)
             .active(move |s| s.bg(p.fill_selected))
             .focus_visible(move |s| s.border_2().border_color(p.primary))
-            .child(
-                canvas(move |at, _, _| measured.set(Some(at)), |_, _, _, _| {})
-                    .absolute()
-                    .inset_0(),
-            )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |shell, _, _, cx| {
                 cx.stop_propagation();
-                if let Some(bounds) = bounds.get() {
+                if let Some(bounds) = trigger.bounds() {
                     shell.open_catalogue_menu(
                         target.clone(),
-                        point(bounds.right() + px(6.), bounds.top()),
+                        mac::MenuPosition::Beside(bounds),
                         cx,
                     );
                 }

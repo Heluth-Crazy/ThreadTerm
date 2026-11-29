@@ -17,9 +17,9 @@ gpui-proto/src/machines/tree.rs	1	0	2
 gpui-proto/src/main.rs	1	0	0
 gpui-proto/src/pages/catalogue.rs	11	0	0
 gpui-proto/src/pages/history.rs	5	0	3
-gpui-proto/src/pages/inbox.rs	34	0	3
+gpui-proto/src/pages/inbox.rs	33	0	3
 gpui-proto/src/palette.rs	0	0	60
-gpui-proto/src/settings/agents.rs	4	0	1
+gpui-proto/src/settings/agents.rs	3	0	1
 gpui-proto/src/settings/appearance.rs	3	0	0
 gpui-proto/src/settings/colors.rs	0	0	17
 gpui-proto/src/settings/mod.rs	6	0	10
@@ -44,7 +44,7 @@ gpui-proto/src/shell/sidebar_chrome.rs	2	0	3
 gpui-proto/src/shell/sidebar_views.rs	3	0	3
 gpui-proto/src/shell/terminal_drawer.rs	5	0	0
 gpui-proto/src/shell/workbench_surfaces.rs	1	0	0
-gpui-proto/src/shell/workspace.rs	2	0	0
+gpui-proto/src/shell/workspace.rs	1	0	0
 gpui-proto/src/tiles.rs	0	2	25
 gpui-proto/src/widgets_status.rs	1	0	12
 gpui-proto/src/workbench_landing.rs	1	0	0

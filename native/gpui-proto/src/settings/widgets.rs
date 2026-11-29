@@ -193,8 +193,8 @@ impl Dialog {
             .unwrap_or_else(|| value.to_owned());
         let id = id.into();
         let opened = self.popup.as_ref() == Some(&id);
-        let upwards = self.popup_upwards;
-        let height = (options.len() as f32 * 26. + 8.).min(244.);
+        let popup_position = self.popup_position.filter(|_| opened);
+        let bounds = mac::MenuTrigger::default();
         let highlighted = self.target_is(&id);
         let anchor = self.scroll_anchor(&id);
         let trigger = id.clone();
@@ -218,7 +218,10 @@ impl Dialog {
             .relative()
             .flex_none()
             .child(
-                mac::style_button(control, tokens, mac::ButtonKind::Default)
+                bounds.track(mac::menu_trigger(
+                    mac::style_button(control, tokens, mac::ButtonKind::Default),
+                    opened,
+                ))
                     .border_color(tokens.hairline())
                     .px(px(10.))
                     .text_size(px(12.))
@@ -233,11 +236,8 @@ impl Dialog {
                             .border_2()
                             .border_color(p.primary)
                     })
-                    .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
-                        let bottom = (f32::from(w.viewport_size().height)
-                            + (f32::from(w.viewport_size().height) * 0.9).min(610.))
-                            * 0.5;
-                        s.popup_upwards = f32::from(e.position().y) + height + 14. > bottom;
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.popup_position = bounds.bounds();
                         s.popup = (!opened).then(|| trigger.clone());
                         s.popup_index = selected_index;
                         if s.popup.is_some() {
@@ -250,19 +250,16 @@ impl Dialog {
                         cx.notify()
                     })),
             )
-            .when(opened, |d| {
+            .when_some(popup_position, |d, position| {
                 let keyboard_id = id.clone();
                 let keyboard_options = options.clone();
                 let keyboard_pick = pick.clone();
                 d.child(
                     deferred(
+                        mac::menu_below(position, mac::MenuAlignment::Trailing).child(
                         mac::menu(p.into())
                             .id(SharedString::from(format!("{id}-options")))
                             .track_focus(&self.popup_focus)
-                            .absolute()
-                            .when(upwards, |d| d.bottom(px(27.)))
-                            .when(!upwards, |d| d.top(px(27.)))
-                            .right_0()
                             .min_w(px(192.))
                             .max_h(px(244.))
                             .overflow_y_scroll()
@@ -325,6 +322,7 @@ impl Dialog {
                                     ))
                                 },
                             )),
+                        ),
                     )
                     .with_priority(2),
                 )

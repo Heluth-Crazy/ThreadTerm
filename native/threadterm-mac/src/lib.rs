@@ -24,6 +24,8 @@ pub use chrome::*;
 pub use tokens::*;
 mod chat;
 pub use chat::*;
+mod placement;
+pub use placement::*;
 
 use gpui_kit::{base::Button, prelude::FluentBuilder as _, *};
 
@@ -208,12 +210,15 @@ pub fn icon_button(
     glyph: impl IntoElement,
 ) -> Button {
     let label = label.into();
-    style_button(named_button(id, label.clone()), t, ButtonKind::Ghost)
-        .w(px(BUTTON_HEIGHT))
-        .px_0()
-        .child(glyph)
-        .styles(|s| s.disabled(|s| s.opacity(0.45)))
-        .tooltip(move |_, cx| tip(label.clone(), t, cx))
+    menu_trigger(
+        style_button(named_button(id, label.clone()), t, ButtonKind::Ghost)
+            .w(px(BUTTON_HEIGHT))
+            .px_0()
+            .child(glyph)
+            .styles(|s| s.disabled(|s| s.opacity(0.45)))
+            .tooltip(move |_, cx| tip(label.clone(), t, cx)),
+        false,
+    )
 }
 
 pub fn close_button(

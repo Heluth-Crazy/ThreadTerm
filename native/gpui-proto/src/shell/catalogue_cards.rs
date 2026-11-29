@@ -1118,14 +1118,26 @@ impl Shell {
         };
         let archive = id.to_owned();
         let more = id.to_owned();
+        let menu_open = if room {
+            self.catalogue_state
+                .room_menu
+                .as_ref()
+                .is_some_and(|menu| menu.id == more)
+        } else {
+            self.menu.as_ref().is_some_and(|(target, _)| {
+                matches!(target, MenuTarget::Session(session_id) if session_id == &more)
+            })
+        };
+        let menu_trigger = mac::MenuTrigger::default();
         div()
             .relative()
             .flex_none()
-            .w(px(if focused { 46. } else { 16. }))
+            .w(px(46.))
             .h(px(16.))
-            .group_hover("session-card", |s| s.w(px(46.)))
             .child(
                 div()
+                    .absolute()
+                    .right_0()
                     .when(focused, |s| s.invisible())
                     .group_hover("session-card", |s| s.invisible())
                     .child(mark),
@@ -1156,16 +1168,29 @@ impl Shell {
                         })),
                     )
                     .child(
-                        button("menu", if self.zh { "更多" } else { "More" }, "ellipsis").on_click(
-                            cx.listener(move |shell, e: &ClickEvent, _, cx| {
+                        menu_trigger
+                            .track(mac::menu_trigger(
+                                button("menu", if self.zh { "更多" } else { "More" }, "ellipsis"),
+                                menu_open,
+                            ))
+                            .on_click(cx.listener(move |shell, _, _, cx| {
                                 cx.stop_propagation();
-                                if room {
-                                    shell.open_group_menu(&more, e.position(), cx);
-                                } else {
-                                    shell.open_session_menu(&more, e.position(), cx);
+                                if let Some(bounds) = menu_trigger.bounds() {
+                                    if room {
+                                        shell.open_group_menu(
+                                            &more,
+                                            mac::MenuPosition::Beside(bounds),
+                                            cx,
+                                        );
+                                    } else {
+                                        shell.open_session_menu(
+                                            &more,
+                                            mac::MenuPosition::Beside(bounds),
+                                            cx,
+                                        );
+                                    }
                                 }
-                            }),
-                        ),
+                            })),
                     ),
             )
             .into_any_element()

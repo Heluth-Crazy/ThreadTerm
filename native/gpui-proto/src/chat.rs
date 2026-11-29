@@ -325,6 +325,8 @@ pub struct ChatView {
     mention_ticket: u64,
     menu_dismissed: Option<String>,
     slash: mentions::SlashMenuState,
+    /// Bounds for menus opened by the composer add control.
+    composer_menu_trigger: mac::MenuTrigger,
     model_menu: model_menu::State,
     /// Messages waiting to be sent after the running turn (`chat.queue`): id and text.
     queue: queue::Queue,
@@ -462,6 +464,7 @@ impl ChatView {
             mention_ticket: 0,
             menu_dismissed: None,
             slash: Default::default(),
+            composer_menu_trigger: mac::MenuTrigger::default(),
             model_menu: Default::default(),
             queue: queue::Queue::default(),
             queue_controls: queue::Controls::default(),
@@ -2908,7 +2911,7 @@ impl ChatView {
                     .flex()
                     .items_center()
                     .gap(px(1.))
-                    .child(
+                    .child(self.composer_menu_trigger.track(mac::menu_trigger(
                         mac::round_icon_button("attach", if zh { "添加" } else { "Add" }, p.into(),
                             icon("plus", 15., p.muted), mac::RoundButtonKind::Ghost, 26.)
                             .accessibility_id("composer-add").disabled(!writable)
@@ -2921,7 +2924,10 @@ impl ChatView {
                                     };
                                     cx.notify();
                             })),
-                    )
+                        self.choosing.as_deref().is_some_and(|menu| {
+                            matches!(menu, menus::ADD_MENU | menus::QUICK_MESSAGES_MENU)
+                        }),
+                    )))
                     .child(div().flex_1())
                     .child(model_menu::trigger(
                         self, options_enabled, &option_reason,
@@ -2962,12 +2968,27 @@ impl ChatView {
                     let overlay = div().relative().w(size.width).h(size.height).child(sheet);
                     return s.child(deferred(anchored().position(point(px(0.), px(0.))).child(overlay)));
                 }
-                let anchor = match self.choosing.as_deref() {
-                    Some(MODEL_MENU) => div().absolute().right(px(63.)).bottom(px(40.)),
-                    Some(_) => div().absolute().left(px(7.)).bottom(px(40.)),
-                    None => div().absolute().left(px(12.)).right(px(12.)).bottom_full().mb(px(-9.)),
+                let (trigger, alignment) = match self.choosing.as_deref() {
+                    Some(MODEL_MENU) => (
+                        self.model_menu.bounds(),
+                        mac::MenuAlignment::Trailing,
+                    ),
+                    Some(_) => (
+                        self.composer_menu_trigger.bounds(),
+                        mac::MenuAlignment::Leading,
+                    ),
+                    None => {
+                        return s.child(deferred(
+                            div().absolute().left(px(12.)).right(px(12.))
+                                .bottom_full().mb(px(-9.)).child(menu),
+                        ));
+                    }
                 };
-                s.child(deferred(anchor.child(menu)))
+                if let Some(trigger) = trigger {
+                    s.child(deferred(mac::menu_above(trigger, alignment).child(menu)))
+                } else {
+                    s
+                }
             })
     }
 }
