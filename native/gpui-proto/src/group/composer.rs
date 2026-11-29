@@ -1,5 +1,6 @@
 use super::*;
 use std::path::Path;
+use threadterm_mac as mac;
 
 pub(super) struct Composition {
     text: String,
@@ -166,7 +167,7 @@ impl Room {
         cx.notify();
     }
 
-    pub(super) fn compose(&self, g: &Group, cx: &mut Context<Self>) -> Div {
+    pub(super) fn compose(&self, g: &Group, window: &Window, cx: &mut Context<Self>) -> Div {
         let p = self.p;
         let zh = self.store.read(cx).zh();
         let active = !self.busy && !g.archived && self.store.read(cx).client().is_some();
@@ -195,37 +196,118 @@ impl Room {
                 }),
             );
         }
-        chips = chips.child(
-            button("add-recipient", tr(zh, "Add recipient", "添加接收者"), p, active)
-                .child(icon("chevron-down", 13., p.text))
-                .min_w(px(104.)).h(px(26.)).rounded_full().justify_center().bg(p.bg).border_1().border_color(p.border)
-                .when(active, |b| {
-                b.on_click(cx.listener(|s, _, _, cx| {
-                    s.recipients = !s.recipients;
+        let t: mac::Tokens = p.into();
+        let trigger_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+        let mut recipient_menu = mac::menu(t)
+            .id("group-recipient-menu")
+            .accessibility_id("group-recipient-menu")
+            .role(Role::Menu)
+            .absolute()
+            .bottom_full()
+            .left_0()
+            .mb(px(6.))
+            .w(px(220.))
+            .max_h(px(220.))
+            .overflow_y_scroll()
+            .track_focus(&self.recipient_menu_focus)
+            .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
+                if event.keystroke.key == "escape" {
+                    s.recipients = false;
+                    s.recipient_trigger_focus.focus(w, cx);
+                    cx.stop_propagation();
                     cx.notify();
-                }))
-                }),
-        );
-        if self.recipients {
-            for handle in std::iter::once("all").chain(g.summary.members.iter().map(|m| m.handle.as_str())) {
-                let mut next = to.iter().filter(|h| h.as_str() != "all").cloned().collect::<Vec<_>>();
-                if handle == "all" {
-                    next = vec!["all".into()];
-                } else if !next.iter().any(|h| h == handle) {
-                    next.push(handle.to_owned());
                 }
-                let key = key.clone();
-                chips = chips.child(
-                    button(format!("pick-{handle}"), format!("@{handle}"), p, true).on_click(cx.listener(move |s, _, _, cx| {
-                        s.manual = Some((key.clone(), next.clone()));
+            }))
+            .on_mouse_down_out(cx.listener({
+                let bounds = trigger_bounds.clone();
+                move |s, event: &MouseDownEvent, _, cx| {
+                    if !bounds.get().contains(&event.position) {
                         s.recipients = false;
                         cx.notify();
-                    })),
-                );
+                    }
+                }
+            }));
+        for handle in std::iter::once("all").chain(g.summary.members.iter().map(|m| m.handle.as_str())) {
+            let mut next = to.iter().filter(|h| h.as_str() != "all").cloned().collect::<Vec<_>>();
+            if handle == "all" {
+                next = vec!["all".into()];
+            } else if !next.iter().any(|h| h == handle) {
+                next.push(handle.to_owned());
             }
+            let key = key.clone();
+            let selected = to.iter().any(|recipient| recipient == handle);
+            let id = format!("pick-{handle}");
+            recipient_menu = recipient_menu.child(
+                mac::menu_item(id.clone(), format!("@{handle}"), t, false, false)
+                    .accessibility_id(id)
+                    .role(Role::MenuItemCheckBox)
+                    .aria_toggled(if selected { Toggled::True } else { Toggled::False })
+                    .child(mac::check(selected))
+                    .child(format!("@{handle}"))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.manual = Some((key.clone(), next.clone()));
+                        s.recipients = false;
+                        s.recipient_trigger_focus.focus(w, cx);
+                        cx.notify();
+                    })),
+            );
         }
-        let mut body = column()
+        chips = chips.child(
+            div()
+                .relative()
+                .on_children_prepainted(move |children, _, _| {
+                    if let Some(trigger) = children.first() {
+                        trigger_bounds.set(*trigger);
+                    }
+                })
+                .child(
+                    button("add-recipient", tr(zh, "Add recipient", "添加接收者"), p, active)
+                        .child(icon("chevron-down", 13., p.text))
+                        .min_w(px(104.)).h(px(26.)).rounded_full().justify_center().bg(p.bg).border_1().border_color(p.border)
+                        .track_focus(&self.recipient_trigger_focus)
+                        .when(active, |b| {
+                            b.on_click(cx.listener(|s, _, w, cx| {
+                                s.recipients = !s.recipients;
+                                if s.recipients {
+                                    s.recipient_menu_focus.focus(w, cx);
+                                }
+                                cx.notify();
+                            }))
+                        }),
+                )
+                .when(self.recipients, |anchor| anchor.child(recipient_menu)),
+        );
+        let keyboard_focus = window.last_input_was_keyboard()
+            && self.composer.read(cx).focus_handle(cx).is_focused(window);
+        let mut body = mac::composer(t, p.composer, keyboard_focus)
+            .flex().flex_col().gap(px(8.))
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if s.attachment.as_ref().is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(w)) {
+                    let composing = s
+                        .attachment
+                        .as_ref()
+                        .is_some_and(|input| input.update(cx, |editor, cx| editor.marked_text_range(w, cx).is_some()));
+                    if composing {
+                        return;
+                    }
+                    match e.keystroke.key.as_str() {
+                        "enter" => {
+                            s.attach(cx);
+                            if s.attachment.is_none() {
+                                s.composer.read(cx).focus_handle(cx).focus(w, cx);
+                            }
+                        }
+                        "escape" => {
+                            s.attachment = None;
+                            s.attachment_trigger_focus.focus(w, cx);
+                            cx.notify();
+                        }
+                        _ => return,
+                    }
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if !s.composer.read(cx).focus_handle(cx).is_focused(w) {
                     return;
                 }
@@ -274,11 +356,6 @@ impl Room {
             .mb(px(16.))
             .mt(px(8.))
             .px(px(12.)).pt(px(10.)).pb(px(8.))
-            .border_1()
-            .border_color(p.border)
-            .rounded(px(18.))
-            .shadow(vec![BoxShadow { color: hsla(0.,0.,0.,if p.dark {0.32} else {0.09}), offset: point(px(0.),px(8.)), blur_radius:px(24.), spread_radius:px(0.), inset:false }])
-            .bg(p.bg)
             .child(chips);
         let mut includes = line().flex_wrap();
         for (i, r) in c.refs.iter().enumerate() {
@@ -361,7 +438,7 @@ impl Room {
         }
         if let Some(input) = &self.attachment {
             body =
-                body.child(line().child(div().flex_1().child(Input::new(input))).child(
+                body.child(line().child(div().flex_1().child(Input::new(input).accessibility_id("group-reference-path"))).child(
                     button("include", tr(zh, "Include", "附加"), p, true).on_click(cx.listener(|s, _, _, cx| s.attach(cx))),
                 ));
         }
@@ -378,17 +455,25 @@ impl Room {
         .child(
             line()
                 .child(
-                    button("attachment", "", p, active).bg(p.bg).rounded_full().child(icon("plus",14.,p.muted))
-                        .aria_label(tr(zh, "Attach reference", "附加引用"))
-                        .size(px(26.))
-                        .px(px(0.))
-                        .justify_center()
+                    mac::round_icon_button(
+                        "attachment",
+                        tr(zh, "Attach reference", "附加引用"),
+                        t,
+                        icon("plus", 14., p.muted),
+                        mac::RoundButtonKind::Ghost,
+                        26.,
+                    )
+                        .accessibility_id("attachment")
+                        .track_focus(&self.attachment_trigger_focus)
+                        .disabled(!active)
                         .when(active, |b| {
                         b.on_click(cx.listener(move |s, _, w, cx| {
                             s.attachment = if s.attachment.is_some() {
                                 None
                             } else {
-                                Some(field("", tr(zh, "File path or URL", "文件路径或链接"), w, cx))
+                                let input = field("", tr(zh, "File path or URL", "文件路径或链接"), w, cx);
+                                input.update(cx, |input, cx| input.focus_handle(cx).focus(w, cx));
+                                Some(input)
                             };
                             cx.notify();
                         }))
@@ -415,14 +500,16 @@ impl Room {
                         }),
                 )
                 .child(
-                    button("send", "", p, send).child(icon("arrow-up",14.,p.bg))
-                        .aria_label(tr(zh, "Send", "发送"))
-                        .size(px(26.))
-                        .px(px(0.))
-                        .rounded(px(999.))
-                        .justify_center()
-                        .bg(p.text)
-                        .text_color(p.bg)
+                    mac::round_icon_button(
+                        "send",
+                        tr(zh, "Send", "发送"),
+                        t,
+                        icon("arrow-up", 14., p.on_accent),
+                        mac::RoundButtonKind::Accent,
+                        28.,
+                    )
+                        .accessibility_id("send")
+                        .disabled(!send)
                         .when(send, |b| b.on_click(cx.listener(|s, _, w, cx| s.send(w, cx)))),
                 ),
         )

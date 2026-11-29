@@ -42,6 +42,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
 use threadterm_client::protocol::{ChatItem, ChatItemEvent, ChatSnapshot, ChatTurnReview, RuntimeEvent};
+use threadterm_mac as mac;
 use threadterm_workbench::FileContext; // parity-p3
 
 use crate::palette::Palette;
@@ -240,6 +241,7 @@ pub struct ChatView {
     list: ListState,
     navigation: navigation::Navigation,
     phase: Phase,
+    show_history_status: bool,
     /// Live items that arrived while a snapshot page was loading, with their outbox `seq`.
     buffered: Option<Vec<(i64, ChatItem)>>,
     has_earlier: bool,
@@ -401,6 +403,7 @@ impl ChatView {
             list,
             navigation,
             phase: Phase::Loading,
+            show_history_status: false,
             buffered: Some(Vec::new()),
             has_earlier: false,
             next_before: None,
@@ -703,9 +706,25 @@ impl ChatView {
         let Some(client) = self.store.read(cx).client() else {
             return;
         };
+        self.phase = Phase::Loading;
+        self.show_history_status = false;
+        self.buffered.get_or_insert_with(Vec::new);
+        cx.notify();
         let request = client.call::<ChatSnapshot>("chat.snapshot", json!({"sessionId": self.session_id}));
         self._load = Some(cx.spawn(async move |this, cx| {
-            let result = request.await;
+            // Replacing _load also cancels the old request's indicator timer.
+            let delay = cx.background_executor().timer(Duration::from_millis(250));
+            futures::pin_mut!(request, delay);
+            let result = match futures::future::select(request, delay).await {
+                futures::future::Either::Left((page, _)) => page,
+                futures::future::Either::Right((_, request)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.show_history_status = true;
+                        cx.notify();
+                    });
+                    request.await
+                }
+            };
             let _ = this.update(cx, |this, cx| this.apply_first_page(result, cx));
         }));
     }
@@ -1755,7 +1774,7 @@ impl ChatView {
         let p = self.p;
         let code_block = StyleRefinement::default()
             .bg(p.raised)
-            .rounded(px(9.))
+            .rounded(px(mac::radius::CODE))
             .px(px(12.))
             .py(px(10.))
             .border_1()
@@ -1795,7 +1814,7 @@ impl ChatView {
         };
         let (status_icon, status_color): (Option<&str>, Hsla) = match step.status.as_deref() {
             Some("running") => (Some("loader"), p.primary),
-            Some("failed") => (Some("circle-x"), rgb(0xff453a).into()),
+            Some("failed") => (Some("circle-x"), p.danger),
             Some("cancelled") => (Some("circle-alert"), p.muted),
             _ => (None, p.muted),
         };
@@ -1821,13 +1840,14 @@ impl ChatView {
             .flex()
             .min_w_0()
             .gap(px(9.))
-            .min_h(px(26.))
+            .min_h(px(28.))
             .py(px(3.))
             .items_center()
             .when(!prose, |this| {
                 let toggle = id.clone();
-                this.track_focus(&self.control_focus(&id,cx)).rounded(px(5.)).aria_expanded(expanded)
-                    .focus_visible(move |s| s.border_2().border_color(p.primary))
+                mac::edge_fill(this.track_focus(&self.control_focus(&id, cx)), mac::radius::ROW, 0., mac::Edge::All)
+                    .aria_expanded(expanded)
+                    .focus_visible(move |s| mac::focus_ring(s, p.into()))
                     .active(move |s| s.bg(p.fill_selected))
                     .cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(move |this, _, _, cx| {
                     if !this.open_folds.remove(&toggle) {
@@ -1918,19 +1938,11 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn question_action(&self, id: String, label: &str, enabled: bool, cx: &App) -> Stateful<Div> {
-        let p = self.p;
-        div()
-            .id(SharedString::from(id.clone()))
-            .accessibility_id(id.clone())
-            .role(Role::Button)
-            .aria_label(label.to_owned())
-            .when(enabled, |s| {
-                s.track_focus(&self.control_focus(&id, cx))
-                    .focus_visible(move |s| {
-                        s.bg(p.fill_selected).border_2().border_color(p.primary)
-                    })
-            })
+    fn question_action(&self, id: String, label: &str, kind: mac::ButtonKind, enabled: bool, cx: &App) -> base::Button {
+        mac::button(SharedString::from(id.clone()), label.to_owned(), self.p.into(), kind)
+            .track_focus(&self.control_focus(&id, cx))
+            .accessibility_id(id)
+            .disabled(!enabled)
     }
 
     fn render_approval(&self, request: &turns::Approval, cx: &mut Context<Self>) -> AnyElement {
@@ -2033,35 +2045,14 @@ impl ChatView {
                 .into_any_element();
         }
 
-        div()
-            .id(SharedString::from(format!("request-{}", request.approval_id)))
-            .accessibility_id(format!("request-{}", request.approval_id))
-            .role(Role::Group)
-            .aria_label(title.clone())
-            .mt(px(14.))
-            .w_full()
-            .min_w_0()
-            .px(px(14.))
-            .py(px(14.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(p.border)
-            .bg(if asks && p.dark { p.control } else { p.bg })
-            .flex()
-            .flex_col()
-            .gap(px(if asks { 0. } else { 8. }))
-            .when(asks, |s| {
-                s.shadow(vec![
-                    BoxShadow { color: p.border, offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(0.5), inset: true },
-                    BoxShadow { color: hsla(0., 0., 0., 0.14), offset: point(px(0.), px(6.)), blur_radius: px(18.), spread_radius: px(-6.), inset: false },
-                ])
-            })
+        let accessible_title = title.clone();
+        let body = div().flex_1().min_w_0().flex().flex_col().gap(px(if asks { 0. } else { 8. }))
             .child(
                 div()
                     .flex()
+                    .min_h(px(32.))
                     .items_center()
-                    .gap(px(9.))
-                    .child(icon(if asks { "circle-question-mark" } else { "shield-check" }, if asks { 12. } else { 16. }, p.muted))
+                    .gap(px(8.))
                     .when(asks, |this| {
                         this.child(
                             div()
@@ -2096,7 +2087,7 @@ impl ChatView {
                     div()
                         .px(px(10.))
                         .py(px(6.))
-                        .rounded(px(7.))
+                        .rounded(px(mac::radius::CODE))
                         .bg(p.soft)
                         .font_family(MONO_FONT)
                         .text_size(px(12.))
@@ -2112,7 +2103,7 @@ impl ChatView {
                         .overflow_y_scroll()
                         .px(px(10.))
                         .py(px(6.))
-                        .rounded(px(7.))
+                        .rounded(px(mac::radius::CODE))
                         .bg(p.soft)
                         .text_size(px(12.5))
                         .line_height(px(19.))
@@ -2124,21 +2115,9 @@ impl ChatView {
                 let enabled = writable && self.busy.is_none();
                 let button = |key: &'static str, label: &'static str, primary: bool| {
                     let (turn, approval) = (request.turn_id.clone(), request.approval_id.clone());
-                    self.question_action(format!("plan-{key}-{}", request.approval_id), label, enabled, cx)
-                        .h(px(28.))
-                        .px(px(12.))
-                        .rounded(px(7.))
-                        .flex()
-                        .items_center()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .when(primary, |this| this.bg(p.primary).text_color(hsla(0., 0., 1., 1.)))
-                        .when(!primary, |this| this.bg(p.control).border_1().border_color(p.border).text_color(p.text))
-                        .when(!enabled, |this| this.opacity(0.5))
-                        .when(enabled, |this| {
-                            this.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.answer(turn.clone(), approval.clone(), json!({"action": key}), cx)))
-                        })
-                        .child(label)
+                    let kind = if primary { mac::ButtonKind::Primary } else { mac::ButtonKind::Default };
+                    self.question_action(format!("plan-{key}-{}", request.approval_id), label, kind, enabled, cx)
+                        .on_click(cx.listener(move |this, _, _, cx| this.answer(turn.clone(), approval.clone(), json!({"action": key}), cx)))
                 };
                 this.child(
                     div()
@@ -2204,7 +2183,7 @@ impl ChatView {
                                     .when(!selected, |this| this.border_color(p.border).bg(p.raised).text_color(p.text))
                                     .when(enabled, |this| {
                                         this.track_focus(&self.control_focus(&id, cx))
-                                            .focus_visible(move |s| s.border_2().border_color(p.primary))
+                                            .focus_visible(move |s| mac::focus_ring(s, p.into()))
                                             .when(!multi, |s| s.on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                                                 let n = choices.len();
                                                 let next = match event.keystroke.key.as_str() {
@@ -2262,44 +2241,18 @@ impl ChatView {
                         .gap(px(8.))
                         .child(
                             self.question_action(format!("submit-{}", request.approval_id),
-                                if zh { "提交" } else { "Submit" }, enabled && complete, cx)
-                                .h(px(22.))
-                                .px(px(8.))
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .bg(p.primary)
-                                .text_color(hsla(0., 0., 1., 1.))
-                                .when(!enabled || !complete, |this| this.opacity(0.5))
-                                .when(enabled && complete, |this| {
-                                    this.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                        let values = this.picks.get(&approval).cloned().unwrap_or_default();
-                                        this.answer(turn.clone(), approval.clone(), json!({"action": "submit", "values": values}), cx);
-                                    }))
-                                })
-                                .child(if zh { "提交" } else { "Submit" }),
+                                if zh { "提交" } else { "Submit" }, mac::ButtonKind::Primary, enabled && complete, cx)
+                                .h(px(22.)).px(px(8.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let values = this.picks.get(&approval).cloned().unwrap_or_default();
+                                    this.answer(turn.clone(), approval.clone(), json!({"action": "submit", "values": values}), cx);
+                                })),
                         )
                         .child(
                             self.question_action(format!("dismiss-{}", request.approval_id),
-                                if zh { "忽略" } else { "Dismiss" }, enabled, cx)
-                                .h(px(22.))
-                                .px(px(8.))
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .text_size(px(12.5))
-                                .bg(p.control)
-                                .border_1()
-                                .border_color(p.border)
-                                .text_color(p.text)
-                                .when(!enabled, |this| this.opacity(0.5))
-                                .when(enabled, |this| {
-                                    this.cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| this.answer(dismiss_turn.clone(), dismiss_approval.clone(), json!({"action": "dismiss"}), cx)))
-                                })
-                                .child(if zh { "忽略" } else { "Dismiss" }),
+                                if zh { "忽略" } else { "Dismiss" }, mac::ButtonKind::Default, enabled, cx)
+                                .h(px(22.)).px(px(8.))
+                                .on_click(cx.listener(move |this, _, _, cx| this.answer(dismiss_turn.clone(), dismiss_approval.clone(), json!({"action": "dismiss"}), cx))),
                         ),
                 )
             })
@@ -2311,27 +2264,26 @@ impl ChatView {
                 }))
             })
             .when(pending && !request.unsupported && request.interaction != "question" && request.interaction != "plan" && !request.choices.is_empty(), |this| {
-                this.child(div().flex().flex_wrap().gap(px(8.)).children(request.choices.iter().map(|choice| {
+                this.child(div().flex().flex_wrap().justify_end().gap(px(8.)).children(request.choices.iter().map(|choice| {
                     let allow = choice.kind == "allow";
                     let enabled = writable && self.busy.is_none();
                     let (turn, approval, id) = (request.turn_id.clone(), request.approval_id.clone(), choice.id.clone());
-                    self.question_action(format!("choice-{}-{}", request.approval_id, choice.id), &choice.label, enabled, cx)
-                        .h(px(28.))
-                        .px(px(12.))
-                        .rounded(px(7.))
-                        .flex()
-                        .items_center()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .when(allow, |this| this.bg(p.primary).text_color(hsla(0., 0., 1., 1.)))
-                        .when(!allow, |this| this.bg(p.control).border_1().border_color(p.border).text_color(p.text))
-                        .when(!enabled, |this| this.opacity(0.5))
-                        .when(enabled, |this| {
-                            this.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.approve(turn.clone(), approval.clone(), id.clone(), cx)))
-                        })
-                        .child(SharedString::from(if busy { "…".to_owned() } else { choice.label.clone() }))
+                    let kind = if allow { mac::ButtonKind::Primary } else { mac::ButtonKind::Default };
+                    let label = if busy { "…" } else { choice.label.as_str() };
+                    self.question_action(format!("choice-{}-{}", request.approval_id, choice.id), label, kind, enabled, cx)
+                        .accessibility_label(choice.label.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| this.approve(turn.clone(), approval.clone(), id.clone(), cx)))
                 })))
-            })
+            });
+        mac::alert(p.into())
+            .id(SharedString::from(format!("request-{}", request.approval_id)))
+            .accessibility_id(format!("request-{}", request.approval_id))
+            .role(Role::Group)
+            .aria_label(accessible_title)
+            .mt(px(14.))
+            .w_full().min_w_0().flex().items_start().gap(px(12.))
+            .child(mac::alert_icon(p.warning, icon(if asks { "circle-question-mark" } else { "shield-check" }, 18., p.warning)))
+            .child(body)
             .into_any_element()
     }
 
@@ -2516,7 +2468,7 @@ impl ChatView {
                                     .max_w(px(560.))
                                     .px(px(14.))
                                     .py(px(8.))
-                                    .rounded(px(18.))
+                                    .rounded(px(mac::radius::BUBBLE))
                                     .border_1()
                                     .border_color(p.muted.opacity(if p.dark { 0.35 } else { 0.42 }))
                                     .bg(p.bubble)
@@ -2554,27 +2506,17 @@ impl ChatView {
                         let live = has_lead;
                         let fold_key = key.clone();
                         this.child(
-                            div()
-                                .id(SharedString::from(format!("fold-{fold_key}")))
+                            mac::list_row(SharedString::from(format!("fold-{fold_key}")), p.into(), false)
                                 .accessibility_id(format!("fold-{fold_key}"))
-                                .track_focus(&self.control_focus(&format!("fold-{fold_key}"),cx))
-                                .focus_visible(move |s| s.border_2().border_color(p.primary))
-                                .active(move |s| s.bg(p.fill_selected))
-                                .role(Role::Button)
+                                .track_focus(&self.control_focus(&format!("fold-{fold_key}"), cx))
                                 .aria_label(label.clone())
                                 .aria_expanded(open)
                                 .mt(px(18.))
-                                .h(px(32.))
-                                .pr(px(8.))
-                                .rounded(px(8.))
+                                .pl_0().pr(px(8.))
                                 .when(open, |s| s.bg(p.soft))
-                                .flex()
-                                .items_center()
                                 .gap(px(9.))
                                 .text_size(px(12.5))
                                 .text_color(p.muted)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.fill_hover))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !this.open_folds.remove(&fold_key) {
                                         this.open_folds.insert(fold_key.clone());
@@ -2815,23 +2757,7 @@ impl ChatView {
                 } else { "ChatSuggestions" })
             } else { None }
         } else { None };
-        let mut shadows = vec![BoxShadow {
-            color: hsla(0., 0., 0., 0.08),
-            offset: point(px(0.), px(2.)),
-            blur_radius: px(12.),
-            spread_radius: px(-2.),
-            inset: false,
-        }];
-        if focused {
-            shadows.push(BoxShadow {
-                color: p.primary.opacity(0.45),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(2.),
-                inset: false,
-            });
-        }
-        div()
+        mac::composer(p.into(), p.composer, focused && window.last_input_was_keyboard())
             .id("chat-composer")
             .accessibility_id("chat-composer")
             .role(Role::Group)
@@ -2847,23 +2773,13 @@ impl ChatView {
             .min_w_0()
             .mt(px(8.))
             .mb(px(16.))
-            .rounded(px(14.))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.composer)
-            .shadow(shadows)
             .px(px(7.))
             .pb(px(7.))
             .flex()
             .flex_col()
             .when(self.recovered_draft.is_some(), |root| {
                 root.child(
-                    div()
-                        .id("recover-old-draft")
-                        .role(Role::Button)
-                        .px(px(12.))
-                        .py(px(4.))
-                        .cursor_pointer()
+                    mac::button("recover-old-draft", if zh { "发现旧草稿 · 恢复" } else { "Previous draft found · Restore" }, p.into(), mac::ButtonKind::Ghost)
                         .text_color(p.primary)
                         .on_click(cx.listener(|s, _, w, cx| {
                             if let Some((old, mentions)) = s.recovered_draft.take() {
@@ -2877,8 +2793,7 @@ impl ChatView {
                                 s.save_draft_soon(cx);
                                 cx.notify();
                             }
-                        }))
-                        .child(if zh { "发现旧草稿 · 恢复" } else { "Previous draft found · Restore" }),
+                        })),
                 )
             })
             .when(!hint.is_empty() && !self.stopped(cx), |this| {
@@ -2894,18 +2809,11 @@ impl ChatView {
                         .child(SharedString::from(hint.clone()))
                         .when(busy_lease, |this| {
                             this.child(
-                                div()
-                                    .id("retry-lease")
-                                    .px(px(8.))
-                                    .rounded(px(6.))
-                                    .bg(p.soft)
-                                    .text_color(p.text)
-                                    .cursor_pointer()
+                                mac::button("retry-lease", if zh { "重试" } else { "Retry" }, p.into(), mac::ButtonKind::Default)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let id = this.session_id.clone();
                                         this.store.update(cx, |store, cx| store.retry_lease(&id, cx));
-                                    }))
-                                    .child(if zh { "重试" } else { "Retry" }),
+                                    })),
                             )
                         }),
                 )
@@ -2922,12 +2830,9 @@ impl ChatView {
                         .child(icon("messages-square", 14., p.muted))
                         .child(if zh { "复制的对话" } else { "Copied conversation" })
                         .child(
-                            div()
-                                .id("remove-copied-conversation")
-                                .role(Role::Button)
-                                .aria_label(if zh { "移除对话上下文" } else { "Remove conversation context" })
-                                .cursor_pointer()
-                                .child(icon("x", 12., p.muted))
+                            mac::icon_button("remove-copied-conversation",
+                                if zh { "移除对话上下文" } else { "Remove conversation context" },
+                                p.into(), icon("x", 12., p.muted))
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     s.mention_context.retain(|e| e.item["kind"] != "conversation");
                                     s.save_draft(cx);
@@ -2937,40 +2842,31 @@ impl ChatView {
                 )
             })
             .when(!self.attachments.is_empty(), |this| {
-                this.child(div().px(px(8.)).pt(px(10.)).flex().gap(px(8.)).children(self.attachments.iter().enumerate().map(
+                this.child(div().px(px(8.)).pt(px(10.)).flex().flex_wrap().gap(px(8.)).children(self.attachments.iter().enumerate().map(
                     |(at, (_, image))| {
+                        let n = at + 1;
+                        let name = if zh { format!("图片 {n}") } else { format!("Image {n}") };
+                        let remove = if zh { format!("移除图片 {n}") } else { format!("Remove image {n}") };
                         div()
                             .relative()
-                            .child(img(image.clone()).size(px(56.)).rounded(px(8.)).object_fit(ObjectFit::Cover))
+                            .child(mac::edge_fill(
+                                div().id(("draft-image", at)).role(Role::Image).aria_label(name).size(px(72.))
+                                    .bg(p.bg).border_1().border_color(mac::Tokens::from(p).hairline()),
+                                mac::THUMBNAIL_RADIUS, 0., mac::Edge::All,
+                            ).child(mac::edge_fill(img(image.clone()).size_full().object_fit(ObjectFit::Contain),
+                                mac::THUMBNAIL_RADIUS, 1., mac::Edge::All)))
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("remove-attachment-{at}")))
+                                mac::round_icon_button(SharedString::from(format!("remove-attachment-{at}")),
+                                    remove, p.into(), icon("x", 10., p.bg), mac::RoundButtonKind::Ink, 18.)
                                     .accessibility_id(format!("remove-attachment-{at}"))
-                                    .role(Role::Button)
-                                    .aria_label(if zh { "移除图片" } else { "Remove image" })
-                                    .focusable()
-                                    .tab_stop(true)
-                                    .focus_visible(move |s| s.border_2().border_color(p.primary))
-                                    .absolute()
-                                    .top(px(-6.))
-                                    .right(px(-6.))
-                                    .size(px(18.))
-                                    .rounded_full()
-                                    .bg(p.text)
-                                    .hover(move |s| s.bg(p.muted))
-                                    .active(move |s| s.bg(p.faint))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
+                                    .absolute().top(px(-6.)).right(px(-6.))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if at < this.attachments.len() {
                                             this.attachments.remove(at);
                                             this.take_page_comments(window, cx);
                                         }
                                         cx.notify();
-                                    }))
-                                    .child(icon("x", 10., p.bg)),
+                                    })),
                             )
                     },
                 )))
@@ -3013,19 +2909,10 @@ impl ChatView {
                     .items_center()
                     .gap(px(1.))
                     .child(
-                        div()
-                            .id("attach")
-                            .accessibility_id("composer-add")
-                            .role(Role::Button)
-                            .aria_label(if zh { "添加" } else { "Add" })
-                            .size(px(26.))
-                            .rounded_full()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(writable, |s| {
-                                s.cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(|s, _, window, cx| {
+                        mac::round_icon_button("attach", if zh { "添加" } else { "Add" }, p.into(),
+                            icon("plus", 15., p.muted), mac::RoundButtonKind::Ghost, 26.)
+                            .accessibility_id("composer-add").disabled(!writable)
+                            .on_click(cx.listener(|s, _, window, cx| {
                                     s.composer.update(cx, |input, cx| input.focus(window, cx));
                                     s.choosing = if s.choosing.as_deref() == Some(menus::ADD_MENU) {
                                         None
@@ -3033,9 +2920,7 @@ impl ChatView {
                                         Some(menus::ADD_MENU.into())
                                     };
                                     cx.notify();
-                                }))
-                            })
-                            .child(icon("plus", 15., p.muted)),
+                            })),
                     )
                     .child(div().flex_1())
                     .child(model_menu::trigger(
@@ -3045,69 +2930,21 @@ impl ChatView {
                     .child(self.connection_chip(cx))
                     .when(running, |this| {
                         this.child(
-                            div()
-                                .id("stop")
+                            mac::round_icon_button("stop", if zh { "停止此轮并暂停队列" } else { "Stop this turn and pause the queue" },
+                                p.into(), icon("square", 11., p.bg), mac::RoundButtonKind::Ink, 28.)
                                 .accessibility_id("stop-turn")
-                                .role(Role::Button)
-                                .aria_label(if zh {
-                                    "停止此轮并暂停队列"
-                                } else {
-                                    "Stop this turn and pause the queue"
-                                })
-                                .focusable()
-                                .tab_stop(true)
-                                .size(px(28.))
-                                .rounded_full()
-                                .bg(p.text)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(writable, |this| {
-                                    this.cursor_pointer()
-                                        .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx)))
-                                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                                            if !event.is_held
-                                                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                                            {
-                                                this.stop(window, cx);
-                                                cx.stop_propagation();
-                                            }
-                                        }))
-                                })
-                                .child(icon("square", 11., p.bg)),
+                                .disabled(!writable)
+                                .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx))),
                         )
                     })
-                    .map(|this| {
-                        this.child(
-                            div()
-                                .id("send")
-                                .accessibility_id("composer-send")
-                                .role(Role::Button)
-                                .aria_label(submit_label)
-                                .tooltip(move |window, cx| {
-                                    crate::tooltip(SharedString::from(submit_label), window, cx)
-                                })
-                                .size(px(28.))
-                                .rounded_full()
-                                .bg(p.primary)
-                                .when(!can_send || empty, |this| this.opacity(0.5))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(can_send && !empty, |this| {
-                                    this.cursor_pointer().on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-                                })
-                                .child(icon(
-                                    if self.busy.as_deref() == Some("send") {
-                                        "loader"
-                                    } else {
-                                        submit_icon
-                                    },
-                                    15.,
-                                    hsla(0., 0., 1., 1.),
-                                )),
-                        )
-                    }),
+                    .child(
+                        mac::round_icon_button("send", submit_label, p.into(),
+                            icon(if self.busy.as_deref() == Some("send") { "loader" } else { submit_icon }, 15., p.on_accent),
+                            mac::RoundButtonKind::Accent, 28.)
+                            .accessibility_id("composer-send")
+                            .disabled(!can_send || empty)
+                            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+                    ),
             )
             .when_some(self.render_composer_menu(window, cx), |s, menu| {
                 let anchor = match self.choosing.as_deref() {
@@ -3303,7 +3140,12 @@ impl Render for ChatView {
             self.load_earlier(cx);
         }
         let transcript = match &self.phase {
-            Phase::Loading => div().size_full().into_any_element(),
+            Phase::Loading => div().size_full().flex().justify_center().items_center()
+                .when(self.show_history_status, |s| {
+                    let label = if self.zh { "正在载入会话记录…" } else { "Loading conversation history…" };
+                    s.child(div().id("chat-history-loading").accessibility_id("chat-history-loading")
+                        .role(Role::Status).aria_label(label).text_size(px(13.)).text_color(p.muted).child(label))
+                }).into_any_element(),
             Phase::Failed(_) => div()
                 .size_full()
                 .pt(px(120.))
@@ -3405,7 +3247,7 @@ impl Render for ChatView {
                         .child(above),
                 )
             })
-            .when_some(self.recovery_bar(cx), |this, bar| {
+            .when_some(self.recovery_bar(window, cx), |this, bar| {
                 this.child(div().px(px(CHAT_GUTTER)).flex().justify_center().child(bar))
             })
             .when_some(self.in_flight_message.as_ref(), |this, text| {

@@ -1,6 +1,7 @@
 //! The landing page below the shared new-session draft.
 use super::*;
 use crate::icon;
+use threadterm_mac as mac;
 
 impl WorkbenchLanding {
     pub(super) fn session_summary(&self, cx: &App) -> Div {
@@ -30,6 +31,7 @@ impl WorkbenchLanding {
                         key,
                         group.title.clone(),
                         String::from("group"),
+                        group_status(group, zh, p),
                         group.updated_at.clone(),
                         project.map(|p| p.name.clone()),
                     ));
@@ -51,6 +53,10 @@ impl WorkbenchLanding {
                     key,
                     session.title.clone(),
                     agent.to_owned(),
+                    Some({
+                        let (label, color) = super::status(session, p, zh);
+                        (SharedString::from(label), color)
+                    }),
                     session.updated_at.clone(),
                     project.map(|p| p.name.clone()),
                 ))
@@ -80,11 +86,12 @@ impl WorkbenchLanding {
                         }),
                 )
                 .children(recent.into_iter().map(
-                    |(id, title, agent, updated, project)| {
+                    |(id, title, agent, status, updated, project)| {
                         recent_row(
                             id,
                             title,
                             agent,
+                            status,
                             &updated,
                             project,
                             self.shell.clone(),
@@ -164,29 +171,22 @@ fn recent_row(
     id: String,
     title: String,
     agent: String,
+    status: Option<(SharedString, Hsla)>,
     updated: &str,
     project: Option<String>,
     shell: WeakEntity<Shell>,
     p: Palette,
     zh: bool,
-) -> gpui_kit::base::Button {
+) -> Stateful<Div> {
     let stamp = crate::pages::session_time(updated, zh);
     let detail = project.map_or_else(|| stamp.clone(), |name| format!("{name} · {stamp}"));
     let key = SharedString::from(format!("landing-recent-{id}"));
-    gpui_kit::base::Button::new(key.clone())
+    let tooltip_title = title.clone();
+    mac::list_row(key.clone(), p.into(), false)
         .accessibility_id(key)
         .aria_label(title.clone())
         .h(px(34.))
-        .px(px(8.))
-        .rounded(px(6.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .cursor_pointer()
-        .hover(move |s| s.bg(p.fill_hover))
-        .active(move |s| s.bg(p.fill_selected))
-        .focus_visible(move |s| s.border_2().border_color(p.primary))
+        .tooltip(move |window, cx| crate::tooltip(tooltip_title.clone(), window, cx))
         .on_click(move |_, window, cx| {
             let _ = shell.update(cx, |s, cx| s.open_session(id.clone(), window, cx));
         })
@@ -213,4 +213,99 @@ fn recent_row(
                 .text_color(p.muted)
                 .child(detail),
         )
+        .child(
+            div()
+                .flex_none()
+                .w(px(56.))
+                .truncate()
+                .text_right()
+                .text_size(px(11.))
+                .line_height(px(16.))
+                .when_some(status, |slot, (label, color)| {
+                    slot.text_color(color).child(label)
+                }),
+        )
+}
+
+fn group_status(
+    group: &threadterm_client::protocol::group::GroupSummary,
+    zh: bool,
+    p: Palette,
+) -> Option<(SharedString, Hsla)> {
+    let state = if group.members.iter().any(|member| member.state == "failed") {
+        "failed"
+    } else if group.members.iter().any(|member| member.state == "needs_user") {
+        "needs_user"
+    } else if group.members.iter().any(|member| member.state == "working") {
+        "working"
+    } else if group.members.iter().any(|member| member.state == "queued") {
+        "queued"
+    } else if !group.members.is_empty() && group.members.iter().all(|member| member.state == "completed") {
+        "completed"
+    } else if !group.members.is_empty() && group.members.iter().all(|member| member.state == "replied") {
+        "replied"
+    } else if !group.members.is_empty() && group.members.iter().all(|member| member.state == "stopped") {
+        "stopped"
+    } else if group.members.iter().any(|member| member.state == "idle") {
+        "idle"
+    } else {
+        return None;
+    };
+    let color = match state {
+        "failed" => p.danger,
+        "needs_user" => p.warning,
+        "working" => p.running,
+        _ => p.muted,
+    };
+    Some((SharedString::from(crate::group::model::state_label(state, zh)), color))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::group_status;
+    use threadterm_client::protocol::{Session, group::GroupSummary};
+
+    #[test]
+    fn recent_session_status_preserves_main_workbench_state_labels() {
+        let statuses = [
+            ("starting", "Starting", "正在启动"),
+            ("running", "Running", "运行中"),
+            ("idle", "Idle", "空闲"),
+            ("waiting", "Waiting", "等待中"),
+            ("exited", "Exited", "已退出"),
+            ("interrupted", "Interrupted", "已中断"),
+            ("error", "Error", "错误"),
+        ];
+        for (raw, english, chinese) in statuses {
+            let session: Session = serde_json::from_value(serde_json::json!({
+                "id":"session", "title":"Long title", "mode":"chat", "provider":"codex", "status":raw
+            }))
+            .unwrap();
+            assert_eq!(super::super::status(&session, crate::palette::Palette::light(), false).0, english);
+            assert_eq!(super::super::status(&session, crate::palette::Palette::light(), true).0, chinese);
+        }
+        let read_only: Session = serde_json::from_value(serde_json::json!({
+            "id":"history", "title":"History", "mode":"chat", "provider":"codex", "status":"exited", "readOnly":true
+        }))
+        .unwrap();
+        assert_eq!(super::super::status(&read_only, crate::palette::Palette::light(), false).0, "Read-only");
+    }
+
+    #[test]
+    fn group_status_keeps_failed_running_and_completed_distinct() {
+        let group = |states: &[&str]| serde_json::from_value::<GroupSummary>(serde_json::json!({
+            "id":"group", "title":"Group", "updatedAt":"2026-11-29T00:00:00Z",
+            "members":states.iter().enumerate().map(|(i, state)| serde_json::json!({
+                "sessionId":format!("s{i}"), "provider":"codex", "handle":format!("a{i}"), "state":state
+            })).collect::<Vec<_>>()
+        })).unwrap();
+        let p = crate::palette::Palette::light();
+        let label = |states: &[&str]| group_status(&group(states), false, p).map(|(label, _)| label.to_string());
+        assert_eq!(label(&["completed", "failed"]), Some("Failed".into()));
+        assert_eq!(label(&["idle", "needs_user"]), Some("Needs you".into()));
+        assert_eq!(label(&["completed", "working"]), Some("Working".into()));
+        assert_eq!(label(&["queued", "queued"]), Some("Queued".into()));
+        assert_eq!(label(&["replied", "replied"]), Some("Replied".into()));
+        assert_eq!(label(&["stopped", "stopped"]), Some("Stopped".into()));
+    }
 }

@@ -330,6 +330,7 @@ impl Form {
 impl Render for Form {
     fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
+        let t: mac::Tokens = p.into();
         let store = self.store.read(cx);
         let zh = store.zh();
         let create = matches!(self.target, FormTarget::Create { .. });
@@ -344,7 +345,8 @@ impl Render for Form {
         } else {
             tr(zh, "Add agent", "添加智能体").into()
         };
-        let mut form = panel(p).child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(heading));
+        let mut form = panel(p, heading.clone())
+            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(heading));
         if create {
             form = form
                 .child(tr(zh, "Name", "名称"))
@@ -419,7 +421,16 @@ impl Render for Form {
                 );
             if create && self.seats.len() > 1 && !(locked_seed && i == 0) {
                 row = row.child(
-                    button(format!("remove-{i}"), "×", p, true).on_click(cx.listener(move |s, _, _, cx| {
+                    mac::round_icon_button(
+                        format!("remove-{i}"),
+                        tr(zh, "Remove member", "移除成员"),
+                        t,
+                        icon("x", 12., p.muted),
+                        mac::RoundButtonKind::Ghost,
+                        26.,
+                    )
+                    .accessibility_id(format!("remove-{i}"))
+                    .on_click(cx.listener(move |s, _, _, cx| {
                         s.seats.remove(i);
                         s.chooser = None;
                         cx.notify();
@@ -599,9 +610,8 @@ impl Render for Form {
                     }),
                 )
                 .child(
-                    button("submit-form", submit, p, valid)
-                        .bg(p.primary)
-                        .text_color(white())
+                    mac::button("submit-form", submit, t, mac::ButtonKind::Primary)
+                        .disabled(!valid)
                         .when(valid, |b| b.on_click(cx.listener(|s, _, _, cx| s.submit(false, cx)))),
                 ),
         )

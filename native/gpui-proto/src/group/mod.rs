@@ -7,11 +7,13 @@ pub use form::{Form, FormTarget};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::base::Button;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use threadterm_client::protocol::group::*;
+use threadterm_mac as mac;
 
 
 use crate::palette::Palette;
@@ -20,29 +22,16 @@ use crate::store::{Store, StoreEvent, operation_id};
 use crate::{icon, tile};
 use model::{state_label, tr};
 
-fn button(id: impl Into<SharedString>, label: impl Into<SharedString>, p: Palette, enabled: bool) -> Stateful<Div> {
+fn button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    p: Palette,
+    enabled: bool,
+) -> Button {
     let id = id.into();
-    let label = label.into();
-    div()
-        .id(id.clone())
+    mac::button(id.clone(), label, p.into(), mac::ButtonKind::Default)
         .accessibility_id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .focusable()
-        .tab_stop(enabled)
-        .flex_none()
-        .px(px(8.))
-        .h(px(25.))
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .text_size(px(12.))
-        .text_color(p.text)
-        .bg(p.soft)
-        .when(enabled, |b| b.cursor_pointer().hover(move |s| s.bg(p.fill_selected)))
-        .when(!enabled, |b| b.opacity(0.45))
-        .child(label)
+        .disabled(!enabled)
 }
 
 fn field(value: &str, placeholder: &str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
@@ -59,16 +48,12 @@ fn line() -> Div {
 fn column() -> Div {
     div().flex().flex_col().gap(px(8.))
 }
-fn panel(p: Palette) -> Div {
-    column()
+fn panel(p: Palette, title: impl Into<SharedString>) -> Stateful<Div> {
+    mac::dialog("group-form", title, p.into())
         .w(px(500.))
         .max_w_full()
         .p(px(18.))
-        .rounded(px(12.))
-        .bg(p.raised)
-        .border_1()
-        .border_color(p.border)
-        .text_color(p.text)
+        .gap(px(8.))
         .text_size(px(13.))
 }
 
@@ -95,6 +80,11 @@ pub struct Room {
     markdown: HashMap<String, (String, Entity<TextViewState>)>,
     composer: Entity<TextareaState>,
     composer_zh: bool,
+    attachment_trigger_focus: FocusHandle,
+    recipient_trigger_focus: FocusHandle,
+    recipient_menu_focus: FocusHandle,
+    more_trigger_focus: FocusHandle,
+    more_menu_focus: FocusHandle,
     name: Entity<InputState>,
     renaming: bool,
     more: bool,
@@ -197,6 +187,11 @@ impl Room {
             markdown: HashMap::new(),
             composer,
             composer_zh: zh,
+            attachment_trigger_focus: cx.focus_handle().tab_stop(true),
+            recipient_trigger_focus: cx.focus_handle().tab_stop(true),
+            recipient_menu_focus: cx.focus_handle().tab_stop(true),
+            more_trigger_focus: cx.focus_handle().tab_stop(true),
+            more_menu_focus: cx.focus_handle().tab_stop(true),
             name,
             renaming: false,
             more: false,
@@ -471,7 +466,9 @@ impl Room {
 
     fn header(&self, g: &Group, cx: &mut Context<Self>) -> Div {
         let p = self.p;
+        let t: mac::Tokens = p.into();
         let zh = self.store.read(cx).zh();
+        let trigger_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
         let enabled = !self.busy && self.store.read(cx).client().is_some();
         let add = enabled && !g.archived && g.summary.members.len() < 6;
         let archived = g.archived;
@@ -494,10 +491,21 @@ impl Room {
                 .child(
                     button("save-name", tr(zh, "Save", "保存"), p, enabled).on_click(cx.listener(|s, _, w, cx| s.rename(w, cx))),
                 )
-                .child(button("cancel-name", "×", p, true).on_click(cx.listener(|s, _, _, cx| {
-                    s.renaming = false;
-                    cx.notify();
-                })));
+                .child(
+                    mac::round_icon_button(
+                        "cancel-name",
+                        tr(zh, "Cancel rename", "取消重命名"),
+                        t,
+                        icon("x", 12., p.muted),
+                        mac::RoundButtonKind::Ghost,
+                        26.,
+                    )
+                    .accessibility_id("cancel-name")
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.renaming = false;
+                        cx.notify();
+                    })),
+                );
         } else {
             bar = bar.child(
                 line()
@@ -542,25 +550,92 @@ impl Room {
                     b.on_click(cx.listener(|s, _, w, cx| s.edit(None, String::new(), w, cx)))
                 }),
             )
-            .child(button("group-more", "···", p, true).size(px(26.)).justify_center().on_click(cx.listener(|s, _, _, cx| {
-                s.more = !s.more;
-                cx.notify();
-            })))
-            .when(self.more, |b| {
-                b.child(
-                    button(
-                        "archive",
-                        if archived {
-                            tr(zh, "Restore group", "恢复群聊")
-                        } else {
-                            tr(zh, "Archive group", "归档群聊")
-                        },
-                        p,
-                        enabled,
+            .child(
+                div()
+                    .relative()
+                    .on_children_prepainted({
+                        let bounds = trigger_bounds.clone();
+                        move |children, _, _| {
+                            if let Some(trigger) = children.first() {
+                                bounds.set(*trigger);
+                            }
+                        }
+                    })
+                    .child(
+                        mac::round_icon_button(
+                            "group-more",
+                            tr(zh, "More group actions", "更多群聊操作"),
+                            t,
+                            icon("ellipsis", 14., p.muted),
+                            mac::RoundButtonKind::Ghost,
+                            26.,
+                        )
+                            .accessibility_id("group-more")
+                            .track_focus(&self.more_trigger_focus)
+                            .aria_expanded(self.more)
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                s.more = !s.more;
+                                if s.more {
+                                    s.more_menu_focus.focus(w, cx);
+                                }
+                                cx.notify();
+                            })),
                     )
-                    .on_click(cx.listener(move |s, _, w, cx| s.mutate("group.archive", json!({"archived":!archived}), w, cx))),
-                )
-            })
+                    .when(self.more, |anchor| {
+                        anchor.child(
+                            deferred(
+                                mac::menu(t)
+                                .id("group-actions-menu")
+                                .accessibility_id("group-actions-menu")
+                                .role(Role::Menu)
+                                .absolute()
+                                .right_0()
+                                .top_full()
+                                .mt(px(6.))
+                                .w(px(180.))
+                                .track_focus(&self.more_menu_focus)
+                                .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
+                                    if event.keystroke.key == "escape" {
+                                        s.more = false;
+                                        s.more_trigger_focus.focus(w, cx);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_mouse_down_out(cx.listener(move |s, event: &MouseDownEvent, _, cx| {
+                                    if !trigger_bounds.get().contains(&event.position) {
+                                        s.more = false;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    mac::menu_item(
+                                        "archive",
+                                        if archived {
+                                            tr(zh, "Restore group", "恢复群聊")
+                                        } else {
+                                            tr(zh, "Archive group", "归档群聊")
+                                        },
+                                        t,
+                                        false,
+                                        !enabled,
+                                    )
+                                    .child(if archived {
+                                        tr(zh, "Restore group", "恢复群聊")
+                                    } else {
+                                        tr(zh, "Archive group", "归档群聊")
+                                    })
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.more = false;
+                                        s.more_trigger_focus.focus(w, cx);
+                                        s.mutate("group.archive", json!({"archived":!archived}), w, cx)
+                                    })),
+                                ),
+                            )
+                            .with_priority(2),
+                        )
+                    }),
+            )
     }
 }
 
@@ -669,7 +744,7 @@ impl Render for Room {
                     .flex()
                     .flex_col()
                     .child(div().flex_1().min_h_0().pt(px(16.)).child(timeline))
-                    .child(self.compose(g, cx)),
+                    .child(self.compose(g, w, cx)),
             ),
         )
     }

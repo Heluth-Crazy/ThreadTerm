@@ -1,21 +1,106 @@
 use super::*;
 use chrono::{DateTime, Local, Utc};
+use threadterm_mac as mac;
 use threadterm_client::protocol::Session;
 
 fn status(state: &str, zh: bool, p: Palette) -> Div {
     let color = match state {
         "working" => p.running,
-        "needs_user" => rgb(0xe49c32).into(),
-        "failed" => rgb(0xdf645d).into(),
+        "needs_user" => p.warning,
+        "failed" => p.danger,
         _ => p.muted,
     };
     div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
         .px(px(6.))
         .rounded_full()
         .text_size(px(11.))
         .text_color(color)
         .bg(color.opacity(0.12))
+        .child(div().size(px(6.)).rounded_full().bg(color))
         .child(state_label(state, zh).to_owned())
+}
+
+struct ReferencePresentation {
+    label: String,
+    tooltip: String,
+}
+
+fn byte_label(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.)
+    }
+}
+
+fn reference_presentation(title: &str, zh: bool) -> ReferencePresentation {
+    if !zh {
+        return ReferencePresentation {
+            label: title.into(),
+            tooltip: title.into(),
+        };
+    }
+    if title == "Earlier message" {
+        return ReferencePresentation {
+            label: "引用的消息".into(),
+            tooltip: "引用的消息".into(),
+        };
+    }
+    if title == "URL" {
+        return ReferencePresentation {
+            label: "网址".into(),
+            tooltip: "网址".into(),
+        };
+    }
+    if let Some(path) = title.strip_prefix("File ") {
+        let title = format!("文件 {path}");
+        return ReferencePresentation {
+            label: title.clone(),
+            tooltip: title,
+        };
+    }
+    let Some((handle, topic)) = title
+        .strip_prefix('@')
+        .and_then(|title| title.split_once("'s reply (to: \""))
+        .and_then(|(handle, topic)| topic.strip_suffix("\")").map(|topic| (handle, topic)))
+    else {
+        return ReferencePresentation {
+            label: title.into(),
+            tooltip: title.into(),
+        };
+    };
+    if !(1..=24).contains(&handle.len())
+        || !handle.bytes().all(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || character == b'-')
+    {
+        return ReferencePresentation {
+            label: title.into(),
+            tooltip: title.into(),
+        };
+    }
+    ReferencePresentation {
+        label: format!("@{handle} 的回复"),
+        tooltip: format!("@{handle} 的回复（回复：“{topic}”）"),
+    }
+}
+
+fn reference_chip(id: impl Into<ElementId>, reference: &GroupReference, zh: bool, p: Palette) -> Stateful<Div> {
+    let presentation = reference_presentation(&reference.title, zh);
+    let tooltip = presentation.tooltip;
+    mac::edge_fill(line().id(id), mac::radius::ROW, 0., mac::Edge::All)
+        .px(px(8.))
+        .h(px(20.))
+        .min_w_0()
+        .max_w_full()
+        .bg(p.soft)
+        .text_size(px(11.))
+        .text_color(p.muted)
+        .tooltip(move |window, cx| crate::tooltip(tooltip.clone(), window, cx))
+        .child(icon("file", 12., p.muted))
+        .child(div().min_w_0().truncate().child(presentation.label))
+        .child(div().flex_none().child(format!("· {}", byte_label(reference.bytes))))
 }
 
 fn member_status<'a>(member: &'a GroupMember, session: Option<&Session>, messages: &'a [GroupMessage]) -> &'a str {
@@ -52,6 +137,7 @@ fn member_status<'a>(member: &'a GroupMember, session: Option<&Session>, message
 impl Room {
     pub(super) fn member_strip(&self, g: &Group, cx: &mut Context<Self>) -> Div {
         let p = self.p;
+        let t: mac::Tokens = p.into();
         let store = self.store.read(cx);
         let zh = store.zh();
         let enabled = !self.busy && !g.archived && store.client().is_some();
@@ -94,17 +180,43 @@ impl Room {
                     )
                     .child(status(state, zh, p).min_w(px(60.)).h(px(20.)).flex().items_center().justify_center())
                     .when(m.mode.as_deref() == Some("read_only"), |b| {
-                        b.child(div().w(px(28.)).h(px(20.)).rounded_full().bg(p.soft).flex().items_center().justify_center().child(icon("shield", 12., p.muted)))
+                        let read_only_note = match m.read_only.as_deref() {
+                            Some("enforced") => tr(zh, "Read-only enforced", "已强制只读"),
+                            _ => tr(zh, "Read-only by instruction", "按说明只读"),
+                        };
+                        b.child(
+                            div()
+                                .id(SharedString::from(format!("read-only-{}", m.session_id)))
+                                .w(px(28.))
+                                .h(px(20.))
+                                .rounded_full()
+                                .bg(p.soft)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .accessibility_id(format!("read-only-{}", m.session_id))
+                                .role(Role::Image)
+                                .aria_label(read_only_note)
+                                .tooltip(move |window, cx| crate::tooltip(read_only_note, window, cx))
+                                .child(icon("shield", 12., p.muted)),
+                        )
                     })
                     .child(
-                        button(format!("edit-{}", m.session_id), "⋯", p, enabled)
-                            .w(px(26.)).h(px(22.))
-                            .px(px(0.))
-                            .justify_center()
-                            .aria_label(tr(zh, "More member actions", "更多成员操作"))
-                            .when(enabled, |b| {
-                            b.on_click(cx.listener(move |s, _, w, cx| s.edit(Some(member.clone()), String::new(), w, cx)))
-                            }),
+                        mac::round_icon_button(
+                            format!("edit-{}", m.session_id),
+                            tr(zh, "More member actions", "更多成员操作"),
+                            t,
+                            icon("ellipsis", 14., p.muted),
+                            mac::RoundButtonKind::Ghost,
+                            26.,
+                        )
+                        .accessibility_id(format!("edit-{}", m.session_id))
+                        .disabled(!enabled)
+                        .when(enabled, |b| {
+                            b.on_click(cx.listener(move |s, _, w, cx| {
+                                s.edit(Some(member.clone()), String::new(), w, cx)
+                            }))
+                        }),
                     )
             }))
     }
@@ -137,7 +249,7 @@ impl Room {
         }));
     }
 
-    fn file_chip(&self, id: String, path: &str, disabled: bool, cx: &Context<Self>) -> Stateful<Div> {
+    fn file_chip(&self, id: String, path: &str, disabled: bool, cx: &Context<Self>) -> Button {
         let path = path.to_owned();
         button(id, path.clone(), self.p, !disabled).when(!disabled, |b| {
             b.on_click(cx.listener(move |s, _, w, cx| s.open_output(path.clone(), w, cx)))
@@ -236,7 +348,14 @@ impl Room {
             .ok()
             .map(|d| d.with_timezone(&Local).format("%H:%M").to_string())
             .unwrap_or_default();
-        let mut wrap = column().w_full().py(px(8.));
+        let action_group = SharedString::from(format!("group-message-{}", m.id));
+        let newest_member = m.author == "member"
+            && g.messages
+                .iter()
+                .rposition(|message| message.author == "member")
+                == Some(index);
+        let hide_actions = m.author == "user" || !newest_member;
+        let mut wrap = column().w_full().py(px(8.)).group(action_group.clone());
         if m.author == "system" {
             return wrap
                 .child(
@@ -250,21 +369,39 @@ impl Room {
                 )
                 .into_any_element();
         }
-        let mut actions = line();
+        let mut actions = line().id(SharedString::from(format!("message-actions-{}", m.id))).gap(px(4.)).when(hide_actions, |actions| {
+            actions
+                .focusable()
+                .tab_stop(false)
+                .opacity(0.)
+                .in_focus(|actions| actions.opacity(1.))
+                .group_hover(action_group, |actions| actions.opacity(1.))
+        });
         let body = m.body.clone();
         let quote = json!({"kind":if m.author=="member"{"reply"}else{"message"},"messageId":m.id});
+        let message_action = |id: String, label: &'static str, enabled: bool| {
+            mac::button(id.clone(), label, p.into(), mac::ButtonKind::Ghost)
+                .accessibility_id(id)
+                .h(px(22.))
+                .px(px(8.))
+                .disabled(!enabled)
+        };
         if let Some(id) = m.session_id.clone() {
             let shell = self.shell.clone();
             actions = actions.child(
-                button(format!("open-{}", m.id), tr(zh, "Open chat", "打开对话"), p, true).on_click(move |_, w, cx| {
-                    let _ = shell.update(cx, |s, cx| s.open_session(id.clone(), w, cx));
-                }),
+                message_action(format!("open-{}", m.id), tr(zh, "Open chat", "打开对话"), true)
+                    .child(icon("external-link", 12., p.muted))
+                    .on_click(move |_, w, cx| {
+                        let _ = shell.update(cx, |s, cx| s.open_session(id.clone(), w, cx));
+                    }),
             );
         }
         if m.author == "member" {
             let id = m.id.clone();
             actions = actions.child(
-                button(format!("handoff-{id}"), tr(zh, "Hand off to…", "交接给…"), p, writable).when(writable, |b| {
+                message_action(format!("handoff-{id}"), tr(zh, "Hand off to…", "交接给…"), writable)
+                    .child(icon("chevron-down", 12., p.muted))
+                    .when(writable, |b| {
                     b.on_click(cx.listener(move |s, _, _, cx| {
                         s.handoff = if s.handoff.as_ref() == Some(&id) {
                             None
@@ -278,7 +415,8 @@ impl Room {
         }
         actions = actions
             .child(
-                button(format!("quote-{}", m.id), tr(zh, "Quote", "引用"), p, writable).when(writable, |b| {
+                message_action(format!("quote-{}", m.id), tr(zh, "Quote", "引用"), writable)
+                    .when(writable, |b| {
                     b.on_click(cx.listener({
                         let quote = quote.clone();
                         move |s, _, w, cx| s.quote(quote.clone(), None, w, cx)
@@ -286,7 +424,7 @@ impl Room {
                 }),
             )
             .child(
-                button(format!("copy-{}", m.id), tr(zh, "Copy", "复制"), p, true)
+                message_action(format!("copy-{}", m.id), tr(zh, "Copy", "复制"), true)
                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(body.clone()))),
             );
         if m.author == "user" {
@@ -294,11 +432,12 @@ impl Room {
                 .items_end()
                 .child(
                     div()
-                        .px(px(14.))
-                        .py(px(9.))
+                        .px(px(16.))
+                        .py(px(10.))
                         .max_w(relative(0.78))
-                        .rounded(px(18.))
+                        .rounded(px(mac::radius::BUBBLE))
                         .bg(p.bubble)
+                        .line_height(px(21.))
                         .child(m.body.clone()),
                 )
                 .child(
@@ -310,6 +449,14 @@ impl Room {
                                 .iter()
                                 .map(|d| line().child(format!("@{}", d.handle)).child(status(&d.state, zh, p))),
                         )
+                        .children(m.references.iter().enumerate().map(|(reference_index, reference)| {
+                            reference_chip(
+                                format!("reference-{}-{reference_index}", m.id),
+                                reference,
+                                zh,
+                                p,
+                            )
+                        }))
                         .child(actions),
                 );
         } else {
@@ -356,12 +503,12 @@ impl Room {
                     }
                 });
             let mut card = column()
-                .px(px(14.))
-                .py(px(10.))
+                .px(px(16.))
+                .py(px(14.))
                 .border_1()
                 .border_color(p.border)
-                .rounded(px(10.))
-                .bg(p.bg)
+                .rounded(px(mac::radius::TAB))
+                .bg(p.raised)
                 .child(
                     line()
                         .flex_wrap()
@@ -387,6 +534,20 @@ impl Room {
                             .code_block_actions(|_, _, _| div()),
                     ),
                 );
+            if !m.references.is_empty() {
+                card = card.child(
+                    line()
+                        .flex_wrap()
+                        .children(m.references.iter().enumerate().map(|(reference_index, reference)| {
+                            reference_chip(
+                                format!("reference-{}-{reference_index}", m.id),
+                                reference,
+                                zh,
+                                p,
+                            )
+                        })),
+                );
+            }
             if overflow || expanded {
                 card = card.child(
                     line().child(
@@ -435,9 +596,6 @@ impl Room {
                 })));
             }
             wrap = wrap.child(card);
-        }
-        for r in &m.references {
-            wrap = wrap.child(div().text_color(p.muted).child(format!("{} · {} B", r.title, r.bytes)));
         }
         for d in m.deliveries.iter().filter(|d| d.state != "replied") {
             let id = d.session_id.clone();
@@ -497,5 +655,31 @@ impl Room {
             wrap = wrap.child(row);
         }
         wrap.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{byte_label, reference_presentation};
+
+    #[test]
+    fn localizes_only_runtime_generated_reference_titles() {
+        assert_eq!(
+            reference_presentation("@codex's reply (to: \"Review the diff\")", true).label,
+            "@codex 的回复"
+        );
+        assert_eq!(
+            reference_presentation("@codex's reply (to: \"Review the diff\")", true).tooltip,
+            "@codex 的回复（回复：“Review the diff”）"
+        );
+        assert_eq!(reference_presentation("Earlier message", true).label, "引用的消息");
+        assert_eq!(reference_presentation("File report.md", true).label, "文件 report.md");
+        assert_eq!(reference_presentation("URL", true).label, "网址");
+        assert_eq!(
+            reference_presentation("File alice's reply (to: \"draft\")", true).label,
+            "文件 alice's reply (to: \"draft\")"
+        );
+        assert_eq!(byte_label(1023), "1023 B");
+        assert_eq!(byte_label(1024), "1.0 KB");
     }
 }

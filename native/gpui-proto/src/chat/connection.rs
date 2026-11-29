@@ -54,7 +54,7 @@ impl ChatView {
 
     /// A single, compact recovery surface directly above the composer. Raw runtime
     /// errors remain available on demand, rather than turning the whole chat red.
-    pub(super) fn recovery_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn recovery_bar(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let stopped = self.stopped(cx);
         let session = self.store.read(cx).session(&self.session_id).cloned()?;
         let released = session.released;
@@ -129,6 +129,7 @@ impl ChatView {
         let details_open = self.choosing.as_deref() == Some(RECOVERY_DETAILS);
         let action_focus = self.control_focus("recovery-action", cx);
         let details_focus = self.control_focus("recovery-details", cx);
+        let trigger_bounds = Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
         Some(
             div()
                 .relative()
@@ -150,25 +151,9 @@ impl ChatView {
                 .child(div().flex_1().min_w_0().truncate().child(message))
                 .when(matches!(kind, RecoveryKind::ReloadHistory | RecoveryKind::SignIn) || self.writable(cx) && self.busy.is_none(), |s| {
                     s.child(
-                        div()
-                            .id("recovery-action")
+                        mac::button("recovery-action", action, p.into(), mac::ButtonKind::Primary)
                             .track_focus(&action_focus)
-                            .focus_visible(move |s| s.border_2().border_color(p.primary))
-                            .role(Role::Button)
                             .accessibility_id("recovery-action")
-                            .aria_label(action.clone())
-                            .px(px(11.))
-                            .text_size(px(12.5))
-                            .h(px(26.))
-                            .flex_none()
-                            .rounded(px(6.))
-                            .bg(p.primary)
-                            .text_color(hsla(0., 0., 1., 1.))
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.primary.opacity(0.85)))
-                            .active(move |s| s.bg(p.primary.opacity(0.70)))
                             .on_click(cx.listener(move |s, _, window, cx| match kind {
                                 // Sign-in is surfaced here even when the provider requires an
                                 // external flow. Shell binds the provider's existing flow.
@@ -185,23 +170,21 @@ impl ChatView {
                                 RecoveryKind::Reconnect => s.reconnect(cx),
                                 RecoveryKind::RetrySend => s.retry_failed_send(window, cx),
                                 RecoveryKind::ReloadHistory => s.load(cx),
-                            }))
-                            .child(action),
+                            })),
                     )
                 })
                 .child(
-                    div()
-                        .id("recovery-details")
+                    div().on_children_prepainted({
+                        let bounds = trigger_bounds.clone();
+                        move |children, _, _| {
+                            if let Some(trigger) = children.first() { bounds.set(*trigger); }
+                        }
+                    }).child(mac::button("recovery-details", if details_open { if zh { "收起" } else { "Hide" } } else if zh { "详情" } else { "Details" },
+                        p.into(), mac::ButtonKind::Ghost)
                         .track_focus(&details_focus)
-                        .focus_visible(move |s| s.border_2().border_color(p.primary))
-                        .role(Role::Button)
                         .accessibility_id("recovery-details")
-                        .aria_label(if zh { "错误详情" } else { "Error details" })
+                        .accessibility_label(if zh { "错误详情" } else { "Error details" })
                         .aria_expanded(details_open)
-                        .px(px(4.))
-                        .cursor_pointer()
-                        .hover(move |s| s.text_color(p.primary))
-                        .active(move |s| s.bg(p.fill_selected))
                         .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
                             if event.keystroke.key == "escape" && s.choosing.as_deref() == Some(RECOVERY_DETAILS) {
                                 s.choosing = None;
@@ -213,66 +196,55 @@ impl ChatView {
                             s.choosing = (s.choosing.as_deref() != Some(RECOVERY_DETAILS)).then(|| RECOVERY_DETAILS.into());
                             s.control_focus("recovery-details", cx).focus(window, cx);
                             cx.notify();
-                        }))
-                        .child(if details_open { if zh { "收起" } else { "Hide" } } else if zh { "详情" } else { "Details" }),
+                        }))),
                 )
                 .when(details_open && !raw_details.is_empty(), |s| {
-                    s.child(
-                        deferred(
-                            div()
-                                .absolute()
-                                .top_full()
-                                .right(px(0.))
-                                .mt(px(4.))
-                                .w(px(360.))
-                                .p(px(10.))
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(p.border)
-                                .bg(p.raised)
-                                .shadow_md()
-                                .text_size(px(11.5))
-                                .text_color(p.muted)
-                                .on_key_down(cx.listener({
-                                    let details_focus = details_focus.clone();
-                                    move |this, event: &KeyDownEvent, window, cx| {
-                                        if event.keystroke.key == "escape" {
-                                            this.choosing = None;
-                                            window.focus(&details_focus, cx);
-                                            cx.stop_propagation();
-                                            cx.notify();
-                                        }
-                                    }
-                                }))
-                                .on_mouse_down_out(cx.listener({
-                                    let details_focus = details_focus.clone();
-                                    move |this, _, window, cx| {
-                                        this.choosing = None;
-                                        window.focus(&details_focus, cx);
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(div().font_family(crate::MONO_FONT).child(raw_details.clone()))
-                                .child(
-                                    div().id("copy-recovery-error").accessibility_id("copy-recovery-error").track_focus(&self.control_focus("copy-recovery-error",cx))
-                                        .focus_visible(move |s| s.border_2().border_color(p.primary)).hover(move |s| s.bg(p.fill_hover)).active(move |s| s.bg(p.fill_selected)).mt(px(6.)).role(Role::Button).cursor_pointer().text_color(p.primary)
-                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(raw_details.clone())))
-                                        .child(if zh { "复制错误" } else { "Copy error" }),
-                                )
-                                .when(kind == RecoveryKind::RetrySend, |details| {
-                                    details.child(
-                                        div().id("edit-failed-send").accessibility_id("edit-failed-send").track_focus(&self.control_focus("edit-failed-send",cx))
-                                        .focus_visible(move |s| s.border_2().border_color(p.primary)).hover(move |s| s.bg(p.fill_hover)).active(move |s| s.bg(p.fill_selected)).mt(px(6.)).role(Role::Button).cursor_pointer().text_color(p.primary)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.restore_failed_send(window, cx);
-                                                this.choosing = None;
-                                                this.composer.read(cx).focus_handle(cx).focus(window, cx);
-                                            }))
-                                            .child(if zh { "编辑这条消息" } else { "Edit this message" }),
-                                    )
-                                }),
-                        ),
-                    )
+                    let viewport = window.viewport_size();
+                    let panel = mac::popover(p.into())
+                        .id("recovery-popover").role(Role::Dialog)
+                        .aria_label(if zh { "错误详情" } else { "Error details" })
+                        .w((viewport.width - px(16.)).clamp(px(1.), px(360.)))
+                        .p(px(10.))
+                        .text_size(px(11.5))
+                        .text_color(p.muted)
+                        .on_key_down(cx.listener({
+                            let details_focus = details_focus.clone();
+                            move |this, event: &KeyDownEvent, window, cx| {
+                                if event.keystroke.key == "escape" {
+                                    this.choosing = None;
+                                    window.focus(&details_focus, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                        .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            if !trigger_bounds.get().contains(&event.position) {
+                                this.choosing = None;
+                                cx.notify();
+                            }
+                        }))
+                        .child(div().id("recovery-error-text").min_h_0()
+                            .max_h((viewport.height * 0.45).min(px(300.))).overflow_y_scroll()
+                            .font_family(crate::MONO_FONT).child(raw_details.clone()))
+                        .child(mac::button("copy-recovery-error", if zh { "复制错误" } else { "Copy error" }, p.into(), mac::ButtonKind::Default)
+                            .accessibility_id("copy-recovery-error").mt(px(6.))
+                            .track_focus(&self.control_focus("copy-recovery-error", cx))
+                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(raw_details.clone()))))
+                        .when(kind == RecoveryKind::RetrySend, |details| {
+                            details.child(mac::button("edit-failed-send", if zh { "编辑这条消息" } else { "Edit this message" }, p.into(), mac::ButtonKind::Ghost)
+                                .accessibility_id("edit-failed-send").mt(px(6.))
+                                .track_focus(&self.control_focus("edit-failed-send", cx))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.restore_failed_send(window, cx);
+                                    this.choosing = None;
+                                    this.composer.read(cx).focus_handle(cx).focus(window, cx);
+                                })))
+                        });
+                    s.child(deferred(div().absolute().right_0().top_0().child(
+                        anchored().anchor(Anchor::BottomRight).offset(point(px(0.), px(-4.)))
+                            .snap_to_window_with_margin(px(8.)).child(panel)
+                    )))
                 })
                 .into_any_element(),
         )
@@ -290,44 +262,25 @@ impl ChatView {
         let label = if zh { cn } else { en };
         let open = self.choosing.as_deref() == Some(DETAILS);
         let tip = format!("{} · {label}", if zh { "连接" } else { "Connection" });
-        let trigger = div()
-            .id("connection-chip")
+        let trigger = mac::round_icon_button("connection-chip", tip, p.into(),
+            div().size(px(8.)).rounded_full().bg(color), mac::RoundButtonKind::Ghost, 26.)
             .accessibility_id("connection-chip")
-            .role(Role::Button)
-            .aria_label(tip.clone())
-            .tooltip(move |w, cx| crate::tooltip(tip.clone(), w, cx))
-            .size(px(26.))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
+            .aria_expanded(open)
             .when(open, |s| s.bg(p.fill_selected))
-            .cursor_pointer()
-            .hover(move |s| s.bg(p.fill_hover))
             .on_click(cx.listener(|s, _, _, cx| {
                 s.choosing = if s.choosing.as_deref() == Some(DETAILS) { None } else { Some(DETAILS.into()) };
                 cx.notify()
-            }))
-            .child(div().size(px(8.)).rounded_full().bg(color));
+            }));
         div()
             .relative()
             .flex_none()
             .child(trigger)
             .when(open, |d| {
-                let mut card = div()
+                let mut card = mac::popover(p.into())
                     .id("connection-details")
-                    .occlude()
                     .role(Role::Dialog)
-                    .p(px(12.))
-                    .w(px(300.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.))
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.control)
-                    .rounded(px(12.))
-                    .shadow_md()
+                    .aria_label(if zh { "连接详情" } else { "Connection details" })
+                    .p(px(12.)).w(px(300.)).gap(px(7.))
                     .text_size(px(12.))
                     .text_color(p.text)
                     .on_mouse_down_out(cx.listener(|s, _, _, cx| {
@@ -364,11 +317,9 @@ impl ChatView {
                             .child(div().flex_1().min_w_0().truncate().child(value.clone()))
                             .when(copy, |s| {
                                 s.child(
-                                    div()
-                                        .id(SharedString::from(format!("copy-{key}")))
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(value.clone())))
-                                        .child(if zh { "复制" } else { "Copy" }),
+                                    mac::button(SharedString::from(format!("copy-{key}")), if zh { "复制" } else { "Copy" }, p.into(), mac::ButtonKind::Ghost)
+                                        .accessibility_label(if zh { format!("复制{key}") } else { format!("Copy {key}") })
+                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(value.clone()))),
                                 )
                             }),
                     );
@@ -376,16 +327,9 @@ impl ChatView {
                 let can = self.writable(cx) && self.active_turn(cx).is_none() && !self.connecting && self.busy.is_none();
                 card = card
                     .child(
-                        div()
-                            .id("reconnect")
-                            .role(Role::Button)
-                            .rounded(px(6.))
-                            .px(px(8.))
-                            .py(px(3.))
-                            .bg(p.soft)
-                            .when(!can, |s| s.opacity(0.45))
-                            .when(can, |s| s.cursor_pointer().on_click(cx.listener(|s, _, _, cx| s.reconnect(cx))))
-                            .child(if zh { "重新连接" } else { "Reconnect" }),
+                        mac::button("reconnect", if zh { "重新连接" } else { "Reconnect" }, p.into(), mac::ButtonKind::Default)
+                            .disabled(!can)
+                            .on_click(cx.listener(|s, _, _, cx| s.reconnect(cx))),
                     )
                     .child(div().text_size(px(11.)).text_color(p.muted).child(if zh {
                         "重新连接会中断当前回合。请先停止。"
