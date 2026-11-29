@@ -638,6 +638,7 @@ impl Shell {
                         .child(overview),
                 )
             })
+            .when(self.selected_content().is_none(), |bar| bar.child(self.render_content_add_button(cx)))
             .child(
                 tip(
                     icon_button("workspace-actions", "ellipsis", &p),
@@ -740,8 +741,10 @@ impl Shell {
                 .gap(px(8.))
                 .text_color(text_color)
                 .cursor_pointer()
+                .focusable()
                 .tab_stop(true)
                 .active(move |row| row.bg(p.fill_selected))
+                .focus_visible(move |row| row.border_2().border_color(p.primary))
                 .child(icon(glyph, 14., icon_color))
                 .child(text)
         };
@@ -981,8 +984,13 @@ impl Shell {
                                                     .justify_center()
                                                     .text_size(px(12.))
                                                     .cursor_pointer()
+                                                    .focusable()
+                                                    .tab_stop(true)
                                                     .hover(move |row| row.bg(p.fill_hover))
                                                     .active(move |row| row.bg(p.fill_selected))
+                                                    .focus_visible(move |row| {
+                                                        row.border_2().border_color(p.primary)
+                                                    })
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.fork_focused_session(cx)
                                                     }))

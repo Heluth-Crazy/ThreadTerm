@@ -249,16 +249,19 @@ impl Shell {
                 });
             }
         }
-        out.push(Entry {
-            key: "browser".into(),
-            group: t("Workspace", "工作区"),
-            label: t("Browser", "浏览器").into(),
-            detail: t("Open web pages in the side panel", "在侧栏打开网页").into(),
-            glyph: "globe",
-            provider: None,
-            tone: None,
-            action: Action::Browser,
-        });
+        // ux-w2 · browser actions always act on a particular conversation.
+        if self.page == Page::Session && self.catalogue_scope.is_none() && self.active.is_some() {
+            out.push(Entry {
+                key: "browser".into(),
+                group: t("Workspace", "工作区"),
+                label: t("Open browser", "打开浏览器").into(),
+                detail: t("Current session · Ctrl+Alt+/", "当前会话 · Ctrl+Alt+/").into(),
+                glyph: "globe",
+                provider: None,
+                tone: None,
+                action: Action::Browser,
+            });
+        }
         for project in &self.projects {
             out.push(Entry {
                 key: format!("project:{}", project.id),
@@ -407,11 +410,7 @@ impl Shell {
                     self.toggle_panel(view, window, cx);
                 }
             }
-            Action::Browser => {
-                if !self.browser_open {
-                    self.toggle_browser(window, cx);
-                }
-            }
+            Action::Browser => self.open_session_browser(window, cx),
             // A project: show it in the sidebar and open its most recent session.
             Action::Project(id) => {
                 self.closed_projects.remove(&id);

@@ -102,7 +102,6 @@ mod group_hooks;
 struct HeaderGit {
     scope: WbScope,
     head: Option<String>,
-    truncated: bool,
     branch: Option<String>,
     paths: Vec<String>,
 }
@@ -160,6 +159,8 @@ pub struct Shell {
     /// A right-click menu (`shell/menus.rs`): a session's, project's or branch's, and where it opened.
     menu: Option<(MenuTarget, Point<Pixels>)>,
     menu_request: u64,
+    menu_focus: FocusHandle,
+    focused_menu_request: Option<u64>,
     menu_height: std::rc::Rc<std::cell::Cell<Pixels>>,
     menu_idle: Option<String>,
     menu_repair_offered: bool,
@@ -209,6 +210,7 @@ pub struct Shell {
     choosing_folder: bool,
     browser_key: Option<scope::BrowserScope>,
     parked_browsers: HashMap<scope::BrowserScope, (Entity<Browser>, Subscription)>,
+    service_browsers: HashMap<(scope::BrowserScope, url::Origin), (Entity<Browser>, Subscription)>,
     catalogue_scope: Option<WbScope>,
     /// The right-hand workbench (files, search, Source Control, agent changes), made on first use, with the language
     /// it was made in (a language change makes it again).
@@ -385,6 +387,8 @@ impl Shell {
             terminals_page: None,
             menu: None,
             menu_request: 0,
+            menu_focus: cx.focus_handle(),
+            focused_menu_request: None,
             menu_height: Default::default(),
             menu_idle: None,
             menu_repair_offered: false,
@@ -421,6 +425,7 @@ impl Shell {
             choosing_folder: false,
             browser_key: None,
             parked_browsers: HashMap::new(),
+            service_browsers: HashMap::new(),
             catalogue_scope: None,
             workbench: None,
             browser: None,
@@ -680,6 +685,7 @@ impl Shell {
             self.tabs.retain(|id| known.contains(id));
             self.views.retain(|id, _| known.contains(id));
             self.content.retain(&known);
+            self.service_browsers.retain(|(scope, _), _| scope.session_id().is_some_and(|id| known.contains(id)));
             self.parked_browsers.retain(|scope, _| scope.session_id().is_some_and(|id| known.contains(id)));
             if self.browser_key.as_ref().and_then(scope::BrowserScope::session_id).is_some_and(|id| !known.contains(id)) {
                 if let Some((browser, _)) = self.browser.take() {
@@ -1163,12 +1169,48 @@ impl Shell {
         Some((workbench, subscription))
     }
 
-    fn toggle_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_content() == Some(&Content::Browser) {
-            self.close_content_item(&Content::Browser, window, cx);
-        } else {
-            self.open_content(Content::Browser, window, cx);
+    pub(super) fn open_session_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_content(Content::Browser, window, cx);
+        if let Some((browser, _)) = &self.browser {
+            browser.update(cx, |browser, cx| browser.focus_current(window, cx));
         }
+    }
+
+    fn preview_service(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(origin) = crate::browser::web_origin(&url) else { return };
+        self.open_content(Content::Browser, window, cx);
+        let scope = self.browser_scope(cx);
+        let previous = self.browser.as_ref().and_then(|(view, _)| view.read(cx).origin());
+        if previous.as_ref() == Some(&origin) {
+            if let Some((view, _)) = &self.browser {
+                view.update(cx, |browser, cx| browser.focus_current(window, cx));
+            }
+            return;
+        }
+        // Hold the entire browser entity: its native page, unsaved feedback, focus
+        // and subscriptions belong to the session that owns the service.
+        if let Some(previous) = previous && let Some(old) = self.browser.take() {
+            old.0.update(cx, |browser, cx| browser.show(false, false, cx));
+            self.service_browsers.insert((scope.clone(), previous), old);
+        }
+        if let Some(parked) = self.service_browsers.remove(&(scope, origin)) {
+            self.browser = Some(parked);
+            let browser = self.ensure_browser(window, cx);
+            browser.update(cx, |v, cx| {
+                v.set_theme(self.p, cx);
+                v.set_language(self.zh, cx);
+                v.focus_current(window, cx);
+            });
+        } else {
+            let browser = self.ensure_browser(window, cx);
+            browser.update(cx, |v, cx| v.navigate(url, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn shortcut_belongs_to_control(&self, window: &Window, cx: &App) -> bool {
+        window.context_stack().iter().any(|context| context.contains("Input") || context.contains("Terminal"))
+            || self.browser.as_ref().is_some_and(|(browser, _)| browser.read(cx).page_has_focus())
     }
 
     pub(crate) fn set_terminal_offers(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -1452,8 +1494,8 @@ impl Render for Shell {
         let on_session = self.page == Page::Session && self.catalogue_scope.is_none();
         let catalog_page = matches!(self.page, Page::Inbox | Page::Terminals);
         let viewport = f32::from(window.viewport_size().width);
-        let compact = viewport < 1180.;
         let workspace_width = (viewport - self.catalog_sidebar_width()).max(1.);
+        let compact = workspace_width < 850.;
         let side = if on_session && !self.fullscreen {
             if self.runs.panel_scope.is_some() {
                 self.render_run_view(cx)
@@ -1465,7 +1507,7 @@ impl Render for Shell {
         };
         let stacked = workspace_width < 720.;
         let extent = if stacked {
-            (f32::from(window.viewport_size().height) - SESSION_HEADER_HEIGHT - SESSION_TAB_BAR_HEIGHT)
+            (f32::from(window.viewport_size().height) - header::header_height(compact) - SESSION_TAB_BAR_HEIGHT)
                 .max(1.)
         } else {
             workspace_width
@@ -1614,6 +1656,7 @@ impl Render for Shell {
                 if event.keystroke.key == "tab"
                     && event.keystroke.modifiers.control
                     && !this.covered()
+                    && !this.shortcut_belongs_to_control(window, cx)
                 {
                     this.cycle_tab(event.keystroke.modifiers.shift, window, cx);
                     cx.stop_propagation();
@@ -1624,7 +1667,20 @@ impl Render for Shell {
                     this.mru.finish_cycle();
                 }
             }))
-            .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
+                if s.page == Page::Session && s.catalogue_scope.is_none() && !s.covered()
+                    && let Some(shortcut) = navigation::session_shortcut(&event.keystroke, s.shortcut_belongs_to_control(window, cx))
+                {
+                    use navigation::SessionShortcut;
+                    match shortcut {
+                        SessionShortcut::Browser => s.open_session_browser(window, cx),
+                        SessionShortcut::Run => s.shortcut_run(window, cx),
+                        SessionShortcut::Restart => s.shortcut_restart_run(cx),
+                        SessionShortcut::Stop => s.shortcut_stop_run(cx),
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape"
                     && (s.group_overlay.is_some() || s.picker.is_some())
                 {
@@ -1637,7 +1693,9 @@ impl Render for Shell {
             .text_color(p.text)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &OpenCommand, window, cx| {
-                if this.settings_dialog.is_none()
+                if this.shortcut_belongs_to_control(window, cx) {
+                    cx.propagate();
+                } else if this.settings_dialog.is_none()
                     && this.picker.is_none()
                     && this.session_picker.is_none()
                 {

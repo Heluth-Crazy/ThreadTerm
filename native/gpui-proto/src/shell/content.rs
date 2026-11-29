@@ -48,6 +48,8 @@ struct SessionContent {
     document: Option<Content>,
     tabs_scroll: ScrollHandle,
     external_files: HashMap<String, String>,
+    before_details: Option<Content>,
+    details_return_focus: Option<WeakFocusHandle>,
 }
 
 impl SessionContent {
@@ -65,6 +67,26 @@ impl SessionContent {
             });
         self.current = Some(index);
         self.tabs_scroll.scroll_to_item(index);
+    }
+
+    fn select_details(&mut self, return_focus: Option<WeakFocusHandle>) {
+        if self.selected() != Some(&Content::Details) {
+            self.before_details = self.selected().cloned();
+            self.details_return_focus = return_focus;
+        }
+        self.select(Content::Details);
+    }
+
+    fn close_details(&mut self) -> (Option<Content>, Option<WeakFocusHandle>) {
+        let previous = self.before_details.take();
+        let focus = self.details_return_focus.take();
+        self.remove(&Content::Details);
+        if let Some(previous) = previous.clone()
+            && self.items.contains(&previous)
+        {
+            self.select(previous);
+        }
+        (previous, focus)
     }
 
     fn remove(&mut self, item: &Content) {
@@ -96,8 +118,11 @@ pub(super) struct ContentState {
     divider: FocusHandle,
     menu_button: FocusHandle,
     menu: FocusHandle,
+    add_button: FocusHandle,
+    add_menu: FocusHandle,
     active_tab: FocusHandle,
     pub(super) menu_open: bool,
+    menu_is_add: bool,
     menu_index: usize,
     pub(super) drag: Option<(f32, f32)>,
     opened: Option<Instant>,
@@ -111,8 +136,11 @@ impl ContentState {
             divider: cx.focus_handle(),
             menu_button: cx.focus_handle(),
             menu: cx.focus_handle(),
+            add_button: cx.focus_handle(),
+            add_menu: cx.focus_handle(),
             active_tab: cx.focus_handle(),
             menu_open: false,
+            menu_is_add: false,
             menu_index: 0,
             drag: None,
             opened: None,
@@ -134,6 +162,7 @@ impl ContentState {
         self.dismissed = None;
         self.opened = None;
         self.menu_open = false;
+        self.menu_is_add = false;
         self.drag = None;
     }
 
@@ -177,14 +206,165 @@ impl Shell {
         self.session_content()?.selected()
     }
 
+    fn content_label(&self, content: &Content) -> String {
+        if content != &Content::Details {
+            return content.label(self.zh);
+        }
+        let name = self
+            .active
+            .as_ref()
+            .and_then(|id| self.sessions.iter().find(|session| &session.id == id))
+            .map(|session| session.title.as_str())
+            .unwrap_or_default();
+        if self.zh {
+            format!("会话详情 · {name}")
+        } else {
+            format!("Session details · {name}")
+        }
+    }
+
+    /// The fixed browser entry used beside an open content tab strip or the closed-pane tab bar.
+    pub(super) fn render_content_add_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.p;
+        let zh = self.zh;
+        div()
+            .id("content-add-anchor")
+            .relative()
+            .flex_none()
+            .child(
+                pane_button(
+                    "content-add",
+                    if zh {
+                        "打开浏览器…（Ctrl+Alt+/）"
+                    } else {
+                        "Open browser… (Ctrl+Alt+/)"
+                    }
+                    .into(),
+                    p,
+                )
+                .accessibility_id("content-add")
+                .track_focus(&self.content.add_button)
+                .child(icon("plus", 14., p.muted))
+                .on_click(cx.listener(|s, _, w, cx| {
+                    s.content.menu_open = !s.content.menu_open || !s.content.menu_is_add;
+                    s.content.menu_is_add = true;
+                    if s.content.menu_open {
+                        s.content.add_menu.focus(w, cx);
+                    }
+                    cx.notify();
+                })),
+            )
+            .when(self.content.menu_open && self.content.menu_is_add, |el| {
+                el.child(self.content_add_menu(cx))
+            })
+            .into_any_element()
+    }
+
+    fn content_add_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.p;
+        let label = if self.zh {
+            "打开浏览器…"
+        } else {
+            "Open browser…"
+        };
+        deferred(
+            div()
+                .id("content-add-menu")
+                .accessibility_id("content-add-menu")
+                .role(Role::Menu)
+                .track_focus(&self.content.add_menu)
+                .absolute()
+                .right_0()
+                .top(px(32.))
+                .w(px(210.))
+                .p(px(4.))
+                .bg(p.raised)
+                .rounded(px(8.))
+                .border_1()
+                .border_color(p.border)
+                .shadow_md()
+                .occlude()
+                .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                    s.content.menu_open = false;
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                    match e.keystroke.key.as_str() {
+                        "escape" => {
+                            s.content.menu_open = false;
+                            s.content.add_button.focus(w, cx);
+                        }
+                        "enter" | "space" => {
+                            s.content.menu_open = false;
+                            s.open_session_browser(w, cx);
+                        }
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(
+                    pane_button("content-open-browser", label.into(), p)
+                        .accessibility_id("content-open-browser")
+                        .role(Role::MenuItem)
+                        .justify_start()
+                        .child(icon("globe", 14., p.muted))
+                        .child(div().flex_1().child(label))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.faint)
+                                .child("Ctrl+Alt+/"),
+                        )
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.content.menu_open = false;
+                            s.open_session_browser(w, cx);
+                        })),
+                )
+                .with_animation(
+                    "content-add-menu-fade",
+                    Animation::new(Duration::from_millis(120)),
+                    |el, progress| el.opacity(progress),
+                ),
+        )
+        .into_any_element()
+    }
+
     pub fn open_content(&mut self, content: Content, window: &mut Window, cx: &mut Context<Self>) {
         self.open_content_at(content, None, window, cx);
+    }
+
+    /// Opens this session's unique details tab and restores the supplied source focus when it closes.
+    pub(super) fn open_session_details(
+        &mut self,
+        return_focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_content_at_with_focus(
+            Content::Details,
+            None,
+            return_focus.map(|handle| handle.downgrade()),
+            window,
+            cx,
+        );
     }
 
     fn open_content_at(
         &mut self,
         content: Content,
         location: Option<(u32, u32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_content_at_with_focus(content, location, None, window, cx);
+    }
+
+    fn open_content_at_with_focus(
+        &mut self,
+        content: Content,
+        location: Option<(u32, u32)>,
+        return_focus: Option<WeakFocusHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -203,7 +383,14 @@ impl Shell {
         self.content.dismissed = None;
         self.content.menu_open = false;
         self.runs.panel_scope = None;
-        self.content.sessions.entry(id).or_default().select(content);
+        let state = self.content.sessions.entry(id).or_default();
+        if content == Content::Details {
+            state.select_details(
+                return_focus.or_else(|| window.focused(cx).map(|handle| handle.downgrade())),
+            );
+        } else {
+            state.select(content);
+        }
         if opening {
             self.content.opened = Some(Instant::now());
         }
@@ -350,15 +537,32 @@ impl Shell {
             return;
         }
         let was_active = state.selected() == Some(item);
-        state.remove(item);
+        let (restored_content, return_focus) = if item == &Content::Details {
+            state.close_details()
+        } else {
+            state.remove(item);
+            (None, None)
+        };
+        let empty = state.items.is_empty();
         self.content.menu_open = false;
-        if state.items.is_empty() {
+        if empty {
             self.content.opened = None;
             self.content.dismissed = Some((item.clone(), Instant::now()));
             self.focus_session(window, cx);
         }
         if was_active {
             self.activate_content(None, window, cx);
+            if item == &Content::Details {
+                if restored_content == Some(Content::Browser) {
+                    if let Some((browser, _)) = &self.browser {
+                        browser.update(cx, |browser, cx| browser.focus_current(window, cx));
+                    }
+                } else if let Some(focus) = return_focus.and_then(|handle| handle.upgrade()) {
+                    focus.focus(window, cx);
+                } else if !empty {
+                    self.content.active_tab.focus(window, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -381,6 +585,7 @@ impl Shell {
 
     fn apply_preset(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.content.menu_open = false;
+        self.content.menu_is_add = false;
         self.content.menu_button.focus(w, cx);
         self.set_content_ratio([0.5, 0.63, 0.37][index], cx);
     }
@@ -656,10 +861,10 @@ impl Shell {
                 s.content.active_tab.focus(w, cx);
                 cx.stop_propagation();
             }));
-        if items.len() > 1 {
+        if items.len() > 1 || item == Content::Details {
             for (index, entry) in items.iter().enumerate() {
                 let select = entry.clone();
-                let label = entry.label(zh);
+                let label = self.content_label(entry);
                 tabs = tabs.child(
                     pane_button(("content-tab", index), label.clone(), p)
                         .accessibility_id(format!("content-tab-{index}"))
@@ -681,7 +886,7 @@ impl Shell {
         } else {
             tabs = tabs
                 .child(icon(item.glyph(), 14., p.muted))
-                .child(div().truncate().child(item.label(zh)));
+                .child(div().truncate().child(self.content_label(&item)));
         }
         let standalone = items.len() <= 1 && item == Content::Browser;
         let close = item.clone();
@@ -701,6 +906,7 @@ impl Shell {
                     .border_color(p.border)
                     .child(tabs)
             })
+            .child(self.render_content_add_button(cx))
             .child(
                 pane_button(
                     "content-menu",
@@ -716,7 +922,8 @@ impl Shell {
                 .track_focus(&self.content.menu_button)
                 .child(icon("ellipsis", 14., p.muted))
                 .on_click(cx.listener(|s, _, w, cx| {
-                    s.content.menu_open = !s.content.menu_open;
+                    s.content.menu_open = !s.content.menu_open || s.content.menu_is_add;
+                    s.content.menu_is_add = false;
                     if s.content.menu_open {
                         s.content.menu_index = 0;
                         s.content.menu.focus(w, cx);
@@ -779,7 +986,9 @@ impl Shell {
                                     .into_any_element(),
                             ]
                         })
-                        .when(self.content.menu_open, |el| el.child(self.content_menu(cx))),
+                        .when(self.content.menu_open && !self.content.menu_is_add, |el| {
+                            el.child(self.content_menu(cx))
+                        }),
                 )
                 .into_any_element(),
         )
@@ -820,5 +1029,21 @@ mod tests {
         other.select(Content::Browser);
         assert_eq!(other.default_ratio, 0.5);
         assert_eq!(other.ratio, None);
+    }
+
+    #[test]
+    fn details_are_unique_and_restore_the_previous_content() {
+        let file = Content::File {
+            path: "src/main.rs".into(),
+        };
+        let mut pane = SessionContent::default();
+        pane.select(file.clone());
+        pane.select_details(None);
+        pane.select_details(None);
+        assert_eq!(pane.items.iter().filter(|item| *item == &Content::Details).count(), 1);
+        assert_eq!(pane.selected(), Some(&Content::Details));
+        let (previous, _) = pane.close_details();
+        assert_eq!(previous, Some(file.clone()));
+        assert_eq!(pane.selected(), Some(&file));
     }
 }

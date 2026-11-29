@@ -89,6 +89,7 @@ enum Target {
         path: String,
     },
     Git(String, bool),
+    InitialWorkingTree(String),
     Compare {
         path: String,
         original_path: Option<String>,
@@ -115,6 +116,7 @@ impl Target {
             | Self::External { path: p, .. }
             | Self::File(p)
             | Self::Git(p, _)
+            | Self::InitialWorkingTree(p)
             | Self::Review { path: p, .. } => p,
         }
     }

@@ -23,7 +23,7 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// Branch compares the working copy to HEAD, including staged and unstaged changes together.
+    /// The workspace scope compares the working copy to HEAD, including staged and unstaged changes together.
     /// Review callers may pass an exact checkpoint id, or the round/session scope of their list.
     pub fn open_content_diff(&mut self, path: String, scope: &str, cx: &mut Context<Self>) {
         if let Ok(target) = serde_json::from_str::<Target>(scope)
@@ -34,32 +34,37 @@ impl Workbench {
             return;
         }
         self.leave_detail(cx);
-        if matches!(scope, "branch" | "head" | "HEAD") {
-            let request = self.client.call::<Value>(
-                "git.compare.files",
-                self.scope.params(json!({"base":"HEAD"})),
-            );
+        if matches!(
+            scope,
+            "working-tree" | "workspace" | "branch" | "head" | "HEAD"
+        ) {
+            let request = self
+                .client
+                .call::<Value>("git.status", self.scope.params(json!({})));
             self.request(
                 "detail",
                 request,
-                move |this, result, cx| {
-                    let original_path = result["files"]
+                move |this, status, cx| {
+                    let change = status["changes"]
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .find(|entry| entry["path"] == path)
-                        .and_then(|entry| entry["originalPath"].as_str())
-                        .map(str::to_owned);
-                    this.open_diff(
-                        Target::Compare {
-                            path,
-                            original_path,
-                            base: result["base"].clone(),
-                            merge_base: result["mergeBase"].as_str().unwrap_or_default().to_owned(),
-                            committed_only: false,
-                        },
-                        cx,
-                    );
+                        .find(|entry| entry["path"] == path);
+                    let target =
+                        if let Some(head) = status["selectedCommit"]["head"]["oid"].as_str() {
+                            Target::Compare {
+                                path,
+                                original_path: change
+                                    .and_then(|entry| entry["originalPath"].as_str())
+                                    .map(str::to_owned),
+                                base: json!({"ref":"HEAD","oid":head}),
+                                merge_base: head.to_owned(),
+                                committed_only: false,
+                            }
+                        } else {
+                            Target::InitialWorkingTree(path)
+                        };
+                    this.open_diff(target, cx);
                 },
                 cx,
             );
@@ -101,17 +106,12 @@ impl Workbench {
         } else if matches!(scope, "staged" | "unstaged" | "working") {
             self.open_diff(Target::Git(path, scope == "staged"), cx);
         } else {
-            self.open_diff(
-                Target::Review {
-                    path,
-                    from: scope
-                        .strip_prefix("checkpoint:")
-                        .unwrap_or(scope)
-                        .to_owned(),
-                    to: None,
-                },
-                cx,
-            );
+            let checkpoint = scope.strip_prefix("checkpoint:").unwrap_or(scope);
+            let (from, to) = match checkpoint.split_once(':') {
+                Some((from, to)) => (from.to_owned(), Some(to.to_owned())),
+                None => (checkpoint.to_owned(), None),
+            };
+            self.open_diff(Target::Review { path, from, to }, cx);
         }
     }
 }

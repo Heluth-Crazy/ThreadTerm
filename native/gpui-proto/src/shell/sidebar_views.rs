@@ -28,6 +28,13 @@ impl Shell {
             }
             _ => {}
         }
+        // Git always means the working-tree review surface.  Simply toggling
+        // Source Control would preserve a prior branch/history/stash view.
+        if view == SidebarView::Git {
+            if let Some(panel) = self.wb() {
+                panel.update(cx, |panel, cx| panel.show_scm_changes(cx));
+            }
+        }
         cx.notify();
     }
 

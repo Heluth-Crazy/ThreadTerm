@@ -143,7 +143,9 @@ impl Workbench {
         self.scm.stashes = None;
         self.load_stash_list(cx);
     }
-    pub(super) fn show_scm_changes(&mut self, cx: &mut Context<Self>) {
+    /// Select the workspace (unstaged/staged/untracked) changes surface.
+    /// Shell entry points use this even when Source Control is already visible.
+    pub fn show_scm_changes(&mut self, cx: &mut Context<Self>) {
         self.scm.surface = ScmSurface::Changes;
         self.scm.branch_menu_open = false;
         self.scm.push_preview = None;
@@ -344,7 +346,16 @@ impl Workbench {
         self.read_diff(target, cx)
     }
     pub(super) fn read_diff(&mut self, target: Target, cx: &mut Context<Self>) {
+        let initial_worktree = if let Target::InitialWorkingTree(path) = &target {
+            Some(self.scope.params(json!({"path":path})))
+        } else {
+            None
+        };
         let (method, params) = match target {
+            Target::InitialWorkingTree(path) => (
+                "git.diff",
+                self.scope.params(json!({"path":path,"staged":false})),
+            ),
             Target::Git(path, staged) => (
                 "git.diff",
                 self.scope.params(json!({"path":path,"staged":staged})),
@@ -384,8 +395,21 @@ impl Workbench {
             _ => return,
         };
         let read = self.client.call::<Pair>(method, params);
+        let client = self.client.clone();
         let compute = cx.background_spawn(async move {
-            let pair = read.await?;
+            let mut pair = read.await?;
+            if let Some(file_params) = initial_worktree {
+                // An unborn repository has an empty base. The unstaged response
+                // supplies the current worktree, including edits made after staging.
+                pair.old_text.clear();
+                if pair.binary {
+                    // git.diff also marks a pair binary when only its index side is binary.
+                    if let Ok(document) = client.call::<Document>("filesystem.read", file_params).await {
+                        pair.new_text = document.content;
+                        pair.binary = false;
+                    }
+                }
+            }
             Ok::<_, anyhow::Error>((!pair.binary).then(|| pair.rows()))
         });
         self.request(

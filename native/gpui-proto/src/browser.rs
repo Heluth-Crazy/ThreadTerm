@@ -94,6 +94,15 @@ const ISSUE_PICKER_SCRIPT: &str = r#"(() => {
   window[key] = true; document.addEventListener('mousemove', move, true); document.addEventListener('click', pick, true); document.addEventListener('mousedown', beginArea, true); document.addEventListener('mouseup', finishArea, true); document.addEventListener('keydown', cancel, true);
 })();"#;
 
+const ADDRESS_SHORTCUT_SCRIPT: &str = r#"(() => {
+  addEventListener('keydown', event => {
+    if (event.isTrusted && event.ctrlKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'l') {
+      event.preventDefault(); event.stopPropagation();
+      window.ipc && window.ipc.postMessage(JSON.stringify({kind:'threadterm-focus-address'}));
+    }
+  }, true);
+})();"#;
+
 enum PageEvent {
     Ready,
     Failed(String),
@@ -105,6 +114,8 @@ enum PageEvent {
     IssueTarget(IssueTarget),
     IssueScreenshot(u64, Result<String, String>),
     IssueCancelled,
+    FocusAddress,
+    SourceChanged,
 }
 
 /// The ✕ in the toolbar.
@@ -192,6 +203,7 @@ pub struct Browser {
     covered: bool,
     /// Focus the empty omnibox when the panel opens, matching the desktop blank-browser entry state.
     focus_blank_address: bool,
+    focus_address: bool,
     /// The browser's tips occupy a GPUI row between its chrome and the child WebView2 HWND.
     tooltip_target: Option<&'static str>,
     tooltip_visible: Option<&'static str>,
@@ -278,6 +290,7 @@ impl Browser {
             open: false,
             covered: false,
             focus_blank_address: false,
+            focus_address: false,
             tooltip_target: None,
             tooltip_visible: None,
             tooltip_task: None,
@@ -461,6 +474,44 @@ impl Browser {
             self.build(window);
         }
         cx.notify();
+    }
+
+    pub(super) fn origin(&self) -> Option<url::Origin> {
+        self.url.as_deref().and_then(web_origin)
+    }
+
+    pub fn focus_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.url.is_none() {
+            self.address.read(cx).focus_handle(cx).focus(window, cx);
+            self.focus_blank_address = false;
+            cx.notify();
+            return;
+        }
+        #[cfg(windows)]
+        if window.is_window_active() {
+            if let Some(page) = self.page.borrow().as_ref() {
+                let _ = page.focus();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Shell shortcut routing uses this to yield Ctrl+Alt+/ and peers when a
+    /// WebView descendant owns native keyboard focus.
+    pub fn page_has_focus(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows as _;
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+            use windows_sys::Win32::UI::WindowsAndMessaging::IsChild;
+            let slot = self.page.borrow();
+            let Some(page) = slot.as_ref() else { return false };
+            let focused = unsafe { GetFocus() };
+            let child = page.hwnd().0;
+            return focused == child || unsafe { IsChild(child, focused) != 0 };
+        }
+        #[cfg(not(windows))]
+        false
     }
 
     /// A click on GPUI while the page has the keyboard: GPUI gets it back (Windows does not move focus to the
@@ -647,6 +698,18 @@ impl Browser {
                 }
             }
             PageEvent::IssueScreenshot(_, _) => {}
+            PageEvent::SourceChanged => {
+                #[cfg(windows)]
+                {
+                    let address = self.page.borrow().as_ref().and_then(|page| page.url().ok());
+                    if let Some(address) = address { self.set_url(address.to_string()); }
+                }
+            }
+            PageEvent::FocusAddress => {
+                if self.open && !self.covered && self.page_has_focus() {
+                    self.focus_address = true;
+                }
+            }
             PageEvent::IssueCancelled => {
                 if !self.issue_picker_armed {
                     return;
@@ -969,7 +1032,12 @@ impl Render for Browser {
             self.address
                 .update(cx, |input, cx| input.set_placeholder(text, window, cx));
         }
-        if self.focus_blank_address && self.open && self.url.is_none() {
+        if self.open && (self.focus_address || self.focus_blank_address && self.url.is_none()) {
+            if self.focus_address {
+                self.take_keyboard();
+                self.address.update(cx, |field, cx| field.select_all(window, cx));
+                self.focus_address = false;
+            }
             let focus = self.address.read(cx).focus_handle(cx);
             focus.focus(window, cx);
             self.focus_blank_address = false;
@@ -1414,6 +1482,11 @@ fn host(url: &str) -> String {
         .to_owned()
 }
 
+pub(super) fn web_origin(address: &str) -> Option<url::Origin> {
+    let parsed = url::Url::parse(address).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin())
+}
+
 pub(crate) fn native_root() -> Option<PathBuf> {
     std::env::var_os("THREADTERM_NATIVE_DATA")
         .map(PathBuf::from)
@@ -1502,8 +1575,9 @@ fn make_page(
 ) -> wry::Result<wry::WebView> {
     use wry::WebViewBuilderExtWindows as _;
     let mut context = wry::WebContext::new(profile);
-    let (title, load, open, ipc) = (events.clone(), events.clone(), events.clone(), events);
-    wry::WebViewBuilder::new_with_web_context(&mut context)
+    let (title, load, open, ipc) = (events.clone(), events.clone(), events.clone(), events.clone());
+    let page = wry::WebViewBuilder::new_with_web_context(&mut context)
+        .with_initialization_script(ADDRESS_SHORTCUT_SCRIPT)
         .with_url(url)
         .with_bounds(rect(Bounds::default()))
         .with_visible(false)
@@ -1537,13 +1611,26 @@ fn make_page(
                         let _ = ipc.unbounded_send(PageEvent::IssueTarget(target));
                     }
                 }
+                "threadterm-focus-address" => {
+                    let _ = ipc.unbounded_send(PageEvent::FocusAddress);
+                }
                 "threadterm-issue-cancelled" => {
                     let _ = ipc.unbounded_send(PageEvent::IssueCancelled);
                 }
                 _ => {}
             }
         })
-        .build_as_child(&Parent(parent))
+        .build_as_child(&Parent(parent))?;
+    // Same-document navigation (including history.pushState) changes the address
+    // without a page load. Ask WebView2 for the authoritative current URI.
+    use wry::WebViewExtWindows as _;
+    let changed = webview2_com::SourceChangedEventHandler::create(Box::new(move |_, _| {
+        let _ = events.unbounded_send(PageEvent::SourceChanged);
+        Ok(())
+    }));
+    let mut token = 0;
+    let _ = unsafe { page.webview().add_SourceChanged(&changed, &mut token) };
+    Ok(page)
 }
 
 #[cfg(windows)]
@@ -1578,6 +1665,14 @@ unsafe extern "system" fn run_jobs(
 #[cfg(test)]
 mod tests {
     use super::{host, normalize};
+
+    #[test]
+    fn service_page_identity_uses_session_local_web_origins() {
+        use super::web_origin;
+        assert_eq!(web_origin("http://LOCALHOST:80/form?a=1"), web_origin("http://localhost/"));
+        assert_ne!(web_origin("http://localhost:5173"), web_origin("http://localhost:5174"));
+        assert_eq!(web_origin("about:blank"), None);
+    }
 
     #[test]
     fn addresses() {

@@ -45,6 +45,32 @@ impl TabHistory {
     }
 }
 
+// ux-w2 · shell accelerators leave editor, terminal and WebView key handling intact.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SessionShortcut {
+    Browser,
+    Run,
+    Restart,
+    Stop,
+}
+
+pub(super) fn session_shortcut(
+    key: &Keystroke,
+    control_owns_keys: bool,
+) -> Option<SessionShortcut> {
+    let m = key.modifiers;
+    if control_owns_keys || m.platform || m.function {
+        return None;
+    }
+    match (key.key.as_str(), m.control, m.alt, m.shift) {
+        ("/", true, true, false) => Some(SessionShortcut::Browser),
+        ("f5", true, false, false) => Some(SessionShortcut::Run),
+        ("f5", true, false, true) => Some(SessionShortcut::Restart),
+        ("f5", false, false, true) => Some(SessionShortcut::Stop),
+        _ => None,
+    }
+}
+
 impl Shell {
     pub(super) fn cycle_tab(&mut self, reverse: bool, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self
@@ -129,6 +155,25 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::TabHistory;
+    #[test]
+    fn shell_entry_shortcuts_yield_to_the_focused_control() {
+        use super::{SessionShortcut, session_shortcut};
+        for (chord, intent) in [
+            ("ctrl-alt-/", SessionShortcut::Browser),
+            ("ctrl-f5", SessionShortcut::Run),
+            ("ctrl-shift-f5", SessionShortcut::Restart),
+            ("shift-f5", SessionShortcut::Stop),
+        ] {
+            let key = gpui_kit::Keystroke::parse(chord).unwrap();
+            assert_eq!(session_shortcut(&key, false), Some(intent));
+            assert_eq!(session_shortcut(&key, true), None);
+        }
+        assert_eq!(
+            session_shortcut(&gpui_kit::Keystroke::parse("f5").unwrap(), false),
+            None
+        );
+    }
+
     #[test]
     fn closing_uses_recency_even_after_closing_an_inactive_tab() {
         let mut history = TabHistory::default();

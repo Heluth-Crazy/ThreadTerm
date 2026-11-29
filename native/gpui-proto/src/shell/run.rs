@@ -95,6 +95,7 @@ fn catalogue_entries(
 pub struct RunState {
     menu: Option<RunMenu>,
     last_entries: BTreeMap<RunScope, RunEntry>,
+    default_entries: BTreeMap<RunScope, RunEntry>,
     next_ticket: u64,
     search: Option<RunSearch>,
     start_ticket: u64,
@@ -103,6 +104,10 @@ pub struct RunState {
     editor: Option<RunEditor>,
     recents: BTreeMap<RunScope, RecentState>,
     failures: BTreeMap<RunScope, (RunEntry, String)>,
+    /// A stop/restart is in flight for this scope.  Keeping it distinct from a
+    /// launch prevents a double click from sending two ordered mutations.
+    control: Option<(RunScope, u64)>,
+    control_ticket: u64,
     needs_menu_focus: bool,
     opener: Option<FocusHandle>,
 }
@@ -278,6 +283,25 @@ fn needs_run_search(count: usize) -> bool {
     count > 8
 }
 
+/// Select only an explicitly named dev command. Catalogue order is stable, so
+/// this never guesses an unrelated command when no history exists.
+fn default_dev_entry(entries: &[RunEntry]) -> Option<RunEntry> {
+    entries
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case("dev"))
+        .cloned()
+}
+
+fn is_live_run_session(session: &Session) -> bool {
+    matches!(
+        session.status.as_str(),
+        "starting" | "running" | "idle" | "waiting"
+    ) && !session
+        .run
+        .as_ref()
+        .is_some_and(|run| run["stopRequested"] == true)
+}
+
 impl RunState {
     pub(super) fn covered(&self) -> bool {
         self.menu.is_some() || self.editor.is_some()
@@ -291,7 +315,9 @@ impl RunState {
     pub(super) fn scope_changed(&mut self) {
         self.next_ticket += 1;
         self.start_ticket += 1;
+        self.control_ticket += 1;
         self.start = None;
+        self.control = None;
         self.dismiss();
         self.editor = None;
         self.panel_scope = None;
@@ -319,6 +345,10 @@ impl RunState {
 
 impl Shell {
     pub(super) fn run_control(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        // The amended header contract keeps this split button stable.  The
+        // parent moves the whole action group to its second row when space is
+        // tight; it must not shrink this control into an icon.
+        let _ = compact;
         let p = self.p;
         let zh = self.zh;
         let scope = RunScope::current(self);
@@ -328,6 +358,7 @@ impl Shell {
                 .get(s)
                 .cloned()
                 .or_else(|| self.last_run_from_sessions(s))
+                .or_else(|| self.runs.default_entries.get(s).cloned())
         });
         let latest = scope
             .as_ref()
@@ -350,36 +381,27 @@ impl Shell {
                 "starting" | "running" | "idle" | "waiting"
             )
         });
-        let name = last
-            .as_ref()
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| if zh { "运行".into() } else { "Run".into() });
-        let label = if last.is_some() {
-            if zh {
-                format!("运行 {name}")
-            } else {
-                format!("Run {name}")
-            }
-        } else if zh {
-            "运行".into()
-        } else {
-            "Run".into()
+        let name = last.as_ref().map(|s| s.name.clone());
+        let idle_label = match &name {
+            Some(name) if zh => format!("运行 {name}"),
+            Some(name) => format!("Run {name}"),
+            None if zh => "选择命令".into(),
+            None => "Choose a command".into(),
         };
-        let outcome = latest
-            .map(|session| run_outcome(session, zh))
-            .unwrap_or_else(|| {
-                if zh {
-                    "选择命令".into()
-                } else {
-                    "Choose a command".into()
-                }
-            });
+        let state_name = name
+            .as_deref()
+            .unwrap_or(if zh { "命令" } else { "command" });
         let expected_scope = scope.clone();
         let busy = self
             .runs
             .start
             .as_ref()
             .is_some_and(|(start, _)| Some(start) == scope.as_ref());
+        let controlling = self
+            .runs
+            .control
+            .as_ref()
+            .is_some_and(|(control, _)| Some(control) == scope.as_ref());
         let cached_failure = scope
             .as_ref()
             .and_then(|scope| self.runs.failures.get(scope));
@@ -402,30 +424,68 @@ impl Shell {
                     && (session.status == "error"
                         || session.exit_code.is_some_and(|code| code != 0))
             });
-        let visible_label = if starting {
-            if zh {
-                "启动中".into()
-            } else {
-                "Starting".into()
-            }
+        // Keep the state word visible in the fixed-width button; only the
+        // command name is permitted to truncate.
+        let state_suffix = if starting {
+            Some(if zh { "启动中" } else { "starting" })
         } else if failed {
-            if zh { "失败".into() } else { "Failed".into() }
+            Some(if zh { "失败" } else { "failed" })
         } else if active.is_some() {
-            outcome.clone()
+            Some(if zh { "运行中" } else { "running" })
         } else {
-            label.clone()
+            None
         };
-        let tooltip = if busy {
-            format!("{label} · {visible_label}")
+        let visible_name = state_name.to_owned();
+        let visible_label = state_suffix.map_or_else(|| idle_label.clone(), |s| format!("{state_name} {s}"));
+        let tooltip = if busy || controlling {
+            visible_label.clone()
         } else if let Some((_, reason)) = cached_failure {
-            format!("{label} · {visible_label} · {reason}")
+            format!("{visible_label} · {reason}")
         } else {
-            format!("{label} · {outcome}")
+            match (active.is_some(), failed) {
+                (true, _) => {
+                    if zh {
+                        format!("查看 {state_name} 输出")
+                    } else {
+                        format!("View {state_name} output")
+                    }
+                }
+                (_, true) => {
+                    if zh {
+                        format!("查看 {state_name} 失败原因和输出")
+                    } else {
+                        format!("View {state_name} failure and output")
+                    }
+                }
+                _ => {
+                    if let Some(scope) = self.panel_scope(cx)
+                        && last.is_some()
+                    {
+                        let branch = self.branch_name(&scope);
+                        if zh {
+                            format!("在 {branch} 运行 {state_name} · Ctrl+F5")
+                        } else {
+                            format!("Run {state_name} on {branch} · Ctrl+F5")
+                        }
+                    } else {
+                        format!("{idle_label} · Ctrl+F5")
+                    }
+                }
+            }
+        };
+        let glyph = if starting {
+            "loader-circle"
+        } else if failed {
+            "circle-alert"
+        } else if active.is_some() {
+            "square-terminal"
+        } else {
+            "play"
         };
         div()
             .id("run-box")
-            .w(px(if compact { 60. } else { 172. }))
-            .h(px(26.))
+            .w(px(168.))
+            .h(px(32.))
             .flex()
             .items_center()
             .rounded(px(7.))
@@ -437,18 +497,17 @@ impl Shell {
                     .focusable()
                     .tab_stop(true)
                     .focus_visible(move |style| style.border_2().border_color(p.primary))
-                    .aria_label(tooltip.clone())
+                    .aria_label(format!("{visible_label} · {tooltip}"))
                     .tooltip(move |window, cx| crate::tooltip(tooltip.clone(), window, cx))
-                    .w(px(if compact { 26. } else { 144. }))
-                    .min_w(px(if compact { 26. } else { 104. }))
-                    .h(px(26.))
-                    .px(px(if compact { 0. } else { 8. }))
+                    .w(px(140.))
+                    .h(px(32.))
+                    .px(px(8.))
                     .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .rounded(px(7.))
-                    .when(!busy, |b| {
+                    .when(!busy && !controlling, |b| {
                         b.cursor_pointer()
                             .hover(move |s| s.bg(p.fill_hover))
                             .active(move |s| s.bg(p.fill_selected))
@@ -456,23 +515,45 @@ impl Shell {
                                 if RunScope::current(this) != expected_scope {
                                     return;
                                 }
-                                this.run_recent(w, cx);
+                                this.run_primary(w, cx);
                             }))
                     })
-                    .when(busy, |b| b.opacity(0.55))
+                    .when(busy || controlling, |b| b.opacity(0.55))
                     .child(if starting {
-                        crate::widgets_status::quiet_spinner("header-run-spinner", p)
+                        icon("loader-circle", 16., p.muted)
+                            .with_animation(
+                                "header-run-spinner",
+                                Animation::new(std::time::Duration::from_millis(800)).repeat(),
+                                |icon, delta| {
+                                    icon.with_transformation(Transformation::rotate(percentage(
+                                        delta,
+                                    )))
+                                },
+                            )
+                            .into_any_element()
                     } else {
-                        div().flex_none().size(px(7.)).rounded_full().bg(if failed {
-                            p.danger
-                        } else if active.is_some() || latest.is_some_and(|s| s.exit_code == Some(0))
-                        {
-                            p.running
-                        } else {
-                            p.faint
-                        })
+                        icon(glyph, 16., if failed { p.danger } else { p.muted }).into_any_element()
                     })
-                    .when(!compact, |button| {
+                    .when_some(state_suffix, |button, suffix| {
+                        button
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_shrink(1.)
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(visible_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(suffix),
+                            )
+                    })
+                    .when(state_suffix.is_none(), |button| {
                         button.child(
                             div()
                                 .min_w_0()
@@ -494,7 +575,7 @@ impl Shell {
                     .aria_label(if zh { "选择命令" } else { "Choose command" })
                     .flex_none()
                     .w(px(28.))
-                    .h(px(26.))
+                    .h(px(32.))
                     .rounded(px(5.))
                     .flex()
                     .items_center()
@@ -830,6 +911,11 @@ impl Shell {
                 this.runs.menu.as_mut().unwrap().view = match result {
                     Err(reason) => RunMenuView::LookupFailed(reason),
                     Ok(mut entries) => {
+                        if let Some(default) = default_dev_entry(&entries) {
+                            this.runs.default_entries.insert(scope.clone(), default);
+                        } else {
+                            this.runs.default_entries.remove(&scope);
+                        }
                         let recent = this
                             .runs
                             .recents
@@ -862,10 +948,265 @@ impl Shell {
             .get(&scope)
             .cloned()
             .or_else(|| self.last_run_from_sessions(&scope))
+            .or_else(|| self.runs.default_entries.get(&scope).cloned())
         {
             Some(entry) => self.run(scope, entry, cx),
             None => self.open_run_menu(window, cx),
         }
+    }
+
+    /// The split button's main target deliberately never restarts a live
+    /// service.  A live run is output-first; a failure opens the picker with
+    /// its reason and output action before any retry is offered.
+    fn run_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scope) = RunScope::current(self) else {
+            return;
+        };
+        if self
+            .runs
+            .start
+            .as_ref()
+            .is_some_and(|(running, _)| running == &scope)
+            || self
+                .runs
+                .control
+                .as_ref()
+                .is_some_and(|(running, _)| running == &scope)
+        {
+            return;
+        }
+        if let Some((entry, reason)) = self.latest_run_failure(&scope, self.zh) {
+            self.runs.dismiss();
+            self.runs.next_ticket += 1;
+            self.runs.needs_menu_focus = true;
+            self.runs.opener = window.focused(cx);
+            self.runs.menu = Some(RunMenu {
+                scope,
+                ticket: self.runs.next_ticket,
+                view: RunMenuView::RunFailed { entry, reason },
+            });
+            cx.notify();
+        } else if let Some(session_id) = self.live_run_session_id(&scope) {
+            self.runs.dismiss();
+            self.open_session(session_id, window, cx);
+        } else {
+            self.run_recent(window, cx);
+        }
+    }
+
+    fn current_run_session_id(&self, scope: &RunScope) -> Option<String> {
+        let entry = self
+            .runs
+            .last_entries
+            .get(scope)
+            .cloned()
+            .or_else(|| self.last_run_from_sessions(scope))
+            .or_else(|| self.runs.default_entries.get(scope).cloned())?;
+        self.sessions
+            .iter()
+            .filter(|session| {
+                !session.archived
+                    && !session.read_only
+                    && session_in_run_scope(session, scope, &self.projects)
+                    && session
+                        .run
+                        .as_ref()
+                        .and_then(|run| run["commandId"].as_str())
+                        == Some(entry.command_id.as_str())
+            })
+            .max_by_key(|session| (&session.created_at, &session.updated_at))
+            .map(|session| session.id.clone())
+    }
+
+    fn live_run_session_id(&self, scope: &RunScope) -> Option<String> {
+        let entry = self
+            .runs
+            .last_entries
+            .get(scope)
+            .cloned()
+            .or_else(|| self.last_run_from_sessions(scope))
+            .or_else(|| self.runs.default_entries.get(scope).cloned())?;
+        self.sessions
+            .iter()
+            .filter(|session| {
+                is_live_run_session(session)
+                    && !session.archived
+                    && !session.read_only
+                    && session_in_run_scope(session, scope, &self.projects)
+                    && session
+                        .run
+                        .as_ref()
+                        .and_then(|run| run["commandId"].as_str())
+                        == Some(entry.command_id.as_str())
+            })
+            .max_by_key(|session| (&session.created_at, &session.updated_at))
+            .map(|session| session.id.clone())
+    }
+
+    /// Ctrl+F5: runs the remembered command, or opens the picker when there
+    /// is no scoped command. A live command remains output-first.
+    pub(super) fn shortcut_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_primary(window, cx);
+    }
+
+    /// Ctrl+Shift+F5: asks the runtime to stop, wait and relaunch the exact
+    /// scoped quick-launch run. It is intentionally not implemented as a
+    /// client-side stop followed by `quickLaunch.run`.
+    pub(super) fn shortcut_restart_run(&mut self, cx: &mut Context<Self>) {
+        let Some(scope) = RunScope::current(self) else {
+            return;
+        };
+        self.restart_run(scope, cx);
+    }
+
+    /// Shift+F5: sends the runtime's session stop mutation for the scoped run.
+    pub(super) fn shortcut_stop_run(&mut self, cx: &mut Context<Self>) {
+        let Some(scope) = RunScope::current(self) else {
+            return;
+        };
+        self.stop_run(scope, cx);
+    }
+
+    fn begin_run_control(&mut self, scope: &RunScope) -> Option<u64> {
+        if self
+            .runs
+            .start
+            .as_ref()
+            .is_some_and(|(running, _)| running == scope)
+            || self
+                .runs
+                .control
+                .as_ref()
+                .is_some_and(|(running, _)| running == scope)
+        {
+            return None;
+        }
+        self.runs.control_ticket += 1;
+        let ticket = self.runs.control_ticket;
+        self.runs.control = Some((scope.clone(), ticket));
+        self.runs.dismiss();
+        Some(ticket)
+    }
+
+    fn restart_run(&mut self, scope: RunScope, cx: &mut Context<Self>) {
+        let Some(session_id) = self.current_run_session_id(&scope) else {
+            return;
+        };
+        let Some(ticket) = self.begin_run_control(&scope) else {
+            return;
+        };
+        let entry = self
+            .runs
+            .last_entries
+            .get(&scope)
+            .cloned()
+            .or_else(|| self.last_run_from_sessions(&scope));
+        let request = self.store.read(cx).request(
+            "quickLaunch.restart",
+            serde_json::json!({"sessionId": session_id, "operationId": crate::store::operation_id()}),
+        );
+        let store = self.store.clone();
+        let zh = self.zh;
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.runs.control.as_ref() != Some(&(scope.clone(), ticket)) {
+                    return;
+                }
+                this.runs.control = None;
+                match result {
+                    Ok(result) => {
+                        if let Some(session) = result
+                            .get("session")
+                            .cloned()
+                            .and_then(|value| serde_json::from_value::<Session>(value).ok())
+                        {
+                            let id = session.id.clone();
+                            store.update(cx, |store, cx| {
+                                if store.session(&id).is_none() {
+                                    store.sessions.push(session);
+                                }
+                                store.reload_soon(cx);
+                            });
+                        } else {
+                            store.update(cx, |store, cx| store.reload_soon(cx));
+                        }
+                    }
+                    Err(error) => this.show_control_failure(
+                        scope.clone(),
+                        entry.clone(),
+                        run_failure_reason(&error, zh),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn stop_run(&mut self, scope: RunScope, cx: &mut Context<Self>) {
+        let Some(session_id) = self.live_run_session_id(&scope) else {
+            return;
+        };
+        let Some(ticket) = self.begin_run_control(&scope) else {
+            return;
+        };
+        let entry = self
+            .runs
+            .last_entries
+            .get(&scope)
+            .cloned()
+            .or_else(|| self.last_run_from_sessions(&scope));
+        let request = self.store.read(cx).request(
+            "session.stop",
+            serde_json::json!({"sessionId": session_id, "force": true, "operationId": crate::store::operation_id()}),
+        );
+        let store = self.store.clone();
+        let zh = self.zh;
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.runs.control.as_ref() != Some(&(scope.clone(), ticket)) {
+                    return;
+                }
+                this.runs.control = None;
+                match result {
+                    Ok(_) => store.update(cx, |store, cx| store.reload_soon(cx)),
+                    Err(error) => this.show_control_failure(
+                        scope.clone(),
+                        entry.clone(),
+                        run_failure_reason(&error, zh),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn show_control_failure(
+        &mut self,
+        scope: RunScope,
+        entry: Option<RunEntry>,
+        reason: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = entry else { return };
+        self.runs
+            .failures
+            .insert(scope.clone(), (entry.clone(), reason.clone()));
+        self.runs.next_ticket += 1;
+        self.runs.needs_menu_focus = true;
+        self.runs.menu = Some(RunMenu {
+            scope,
+            ticket: self.runs.next_ticket,
+            view: RunMenuView::RunFailed { entry, reason },
+        });
+        cx.notify();
     }
 
     /// Runtime snapshots retain run metadata, allowing the split button to keep
@@ -1293,6 +1634,44 @@ impl Shell {
                 .hover(move |s| s.bg(p.fill_hover))
                 .active(move |s| s.bg(p.fill_selected))
         };
+        // Operational actions sit ahead of the filtered picker.  A launch
+        // failure intentionally omits this strip: its first actionable row is
+        // Retry, followed immediately by View output.
+        let show_actions = matches!(&menu.view, RunMenuView::Ready(_))
+            && self.latest_run_failure(scope, zh).is_none();
+        let action_scope = scope.clone();
+        let output_session = self.current_run_session_id(scope);
+        let action_button = |id: &'static str, label: String| {
+            let shortcut = match id {
+                "run-menu-restart" => Some("Ctrl+Shift+F5"),
+                "run-menu-stop" => Some("Shift+F5"),
+                _ => None,
+            };
+            let tip = shortcut
+                .map(|key| format!("{label} · {key}"))
+                .unwrap_or_else(|| label.clone());
+            div()
+                .id(id)
+                .accessibility_id(id)
+                .role(Role::Button)
+                .aria_label(tip.clone())
+                .tooltip(move |w, cx| crate::tooltip(tip.clone(), w, cx))
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |style| style.border_2().border_color(p.primary))
+                .flex_1()
+                .h(px(26.))
+                .px(px(4.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(11.))
+                .hover(move |style| style.bg(p.fill_hover))
+                .active(move |style| style.bg(p.fill_selected))
+                .child(label)
+        };
         let at = self
             .run_anchor
             .get()
@@ -1362,6 +1741,84 @@ impl Shell {
                             ),
                     )
                 })
+            })
+            .when(show_actions, |card| {
+                let output_scope = action_scope.clone();
+                let restart_scope = action_scope.clone();
+                let stop_scope = action_scope.clone();
+                let output = output_session.clone();
+                card.child(
+                    div()
+                        .flex_none()
+                        .mb(px(4.))
+                        .flex()
+                        .gap(px(3.))
+                        .child(
+                            action_button(
+                                "run-menu-output",
+                                if zh {
+                                    "查看输出".into()
+                                } else {
+                                    "Output".into()
+                                },
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    if let Some(session_id) = output.clone() {
+                                        this.runs.dismiss();
+                                        this.open_session(session_id, window, cx);
+                                    } else {
+                                        this.runs.panel_scope = Some(output_scope.clone());
+                                        this.open_run_view(cx);
+                                    }
+                                },
+                            )),
+                        )
+                        .child(
+                            action_button(
+                                "run-menu-restart",
+                                if zh {
+                                    "重启".into()
+                                } else {
+                                    "Restart".into()
+                                },
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| this.restart_run(restart_scope.clone(), cx),
+                            )),
+                        )
+                        .child(
+                            action_button(
+                                "run-menu-stop",
+                                if zh { "停止".into() } else { "Stop".into() },
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| this.stop_run(stop_scope.clone(), cx),
+                            )),
+                        )
+                        .child(
+                            action_button(
+                                "run-switch-command",
+                                if zh {
+                                    "切换命令".into()
+                                } else {
+                                    "Switch".into()
+                                },
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    if let Some(search) =
+                                        this.runs.search.as_ref().filter(|_| show_search)
+                                    {
+                                        search.input.read(cx).focus_handle(cx).focus(window, cx);
+                                    } else {
+                                        this.run_list_focus.focus(window, cx);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                )
             })
             .child(list)
             .child(
@@ -1895,6 +2352,21 @@ mod tests {
     }
 
     #[test]
+    fn a_scoped_stop_or_restart_is_invalidated_before_another_worktree_can_use_it() {
+        let mut state = RunState::default();
+        let a = scope("project", "C:/project/a");
+        let b = scope("project", "C:/project/b");
+        state.control_ticket = 7;
+        state.control = Some((a.clone(), state.control_ticket));
+        assert_ne!(state.control.as_ref().map(|(scope, _)| scope), Some(&b));
+
+        state.scope_changed();
+
+        assert!(state.control.is_none());
+        assert!(state.control_ticket > 7);
+    }
+
+    #[test]
     fn keyboard_selection_wraps_and_handles_an_empty_filter() {
         assert_eq!(next_run_index(0, -1, 0), 0);
         assert_eq!(next_run_index(0, -1, 3), 2);
@@ -1905,6 +2377,27 @@ mod tests {
     fn search_appears_only_after_eight_commands() {
         assert!(!super::needs_run_search(8));
         assert!(super::needs_run_search(9));
+    }
+
+    #[test]
+    fn default_run_requires_an_explicit_dev_catalogue_entry() {
+        let build = super::RunEntry {
+            command_id: "build".into(),
+            name: "Build".into(),
+            command: "npm run build".into(),
+            group: "Pinned".into(),
+        };
+        let dev = super::RunEntry {
+            command_id: "dev".into(),
+            name: "DEV".into(),
+            command: "npm run dev".into(),
+            group: "Pinned".into(),
+        };
+        assert!(super::default_dev_entry(&[build.clone()]).is_none());
+        assert_eq!(
+            super::default_dev_entry(&[build, dev]).unwrap().command_id,
+            "dev"
+        );
     }
 
     #[test]
@@ -1990,5 +2483,21 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(super::run_outcome(&session, true), "就绪 :5173");
+    }
+
+    #[test]
+    fn only_a_live_non_stopped_run_routes_the_main_control_to_output() {
+        let session = |status: &str, stopped: bool| {
+            serde_json::from_value::<Session>(serde_json::json!({
+                "id": "run", "title": "Dev", "provider": "shell", "mode": "terminal",
+                "status": status,
+                "run": {"commandId": "dev", "stopRequested": stopped}
+            }))
+            .unwrap()
+        };
+        assert!(super::is_live_run_session(&session("running", false)));
+        assert!(super::is_live_run_session(&session("waiting", false)));
+        assert!(!super::is_live_run_session(&session("exited", false)));
+        assert!(!super::is_live_run_session(&session("running", true)));
     }
 }

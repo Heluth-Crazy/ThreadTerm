@@ -354,6 +354,10 @@ fn item(
         .when(disabled, |this| this.opacity(0.45))
         .when(!disabled, |this| {
             this.cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |s| s.border_2().border_color(p.primary))
+                .active(move |s| s.bg(p.fill_selected))
                 .hover(move |s| s.bg(p.primary).text_color(gpui_kit::white()))
         })
         .child(icon(glyph, 13., if danger { color } else { p.muted }))
@@ -435,6 +439,8 @@ pub fn session_menu(shell: &Shell, session_id: &str, cx: &mut Context<Shell>) ->
         (id.clone(), session.title.clone(), s.clone());
     let repair_id = id.clone();
     let details_id = id.clone();
+    let browser_id = id.clone();
+    let run_project = session.project_id.clone().map(|project| (project, copy_path.clone()));
     let repair_available =
         session.mode == "chat" && shell.store.read(cx).epoch(&id).is_some();
     let export = session.clone();
@@ -442,9 +448,23 @@ pub fn session_menu(shell: &Shell, session_id: &str, cx: &mut Context<Shell>) ->
         .child(label(session.title.clone(), p))
         .child(item("session-details", "info", t("Session details", "会话详情"), p, false, false).on_click(cx.listener(move |this, _, window, cx| {
             this.menu = None;
-            this.open_session(details_id.clone(), window, cx);
-            this.open_content(super::content::Content::Details, window, cx);
+            let opener = this.previous_focus.as_ref().and_then(|handle| handle.upgrade());
+            if this.active.as_deref() != Some(&details_id) { this.open_session(details_id.clone(), window, cx); }
+            this.open_session_details(opener, window, cx);
         })))
+        .child(item("open-browser", "globe", t("Open browser…", "打开浏览器…"), p, false, false)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.menu = None;
+                if this.active.as_deref() != Some(&browser_id) { this.open_session(browser_id.clone(), window, cx); }
+                this.open_session_browser(window, cx);
+            })))
+        .when_some(run_project, |menu, (project, path)| menu.child(
+            item("session-run", "play", t("Run here…", "在此运行…"), p, false, false)
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.menu = None;
+                    s.run_here(project.clone(), path.clone(), w, cx);
+                }))
+        ))
         .child(item("copy-path", "copy", t("Copy directory path", "复制目录路径"), p, false, false).on_click(cx.listener(move |this, _, _, cx| this.copy(display_path(&copy_path), cx))))
         .child(item("open-folder", "folder", t("Open directory", "查看目录"), p, false, false).on_click(cx.listener(move |this, _, _, cx| this.open_folder(open_path.clone(), cx))))
         .child(
@@ -1133,11 +1153,16 @@ impl Shell {
     }
 
     pub(super) fn render_menu(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (target, at) = self.menu.clone()?;
+        if self.focused_menu_request != Some(self.menu_request) {
+            self.previous_focus = window.focused(cx).map(|focus| focus.downgrade());
+            self.focused_menu_request = Some(self.menu_request);
+            self.menu_focus.focus(window, cx);
+        }
         let viewport = window.viewport_size();
         let p = self.p;
         let zh = self.zh;
@@ -1541,7 +1566,20 @@ impl Shell {
                         )
                         .position(at)
                         .snap_to_window_with_margin(px(8.))
-                        .child(div().relative().child(card).child({
+                        .child(div().relative().child(card.track_focus(&self.menu_focus)
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                match event.keystroke.key.as_str() {
+                                    "escape" => {
+                                        this.menu = None;
+                                        this.restore_focus(window, cx);
+                                        cx.notify();
+                                    }
+                                    "down" => window.focus_next(cx),
+                                    "up" => window.focus_prev(cx),
+                                    _ => return,
+                                }
+                                cx.stop_propagation();
+                            }))).child({
                             let height = self.menu_height.clone();
                             canvas(
                                 move |bounds, window, _| {

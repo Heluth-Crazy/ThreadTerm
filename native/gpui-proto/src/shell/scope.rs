@@ -52,6 +52,18 @@ fn resolve_scope(
         .or_else(|| choice.filter(|scope| known(scope)).cloned())
 }
 
+// git.status gives one porcelain record per destination, even for a rename or
+// a file with changes in both the index and the working tree.
+fn workspace_paths(status: &serde_json::Value) -> Vec<String> {
+    let mut paths = std::collections::BTreeSet::new();
+    for change in status["changes"].as_array().into_iter().flatten() {
+        if let Some(path) = change["path"].as_str() {
+            paths.insert(path.to_owned());
+        }
+    }
+    paths.into_iter().collect()
+}
+
 impl Shell {
     /// Clears only the header Git result belonging to a runtime Git event's
     /// actual folder. Runtime paths may be verbatim/case-varied on Windows, so
@@ -105,7 +117,6 @@ impl Shell {
         };
         self.header_git = Some(HeaderGit {
             head: None,
-            truncated: false,
             scope: scope.clone(),
             branch: None,
             paths: Vec::new(),
@@ -114,29 +125,19 @@ impl Shell {
             .store
             .read(cx)
             .request("git.status", serde_json::json!(scope));
-        let mut compare_params = serde_json::json!(scope.clone());
-        compare_params["base"] = serde_json::json!("HEAD");
-        let compare = self
-            .store
-            .read(cx)
-            .request("git.compare.files", compare_params);
         cx.spawn(async move |this, cx| {
-            let (status, compare) = futures::join!(status, compare);
+            let result = status.await;
             let _ = this.update(cx, |s, cx| {
-                match (status, compare) {
-                    (Ok(status), Ok(compare)) => {
+                match result {
+                    Ok(status) => {
                         if let Some(header) = &mut s.header_git
                             && header.scope == scope
                         {
                             header.branch = status["branch"].as_str().map(str::to_owned);
-                            header.head = compare["head"].as_str().map(str::to_owned);
-                            header.truncated = compare["truncated"] == true;
-                            header.paths = compare["files"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|file| file["path"].as_str().map(str::to_owned))
-                                .collect();
+                            header.head = status["selectedCommit"]["head"]["oid"]
+                                .as_str()
+                                .map(str::to_owned);
+                            header.paths = workspace_paths(&status);
                             cx.notify();
                         }
                     }
@@ -514,5 +515,20 @@ mod tests {
             branch_label(&p, Some("C:/other"), &[w], false),
             "Unknown branch"
         );
+    }
+}
+
+#[cfg(test)]
+mod workspace_count_tests {
+    use super::workspace_paths;
+    #[test]
+    fn counts_unique_destinations_across_index_and_working_tree() {
+        let status = serde_json::json!({"changes":[
+            {"path":"a", "index":"M", "worktree":"M"},
+            {"path":"new", "originalPath":"old", "index":"R"},
+            {"path":"fresh", "worktree":"?"}, {"path":"conflict", "index":"U", "worktree":"U"},
+            {"path":"a", "index":"M"}
+        ]});
+        assert_eq!(workspace_paths(&status), ["a", "conflict", "fresh", "new"]);
     }
 }
