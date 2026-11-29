@@ -721,7 +721,13 @@ impl Render for NewSession {
                 .iter()
                 .any(|c| c.id == provider && availability(c, zh).1 == "ready");
         let enabled = self.project.is_some() && !self.selected_branch_is_missing(cx) && ready && !self.busy;
-        let can_send = enabled && chat && !draft.read(cx).value().trim().is_empty();
+        // An unknown receipt may already represent an admitted turn. Preserve the
+        // draft and direct the user through the blank chat instead of submitting it
+        // again under a fresh identity.
+        let can_send = enabled
+            && chat
+            && !self.initial_send_uncertain
+            && !draft.read(cx).value().trim().is_empty();
         let focused = draft.read(cx).focus_handle(cx).is_focused(window);
         let mut location = div()
             .flex()
