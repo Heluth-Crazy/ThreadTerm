@@ -623,6 +623,8 @@ impl Shell {
         }
         if density == Density::Full {
             if let Some(parent_id) = self.active.as_ref() {
+                use crate::chat::overview::{Tone, state_text};
+                let now = std::time::SystemTime::now();
                 let mut children: Vec<_> = self
                     .sessions
                     .iter()
@@ -632,13 +634,22 @@ impl Shell {
                             .as_ref()
                             .is_some_and(|delegate| delegate.parent_session_id == *parent_id)
                     })
+                    .map(|session| (session, state_text(session, zh, now)))
                     .collect();
-                children.sort_by_key(|session| {
-                    !session.delegation.as_ref().is_some_and(|delegate| {
+                children.sort_by_key(|(session, (_, tone))| {
+                    let needs_attention = session.delegation.as_ref().is_some_and(|delegate| {
                         matches!(delegate.state.as_str(), "awaiting_user" | "awaiting_parent")
-                    })
+                    });
+                    (!needs_attention, *tone != Tone::Fail)
                 });
                 if !children.is_empty() && self.overview.shows(OverviewRow::TaskProgress) {
+                    let failures = children.iter().filter(|(_, (_, tone))| *tone == Tone::Fail).count();
+                    let failure_ink = mac::label_ink(p.danger, t.group_fill());
+                    let failure_count = match (failures, zh) {
+                        (0, _) => None,
+                        (count, true) => Some(format!("{count} 个失败")),
+                        (count, false) => Some(format!("{count} failed")),
+                    };
                     let mut tasks = div()
                         .mx(px(8.))
                         .mt(px(8.))
@@ -649,39 +660,32 @@ impl Shell {
                             div()
                                 .h(px(20.))
                                 .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.muted)
-                                .child(if zh { "任务进展" } else { "Task progress" }),
+                                .child(if zh { "任务进展" } else { "Task progress" })
+                                .when_some(failure_count, |header, count| {
+                                    header.child(div().text_color(failure_ink).child(count))
+                                }),
                         );
-                    for child in children.into_iter().take(4) {
+                    for (child, (status, tone)) in children.into_iter().take(4) {
                         let id = child.id.clone();
                         let keyboard_id = id.clone();
                         let provider = child.provider.clone();
                         let title = child.title.clone();
-                        let (status, _) = crate::chat::overview::state_text(
-                            child,
-                            zh,
-                            std::time::SystemTime::now(),
-                        );
+                        let full_title = title.clone();
+                        let failed = tone == Tone::Fail;
                         tasks = tasks.child(
-                            div()
-                                .id(SharedString::from(format!("overview-task-{id}")))
-                                .accessibility_id(format!("overview-task-{id}"))
-                                .role(Role::Button)
+                            mac::list_row(SharedString::from(format!("overview-task-{id}")), t, false)
                                 .aria_label(format!("{title} · {status}"))
-                                .focusable()
-                                .tab_stop(true)
+                                .tooltip(move |window, cx| crate::tooltip(full_title.clone(), window, cx))
                                 .h(px(32.))
                                 .px(px(10.))
-                                .rounded(px(8.))
-                                .flex()
-                                .items_center()
                                 .gap(px(9.))
                                 .cursor_pointer()
-                                .hover(move |style| style.bg(p.fill_hover))
-                                .active(move |style| style.bg(p.fill_selected))
-                                .focus_visible(move |style| style.border_2().border_color(p.primary))
                                 .on_key_down(cx.listener(move |shell, event: &KeyDownEvent, window, cx| {
                                     if !event.is_held
                                         && event.keystroke.modifiers == Modifiers::default()
@@ -706,7 +710,8 @@ impl Shell {
                                             div()
                                                 .flex_none()
                                                 .text_size(px(11.))
-                                                .text_color(p.muted)
+                                                .text_color(if failed { failure_ink } else { p.muted })
+                                                .when(failed, |label| label.font_weight(FontWeight::SEMIBOLD))
                                                 .child(status),
                                         )
                                         .child(

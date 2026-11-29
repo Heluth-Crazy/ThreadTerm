@@ -1267,16 +1267,12 @@ impl Render for Dialog {
         let zh = self.store.read(cx).zh();
         let computer_name = self.setting_computer_name(cx);
         let peer = self.store.read(cx).is_peer();
-        let machine_context = format!(
-            "{}{}{}",
-            if peer {
-                tr(zh, "正在设置：远程电脑（", "Setting up: remote computer (")
-            } else {
-                tr(zh, "正在设置：本机（", "Setting up: this computer (")
-            },
-            computer_name,
-            tr(zh, "）", ")")
-        );
+        let scope_label = if peer {
+            tr(zh, "远程电脑", "Remote computer")
+        } else {
+            tr(zh, "本机", "This computer")
+        };
+        let machine_context = format!("{scope_label} · {computer_name}");
         let query = self.search.read(cx).value();
         let field_results =
             matching_fields(&query, self.resource("provider.list"), peer, cfg!(windows));
@@ -1544,7 +1540,9 @@ impl Render for Dialog {
                     div()
                         .id("settings-machine-context")
                         .accessibility_id("settings-machine-context")
+                        .role(Role::Label)
                         .aria_label(machine_context.clone())
+                        .tooltip(move |window, cx| crate::tooltip(machine_context.clone(), window, cx))
                         .mx(px(10.))
                         .mt(px(2.))
                         .mb(px(8.))
@@ -1557,12 +1555,15 @@ impl Render for Dialog {
                         .text_size(px(11.))
                         .text_color(p.muted)
                         .child(div().flex_none().child(icon("monitor", 13., p.muted)))
+                        .child(div().flex_none().child(scope_label))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .line_height(px(15.))
-                                .child(machine_context),
+                                .text_color(p.text)
+                                .truncate()
+                                .child(computer_name),
                         ),
                 )
                 .child(nav),

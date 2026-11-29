@@ -321,41 +321,47 @@ fn render_page(
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(7.))
-                    .children(page.blocks.iter().enumerate().map(|(block_index, block)| {
-                        render_block(
-                            block,
-                            index,
-                            block_index,
-                            document,
-                            owner.clone(),
-                            scale,
-                            language,
+                    .when(!document.header.is_empty(), |content| {
+                        // A header can wrap at narrow page widths. Keeping it in normal
+                        // flow reserves its real height before the first paragraph.
+                        content.child(
+                            div()
+                                .mb(px((8. * scale).max(4.)))
+                                .text_xs()
+                                .text_color(black().opacity(0.55))
+                                .whitespace_normal()
+                                .child(
+                                    document
+                                        .header
+                                        .iter()
+                                        .map(|line| page_text(line, index + 1))
+                                        .collect::<Vec<_>>()
+                                        .join("  "),
+                                ),
                         )
-                    })),
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.))
+                            .children(page.blocks.iter().enumerate().map(|(block_index, block)| {
+                                render_block(
+                                    block,
+                                    index,
+                                    block_index,
+                                    document,
+                                    owner.clone(),
+                                    scale,
+                                    language,
+                                )
+                            })),
+                    ),
             ),
         mac::Elevation::Card,
         theme.into(),
     );
-    if !document.header.is_empty() {
-        paper = paper.child(
-            div()
-                .absolute()
-                .top(px((10. * scale).max(4.)))
-                .left(px((left * scale).clamp(12., 56.)))
-                .right(px((right * scale).clamp(12., 56.)))
-                .text_xs()
-                .text_color(black().opacity(0.55))
-                .child(
-                    document
-                        .header
-                        .iter()
-                        .map(|line| page_text(line, index + 1))
-                        .collect::<Vec<_>>()
-                        .join("  "),
-                ),
-        );
-    }
     if !document.footer.is_empty() || !page.notes.is_empty() {
         paper = paper.child(
             div()
@@ -482,6 +488,8 @@ fn render_paragraph(
     let mut line = div()
         .id(format!("word-paragraph-{page}-{block_index}"))
         .w_full()
+        .flex()
+        .items_start()
         .text_size(px((font_size * scale).max(8.)))
         .line_height(px((font_size * scale * 1.42).max(11.)))
         .when(paragraph.heading.is_some(), |line| {
@@ -491,17 +499,18 @@ fn render_paragraph(
         line = line.child(
             div()
                 .min_w(px(28.))
+                .flex_none()
                 .pr(px(6.))
                 .text_color(black().opacity(0.8))
                 .child(paragraph.list_label.clone().unwrap_or_else(|| "•".into())),
         );
     }
-    let mut content = String::new();
+    let mut text = String::new();
     let mut highlights = Vec::new();
     for run in &paragraph.runs {
-        let start = content.len();
-        content.push_str(&run.text);
-        let end = content.len();
+        let start = text.len();
+        text.push_str(&run.text);
+        let end = text.len();
         if start == end {
             continue;
         }
@@ -520,8 +529,12 @@ fn render_paragraph(
             },
         ));
     }
-    line = line.child(StyledText::new(content).with_highlights(highlights));
-    line.children(paragraph.references.iter().filter_map(|id| {
+    let mut content = div()
+        .flex_1()
+        .min_w_0()
+        .whitespace_normal()
+        .child(StyledText::new(text).with_highlights(highlights));
+    content = content.children(paragraph.references.iter().filter_map(|id| {
         document
             .comments
             .iter()
@@ -554,6 +567,6 @@ fn render_paragraph(
                     });
                 })
             })
-    }))
-    .into_any_element()
+    }));
+    line.child(content).into_any_element()
 }

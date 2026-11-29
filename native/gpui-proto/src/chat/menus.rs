@@ -682,7 +682,7 @@ impl ChatView {
                                 });
                                 cx.notify();
                             }))
-                            .child(mac::menu_ink(icon("chevron-right", 14., p.muted), p.muted, false))
+                            .child(mac::menu_ink(icon("square-slash", 14., p.muted), p.muted, false))
                             .child(if zh { "斜杠命令" } else { "Slash commands" }),
                     )
                     .child(

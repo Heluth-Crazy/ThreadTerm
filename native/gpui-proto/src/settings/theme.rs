@@ -164,13 +164,6 @@ pub(crate) fn resolve(s: &Settings, dark: bool) -> Palette {
     if stock.is_none() {
         p.inspector = p.bg;
     }
-    p.inspector_picture = custom.is_some_and(|theme| {
-        ["window", "panel"].iter().any(|region| {
-            theme["backgrounds"][*region]["image"]
-                .as_str()
-                .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-        })
-    });
     p.search_marks = (|| {
         let color = |role: &str| base.colors[role].as_str().and_then(surface_color);
         Some([

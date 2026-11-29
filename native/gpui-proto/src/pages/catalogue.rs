@@ -1112,6 +1112,7 @@ impl TerminalsPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.p;
+        let tokens: mac::Tokens = p.into();
         let page = cx.weak_entity();
         let open = self.popup == Some(kind);
         let accessible_label = format!("{label}: {value}");
@@ -1138,25 +1139,19 @@ impl TerminalsPage {
             })
             .when(compact, |filter| filter.flex().items_center())
             .child(
-                div()
+                mac::field(tokens)
                     .id(SharedString::from(format!("{id}-trigger")))
                     .accessibility_id(format!("{id}-trigger"))
                     .role(Role::Button)
                     .aria_label(accessible_label)
                     .tab_stop(true)
-                    .h(px(24.))
-                    .px(px(8.))
-                    .rounded(px(7.))
-                    .bg(p.control)
-                    .border_1()
-                    .border_color(if open { p.primary } else { p.border })
-                    .flex()
-                    .items_center()
+                    .w_full()
+                    .h(px(if compact { 24. } else { mac::FIELD_HEIGHT }))
+                    .when(open, |trigger| trigger.border_color(p.primary))
                     .gap(px(5.))
                     .cursor_pointer()
                     .hover(move |style| style.bg(p.fill_hover))
                     .active(move |style| style.bg(p.fill_selected))
-                    .focus_visible(move |style| style.border_2().border_color(p.primary))
                     .on_click({
                         let page = page.clone();
                         move |_, window, cx| {
@@ -1175,16 +1170,17 @@ impl TerminalsPage {
                     .child(icon("chevron-down", 11., p.muted)),
             );
         if open {
-            let mut menu = mac::menu(p.into())
+            let mut menu = mac::menu(tokens)
                 .id(SharedString::from(format!("{id}-menu")))
                 .accessibility_id(format!("{id}-menu"))
+                .role(Role::Menu)
+                .aria_label(label)
                 .absolute()
                 .top(px(if compact { 30. } else { 48. }))
                 .left_0()
                 .w(px(230.))
                 .max_h(px(280.))
                 .overflow_y_scroll()
-                .gap(px(2.))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                     if event.keystroke.key.as_str() == "escape" {
                         this.popup = None;

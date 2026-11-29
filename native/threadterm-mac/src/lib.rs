@@ -515,8 +515,7 @@ pub fn tooltip(t: Tokens) -> Div {
         .text_color(t.text)
         .bg(t.menu_fill())
 }
-/// A single-line tip keeps the full accessible label even when its text must
-/// be ellipsized to fit a narrow viewport.
+/// Wrap the full label within the available viewport.
 pub fn tooltip_label(t: Tokens, label: SharedString, viewport: Pixels) -> Stateful<Div> {
     tooltip(t)
         .id("mac-tooltip")
@@ -524,7 +523,7 @@ pub fn tooltip_label(t: Tokens, label: SharedString, viewport: Pixels) -> Statef
         .role(Role::Tooltip)
         .aria_label(label.clone())
         .max_w(px(360.).min((viewport - px(12.)).max(px(1.))))
-        .child(div().min_w_0().truncate().child(label))
+        .child(div().min_w_0().whitespace_normal().child(label))
 }
 
 pub fn list_row(id: impl Into<ElementId>, t: Tokens, selected: bool) -> Stateful<Div> {

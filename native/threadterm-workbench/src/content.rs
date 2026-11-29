@@ -1,7 +1,7 @@
 //! File and diff projections for the session content pane. // ux-w2
 use super::*;
 use crate::git::checkpoint_pair;
-fn responsive_explorer_width(preferred: f32, available: f32) -> f32 {
+pub(super) fn responsive_explorer_width(preferred: f32, available: f32) -> f32 {
     let preferred = preferred.clamp(160., 560.);
     if available <= 0. {
         return preferred;

@@ -357,7 +357,7 @@ fn item_with_state(
         p.text
     };
     let icon_color = if danger { danger_ink } else { p.muted };
-    let icon = icon(glyph, 15., icon_color);
+    let icon = icon(glyph, 15., icon_color).relative().top(px(1.));
     let icon = if disabled {
         icon
     } else {

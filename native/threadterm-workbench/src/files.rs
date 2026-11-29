@@ -1,9 +1,11 @@
 use super::*;
+use crate::content::responsive_explorer_width;
 use crate::file_comments::CommentAnchor;
 use crate::ui::{column, glyph, line};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gpui_kit::{
     assets::IconName as Glyph,
+    base::Popover,
     component::{
         Disableable, Selectable, Sizable,
         input::{Input, InputEvent, RopeExt, Textarea},
@@ -114,6 +116,14 @@ pub(crate) struct FileWorkspaceState {
 struct FileTreeMenu {
     path: String,
     position: Point<Pixels>,
+}
+
+struct FileToolbarAction {
+    id: &'static str,
+    icon: Glyph,
+    label: &'static str,
+    selected: bool,
+    activate: fn(&mut Workbench, &mut Context<Workbench>),
 }
 
 #[derive(Clone)]
@@ -868,16 +878,61 @@ impl Workbench {
     /// The workspace toolbar is intentionally separate from the persistent
     /// explorer header. A file therefore closes as a document, never as the
     /// Files side bar itself.
-    pub(super) fn file_workspace_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn file_workspace_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(target) = &self.target else {
             return div().into_any_element();
         };
         let path = target.path().to_owned();
         let previewable = supports_preview(&path);
-        let tab_path = path.clone();
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
         let full_path = path.clone();
         let tokens: mac::Tokens = (&self.theme).into();
-        line()
+        let is_workspace_file = matches!(target, Target::File(_));
+        let pinned = self.file_workspace.pinned.contains(&path);
+        let available = self.panel_explorer_available_width;
+        let mut width = f32::from(window.viewport_size().width);
+        if self.panel_host && self.panel_document_projection && available > 0. {
+            width = available;
+            if !self.panel_explorer_collapsed {
+                width -= responsive_explorer_width(self.panel_explorer_width, available);
+            }
+        }
+        let compact = width < if previewable { 470. } else { 360. };
+        let secondary = [
+            is_workspace_file.then_some(FileToolbarAction {
+                id: "file-history",
+                icon: Glyph::Clock,
+                label: self.t("File history", "文件历史"),
+                selected: false,
+                activate: Self::load_file_history,
+            }),
+            is_workspace_file.then_some(FileToolbarAction {
+                id: "pin-document",
+                icon: Glyph::Bookmark,
+                label: if pinned {
+                    self.t("Remove from Plans & docs", "从计划与文档中移除")
+                } else {
+                    self.t("Add to Plans & docs", "添加到计划与文档")
+                },
+                selected: pinned,
+                activate: Self::pin_current_document,
+            }),
+            Some(FileToolbarAction {
+                id: "comment-file",
+                icon: Glyph::MessageSquareText,
+                label: self.t("Comment…", "评论…"),
+                selected: false,
+                activate: Self::begin_file_comment,
+            }),
+            Some(FileToolbarAction {
+                id: "reveal-source-control",
+                icon: Glyph::Folder,
+                label: self.t("Reveal in Windows Explorer", "在资源管理器中显示"),
+                selected: false,
+                activate: Self::reveal_file_in_system,
+            }),
+        ];
+        let mut toolbar = line()
             .min_h(px(38.))
             .flex_wrap()
             .pt(px(5.))
@@ -898,9 +953,9 @@ impl Workbench {
                     .flex_1()
                     .min_w(px(60.))
                     .truncate()
-                    .font_family(self.theme.mono_font.clone())
+                    .font_family(self.theme.ui_font.clone())
                     .tooltip(move |_, cx| mac::tip(full_path.clone(), tokens, cx))
-                    .child(path.clone()),
+                    .child(name),
             )
             .when(previewable, |bar| {
                 bar.child(
@@ -932,65 +987,48 @@ impl Workbench {
                             })),
                         ),
                 )
-            })
-            .when(matches!(self.target, Some(Target::File(_))), |bar| {
-                bar.child(
-                    self.icon(
-                        "file-history",
-                        Glyph::Clock,
-                        self.t("File history", "文件历史"),
-                    )
+            });
+        if compact {
+            let owner = cx.entity().downgrade();
+            let label = self.t("More file actions", "更多文件操作");
+            toolbar = toolbar.child(
+                Popover::new(SharedString::from(format!("file-actions-{path}")))
+                    .anchor(Anchor::TopRight)
+                    .offset(px(4.))
+                    .flex_none()
+                    .trigger(mac::icon_button("file-actions-more", label, tokens, glyph(Glyph::Ellipsis)))
+                    .content(move |_, _, cx| {
+                        mac::menu(tokens)
+                            .id("file-actions-menu")
+                            .accessibility_id("file-actions-menu")
+                            .role(Role::Menu)
+                            .aria_label(label)
+                            .w(px(248.))
+                            .children(secondary.into_iter().flatten().map(|action| {
+                                let owner = owner.clone();
+                                mac::menu_item(action.id, action.label, tokens, false, false)
+                                    .child(div().flex_1().truncate().child(action.label))
+                                    .child(mac::check(action.selected))
+                                    .on_click(cx.listener(move |popover, _, window, cx| {
+                                        popover.dismiss(window, cx);
+                                        let _ = owner.update(cx, action.activate);
+                                    }))
+                            }))
+                    }),
+            );
+        } else {
+            toolbar = toolbar.children(secondary.into_iter().flatten().map(|action| {
+                self.icon(action.id, action.icon, action.label)
                     .h(px(26.))
-                    .on_click(cx.listener(|this, _, _, cx| this.load_file_history(cx))),
-                )
-                .child(
-                    self.icon(
-                        "pin-document",
-                        Glyph::Bookmark,
-                        if self.file_workspace.pinned.contains(&tab_path) {
-                            self.t("Remove from Plans & docs", "从计划与文档中移除")
-                        } else {
-                            self.t(
-                                "Add to Plans & docs (Session details)",
-                                "添加到计划与文档（会话详情）",
-                            )
-                        },
-                    )
-                    .h(px(26.))
-                    .selected(self.file_workspace.pinned.contains(&tab_path))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_document_pin(tab_path.clone(), cx)
-                    })),
-                )
-            })
-            .child(
-                self.icon(
-                    "comment-file",
-                    Glyph::MessageSquareText,
-                    self.t("Comment…", "评论…"),
-                )
-                .tooltip(self.t(
-                    "Comment on the selection, or on the whole file if nothing is selected",
-                    "评论：选中了内容就评论选区，否则评论整个文件",
-                ))
-                .h(px(26.))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.file_workspace.comment_path =
-                        this.target.as_ref().map(|target| target.path().to_owned());
-                    this.file_workspace.comment_anchor = if this.file_workspace.preview_mode {
-                        this.file_workspace
-                            .preview
-                            .as_ref()
-                            .map(|(_, _, view)| view.read(cx).selected_text())
-                            .filter(|text| !text.is_empty())
-                            .map(CommentAnchor::Selection)
-                    } else {
-                        this.selected_file_anchor(cx)
-                            .map(|(text, from, to)| CommentAnchor::Lines(text, from, to))
-                    };
-                    cx.notify()
-                })),
-            )
+                    .selected(action.selected)
+                    .when(action.id == "comment-file", |button| button.tooltip(self.t(
+                        "Comment on the selection, or on the whole file if nothing is selected",
+                        "评论：选中了内容就评论选区，否则评论整个文件",
+                    )))
+                    .on_click(cx.listener(move |this, _, _, cx| (action.activate)(this, cx)))
+            }));
+        }
+        toolbar
             .child(
                 self.icon(
                     "send-file-agent",
@@ -1006,15 +1044,6 @@ impl Workbench {
                     this.begin_file_context(cx);
                 })),
             )
-            .child(
-                self.icon(
-                    "reveal-source-control",
-                    Glyph::Folder,
-                    self.t("Reveal in Windows Explorer", "在资源管理器中显示"),
-                )
-                .h(px(26.))
-                .on_click(cx.listener(|this, _, _, cx| this.reveal_file_in_system(cx))),
-            )
             .when(
                 matches!(&self.detail, Detail::Text(buffer) if !buffer.readonly && self.dirty(cx)),
                 |bar| {
@@ -1025,6 +1054,28 @@ impl Workbench {
                 },
             )
             .into_any_element()
+    }
+
+    fn pin_current_document(&mut self, cx: &mut Context<Self>) {
+        if let Some(Target::File(path)) = &self.target {
+            self.toggle_document_pin(path.clone(), cx);
+        }
+    }
+
+    fn begin_file_comment(&mut self, cx: &mut Context<Self>) {
+        self.file_workspace.comment_path = self.target.as_ref().map(|target| target.path().to_owned());
+        self.file_workspace.comment_anchor = if self.file_workspace.preview_mode {
+            self.file_workspace
+                .preview
+                .as_ref()
+                .map(|(_, _, view)| view.read(cx).selected_text())
+                .filter(|text| !text.is_empty())
+                .map(CommentAnchor::Selection)
+        } else {
+            self.selected_file_anchor(cx)
+                .map(|(text, from, to)| CommentAnchor::Lines(text, from, to))
+        };
+        cx.notify();
     }
 
     /// A full editor projection for the session workspace. Shell places this
@@ -1046,7 +1097,7 @@ impl Workbench {
             column()
                 .size_full()
                 .bg(self.theme.background)
-                .child(self.file_workspace_toolbar(cx))
+                .child(self.file_workspace_toolbar(window, cx))
                 .child(self.file_comment_form(window, cx))
                 .child(self.pending_file_comments(cx))
                 .when(!self.file_workspace.file_context_from_tree, |workspace| {
