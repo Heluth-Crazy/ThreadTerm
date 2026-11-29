@@ -1079,7 +1079,12 @@ impl Shell {
             SidebarMode::Worktree => self.tree(window, cx),
             SidebarMode::Sessions => self.session_cards(window, cx),
         };
-        let (layout, elements): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        // The first section label must scroll off with its cards. Its direct
+        // child slot also participates in scroll offsets, but not arrow navigation.
+        let (layout, elements): (Vec<_>, Vec<_>) =
+            std::iter::once((None, self.catalogue_heading(window, cx)))
+                .chain(rows)
+                .unzip();
         self.reconcile_sidebar_layout(layout, window, cx);
         div()
             .w(px(244.))
@@ -1096,7 +1101,6 @@ impl Shell {
             .child(self.sidebar_segments(cx))
             .child(needs_me_row)
             .child(all_sessions_row)
-            .child(self.catalogue_heading(window, cx))
             .child(
                 div()
                     .id("tree")

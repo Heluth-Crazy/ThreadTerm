@@ -2,6 +2,7 @@
 //!
 //! `// ux2-stub` presents legacy workbench entities on the right until A's
 //! retained-tab panel replaces this fallback. It never expands the sidebar.
+//! // ux2-icons: the fallback close control uses sidebar_modes::sidebar_icon.
 
 use super::{sidebar_views::SidebarView, *};
 pub use threadterm_workbench::review::ReviewScope;

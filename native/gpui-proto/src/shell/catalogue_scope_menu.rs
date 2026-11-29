@@ -139,7 +139,10 @@ impl Shell {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_catalogue_scope_project(None, cx);
                             }))
-                            .child(icon("folder", 14., p.muted))
+                            .child(
+                                icon("folder", 14., p.muted)
+                                    .when(zh, |icon| icon.relative().top(px(-1.))),
+                            )
                             .child(all_projects),
                         )
                         .children(active_projects.iter().map(|project| {

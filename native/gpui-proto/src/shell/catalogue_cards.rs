@@ -3,6 +3,7 @@
 //! The tree projection deliberately keeps its branch hierarchy in
 //! `catalogue.rs`.  This module uses the same identities and actions while
 //! presenting one card for each direct session or group room.
+//! // ux2-icons: card glyphs use sidebar_modes::sidebar_icon.
 
 use std::cell::RefCell;
 
@@ -405,13 +406,20 @@ impl Shell {
                 }
             }
         };
-        let scope_label = self
+        let tree = self.catalogue_state.mode == super::sidebar_modes::SidebarMode::Worktree;
+        let project_name = self
             .catalogue_state
             .scope_project
             .as_ref()
             .and_then(|id| self.projects.iter().find(|project| project.id == *id))
-            .map(|project| project.name.as_str())
-            .unwrap_or(if zh { "全部项目" } else { "All projects" });
+            .map(|project| project.name.as_str());
+        let scope_label = project_name.unwrap_or(if tree {
+            mode_label
+        } else if zh {
+            "全部项目"
+        } else {
+            "All projects"
+        });
         let anchor = self.catalogue_state.scope_anchor.clone();
         div()
             .mx(px(10.))
@@ -421,14 +429,16 @@ impl Shell {
             .flex_none()
             .flex()
             .items_center()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(11.))
-                    .text_color(p.muted)
-                    .child(mode_label),
-            )
+            .when(!tree, |row| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.))
+                        .text_color(p.muted)
+                        .child(mode_label),
+                )
+            })
             .child(
                 div()
                     .id("catalog-scope")
@@ -438,7 +448,7 @@ impl Shell {
                     .aria_expanded(self.catalogue_state.scope_open)
                     .h(px(24.))
                     .max_w(px(142.))
-                    .px(px(6.))
+                    .when(!tree, |button| button.px(px(6.)))
                     .rounded(px(5.))
                     .flex()
                     .items_center()
@@ -461,24 +471,52 @@ impl Shell {
                         .absolute()
                         .inset_0(),
                     )
-                    .child(super::sidebar_modes::sidebar_icon("folder", 14., p.muted))
+                    .when(!tree, |button| {
+                        button.child(super::sidebar_modes::sidebar_icon("folder", 14., p.muted))
+                    })
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.))
-                            .text_color(p.text)
+                            .text_size(px(if tree { 11. } else { 12. }))
+                            .text_color(if tree { p.muted } else { p.text })
                             .child(scope_label.to_owned()),
                     )
-                    .child(super::sidebar_modes::sidebar_icon(
-                        "chevron-down",
-                        12.,
-                        p.faint,
-                    ))
+                    .when(!tree || project_name.is_some(), |button| {
+                        button.child(super::sidebar_modes::sidebar_icon(
+                            "chevron-down",
+                            12.,
+                            p.faint,
+                        ))
+                    })
                     .when(self.catalogue_state.scope_open, |button| {
                         button.child(self.catalogue_scope_menu(window.viewport_size(), cx))
                     }),
             )
+            .when(tree, |row| {
+                let label = if zh { "添加项目" } else { "Add project" };
+                row.child(div().flex_1()).child(crate::tip(
+                    div()
+                        .id("catalog-add-project-button")
+                        .accessibility_id("catalog-add-project-button")
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |button| button.border_2().border_color(p.primary))
+                        .hover(move |button| button.bg(p.fill_hover))
+                        .active(move |button| button.bg(p.fill_selected))
+                        .on_click(cx.listener(|shell, _, window, cx| shell.add_project(window, cx)))
+                        .child(super::sidebar_modes::sidebar_icon("plus", 14., p.muted)),
+                    label,
+                ))
+            })
             .into_any_element()
     }
 
@@ -917,7 +955,7 @@ impl Shell {
             .h(px(20.))
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(9.))
             .min_w_0()
             .child(if project_key == "unassigned" {
                 super::sidebar_modes::sidebar_icon("folder", 16., p.muted).into_any_element()
