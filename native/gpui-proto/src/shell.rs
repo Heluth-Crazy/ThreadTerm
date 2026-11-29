@@ -25,6 +25,8 @@ mod catalogue_archive; // ux-w1
 mod catalogue_preferences;
 mod catalogue_scope_menu;
 mod sidebar_chrome;
+pub mod sidebar_modes; // ux2-stub (B)
+pub mod right_panel; // ux2-stub (A)
 pub use sidebar_views::SidebarView;
 mod catalogue_visibility;
 pub mod content;
