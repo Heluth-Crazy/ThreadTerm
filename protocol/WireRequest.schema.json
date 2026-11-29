@@ -1518,6 +1518,50 @@
       ],
       "additionalProperties": false
     },
+    "RequestParams<\"session.handoff\">": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "deviceId": {
+          "type": "string"
+        },
+        "operationId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "deviceId",
+        "operationId"
+      ],
+      "additionalProperties": false
+    },
+    "RequestParams<\"session.handoffAck\">": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/SessionHandoffState"
+        }
+      },
+      "required": [
+        "requestId",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "SessionHandoffState": {
+      "type": "string",
+      "enum": [
+        "delivered",
+        "opened",
+        "declined"
+      ]
+    },
     "RequestParams<\"terminal.read\">": {
       "type": "object",
       "properties": {
@@ -8440,6 +8484,58 @@
         },
         "params": {
           "$ref": "#/definitions/RequestParams%3C%22device.revoke%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "session.handoff"
+        },
+        "params": {
+          "$ref": "#/definitions/RequestParams%3C%22session.handoff%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "session.handoffAck"
+        },
+        "params": {
+          "$ref": "#/definitions/RequestParams%3C%22session.handoffAck%22%3E"
         }
       },
       "required": [

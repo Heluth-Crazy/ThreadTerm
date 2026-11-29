@@ -67,6 +67,8 @@ pub struct RemoteAccessStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     pub tls_fingerprint: String,
+    /// Positive feature detection for targeted computer-to-computer session handoff.
+    pub session_handoff: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     // Set only when remote access cannot run because the stored TLS identity
@@ -399,6 +401,7 @@ impl RemoteAccess {
             url: state.url.clone(),
             port: state.port,
             tls_fingerprint: self.fingerprint(),
+            session_handoff: true,
             error: state.error.clone(),
             identity_error: state.identity_error.clone(),
             iroh_enabled: preference.iroh_enabled,

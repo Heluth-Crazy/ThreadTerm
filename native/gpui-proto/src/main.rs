@@ -18,6 +18,7 @@ mod machines;
 mod new_session;
 mod pages;
 mod settings;
+mod session_link;
 mod palette;
 mod group;
 mod shell;

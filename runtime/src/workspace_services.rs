@@ -1836,7 +1836,7 @@ fn worktree_path_key(path: &str) -> String {
     path.trim_end_matches('\\').to_lowercase()
 }
 /// The path this project already records for the folder `path` names, if any.
-fn known_worktree_path(tx: &Transaction<'_>, project_id: &str, path: &str) -> Result<Option<String>> {
+pub(crate) fn known_worktree_path(tx: &Transaction<'_>, project_id: &str, path: &str) -> Result<Option<String>> {
     let key = worktree_path_key(path);
     let mut statement = tx.prepare("SELECT path FROM worktrees WHERE project_id=? ORDER BY rowid")?;
     let rows = statement.query_map([project_id], |row| row.get::<_, String>(0))?;

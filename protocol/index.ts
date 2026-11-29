@@ -7,7 +7,7 @@ export interface BrowserEvalApprovalRead {
 }
 export const PROTOCOL_VERSION = 1 as const;
 /** Semantic contract includes remote-machine peer handshakes and device profiles. Framing/HMAC still use PROTOCOL_VERSION. */
-export const PROTOCOL_CONTRACT = 22 as const;
+export const PROTOCOL_CONTRACT = 23 as const;
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 /** Largest answer the runtime writes for one request. A bigger answer is a typed
  * `response_too_large` error for that request; the connection stays open. */
@@ -492,7 +492,8 @@ export type DevicePermission = 'readonly'|'fullcontrol';
 export type DeviceProfile = 'phone'|'desktop';
 export interface RemoteAccessStatus { enabled:boolean; tailscaleOnly:boolean; url?:string; port?:number; tlsFingerprint:string; error?:string; identityError?:string;
  /** "Connect across networks" as configured; it runs only while Tailscale-only is off. */ irohEnabled:boolean; irohRelayUrl?:string;
- /** This PC's public iroh key while the cross-network endpoint runs. */ irohEndpointId?:string; irohError?:string }
+ /** This PC's public iroh key while the cross-network endpoint runs. */ irohEndpointId?:string; irohError?:string;
+ /** Present when this runtime supports direct session handoff to a paired desktop. */ sessionHandoff?:boolean }
 export interface PairingOffer { id:string; code:string; qrPayload:string; permission:DevicePermission; profile:DeviceProfile; expiresAt:string; serverUrl:string; tlsFingerprint:string;
  /** Desktop offers while this PC connects across networks; the descriptor is then v2. */ iroh?:{endpointId:string;relayUrl?:string} }
 export interface PairedDevice { connected?:boolean; id:string; name:string; permission:DevicePermission; profile:DeviceProfile; createdAt:string; expiresAt:string; lastSeenAt?:string; revokedAt?:string }
@@ -508,6 +509,11 @@ export type PeerHandshakeFrame = PeerChallenge|PeerAuth|PeerAuthenticated|PeerIn
 export interface DataRelocationStatus { frozen:boolean; sourceRoot:string; targetRoot?:string }
 export interface DataRelocationPrepared { sourceRoot:string; targetRoot:string; activationToken:string; includes?:string[] }
 export interface RuntimeEvent<E extends string=string,D=unknown> { v:1; event:E; epoch:string; seq:number; data:D }
+/** A handoff invitation is addressed only to its paired desktop peer. */
+export interface SessionHandoffRequested { requestId:string; sessionId:string; title:string; projectName:string; branch:string; fromName:string; expiresAt:string }
+/** A host-local receipt for a targeted handoff. */
+export interface SessionHandoffReceipt { requestId:string; deviceId:string; state:'delivered'|'opened'|'declined'|'expired' }
+export type SessionHandoffState = Exclude<SessionHandoffReceipt['state'],'expired'>;
 export type ChatTurnSpeedEvent=RuntimeEvent<'chat.turnSpeed',ChatTurnSpeed>;
 export interface TerminalLaunchState { phase:'preparing'|'launching'|'running'|'failed'|'cancelled'; error?:{code:string;message:string} }
 /** Native prerequisites are checked on demand and shared with group creation admission. */
@@ -935,6 +941,10 @@ export interface RequestMap {
  'device.rename': [{deviceId:string;name:string;operationId:string},PairedDevice];
  'device.renew': [{deviceId:string;operationId:string},PairedDevice];
  'device.revoke': [{deviceId:string;operationId:string},null];
+ /** Local clients create an in-memory handoff request for one connected desktop peer. */
+ 'session.handoff': [{sessionId:string;deviceId:string;operationId:string},{requestId:string}];
+ /** Only the targeted desktop peer acknowledges an invitation. */
+ 'session.handoffAck': [{requestId:string;state:SessionHandoffState},null];
  'terminal.read': [{sessionId:string;cursor?:number;limit?:number;tail?:boolean},{sessionId:string;fromCursor:number;nextCursor:number;truncated:boolean;encoding:'base64';data:string;/** Set while durable recording is degraded or output was lost; live degradation means the process keeps running. */storageDegraded?:{reason:string;cursor:number;pendingBytes?:number}}];
  'session.lookup': [{operationId:string},Session|null];
  'session.resume': [{sessionId:string;cwd?:string;operationId:string;/** Only an explicit user Continue or keystroke may resume a released session. */resume?:boolean},Session];
@@ -1330,6 +1340,7 @@ export const METHODS = ['git.history.plan','git.cherryPick','git.revert','git.re
  'reviewDrafts.list','reviewDrafts.upsert','reviewDrafts.delete',
  'reviewDrafts.importLegacy','reviewDrafts.assetReferences',
  'delegation.decide',
+ 'session.handoff','session.handoffAck',
  'quickLaunch.sequence.cancel','quickLaunch.port.read',
  'quickLaunch.recent','quickLaunch.proposals.list','quickLaunch.proposals.accept','quickLaunch.proposals.reject','chat.tool.run.propose',
  'session.releaseResources.bulk',
@@ -1398,6 +1409,7 @@ const stringFields: Partial<Record<Method,readonly string[]>> = {
  'worktree.remove':['id','operationId'],'workspace.save':['name','operationId'],
  'workspace.delete':['id','operationId'],'inbox.read':['operationId'],
  'delegation.decide':['delegationId','decision','operationId'],
+ 'session.handoff':['sessionId','deviceId','operationId'],'session.handoffAck':['requestId','state'],
  'git.index.write':['projectId','path','operationId'],'git.fingerprints':['projectId'],'git.discard':['projectId','operationId'],'git.checkout':['projectId','branch','operationId'],'git.branch.delete':['projectId','branch','operationId'],
  'git.push.preview':['projectId'],'git.branches':['projectId'],'git.stash.list':['projectId'],'git.stash.show':['projectId','oid'],'git.stash.push':['projectId','operationId'],'git.stash.apply':['projectId','oid','operationId'],'git.stash.drop':['projectId','oid','operationId'],'git.log':['projectId'],'git.commit.show':['projectId','commit'],'git.commit.diff':['projectId','commit','path'],'git.blame':['projectId','path'],
  'git.compare.files':['projectId'],'git.compare.diff':['projectId','path','mergeBase'],
@@ -1577,6 +1589,7 @@ export function validateRequest(method:unknown,params:unknown):asserts method is
   if(params.note!==undefined&&(typeof params.note!=='string'||[...String(params.note).trim()].length>2000)) throw new Error('Invalid delegation note');
   if(params.decision==='send_back'&&(typeof params.note!=='string'||!params.note.trim())) throw new Error('A send back needs a note');
  }
+ if(m==='session.handoffAck'&&!['delivered','opened','declined'].includes(String(params.state))) throw new Error('Invalid handoff acknowledgement');
  if('leaseEpoch' in params && (!Number.isSafeInteger(params.leaseEpoch)||Number(params.leaseEpoch)<1)) throw new Error('Invalid leaseEpoch');
  if(m==='browser.approval.read'||m==='browser.approval.resolve') {
   if(!Number.isSafeInteger(params.leaseEpoch)||Number(params.leaseEpoch)<1)throw new Error('Invalid browser approval lease');

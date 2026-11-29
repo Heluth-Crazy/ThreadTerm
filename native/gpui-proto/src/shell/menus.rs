@@ -82,9 +82,7 @@ pub(super) enum Dialog {
         busy: bool,
         issue: Option<String>,
     },
-    DeviceAccess {
-        title: String,
-    },
+    Handoff(Entity<super::handoff::HandoffDialog>),
     CatalogueVisibility {
         kind: &'static str,
         id: String,
@@ -611,7 +609,7 @@ impl Shell {
             }
             Group => self.start_group(s.project_id, Some(s.id), window, cx),
             Device => {
-                self.dialog = Some(Dialog::DeviceAccess { title: s.title });
+                self.open_handoff(&s, window, cx);
             }
             Details => {
                 self.open_session(s.id, window, cx);
@@ -648,6 +646,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.dialog.is_some() {
+            if e.keystroke.key == "tab" && let Some(Dialog::Handoff(view)) = &self.dialog {
+                view.update(cx, |view, cx| view.cycle_focus(e.keystroke.modifiers.shift, window, cx));
+                cx.stop_propagation();
+                return true;
+            }
             if e.keystroke.key == "escape" {
                 let busy = matches!(
                     self.dialog,
@@ -2188,34 +2191,10 @@ impl Shell {
                     .child(button("dialog-stop-and-archive", if *busy { t("Stopping…", "正在停止…") } else { t("Stop and archive", "停止并归档") }, false, true).when(*busy, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| this.confirm_stop_and_archive(cx))))
                     .into_any_element(),
             ),
-            Dialog::DeviceAccess { title } => (
+            Dialog::Handoff(view) => (
                 t("Open on another device", "在其他设备打开"),
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .text_size(px(12.5))
-                    .text_color(p.text)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(title.clone())))
-                    .child(t(
-                        "On your paired computer or phone, connect to this computer and select the session above.",
-                        "在已配对的电脑或手机上连接本机，选择上方会话。"
-                    ))
-                    .into_any_element(),
-                div().flex().flex_wrap().gap(px(6.))
-                    .child(button("device-copy-title", t("Copy name", "复制会话名"), false, false).on_click({
-                        let title = title.clone();
-                        move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(title.clone()))
-                    }))
-                    .child(button("device-pair-computer", t("Computers", "配对电脑…"), false, false).on_click(cx.listener(|shell, _, w, cx| {
-                        shell.dialog = None;
-                        shell.open_settings("computers", w, cx);
-                    })))
-                    .child(button("device-pair-phone", t("Mobile", "配对手机…"), true, false).on_click(cx.listener(|shell, _, w, cx| {
-                        shell.dialog = None;
-                        shell.open_settings("mobile", w, cx);
-                    })))
-                    .into_any_element(),
+                view.clone().into_any_element(),
+                div().into_any_element(),
             ),
             Dialog::Delete { title, active, busy, issue, .. } => (
                 if *active { t("End sessions before deleting", "会话需要结束后才可删除") } else { t("Delete catalogue entry", "删除目录记录") },
@@ -2299,14 +2278,18 @@ impl Shell {
                         .gap(px(14.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text)
-                                .child(title),
+                            div().flex().justify_between().items_center()
+                                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
+                                .when(matches!(dialog, Dialog::Handoff(_)), |el| el.child(
+                                    div().id("handoff-close").accessibility_id("handoff-close").role(Role::Button).aria_label(t("Close", "关闭"))
+                                        .size(px(24.)).flex().items_center().justify_center().rounded(px(5.))
+                                        .cursor_pointer().hover(move |s| s.bg(p.fill_hover))
+                                        .child(icon("x", 14., p.muted))
+                                        .on_click(cx.listener(|shell, _, w, cx| shell.close_handoff(w, cx)))
+                                )),
                         )
                         .child(body)
-                        .child(div().flex().justify_end().child(footer)),
+                        .when(!matches!(dialog, Dialog::Handoff(_)), |el| el.child(div().flex().justify_end().child(footer))),
                 )
                 .with_animation(
                     "catalogue-dialog-fade",

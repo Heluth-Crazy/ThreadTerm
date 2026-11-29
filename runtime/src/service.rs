@@ -140,6 +140,7 @@ pub struct RuntimeService {
     chat_queues: Arc<crate::chat_queue::ChatQueues>,
     pub(crate) previews: Arc<crate::preview::Previews>,
     pub(crate) browser_tools: Arc<crate::browser_tools::BrowserTools>,
+    handoffs: crate::handoff::Handoffs,
     desktop_files: crate::desktop_files::DesktopFiles,
     pub(crate) editor_navigation: Arc<crate::editor_navigation::EditorNavigation>,
     /// Last use per session; the idle sweep reads it under each admission lock.
@@ -1469,6 +1470,7 @@ impl RuntimeService {
             chat_queues,
             previews,
             browser_tools,
+            handoffs: crate::handoff::Handoffs::default(),
             desktop_files: crate::desktop_files::DesktopFiles::default(),
             editor_navigation,
             idle,
@@ -1643,6 +1645,9 @@ impl RuntimeService {
     /// payloads use the protocol chat.turnSpeed event and never enter SQLite.
     pub fn subscribe_turn_speed(&self) -> tokio::sync::broadcast::Receiver<Value> {
         crate::turn_speed::shared(self.db.path()).subscribe()
+    }
+    pub(crate) fn subscribe_handoff_events(&self) -> tokio::sync::broadcast::Receiver<crate::handoff::TargetedEvent> {
+        self.handoffs.subscribe()
     }
     pub fn output_notified(&self) -> impl std::future::Future<Output = ()> + '_ {
         self.output.notified()
@@ -1825,6 +1830,11 @@ impl RuntimeService {
                 "relocation_pending",
                 "data relocation is awaiting activation or cancellation",
             ));
+        }
+        if let Some(result) = self.handoffs.dispatch(
+            &self.db, self.remote.get(), principal, &request.method, &request.params,
+        ) {
+            return result;
         }
         if request.method.starts_with("desktop.files.") {
             return self

@@ -614,6 +614,14 @@ test('catalog and device admin results keep scope metadata additive and credenti
  validateRequest('device.pairing.create',{permission:'fullcontrol',profile:'desktop',operationId:'pair-desktop'});
  validateRequest('device.pairing.create',{permission:'fullcontrol',operationId:'pair-phone-default'});
  assert.throws(()=>validateRequest('device.pairing.create',{permission:'fullcontrol',profile:'tablet',operationId:'pair-invalid'}));
+ validateResult('device.status',{enabled:false,tailscaleOnly:false,tlsFingerprint:'pin',irohEnabled:false,sessionHandoff:true});
+});
+test('session handoff wire methods have a narrow acknowledgement state',()=>{
+ validateRequest('session.handoff',{sessionId:'session',deviceId:'desktop',operationId:'handoff'});
+ validateResult('session.handoff',{requestId:'request'});
+ for(const state of ['delivered','opened','declined']) validateRequest('session.handoffAck',{requestId:'request',state});
+ assert.throws(()=>validateRequest('session.handoffAck',{requestId:'request',state:'expired'}));
+ assert.throws(()=>validateRequest('session.handoff',{sessionId:'session',deviceId:'desktop'}));
 });
 test('workspace layouts reject excessive panes, invalid active identities and duplicate node ids',()=>{
  const pane=id=>({kind:'pane',id,tabs:[],activeTabId:null});

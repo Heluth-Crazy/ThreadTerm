@@ -32,6 +32,7 @@ pub(crate) const DENIED_METHODS: &[&str] = &[
     "device.rename",
     "device.renew",
     "device.revoke",
+    "session.handoff",
     "runtime.shutdown",
     "runtime.resourceSample",
     // This PC's full-screen state is for its own desktop only.
@@ -341,6 +342,9 @@ pub(crate) async fn accept<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         tokio::task::spawn_blocking(move || devices.authenticate_peer(&credential)).await??;
     let epoch = service.db.epoch()?;
     let key = (device.id.clone(), client.to_owned());
+    // Subscribe before publishing the live group. A local sender that observes
+    // `connected(device)` can then never race ahead of this control's receiver.
+    let handoff_events = (channel == "control").then(|| service.subscribe_handoff_events());
     let mut lifetime = None;
     let mut closed = {
         let mut groups = remote
@@ -411,7 +415,12 @@ pub(crate) async fn accept<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             .await?;
             match channel {
                 "control" => {
-                    crate::transport::serve_control(stream, Arc::clone(&service), principal).await
+                    crate::transport::serve_control(
+                        stream,
+                        Arc::clone(&service),
+                        principal,
+                        handoff_events.expect("control handoff subscription"),
+                    ).await
                 }
                 "output" => {
                     crate::transport::serve_output(stream, Arc::clone(&service), principal).await

@@ -5,6 +5,7 @@ use crate::sidebar::ProjectRow;
 use anyhow::bail;
 use futures::{StreamExt as _, stream::FusedStream as _};
 use serde::de::DeserializeOwned;
+use std::rc::Rc;
 use threadterm_client::{
     Incoming,
     protocol::{CatalogVisibility, InboxItem, Project, RuntimeEvent, Session, Snapshot, Worktree},
@@ -133,6 +134,31 @@ pub(crate) async fn follow(
             };
             if e.epoch != epoch || e.event == "runtime.degraded" {
                 break;
+            }
+            // A handoff is addressed to this peer, not a tree delta. Its sequence
+            // is zero, therefore it must be handled before the snapshot fence.
+            if e.event == "session.handoffRequested" {
+                let Some(request_id) = e.data["requestId"].as_str() else {
+                    continue;
+                };
+                if client
+                    .request(
+                        "session.handoffAck",
+                        serde_json::json!({
+                            "requestId": request_id,
+                            "state": "delivered"
+                        }),
+                    )
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                store.update(cx, |_, cx| {
+                    cx.emit(StoreEvent::Runtime(Rc::new(e.clone())));
+                    cx.notify();
+                })?;
+                continue;
             }
             if e.seq <= seq {
                 continue;

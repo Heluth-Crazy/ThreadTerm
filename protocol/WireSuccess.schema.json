@@ -1970,6 +1970,10 @@
         },
         "irohError": {
           "type": "string"
+        },
+        "sessionHandoff": {
+          "type": "boolean",
+          "description": "Present when this runtime supports direct session handoff to a paired desktop."
         }
       },
       "required": [
@@ -2142,6 +2146,21 @@
       "$ref": "#/definitions/PairedDevice"
     },
     "RequestResult<\"device.revoke\">": {
+      "type": "null"
+    },
+    "RequestResult<\"session.handoff\">": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId"
+      ],
+      "additionalProperties": false
+    },
+    "RequestResult<\"session.handoffAck\">": {
       "type": "null"
     },
     "RequestResult<\"terminal.read\">": {
@@ -12768,6 +12787,58 @@
         },
         "result": {
           "$ref": "#/definitions/RequestResult%3C%22device.revoke%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "session.handoff"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22session.handoff%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "session.handoffAck"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22session.handoffAck%22%3E"
         }
       },
       "required": [

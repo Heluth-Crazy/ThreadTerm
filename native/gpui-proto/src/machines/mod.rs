@@ -1,4 +1,5 @@
 //! Local Computers settings and lifetime of the other runtime windows.
+pub(crate) mod handoff;
 mod project;
 mod registry;
 mod settings;
@@ -41,6 +42,12 @@ use threadterm_client::{
 pub enum Action {
     Open,
     Session(String),
+    LinkedSession {
+        id: String,
+        title: String,
+        request_id: Option<String>,
+        machine_id: Option<String>,
+    },
     New(Option<String>, Option<String>),
     Draft(crate::new_session::DraftScope, String), // ux-w3: carry the unsent text to the selected machine
     AddProject,
@@ -55,6 +62,7 @@ struct Folds {
 struct Watch {
     store: Entity<Store>,
     _observe: Subscription,
+    _events: Subscription,
     folds: Folds,
 }
 struct Offer {
@@ -98,6 +106,8 @@ pub struct Computers {
     _subscriptions: Vec<Subscription>,
     refresh_task: Option<Task<()>>,
     expiry_task: Option<Task<()>>,
+    handoffs: handoff::Handoffs,
+    handoff_expiry_task: Option<Task<()>>,
     window: AnyWindowHandle,
 }
 impl Computers {
@@ -194,11 +204,38 @@ impl Computers {
             _subscriptions: subscriptions,
             refresh_task: None,
             expiry_task: None,
+            handoffs: Default::default(),
+            handoff_expiry_task: None,
             window: window.window_handle(),
         }
     }
     pub(crate) fn entries(&self) -> &[Machine] { // ux-w3
         self.registry.as_ref().map_or(&[], |r| &r.entries)
+    }
+    pub(crate) fn zh(&self, cx: &App) -> bool {
+        self.store.read(cx).zh()
+    }
+    pub(crate) fn local_pin(&self) -> Option<String> {
+        self.status["tlsFingerprint"]
+            .as_str()
+            .and_then(|pin| threadterm_client::peer::normalize_pin(pin).ok())
+    }
+    pub(crate) fn machine_for_pin(&self, pin: &str) -> Option<(String, String)> {
+        let pin = threadterm_client::peer::normalize_pin(pin).ok()?;
+        self.entries()
+            .iter()
+            .find(|machine| machine.pin == pin)
+            .map(|machine| (machine.id.clone(), machine.name.clone()))
+    }
+    pub(crate) fn manage_devices(&mut self, cx: &mut Context<Self>) {
+        let handle = self.window;
+        let owner = self.owner.clone();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                let _ = owner.update(cx, |shell, cx| shell.open_settings("computers", window, cx));
+            });
+        });
     }
     fn retire(&mut self, id: &str, cx: &mut Context<Self>) {
         self.watches.remove(id);
@@ -226,11 +263,24 @@ impl Computers {
                 let profile = machine.profile(endpoint.clone());
                 let store = cx.new(|cx| Store::peer(profile, true, cx));
                 let observe = cx.observe(&store, |_, _, cx| cx.notify());
+                let watch_id = machine.id.clone();
+                let machine_name = machine.name.clone();
+                let events = cx.subscribe(&store, move |this, _, event: &StoreEvent, cx| {
+                    if let StoreEvent::Runtime(event) = event
+                        && event.event == "session.handoffRequested"
+                    {
+                        this.handoffs
+                            .receive(watch_id.clone(), &machine_name, &event.data);
+                        this.schedule_handoff_expiry(cx);
+                    }
+                    cx.notify();
+                });
                 self.watches.insert(
                     machine.id,
                     Watch {
                         store,
                         _observe: observe,
+                        _events: events,
                         folds: Folds::default(),
                     },
                 );
@@ -238,11 +288,106 @@ impl Computers {
         }
         cx.notify();
     }
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.refresh_task = None;
-        if !self.enabled {
+    fn schedule_handoff_expiry(&mut self, cx: &mut Context<Self>) {
+        self.handoff_expiry_task = None;
+        let Some(delay) = self.handoffs.next_expiry() else {
+            return;
+        };
+        self.handoff_expiry_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                this.handoffs.expire();
+                this.schedule_handoff_expiry(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(crate) fn open_handoff(
+        &mut self,
+        machine_id: String,
+        request_id: String,
+        session_id: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.handoffs.actionable(&machine_id, &request_id) {
             return;
         }
+        if let Err(error) = self.open(
+            &machine_id,
+            Action::LinkedSession {
+                id: session_id,
+                title,
+                request_id: Some(request_id),
+                machine_id: Some(machine_id.clone()),
+            },
+            cx,
+        ) {
+            self.issue = Some(error.to_string());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn decline_handoff(
+        &mut self,
+        machine_id: String,
+        request_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.handoffs.actionable(&machine_id, &request_id) {
+            return;
+        }
+        self.handoffs.remove(&machine_id, &request_id);
+        self.ack_handoff(machine_id, request_id, "declined", cx);
+        cx.notify();
+    }
+
+    pub(crate) fn ack_opened(
+        &mut self,
+        machine_id: String,
+        request_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.handoffs.actionable(&machine_id, &request_id) {
+            return;
+        }
+        self.handoffs.remove(&machine_id, &request_id);
+        self.ack_handoff(machine_id, request_id, "opened", cx);
+        cx.notify();
+    }
+
+    fn ack_handoff(
+        &mut self,
+        machine_id: String,
+        request_id: String,
+        state: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let client = self
+            .watches
+            .get(&machine_id)
+            .and_then(|watch| watch.store.read(cx).client());
+        let Some(client) = client else {
+            self.issue = Some("Computer disconnected".into());
+            return;
+        };
+        cx.spawn(async move |_, _| {
+            let _ = client
+                .request(
+                    "session.handoffAck",
+                    json!({
+                        "requestId": request_id,
+                        "state": state,
+                    }),
+                )
+                .await;
+        })
+        .detach();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_task = None;
         let Some(client) = self.store.read(cx).client() else {
             return;
         };

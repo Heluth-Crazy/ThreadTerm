@@ -149,6 +149,7 @@ impl Fixture {
             previews: Arc::new(crate::preview::Previews::new(Arc::clone(&db)).unwrap()),
             browser_tools: RuntimeService::browser_test_tools(&db),
             desktop_files: crate::desktop_files::DesktopFiles::default(),
+            handoffs: crate::handoff::Handoffs::default(),
             editor_navigation: Arc::new(crate::editor_navigation::EditorNavigation::new(root)),
             idle: Arc::new(crate::idle_release::IdleClock::default()),
             shutdown_changed: tokio::sync::Notify::new(),

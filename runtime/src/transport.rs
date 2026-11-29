@@ -96,7 +96,8 @@ async fn accept_control(service: Arc<RuntimeService>, credential: String) -> Res
         tokio::spawn(async move {
             let Ok(epoch) = s.db.epoch() else { return; };
             let Ok(principal) = authenticate(&mut pipe, &c, &epoch).await else { return; };
-            let _ = serve_control(pipe, s, principal).await;
+            let handoff_events = s.subscribe_handoff_events();
+            let _ = serve_control(pipe, s, principal, handoff_events).await;
         });
         if service.shutdown_requested() {
             return Ok(());
@@ -715,6 +716,7 @@ pub(crate) async fn serve_control<T: tokio::io::AsyncRead + tokio::io::AsyncWrit
     pipe: T,
     service: Arc<RuntimeService>,
     principal: String,
+    mut handoff_events: tokio::sync::broadcast::Receiver<crate::handoff::TargetedEvent>,
 ) -> Result<()> {
     // Leases follow the principal's control connections; this one counts until serve_control returns.
     let _presence = service.leases.connect(&principal);
@@ -727,6 +729,7 @@ pub(crate) async fn serve_control<T: tokio::io::AsyncRead + tokio::io::AsyncWrit
     let _navigation_presence = service.editor_navigation.connect(&principal);
     let mut turn_speeds = service.subscribe_turn_speed();
     let mut turn_speeds_open = true;
+    let mut handoff_events_open = true;
     // Subscribed before the starting cursor is read: every commit after that read wakes this loop. The 100 ms timer
     // stays for writers outside this process. A full page re-polls at once instead of waiting for another wake.
     let mut outbox_changes = service.db.outbox_changes();
@@ -851,6 +854,13 @@ pub(crate) async fn serve_control<T: tokio::io::AsyncRead + tokio::io::AsyncWrit
                 if received.is_ok() { guard_stream(&service, &principal, "runtime.event")?; }
                 turn_speeds_open = forward_turn_speed(&mut writer, &epoch, received).await?;
             }
+            received = handoff_events.recv(), if handoff_events_open => {
+                let epoch = service.db.epoch()?;
+                if received.as_ref().is_ok_and(|event| event.matches(&principal)) {
+                    guard_stream(&service, &principal, "runtime.event")?;
+                }
+                handoff_events_open = forward_handoff_event(&mut writer, &principal, &epoch, received).await?;
+            }
             changed = outbox_changes.changed(), if outbox_open && event_filter != EventFilter::None => {
                 outbox_open = changed.is_ok();
             }
@@ -907,6 +917,27 @@ async fn forward_turn_speed<T: tokio::io::AsyncWrite + Unpin>(
     match received {
         Ok(data) => {
             write_json(writer, &json!({"v":PROTOCOL_VERSION,"event":"chat.turnSpeed","epoch":epoch,"seq":0,"data":data})).await?;
+            Ok(true)
+        }
+        Err(RecvError::Lagged(_)) => Ok(true),
+        Err(RecvError::Closed) => Ok(false),
+    }
+}
+/// Targeted handoff events are ephemeral and use sequence zero. The receiver
+/// handles them before its durable cursor fence; they never advance that cursor.
+#[cfg(windows)]
+async fn forward_handoff_event<T: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut T,
+    principal: &str,
+    epoch: &str,
+    received: std::result::Result<crate::handoff::TargetedEvent, tokio::sync::broadcast::error::RecvError>,
+) -> Result<bool> {
+    use tokio::sync::broadcast::error::RecvError;
+    match received {
+        Ok(event) => {
+            if event.matches(principal) {
+                write_json(writer, &json!({"v":PROTOCOL_VERSION,"event":event.event,"epoch":epoch,"seq":0,"data":event.data})).await?;
+            }
             Ok(true)
         }
         Err(RecvError::Lagged(_)) => Ok(true),
@@ -1061,6 +1092,11 @@ impl FrameDecoder {
 }
 
 #[cfg(windows)]
+fn valid_local_client_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 256 && !value.starts_with("peer:")
+}
+
+#[cfg(windows)]
 async fn authenticate<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     stream: &mut T,
     credential: &str,
@@ -1084,7 +1120,7 @@ async fn authenticate<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let client_id = reply
         .get("clientId")
         .and_then(Value::as_str)
-        .filter(|v| !v.is_empty() && v.len() <= 256)
+        .filter(|value| valid_local_client_id(value))
         .context("clientId")?;
     if reply.get("protocol").and_then(Value::as_u64) != Some(PROTOCOL_VERSION as u64)
         || reply.get("nonce").and_then(Value::as_str) != Some(&nonce)
@@ -1249,6 +1285,17 @@ mod connect_gate_tests {
 mod decoder_tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[cfg(windows)]
+    #[test]
+    fn local_client_ids_cannot_claim_the_peer_principal_namespace() {
+        assert!(valid_local_client_id("desktop-shell"));
+        assert!(valid_local_client_id("peerless-client"));
+        assert!(!valid_local_client_id(""));
+        assert!(!valid_local_client_id("peer:device:client"));
+        assert!(!valid_local_client_id(&"x".repeat(257)));
+    }
+
     /// An answer over the response ceiling fails for its own request id only;
     /// the same connection keeps serving. Before this guard the oversized write
     /// errored and `serve_control` dropped the whole control connection.
@@ -1341,17 +1388,20 @@ mod decoder_tests {
         crate::retry_scheduler::initialize(&db).unwrap();
         let service = Arc::new(RuntimeService::with_test_providers(config, Arc::clone(&db), vec![]));
         let (server, mut filtered) = tokio::io::duplex(1024 * 1024);
-        let a = tokio::spawn(serve_control(server, Arc::clone(&service), "filtered".into()));
+        let a_events = service.subscribe_handoff_events();
+        let a = tokio::spawn(serve_control(server, Arc::clone(&service), "filtered".into(), a_events));
         write_json(&mut filtered, &json!({"v":1,"id":"unknown","method":"runtime.events.filter","params":{"preset":"unknown"}})).await.unwrap();
         assert_eq!(read_json(&mut filtered).await.unwrap()["error"]["code"], "invalid_request");
         write_json(&mut filtered, &json!({"v":1,"id":"filter","method":"runtime.events.filter","params":{"preset":"tree"}})).await.unwrap();
         assert_eq!(read_json(&mut filtered).await.unwrap()["result"]["preset"], "tree");
         let (server, mut request_only) = tokio::io::duplex(1024 * 1024);
-        let c = tokio::spawn(serve_control(server, Arc::clone(&service), "request-only".into()));
+        let c_events = service.subscribe_handoff_events();
+        let c = tokio::spawn(serve_control(server, Arc::clone(&service), "request-only".into(), c_events));
         write_json(&mut request_only, &json!({"v":1,"id":"filter","method":"runtime.events.filter","params":{"preset":"none"}})).await.unwrap();
         assert_eq!(read_json(&mut request_only).await.unwrap()["result"], json!({"preset":"none"}));
         let (server, mut local) = tokio::io::duplex(1024 * 1024);
-        let b = tokio::spawn(serve_control(server, Arc::clone(&service), "local".into()));
+        let b_events = service.subscribe_handoff_events();
+        let b = tokio::spawn(serve_control(server, Arc::clone(&service), "local".into(), b_events));
         write_json(&mut local, &json!({"v":1,"id":"health","method":"runtime.health","params":{}})).await.unwrap();
         assert_eq!(read_json(&mut local).await.unwrap()["id"], "health");
         let session = db.create_session(crate::db::CreateSession {project_id:None,title:Some("Tree"),provider:"codex",mode:"chat",native_id:None,operation_id:"tree-session"}).unwrap();
@@ -1412,7 +1462,8 @@ mod decoder_tests {
         let mut tasks = Vec::new();
         for (name, preset) in [("first", None), ("second", None), ("tree", Some("tree")), ("none", Some("none"))] {
             let (server, mut client) = tokio::io::duplex(4 * 1024 * 1024);
-            tasks.push(tokio::spawn(serve_control(server, Arc::clone(&service), name.into())));
+            let events = service.subscribe_handoff_events();
+            tasks.push(tokio::spawn(serve_control(server, Arc::clone(&service), name.into(), events)));
             if let Some(preset) = preset {
                 write_json(&mut client, &json!({"v":1,"id":"filter","method":"runtime.events.filter","params":{"preset":preset}})).await.unwrap();
                 assert_eq!(read_json(&mut client).await.unwrap()["result"]["preset"], preset);

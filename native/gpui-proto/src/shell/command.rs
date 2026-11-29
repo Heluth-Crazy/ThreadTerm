@@ -13,6 +13,7 @@ use super::{
 };
 use crate::icons::tool_icon;
 use crate::new_session::DraftScope;
+use crate::session_link::{SessionLink, parse_session_link};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -41,6 +42,30 @@ enum Action {
     SearchMessages(String),
     Project(String),
     Session(String),
+    SessionLink {
+        session: SessionLink,
+        target: LinkTarget,
+    },
+}
+
+/// A link never gains authority from its text. It can only name this runtime,
+/// a computer already present in the encrypted local registry, or nothing.
+#[derive(Clone)]
+enum LinkTarget {
+    Current,
+    Machine(String),
+    Unpaired,
+}
+
+fn action_disabled(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::DesignMode
+            | Action::SessionLink {
+                target: LinkTarget::Unpaired,
+                ..
+            }
+    )
 }
 
 struct Entry {
@@ -98,6 +123,83 @@ pub(super) fn recent_session_ids(
 }
 
 impl Shell {
+    fn session_link_entry(&self, session: SessionLink, cx: &App) -> Entry {
+        let (target, machine) = if self
+            .machine
+            .as_ref()
+            .is_some_and(|machine| machine.pin == session.host)
+        {
+            (
+                LinkTarget::Current,
+                self.machine.as_ref().unwrap().name.clone(),
+            )
+        } else if let Some(hub) = self.computers.as_ref() {
+            let hub = hub.read(cx);
+            if hub.local_pin().as_deref() == Some(session.host.as_str()) {
+                (
+                    if self.machine.is_some() {
+                        LinkTarget::Machine("local".into())
+                    } else {
+                        LinkTarget::Current
+                    },
+                    if self.zh { "本机" } else { "This computer" }.into(),
+                )
+            } else if let Some((id, name)) = hub.machine_for_pin(&session.host) {
+                (LinkTarget::Machine(id), name)
+            } else {
+                (
+                    LinkTarget::Unpaired,
+                    if self.zh {
+                        "这台电脑还没有配对"
+                    } else {
+                        "This computer is not paired"
+                    }
+                    .into(),
+                )
+            }
+        } else {
+            (
+                LinkTarget::Unpaired,
+                if self.zh {
+                    "这台电脑还没有配对"
+                } else {
+                    "This computer is not paired"
+                }
+                .into(),
+            )
+        };
+        let title = if session.title.is_empty() {
+            session.id.clone()
+        } else {
+            session.title.clone()
+        };
+        Entry {
+            key: format!("session-link:{}", session.id),
+            group: if self.zh {
+                "会话链接"
+            } else {
+                "Session link"
+            },
+            label: if self.zh {
+                "打开会话链接"
+            } else {
+                "Open session link"
+            }
+            .into(),
+            detail: if matches!(target, LinkTarget::Unpaired) {
+                format!("{title} · {machine}")
+            } else if self.zh {
+                format!("{title} · 来自 {machine}")
+            } else {
+                format!("{title} · From {machine}")
+            },
+            glyph: "external-link",
+            provider: None,
+            tone: None,
+            action: Action::SessionLink { session, target },
+        }
+    }
+
     pub(super) fn open_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.command.is_some() {
             return;
@@ -418,7 +520,7 @@ impl Shell {
             | Action::TerminalDrawer
             | Action::RightPanel => (2, 0),
             Action::Project(_) => (3, 0),
-            Action::DesignMode | Action::SearchMessages(_) => (4, 0),
+            Action::DesignMode | Action::SearchMessages(_) | Action::SessionLink { .. } => (4, 0),
         });
         out
     }
@@ -430,6 +532,9 @@ impl Shell {
         };
         let raw_query = command.input.read(cx).value();
         let raw_query = raw_query.trim();
+        if let Ok(session) = parse_session_link(raw_query) {
+            return vec![self.session_link_entry(session, cx)];
+        }
         let query = raw_query.to_lowercase();
         let mut recent_count = 0;
         let mut rows: Vec<_> = self
@@ -490,7 +595,7 @@ impl Shell {
     }
 
     fn run_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(action, Action::DesignMode) {
+        if action_disabled(&action) {
             // Design Mode requires an annotation host. An embedded WebView2 page
             // has no annotation host, just as an empty desktop browser has none.
             return;
@@ -536,8 +641,70 @@ impl Shell {
                 }
             }
             Action::Session(id) => self.open_session(id, window, cx),
+            Action::SessionLink {
+                session,
+                target: LinkTarget::Current,
+            } => self.open_linked_session(session.id, session.title, None, None, window, cx),
+            Action::SessionLink {
+                session,
+                target: LinkTarget::Machine(machine),
+            } => {
+                let Some(hub) = self.computers.clone() else {
+                    return;
+                };
+                let result = hub.update(cx, |hub, cx| {
+                    hub.open(
+                        &machine,
+                        crate::machines::Action::LinkedSession {
+                            id: session.id,
+                            title: session.title,
+                            request_id: None,
+                            machine_id: None,
+                        },
+                        cx,
+                    )
+                });
+                if let Err(error) = result {
+                    self.show_issue(error.to_string(), cx);
+                }
+            }
+            Action::SessionLink {
+                target: LinkTarget::Unpaired,
+                ..
+            } => unreachable!(),
         }
         cx.notify();
+    }
+
+    /// The common final step for a pasted locator and an incoming handoff. The
+    /// title is display-only but makes a missing session actionable to the user.
+    pub(crate) fn open_linked_session(
+        &mut self,
+        id: String,
+        title: String,
+        request_id: Option<String>,
+        machine_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sessions.iter().any(|session| session.id == id) {
+            let title = if title.is_empty() { id } else { title };
+            self.show_issue(
+                if self.zh {
+                    format!("找不到会话「{title}」")
+                } else {
+                    format!("Session \"{title}\" was not found")
+                },
+                cx,
+            );
+            return;
+        }
+        self.open_session(id, window, cx);
+        if let Some((machine_id, request_id)) = machine_id.zip(request_id)
+            && let Some(hub) = self.computers.clone()
+        {
+            let _ = hub.update(cx, |hub, cx| hub.ack_opened(machine_id, request_id, cx));
+        }
     }
 
     fn run_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -619,7 +786,7 @@ impl Shell {
             }
             let action = entry.action.clone();
             let selected = at == active;
-            let disabled = matches!(action, Action::DesignMode);
+            let disabled = action_disabled(&action);
             // `cmd-<key>` for UI Automation (the group probe and screen readers find rows by it).
             let name = SharedString::from(format!("{} · {}", entry.label, entry.detail));
             list = list.child(
@@ -629,10 +796,11 @@ impl Shell {
                     .focusable(false)
                     .disabled(disabled)
                     .when(disabled, |row| {
-                        row.aria_description(if zh {
-                            "此浏览器不支持设计模式。"
-                        } else {
-                            "Design Mode is unavailable in this browser."
+                        row.aria_description(match &action {
+                            Action::SessionLink { .. } if zh => "这台电脑还没有配对。",
+                            Action::SessionLink { .. } => "This computer is not paired.",
+                            _ if zh => "此浏览器不支持设计模式。",
+                            _ => "Design Mode is unavailable in this browser.",
                         })
                     })
                     .aria_selected(selected)
@@ -682,7 +850,8 @@ impl Shell {
                             if zh
                                 && matches!(
                                     &entry.action,
-                                    Action::Overview
+                                    Action::SessionLink { .. }
+                                        | Action::Overview
                                         | Action::RightPanel
                                         | Action::TerminalDrawer
                                         | Action::Surface(
@@ -1147,7 +1316,8 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::recent_session_ids;
+    use super::{Action, LinkTarget, action_disabled, recent_session_ids};
+    use crate::session_link::SessionLink;
     use serde_json::json;
     use threadterm_client::protocol::{Session, group::GroupSummary};
 
@@ -1176,5 +1346,22 @@ mod tests {
             recent_session_ids(&sessions, &groups, &["visited".into(), "gone".into()]),
             ["visited", "group:room", "c", "a", "b"]
         );
+    }
+
+    #[test]
+    fn unpaired_session_link_palette_item_is_disabled() {
+        let session = SessionLink {
+            host: "AB".repeat(32),
+            id: "missing-session".into(),
+            title: "Cards".into(),
+        };
+        assert!(action_disabled(&Action::SessionLink {
+            session: session.clone(),
+            target: LinkTarget::Unpaired,
+        }));
+        assert!(!action_disabled(&Action::SessionLink {
+            session,
+            target: LinkTarget::Current,
+        }));
     }
 }

@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::TcpStream,
 };
 use tokio_rustls::{
@@ -300,6 +300,12 @@ async fn write_frame(stream: &mut PeerStream, value: &Value) {
     stream.write_u32_le(bytes.len() as u32).await.unwrap();
     stream.write_all(&bytes).await.unwrap();
     stream.flush().await.unwrap();
+}
+async fn read_duplex_frame(stream: &mut DuplexStream) -> Value {
+    let size = stream.read_u32_le().await.unwrap() as usize;
+    let mut bytes = vec![0; size];
+    stream.read_exact(&mut bytes).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
 }
 async fn pair(root: &std::path::Path, port: u16, offer: &Value, name: &str) -> Value {
     let (status, value) = pair_response(root, port, offer, name).await;
@@ -835,6 +841,77 @@ async fn every_deny_entry_is_refused_over_peer_control_and_real_locally() {
             .code,
         "peer_forbidden"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_targets_one_device_and_routes_ack_receipts_only_to_local_controls() {
+    let fixture = Fixture::new();
+    let status = fixture.enable();
+    assert_eq!(status["sessionHandoff"], true);
+    let port = status["port"].as_u64().unwrap() as u16;
+    let offer_a = fixture.rpc("device.pairing.create", json!({"permission":"fullcontrol","profile":"desktop","operationId":"handoff-pair-a"}));
+    let paired_a = pair(fixture.root.path(), port, &offer_a, "Target computer").await;
+    let offer_b = fixture.rpc("device.pairing.create", json!({"permission":"fullcontrol","profile":"desktop","operationId":"handoff-pair-b"}));
+    let paired_b = pair(fixture.root.path(), port, &offer_b, "Other computer").await;
+    let session = fixture.service.db.create_session(crate::db::CreateSession {
+        project_id:None,title:Some("Same title"),provider:"shell",mode:"terminal",native_id:None,operation_id:"handoff-session",
+    }).unwrap();
+    let (mut target, _) = peer(fixture.root.path(),port,paired_a["token"].as_str().unwrap(),"control",&uuid::Uuid::new_v4().to_string(),Value::Null).await;
+    let (mut other, _) = peer(fixture.root.path(),port,paired_b["token"].as_str().unwrap(),"control",&uuid::Uuid::new_v4().to_string(),Value::Null).await;
+    let (mut local, local_server) = tokio::io::duplex(64 * 1024);
+    let local_events = fixture.service.subscribe_handoff_events();
+    let local_task = tokio::spawn(crate::transport::serve_control(local_server,Arc::clone(&fixture.service),"desktop-handoff-test".into(),local_events));
+    let request_id = "handoff-send-operation";
+    let result = fixture.rpc("session.handoff", json!({"sessionId":session.id,"deviceId":paired_a["device"]["id"],"operationId":request_id}));
+    assert_eq!(result, json!({"requestId":request_id}));
+    let retry = fixture.rpc("session.handoff", json!({"sessionId":session.id,"deviceId":paired_a["device"]["id"],"operationId":request_id}));
+    assert_eq!(retry, result, "the operation remains idempotent during its TTL");
+    let requested = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut target)).await.unwrap();
+    assert_eq!(requested["event"], "session.handoffRequested");
+    assert_eq!(requested["seq"], 0);
+    assert_eq!(requested["data"]["requestId"], request_id);
+    assert_eq!(requested["data"]["sessionId"], session.id);
+    assert_eq!(requested["data"]["title"], "Same title");
+    assert!(requested["data"]["fromName"].as_str().is_some_and(|name| !name.is_empty()));
+    assert!(tokio::time::timeout(Duration::from_millis(200), read_frame(&mut other)).await.is_err(), "another peer received the request");
+    assert!(tokio::time::timeout(Duration::from_millis(200), read_duplex_frame(&mut local)).await.is_err(), "a local control received the request");
+    let wrong = control_rpc(&mut other,"wrong-handoff-ack","session.handoffAck",json!({"requestId":request_id,"state":"delivered"})).await;
+    assert_eq!(wrong["error"]["code"], "peer_forbidden");
+    let delivered = control_rpc(&mut target,"delivered-handoff-ack","session.handoffAck",json!({"requestId":request_id,"state":"delivered"})).await;
+    assert_eq!(delivered["result"], Value::Null);
+    let receipt = tokio::time::timeout(Duration::from_secs(2), read_duplex_frame(&mut local)).await.unwrap();
+    assert_eq!(receipt["event"], "session.handoffReceipt");
+    assert_eq!(receipt["data"],json!({"requestId":request_id,"deviceId":paired_a["device"]["id"],"state":"delivered"}));
+    assert!(tokio::time::timeout(Duration::from_millis(200), read_frame(&mut other)).await.is_err(), "a receipt leaked to another peer");
+    let opened = control_rpc(&mut target,"opened-handoff-ack","session.handoffAck",json!({"requestId":request_id,"state":"opened"})).await;
+    assert_eq!(opened["result"], Value::Null);
+    let receipt = tokio::time::timeout(Duration::from_secs(2), read_duplex_frame(&mut local)).await.unwrap();
+    assert_eq!(receipt["data"]["state"], "opened");
+    local_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_validates_session_profile_connection_and_revocation() {
+    let fixture = Fixture::new();
+    let status = fixture.enable();
+    let port = status["port"].as_u64().unwrap() as u16;
+    let session = fixture.service.db.create_session(crate::db::CreateSession {
+        project_id:None,title:Some("Handoff validation"),provider:"shell",mode:"terminal",native_id:None,operation_id:"handoff-validation-session",
+    }).unwrap();
+    let error = |session_id:&str,device_id:&str,operation_id:&str| fixture.service.dispatch("desktop",RpcRequest {
+        v:1,id:operation_id.into(),method:"session.handoff".into(),params:json!({"sessionId":session_id,"deviceId":device_id,"operationId":operation_id}),
+    }).unwrap_err().code;
+    assert_eq!(error("missing-session","missing-device","handoff-missing-session"),"session_not_found");
+    assert_eq!(error(&session.id,"missing-device","handoff-missing-device"),"device_offline");
+    let phone_offer = fixture.rpc("device.pairing.create",json!({"permission":"fullcontrol","profile":"phone","operationId":"handoff-phone-pair"}));
+    let phone = pair(fixture.root.path(),port,&phone_offer,"Phone").await;
+    assert_eq!(error(&session.id,phone["device"]["id"].as_str().unwrap(),"handoff-phone"),"unsupported_device");
+    let desktop_offer = fixture.rpc("device.pairing.create",json!({"permission":"fullcontrol","profile":"desktop","operationId":"handoff-offline-pair"}));
+    let desktop = pair(fixture.root.path(),port,&desktop_offer,"Offline computer").await;
+    let desktop_id = desktop["device"]["id"].as_str().unwrap();
+    assert_eq!(error(&session.id,desktop_id,"handoff-offline"),"device_offline");
+    fixture.rpc("device.revoke",json!({"deviceId":desktop_id,"operationId":"handoff-revoke"}));
+    assert_eq!(error(&session.id,desktop_id,"handoff-revoked"),"device_revoked");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

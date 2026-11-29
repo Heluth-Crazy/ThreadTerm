@@ -416,6 +416,7 @@ impl Store {
             client.epoch, client.principal
         );
         if self.watcher {
+            self.client = Some(client.clone());
             self.loaded = false;
             self.connecting = Some(cx.spawn(async move |this, cx| {
                 let result =

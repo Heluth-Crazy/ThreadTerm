@@ -38,6 +38,10 @@ fn available(
                 .contains(query))
 }
 
+pub(crate) fn corner_notice(p: crate::palette::Palette) -> Div {
+    div().occlude().rounded(px(8.)).bg(p.control).border_1().border_color(p.border).shadow_md()
+}
+
 impl Shell {
     pub(super) fn created_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (id, issue) = self.created_notices.first()?.clone();
@@ -45,17 +49,11 @@ impl Shell {
         let p = self.p;
         let zh = self.zh;
         Some(
-            div()
+            corner_notice(p)
                 .id("created-session-notice")
-                .occlude()
                 .absolute()
                 .bottom(px(18.))
                 .left(px(18.))
-                .rounded(px(8.))
-                .bg(p.control)
-                .border_1()
-                .border_color(p.border)
-                .shadow_md()
                 .px(px(10.))
                 .py(px(4.))
                 .flex()

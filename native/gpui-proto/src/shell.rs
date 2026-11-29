@@ -15,6 +15,7 @@ use menus::{Dialog, MenuTarget};
 
 #[path = "session_picker.rs"]
 mod session_picker;
+pub(crate) use session_picker::corner_notice;
 #[path = "workbench_landing.rs"]
 mod workbench_landing;
 
@@ -43,6 +44,7 @@ pub use right_panel::{ReviewScope, Surface};
 mod chat_links;
 mod header;
 mod header_branch;
+mod handoff;
 mod navigation;
 mod scope;
 pub mod sidebar_views;
@@ -1537,6 +1539,8 @@ impl Render for Shell {
             match action {
                 crate::machines::Action::Open => (),
                 crate::machines::Action::Session(id) => self.open_session(id, window, cx),
+                crate::machines::Action::LinkedSession { id, title, request_id, machine_id } =>
+                    self.open_linked_session(id, title, request_id, machine_id, window, cx),
                 crate::machines::Action::New(project, path) => {
                     self.open_new_draft(crate::new_session::DraftScope { // ux-w3
                         project_id: project, worktree_path: path, ..Default::default()
@@ -2018,6 +2022,8 @@ impl Render for Shell {
             .when_some(self.settings_dialog.clone(), |root, dialog| {
                 root.child(dialog)
             })
+            .when_some(self.computers.clone().filter(|_| self.machine.is_none())
+                .and_then(|hub| crate::machines::handoff::render_notices(hub, self.p, cx)), |root, notices| root.child(notices))
             .when_some(self.created_notice(cx), |root, notice| root.child(notice)) // parity-p4
     }
 }
