@@ -2,7 +2,9 @@ use threadterm_mac as mac;
 use super::*;
 use crate::chat::model_menu;
 use gpui_kit::component::input::InputEvent;
+use gpui_kit::base::Button;
 use std::collections::HashMap;
+use threadterm_mac as mac;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Menu {
@@ -59,23 +61,18 @@ impl Choice {
     }
 }
 
-fn button(
-    id: impl Into<SharedString>,
-    label: &str,
-    p: Palette,
-    enabled: bool,
-) -> gpui_kit::base::Button {
+fn button(id: impl Into<SharedString>, label: &str, p: Palette, enabled: bool) -> Button {
     let id = id.into();
     let kind = if id.as_str() == "draft-send-start" {
         mac::ButtonKind::Primary
     } else {
         mac::ButtonKind::Default
     };
-    mac::style_button(gpui_kit::base::Button::new(id.clone()), p.into(), kind)
+    mac::style_button(Button::new(id.clone()), p.into(), kind)
         .accessibility_id(id)
         .accessibility_label(label.to_owned())
-        .disabled(!enabled)
         .styles(|s| s.disabled(|s| s.opacity(0.45)))
+        .disabled(!enabled)
 }
 impl NewSession {
     pub(crate) fn resume_draft(&mut self, cx: &mut Context<Self>) {
@@ -299,8 +296,10 @@ impl NewSession {
 
     fn menu_list(&self, menu: Menu, rows: &[Choice], cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
-        let list = mac::menu(p.into()).id("draft-choice-list")
-            .accessibility_id("draft-choice-list").role(Role::ListBox)
+        let list = mac::menu(p.into())
+            .id("draft-choice-list")
+            .accessibility_id("draft-choice-list")
+            .role(Role::ListBox)
             .w(px(if menu == Menu::Agent { 284. } else { 246. }))
             .when_some(self.form.menu_focus.as_ref(), |el, h| el.track_focus(h))
             .on_mouse_down_out(cx.listener(|s, _, w, cx| s.close_menu(false, w, cx)))
@@ -328,7 +327,7 @@ impl NewSession {
             }));
         let mut choices_list = div()
             .id("draft-menu-options")
-            .max_h(px(236.))
+            .max_h(px(240.))
             .overflow_y_scroll()
             .track_scroll(&self.form.scroll);
         for (i, choice) in rows.iter().cloned().enumerate() {
@@ -342,14 +341,30 @@ impl NewSession {
                 None
             };
             choices_list = choices_list.child(
-                mac::menu_item(SharedString::from(id.clone()), text.clone(), p.into(), i == self.form.active, false)
-                    .accessibility_id(id).role(Role::ListBoxOption).aria_selected(selected).focusable(false)
+                mac::menu_item(
+                    SharedString::from(id.clone()),
+                    text.clone(),
+                    p.into(),
+                    i == self.form.active,
+                    false,
+                )
+                    .accessibility_id(id)
+                    .role(Role::ListBoxOption)
+                    .aria_label(text.clone())
+                    .aria_selected(selected)
+                    .focusable(false)
                     .when_some(glyph, |el, t| el.child(t))
                     .child(div().flex_1().min_w_0().truncate().child(text))
                     .when_some(suffix, |el, s| {
                         el.child(mac::shortcut(s, p.into(), i == self.form.active))
                     })
                     .child(mac::check(selected))
+                    .on_mouse_move(cx.listener(move |s, _, _, cx| {
+                        if s.form.active != i {
+                            s.form.active = i;
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         cx.stop_propagation();
                         s.pick(menu, choice.clone(), w, cx);
@@ -446,7 +461,7 @@ impl NewSession {
                 el.child(deferred(
                     anchored()
                         .anchor(Anchor::TopLeft)
-                        .offset(point(px(0.), px(30.)))
+                        .offset(point(px(0.), px(6.)))
                         .snap_to_window_with_margin(px(8.))
                         .child(list),
                 ))
@@ -648,7 +663,8 @@ impl Render for NewSession {
             && chat
             && !self.initial_send_uncertain
             && !draft.read(cx).value().trim().is_empty();
-        let focused = window.last_input_was_keyboard() && draft.read(cx).focus_handle(cx).is_focused(window);
+        let focused = window.last_input_was_keyboard()
+            && draft.read(cx).focus_handle(cx).is_focused(window);
         let mut location = div()
             .flex()
             .flex_wrap()
@@ -745,7 +761,9 @@ impl Render for NewSession {
         let shell = self.shell.clone();
         let close = self.shell.clone();
         let embedded = self.form.embedded;
-        let card = if embedded { div().id("new-session-form") } else {
+        let card = if embedded {
+            div().id("new-session-form")
+        } else {
             mac::dialog("new-session-form", self.t("新会话", "New session").to_owned(), p.into())
         }
             .accessibility_id("new-session-form")
@@ -760,8 +778,8 @@ impl Render for NewSession {
                 card.w(px(
                     (f32::from(window.viewport_size().width) - 40.).clamp(280., 680.)
                 ))
-                .px(px(28.))
-                .py(px(26.))
+                .px(px(20.))
+                .py(px(18.))
                 .max_h((window.viewport_size().height - px(mac::SHEET_TOP + 12.)).max(px(1.)))
                 .overflow_y_scroll()
             })
@@ -772,13 +790,18 @@ impl Render for NewSession {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(18.))
+                            .text_size(px(if embedded { 18. } else { 15. }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(self.t("新会话", "New session")),
                     )
                     .when(!embedded, |bar| {
                         bar.child(
-                            mac::icon_button("new-session-close", self.t("关闭", "Close").to_owned(), p.into(), icon("x", 14., p.muted))
+                            mac::icon_button(
+                                "new-session-close",
+                                self.t("关闭", "Close").to_owned(),
+                                p.into(),
+                                icon("x", 14., p.muted),
+                            )
                                 .accessibility_id("new-session-close")
                                 .on_click(move |_, _, cx| {
                                     let _ = close.update(cx, |s, cx| s.close_picker(cx));
@@ -788,7 +811,7 @@ impl Render for NewSession {
             )
             .child(location)
             .child(
-                div()
+                mac::draft_composer(p.into(), p.composer, focused)
                     .w_full()
                     .min_w_0()
                     .flex()
@@ -796,11 +819,6 @@ impl Render for NewSession {
                     .gap(px(8.))
                     .px(px(14.))
                     .py(px(12.))
-                    .rounded(px(10.))
-                    .bg(p.composer)
-                    .border_1()
-                    .border_color(if focused { p.primary } else { p.border })
-                    .when(focused, |el| mac::focus_ring(el, p.into()))
                     .when(!group, |el| {
                         el.child(
                             div().min_h(px(96.)).child(

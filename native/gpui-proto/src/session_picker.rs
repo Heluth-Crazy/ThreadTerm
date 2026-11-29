@@ -5,8 +5,8 @@ use gpui_kit::*;
 use threadterm_client::protocol::Session;
 
 use super::Shell;
-use threadterm_mac as mac;
 use crate::{icon, sidebar};
+use threadterm_mac as mac;
 
 pub(super) struct SessionPicker {
     all_projects: bool,
@@ -232,9 +232,17 @@ impl Shell {
             };
             let label = SharedString::from(format!("{} · {provider}", session.title));
             let selected = picker.selection == Some(index);
-            let row = mac::menu_item(SharedString::from(format!("pick-{id}")), label, p.into(), selected, false)
+            let row = mac::menu_item(
+                SharedString::from(format!("pick-{id}")),
+                label,
+                p.into(),
+                selected,
+                false,
+            )
                 .accessibility_id(SharedString::from(format!("pick-{id}")))
-                .role(Role::ListBoxOption).aria_selected(selected).focusable(false)
+                .role(Role::ListBoxOption)
+                .aria_selected(selected)
+                .focusable(false)
                 .h(px(31.))
                 .on_click(cx.listener(move |this, _, w, cx| this.choose_session(id.clone(), w, cx)))
                 .child(crate::settings::terminal_icons::mark(
@@ -279,7 +287,8 @@ impl Shell {
         }
         let close = if zh { "关闭" } else { "Close" };
         Some(
-            mac::scrim().id("session-picker-scrim")
+            mac::scrim()
+                .id("session-picker-scrim")
                 .pt(px(top))
                 .px(px(16.))
                 .flex()
@@ -287,8 +296,12 @@ impl Shell {
                 .items_start()
                 .on_click(cx.listener(|s, _, w, cx| s.close_session_picker(w, cx)))
                 .child(
-                    mac::sheet_slide("session-picker-in", mac::dialog("session-picker", title, p.into())
-                        .tab_group().w(px(560.)).max_w_full()
+                    mac::sheet_slide(
+                        "session-picker-in",
+                        mac::dialog("session-picker", title, p.into())
+                        .tab_group()
+                        .w(px(560.))
+                        .max_w_full()
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .flex()
                         .flex_col()
@@ -331,15 +344,16 @@ impl Shell {
                                         .child(title),
                                 )
                                 .child(
-                                    crate::tip(
-                                        crate::icon_button("close-session-picker", "x", &p),
+                                    mac::icon_button(
+                                        "close-session-picker",
                                         close,
+                                        p.into(),
+                                        icon("x", 14., p.muted),
                                     )
-                                    .role(Role::Button)
-                                    .aria_label(close)
-                                    .on_click(
-                                        cx.listener(|s, _, w, cx| s.close_session_picker(w, cx)),
-                                    ),
+                                    .accessibility_id("close-session-picker")
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.close_session_picker(w, cx)
+                                    })),
                                 ),
                         )
                         .child(
@@ -356,8 +370,15 @@ impl Shell {
                                         .border_color(p.border)
                                         .child(
                                             mac::field(p.into())
-                                                .when(window.last_input_was_keyboard() && picker.input.read(cx).focus_handle(cx).is_focused(window),
-                                                    |frame| mac::focus_ring(frame, p.into()))
+                                                .when(
+                                                    window.last_input_was_keyboard()
+                                                        && picker
+                                                            .input
+                                                            .read(cx)
+                                                            .focus_handle(cx)
+                                                            .is_focused(window),
+                                                    |frame| mac::focus_ring(frame, p.into()),
+                                                )
                                                 .child(icon("search", 16., p.muted))
                                                 .child(
                                                     div().flex_1().min_w_0().child(
@@ -372,7 +393,8 @@ impl Shell {
                                 )
                                 .child(div().h(px(8.)).flex_none())
                                 .child(list),
-                        )),
+                        ),
+                    ),
                 )
                 .into_any_element(),
         )

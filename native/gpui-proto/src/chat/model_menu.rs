@@ -1,6 +1,7 @@
 //! One catalogue drives the visible rows, keyboard order and runtime requests.
 use super::{ChatView, MODEL_MENU, UiOption, options};
 use crate::{icon, palette::Palette, store::Store};
+use gpui_kit::base::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -449,32 +450,24 @@ pub(crate) fn trigger<H: Host>(
     let open = host.is_open();
     let provider = source.provider.to_owned();
     let shield = source.repair || !permissions.is_empty();
-    let control = div()
-        .id(H::TRIGGER_ID)
+    let control = threadterm_mac::style_button(
+        Button::new(H::TRIGGER_ID),
+        p.into(),
+        threadterm_mac::ButtonKind::Ghost,
+    )
         .when(open, |el| el.key_context("ChatModelKeys"))
         .track_focus(host.menu().focus(cx))
         .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
             if key(this, event, w, cx) {
                 w.prevent_default();
                 cx.stop_propagation();
-            } else if enabled
-                && !this.is_open()
-                && !event.is_held
-                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-            {
-                toggle(this, w, cx);
-                w.prevent_default();
-                cx.stop_propagation();
             }
         }))
-        .focus_visible(move |s| s.border_2().border_color(p.primary))
         .accessibility_id(H::TRIGGER_ID)
         .role(Role::Button)
-        .aria_label(description)
+        .accessibility_label(description)
         .aria_expanded(open)
         .h(px(28.))
-        .px(px(8.))
-        .rounded(px(6.))
         .flex()
         .items_center()
         .min_w_0()
@@ -483,7 +476,8 @@ pub(crate) fn trigger<H: Host>(
         .text_size(px(12.))
         .text_color(p.muted)
         .when(open, |s| s.bg(p.fill_selected))
-        .when(!enabled, |s| s.opacity(0.55))
+        .disabled(!enabled)
+        .styles(|s| s.disabled(|s| s.opacity(0.45)))
         .when(!open, |s| {
             s.tooltip(move |w, cx| crate::tooltip(tooltip.clone(), w, cx))
         })
@@ -978,18 +972,7 @@ fn model_row<H: Host>(host: &H, row: &Row, layout: Layout, cx: &mut Context<H>) 
         el = el
             .role(Role::Switch)
             .aria_toggled(if on { Toggled::True } else { Toggled::False })
-            .child(
-                div()
-                    .w(px(24.))
-                    .h(px(14.))
-                    .p(px(2.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .when(on, |s| s.justify_end())
-                    .bg(if on { p.primary } else { p.faint })
-                    .child(div().size(px(10.)).rounded_full().bg(p.on_accent)),
-            );
+            .child(threadterm_mac::switch(p.into(), on));
     } else if matches!(row.action, Action::Open(_)) {
         el = el.child(threadterm_mac::menu_ink(icon("chevron-right", 14., p.muted), p.muted, active));
     } else {

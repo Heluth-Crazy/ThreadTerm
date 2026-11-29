@@ -183,37 +183,12 @@ impl ChatView {
         cx: &mut Context<Self>,
         click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
-        let p = self.p;
-        let primary = id == "queue-resume";
-        let focus = self.control_focus(&id, cx);
-        div()
-            .id(SharedString::from(id.clone()))
+        mac::button(SharedString::from(id.clone()), label.to_owned(), self.p.into(), mac::ButtonKind::Default)
+            .track_focus(&self.control_focus(&id, cx))
             .accessibility_id(id)
-            .track_focus(&focus)
-            .focus_visible(move |s| s.border_2().border_color(p.primary))
-            .role(Role::Button)
-            .aria_label(label.to_owned())
-            .h(px(22.))
-            .flex_none()
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.control)
-            .text_size(px(12.))
-            .text_color(p.text)
-            .when(primary, |s| s.bg(p.primary).border_color(p.primary).text_color(p.on_accent))
-            .when(!enabled, |s| s.opacity(0.45))
-            .when(enabled, |s| {
-                s.cursor_pointer()
-                    .hover(move |s| s.bg(if primary { p.primary.opacity(0.9) } else { p.fill_hover }))
-                    .active(move |s| s.bg(if primary { p.primary.opacity(0.8) } else { p.fill_selected }))
-                    .on_click(cx.listener(move |s, _, w, cx| click(s, w, cx)))
-            })
-            .child(label.to_owned())
+            .disabled(!enabled)
+            .h(px(22.)).px(px(8.))
+            .on_click(cx.listener(move |s, _, w, cx| click(s, w, cx)))
             .into_any_element()
     }
 

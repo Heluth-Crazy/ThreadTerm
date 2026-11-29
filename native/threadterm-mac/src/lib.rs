@@ -22,6 +22,8 @@ mod chrome;
 mod tokens;
 pub use chrome::*;
 pub use tokens::*;
+mod chat;
+pub use chat::*;
 
 use gpui_kit::{base::Button, prelude::FluentBuilder as _, *};
 
