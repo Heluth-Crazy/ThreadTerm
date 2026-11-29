@@ -9,10 +9,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
 use threadterm_client::protocol::Session;
+use threadterm_client::protocol::group::Group;
 
-use super::Shell;
+use super::catalogue_rooms::{self, ArchivedRoom};
+use super::sidebar_modes::sidebar_icon as icon; // ux2-icons
+use super::{Palette, Shell};
 use crate::store::operation_id;
-use crate::{icon, tile};
+use crate::tile;
 
 /// `SETTLED_PAGE`.
 const PAGE: usize = 10;
@@ -117,7 +120,313 @@ fn when(updated_at: &str, zh: bool) -> String {
     }
 }
 
+#[derive(Clone)]
+enum ShelfRow {
+    Session(Session),
+    Room(ArchivedRoom),
+}
+
+impl ShelfRow {
+    fn key(&self) -> String {
+        match self {
+            Self::Session(session) => format!("session:{}", session.id),
+            Self::Room(room) => format!("room:{}", room.id),
+        }
+    }
+
+    fn updated_at(&self) -> &str {
+        match self {
+            Self::Session(session) => &session.updated_at,
+            Self::Room(room) => &room.updated_at,
+        }
+    }
+}
+
+fn ordered_shelf_rows(sessions: Vec<Session>, rooms: Vec<ArchivedRoom>) -> Vec<ShelfRow> {
+    let mut rows = sessions
+        .into_iter()
+        .map(ShelfRow::Session)
+        .chain(rooms.into_iter().map(ShelfRow::Room))
+        .collect::<Vec<_>>();
+    rows.sort_by(|a, b| {
+        chrono::DateTime::parse_from_rfc3339(b.updated_at())
+            .ok()
+            .cmp(&chrono::DateTime::parse_from_rfc3339(a.updated_at()).ok())
+            .then(a.key().cmp(&b.key()))
+    });
+    rows
+}
+
 impl Shell {
+    fn render_shelf_row(
+        &self,
+        row: &ShelfRow,
+        zh: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (key, title, updated_at, room, provider) = match row {
+            ShelfRow::Session(session) => (
+                session.id.clone(),
+                session.title.clone(),
+                session.updated_at.clone(),
+                false,
+                session.provider.clone(),
+            ),
+            ShelfRow::Room(room) => (
+                room.id.clone(),
+                room.title.clone(),
+                room.updated_at.clone(),
+                true,
+                String::new(),
+            ),
+        };
+        let target = if room {
+            format!("group:{key}")
+        } else {
+            key.clone()
+        };
+        let restore = target.clone();
+        div()
+            .id(SharedString::from(format!("settled-{target}")))
+            .accessibility_id(format!("settled-{target}"))
+            .role(Role::Button)
+            .aria_label(title.clone())
+            .flex_none()
+            .h(px(28.))
+            .ml(px(10.))
+            .mr(px(22.))
+            .pl(px(36.))
+            .pr(px(10.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill_hover))
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.border_2().border_color(p.primary))
+            .on_click(
+                cx.listener(move |this, _, window, cx| {
+                    this.open_session(target.clone(), window, cx)
+                }),
+            )
+            .child(if room {
+                icon("users", 16., p.muted).into_any_element()
+            } else {
+                tile(&provider, 16., &p).into_any_element()
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(p.muted)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(p.faint)
+                    .child(when(&updated_at, zh)),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("restore-{restore}")))
+                    .accessibility_id(format!("restore-{restore}"))
+                    .role(Role::Button)
+                    .aria_label(if room {
+                        if zh { "恢复群聊" } else { "Restore group" }
+                    } else if zh {
+                        "回到列表"
+                    } else {
+                        "Back to the list"
+                    })
+                    .size(px(22.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(move |s| s.bg(p.fill_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.unsettle(&restore, cx);
+                    }))
+                    .child(icon("undo-2", 12., p.muted)),
+            )
+            .into_any_element()
+    }
+
+    fn archive_machine_id(&self) -> &str {
+        self.machine
+            .as_ref()
+            .map_or("local", |machine| machine.id.as_str())
+    }
+
+    fn observe_room_archive(&mut self, group: &Group) -> bool {
+        if !self.catalogue_state.rooms.observe(group) {
+            return false;
+        }
+        if let Err(error) = catalogue_rooms::record(
+            self.catalogue_preferences_root.as_deref(),
+            self.archive_machine_id(),
+            group,
+        ) {
+            eprintln!("catalogue room archive preference: {error:#}");
+        }
+        true
+    }
+
+    pub(crate) fn record_room_archive(&mut self, group: &Group, cx: &mut Context<Self>) {
+        if !self.observe_room_archive(group) {
+            return;
+        }
+        if group.archived {
+            self.settle_notice = Some((
+                vec![format!("group:{}", group.summary.id)],
+                if self.zh {
+                    format!("已归档群聊「{}」", group.summary.title)
+                } else {
+                    format!("Archived group “{}”", group.summary.title)
+                },
+            ));
+            self.settle_notice_task = Some(cx.spawn(async move |shell, cx| {
+                cx.background_executor().timer(Duration::from_secs(6)).await;
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.settle_notice = None;
+                    cx.notify();
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    fn archived_rooms(&self) -> Vec<ArchivedRoom> {
+        self.catalogue_state
+            .rooms
+            .entries
+            .iter()
+            .cloned()
+            .into_iter()
+            .filter(|room| {
+                self.catalogue_state
+                    .scope_project
+                    .as_ref()
+                    .is_none_or(|id| room.project_id.as_ref() == Some(id))
+            })
+            .collect()
+    }
+
+    /// Shared, scope-aware count for the archive shelf and session-mode empty state.
+    pub(super) fn catalogue_archived_count(&self, cx: &App) -> usize {
+        ordered_shelf_rows(self.settled(cx), self.archived_rooms()).len()
+    }
+
+    fn restore_room(&mut self, id: String, cx: &mut Context<Self>) {
+        self.set_room_archive(id, false, cx);
+    }
+
+    /// Archive a room from any sidebar projection. The room operation retains
+    /// all member transports, matching session archive semantics.
+    pub(super) fn archive_room(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.set_room_archive(id.to_owned(), true, cx);
+    }
+
+    fn set_room_archive(&mut self, id: String, archived: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.store.read(cx).client() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                let group: Group = client
+                    .call("group.read", json!({"id": id, "limit": 1}))
+                    .await?;
+                client
+                    .call::<Group>(
+                        "group.archive",
+                        json!({
+                            "id": group.summary.id,
+                            "archived": archived,
+                            "expectedRevision": group.revision,
+                            "operationId": operation_id(),
+                        }),
+                    )
+                    .await
+            }
+            .await;
+            let _ = this.update(cx, |shell, cx| match result {
+                Ok(group) => {
+                    shell.record_room_archive(&group, cx);
+                    shell.store.update(cx, |store, cx| store.reload_soon(cx));
+                    cx.notify();
+                }
+                Err(error) => shell.show_issue(format!("{id} · {error}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Reconcile local room shelf receipts after a restart. `group.list` omits
+    /// archived rooms, so member-session group IDs and prior receipts are read
+    /// individually to retain their real archived state.
+    pub(super) fn refresh_archived_rooms(&mut self, cx: &mut Context<Self>) {
+        if self.catalogue_state.rooms.hydrated {
+            return;
+        }
+        if self.store.read(cx).client().is_none() {
+            return;
+        }
+        let root = self.catalogue_preferences_root.clone();
+        let machine = self.archive_machine_id().to_owned();
+        self.catalogue_state
+            .rooms
+            .hydrate(root.as_deref(), &machine);
+        let cached: HashSet<_> = self
+            .catalogue_state
+            .rooms
+            .entries
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        let active: HashSet<_> = self.groups.iter().map(|room| room.id.as_str()).collect();
+        let mut unknown = cached;
+        unknown.extend(
+            self.sessions
+                .iter()
+                .filter_map(|s| s.group.as_ref())
+                .filter(|g| !active.contains(g.id.as_str()))
+                .map(|g| g.id.clone()),
+        );
+        self.check_room_archives(unknown.into_iter(), cx);
+    }
+
+    pub(super) fn check_room_archives(
+        &mut self,
+        ids: impl Iterator<Item = String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.store.read(cx).client() else {
+            return;
+        };
+        for id in ids {
+            let client = client.clone();
+            cx.spawn(async move |shell, cx| {
+                if let Ok(group) = client
+                    .call::<Group>("group.read", json!({"id": id,"limit":1}))
+                    .await
+                {
+                    let _ = shell.update(cx, |shell, cx| {
+                        if shell.observe_room_archive(&group) {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+    }
     /// Settled sessions whose project is shown, newest first; delegates stay with their parent.
     fn settled(&self, cx: &App) -> Vec<Session> {
         let store = self.store.read(cx);
@@ -278,6 +587,11 @@ impl Shell {
 
     /// Restore an archived group to the tree without changing its processes.
     pub(super) fn unsettle(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(room_id) = id.strip_prefix("group:") {
+            self.settle_notice = None;
+            self.restore_room(room_id.to_owned(), cx);
+            return;
+        }
         let ids = self
             .settle_notice
             .as_ref()
@@ -316,15 +630,16 @@ impl Shell {
     pub(super) fn render_settled(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
-        let settled = self.settled(cx);
+        let rows = ordered_shelf_rows(self.settled(cx), self.archived_rooms());
+        let total = rows.len();
+        let more = total.saturating_sub(self.settled_shown);
         let open = self.settled_open;
         let shown = self.settled_shown;
-        let more = settled.len().saturating_sub(shown);
         div()
             .flex_none()
             .flex()
             .flex_col()
-            .when(!settled.is_empty(), |this| {
+            .when(total > 0, |this| {
                 this.child(
                     div()
                         .id("settled-head")
@@ -374,7 +689,7 @@ impl Shell {
                         .child(
                             div()
                                 .text_color(p.faint)
-                                .child(SharedString::from(settled.len().to_string())),
+                                .child(SharedString::from(total.to_string())),
                         ),
                 )
                 .when(open, |this| {
@@ -385,87 +700,11 @@ impl Shell {
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .children(settled.iter().take(shown).map(|session| {
-                                let (open_id, restore_id) =
-                                    (session.id.clone(), session.id.clone());
-                                let active = self.active.as_deref() == Some(session.id.as_str());
-                                div()
-                                    .id(SharedString::from(format!("settled-{}", session.id)))
-                                    .accessibility_id(format!("settled-{}", session.id))
-                                    .role(Role::Button)
-                                    .aria_label(session.title.clone())
-                                    .flex_none()
-                                    .h(px(28.))
-                                    .ml(px(10.))
-                                    .mr(px(22.))
-                                    .pl(px(36.))
-                                    .pr(px(10.))
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .cursor_pointer()
-                                    .when(active, |this| this.bg(p.fill_selected))
-                                    .when(!active, |this| this.hover(move |s| s.bg(p.fill_hover)))
-                                    .active(move |s| s.bg(p.fill_selected))
-                                    .focusable()
-                                    .tab_stop(true)
-                                    .focus_visible(move |s| s.border_2().border_color(p.primary))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_session(open_id.clone(), window, cx)
-                                    }))
-                                    .child(tile(&session.provider, 16., &p))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(12.5))
-                                            .text_color(p.muted)
-                                            .child(SharedString::from(session.title.clone())),
-                                    )
-                                    .child(
-                                        div().text_size(px(11.)).text_color(p.faint).child(
-                                            SharedString::from(when(&session.updated_at, zh)),
-                                        ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "restore-{}",
-                                                session.id
-                                            )))
-                                            .accessibility_id(format!("restore-{}", session.id))
-                                            .role(Role::Button)
-                                            .aria_label(if zh {
-                                                "回到列表"
-                                            } else {
-                                                "Back to the list"
-                                            })
-                                            .size(px(22.))
-                                            .rounded(px(5.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .hover(move |s| s.bg(p.fill_hover))
-                                            .tooltip(move |window, cx| {
-                                                crate::tooltip(
-                                                    if zh {
-                                                        "回到列表"
-                                                    } else {
-                                                        "Back to the list"
-                                                    },
-                                                    window,
-                                                    cx,
-                                                )
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.unsettle(&restore_id, cx);
-                                            }))
-                                            .child(icon("undo-2", 12., p.muted)),
-                                    )
-                            }))
+                            .children(
+                                rows.iter()
+                                    .take(shown)
+                                    .map(|row| self.render_shelf_row(row, zh, p, cx)),
+                            )
                             .when(more > 0, |this| {
                                 let next = more.min(PAGE);
                                 this.child(
@@ -565,7 +804,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{group, working};
+    use super::{ArchivedRoom, ShelfRow, group, ordered_shelf_rows, working};
     use threadterm_client::protocol::Session;
 
     fn session(id: &str, extra: serde_json::Value) -> Session {
@@ -630,5 +869,36 @@ mod tests {
             "x",
             serde_json::json!({"mode": "terminal", "status": "running"})
         )));
+    }
+
+    #[test]
+    fn archive_shelf_mixes_rooms_and_session_roots_by_newest_activity_before_paging() {
+        let sessions = vec![
+            session(
+                "older-session",
+                serde_json::json!({"updatedAt":"2026-11-28T10:00:00Z"}),
+            ),
+            session(
+                "newer-session",
+                serde_json::json!({"updatedAt":"2026-11-28T12:00:00Z"}),
+            ),
+        ];
+        let rooms = vec![ArchivedRoom {
+            id: "room".into(),
+            title: "Release room".into(),
+            project_id: None,
+            worktree_path: None,
+            updated_at: "2026-11-28T11:00:00Z".into(),
+        }];
+        let ordered = ordered_shelf_rows(sessions, rooms);
+        assert_eq!(
+            ordered.iter().map(ShelfRow::key).collect::<Vec<_>>(),
+            vec![
+                "session:newer-session",
+                "room:room",
+                "session:older-session"
+            ]
+        );
+        assert_eq!(ordered.into_iter().take(2).count(), 2);
     }
 }

@@ -92,7 +92,6 @@ impl Shell {
                 self.open_session_browser(window, cx);
             }
             (false, false, "k") => self.open_command(window, cx),
-            (false, false, "p") => self.show_file_finder(window, cx),
             _ => return self.sidebar_shortcut(event, window, cx),
         }
         cx.stop_propagation();

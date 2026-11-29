@@ -5,6 +5,7 @@
 //! anchor and owns Escape handling; this component owns its click-outside close.
 
 use super::*;
+use super::sidebar_modes::sidebar_icon as icon; // ux2-icons
 use serde_json::json;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +46,12 @@ impl Shell {
             .cloned()
             .collect();
         let selected = self.catalogue_state.scope_project.clone();
+        let all_projects = match (selected.is_some(), zh) {
+            (true, true) => "显示全部项目",
+            (true, false) => "Show all projects",
+            (false, true) => "全部项目",
+            (false, false) => "All projects",
+        };
         let auto_settle_days = self
             .store
             .read(cx)
@@ -60,13 +67,16 @@ impl Shell {
                 .id(id.clone())
                 .accessibility_id(id)
                 .role(Role::MenuItem)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |s| s.border_2().border_color(p.primary))
                 .aria_label(label.clone())
                 .h(px(24.))
                 .px(px(8.))
                 .rounded(px(5.))
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(9.))
                 .cursor_pointer()
                 .when(selected, move |element| element.bg(p.fill_selected))
                 .hover(move |element| element.bg(p.fill_hover))
@@ -123,21 +133,17 @@ impl Shell {
                         .child(
                             row(
                                 "catalog-scope-all".into(),
-                                if zh { "全部项目" } else { "All projects" }.into(),
+                                all_projects.into(),
                                 selected.is_none(),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.catalogue_state.scope_project = None;
-                                this.catalogue_state.scope_open = false;
-                                this.catalogue_state.tree_scroll.scroll_to_item(0);
-                                cx.notify();
+                                this.set_catalogue_scope_project(None, cx);
                             }))
-                            .child(icon("folder", 14., p.muted))
-                            .child(if zh {
-                                "全部项目"
-                            } else {
-                                "All projects"
-                            }),
+                            .child(
+                                icon("folder", 14., p.muted)
+                                    .when(zh, |icon| icon.relative().top(px(-1.))),
+                            )
+                            .child(all_projects),
                         )
                         .children(active_projects.iter().map(|project| {
                             let project_id = project.id.clone();
@@ -149,14 +155,12 @@ impl Shell {
                                 is_selected,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.catalogue_state.scope_project = Some(project_id.clone());
-                                this.catalogue_state.scope_open = false;
-                                this.catalogue_state.tree_scroll.scroll_to_item(0);
-                                cx.notify();
+                                this.set_catalogue_scope_project(Some(project_id.clone()), cx);
                             }))
                             .child(icon("folder", 14., p.muted))
                             .child(div().min_w_0().truncate().child(project_name))
                         }))
+                        .when(self.catalogue_state.mode == super::sidebar_modes::SidebarMode::Worktree, |menu| menu
                         .child(divider())
                         .child(
                             div()
@@ -222,6 +226,7 @@ impl Shell {
                             } else {
                                 "Expand all"
                             }),
+                        )
                         )
                         .child(divider())
                         .child(

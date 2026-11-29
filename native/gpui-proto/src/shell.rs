@@ -20,9 +20,14 @@ mod workbench_landing;
 
 mod browser_feedback;
 mod catalogue;
+mod catalogue_room_menu; // ux2-b
+mod catalogue_cards; // ux2-b
+mod catalogue_checkout; // ux2-b
+pub mod sidebar_modes; // ux2-b
 mod catalogue_progress; // ux-w1
 mod catalogue_archive; // ux-w1
 mod catalogue_preferences;
+mod catalogue_rooms; // ux2-b · locally persisted archived room shelf entries
 mod catalogue_scope_menu;
 mod sidebar_chrome;
 pub use sidebar_views::SidebarView;
@@ -225,7 +230,6 @@ pub struct Shell {
     runs: run::RunState,
     panes: workspace::Panes,
     detail_state: details::DetailState,
-    sidebar_views: sidebar_views::SidebarViews, // ux-w1
     catalogue_state: catalogue::CatalogueState,
     /// Native-profile directory for durable catalogue presentation choices.
     /// Fixtures deliberately leave this unset and never read or write user state.
@@ -307,7 +311,6 @@ impl Shell {
                         StoreEvent::Runtime(event) => {
                             this.consider_turn_review(event,window,cx);
                             this.notify(event, window, cx);
-                            this.sidebar_views.runtime_event(event, &this.sessions, cx);
                             if event.event == "state.changed" && event.data["kind"] == "git" {
                                 this.invalidate_header_git(
                                     event.data["projectId"].as_str(),
@@ -454,8 +457,7 @@ impl Shell {
             runs: Default::default(),
             panes: workspace::Panes::new(cx),
             detail_state: Default::default(),
-            sidebar_views: Default::default(), // ux-w1
-            catalogue_state: catalogue::CatalogueState::with_recent(catalogue_preferences.recent, cx),
+            catalogue_state: catalogue::CatalogueState::new(catalogue_preferences.machine("local"), cx),
             catalogue_preferences_root,
             mru: Default::default(),
             previous_focus: None,
@@ -723,6 +725,12 @@ impl Shell {
         self.link = store.link.clone();
         self.projects = store.projects.clone();
         self.sessions = store.sessions.clone();
+        // ux2-b: a group.list membership change can originate in another window.
+        let new_rooms: HashSet<_> = store.groups.iter().map(|g| g.id.as_str()).collect();
+        let removed_rooms: Vec<_> = self.groups.iter().filter(|g| !new_rooms.contains(g.id.as_str()))
+            .map(|g| g.id.clone()).chain(self.catalogue_state.rooms.entries.iter()
+                .filter(|g| new_rooms.contains(g.id.as_str()) && self.groups.iter().all(|old| old.id != g.id))
+                .map(|g| g.id.clone())).collect();
         self.groups = store.groups.clone();
         self.trees = store.trees.clone();
         self.visibility = store.visibility.clone();
@@ -732,6 +740,18 @@ impl Shell {
         let palette = crate::settings::theme::resolve(&store.settings, matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark));
         let loaded = store.loaded;
         if loaded && !self.fixture {
+            // ux2-b: only a confirmed catalogue can invalidate a saved scope.
+            if let Some(id) = self.catalogue_state.scope_project.as_deref()
+                && (!self.projects.iter().any(|p| p.id == id)
+                    || self.visibility.get(&("project".into(), id.to_owned())).is_some_and(|v| v != "active"))
+            {
+                self.set_catalogue_scope_project(None, cx);
+            }
+            if self.catalogue_state.rooms.hydrated {
+                self.check_room_archives(removed_rooms.into_iter(), cx);
+            } else {
+                self.refresh_archived_rooms(cx);
+            } // ux2-b
             self.zh = zh;
             self.sync_terminal_views(cx);
             if let Some((browser, _)) = &self.browser {
@@ -802,7 +822,6 @@ impl Shell {
 
     fn set_palette(&mut self, p: Palette, cx: &mut Context<Self>) {
         self.p = p;
-        self.sidebar_views.set_palette(p, cx); // ux-w1
         for draft in self.picker.iter().cloned().chain(self.landing.as_ref().map(|l| l.read(cx).draft.clone())) { // ux-w3
             draft.update(cx, |d, cx| d.set_colors(p, self.zh, cx));
         }
@@ -972,19 +991,7 @@ impl Shell {
         self.choosing_folder = false;
         self.visible_room(Some(&id), cx);
         self.page = Page::Session;
-        if let Some(project_id) = self
-            .sessions
-            .iter()
-            .find(|session| session.id == id)
-            .and_then(|session| session.project_id.clone())
-            && self.closed_projects.remove(&project_id)
-        {
-            self.persist_catalogue_fold(
-                catalogue_preferences::FoldKind::Project,
-                &project_id,
-                true,
-            );
-        }
+        self.reveal_sidebar_conversation(&id); // ux2-b
         if !self.tabs.contains(&id) {
             self.tabs.push(id.clone());
         }
@@ -1403,7 +1410,7 @@ impl Shell {
     fn covered(&self) -> bool {
         self.settings_dialog.is_some() || self.menu.is_some() || self.machine_switcher_open
             || self.dialog.is_some()
-            || self.notifications_open || self.catalogue_state.scope_open
+            || self.notifications_open || self.catalogue_state.scope_open || self.catalogue_state.room_menu.is_some() // ux2-b
             || self.command.is_some()
             || self.header_branch.is_some()
             || self.overview_overlay_open()
@@ -1555,7 +1562,6 @@ impl Render for Shell {
         if let Some(id) = self.pending_open.take() {
             self.open_session(id, window, cx);
         }
-        self.prepare_sidebar_view(window, cx); // ux-w1
         self.sync_header_git(cx);
         self.sync_default_run(cx);
         self.sync_terminal_preview_servers(cx);
@@ -1725,7 +1731,7 @@ impl Render for Shell {
                 .child(if self.zh { "从左侧选择一个会话，或新建对话" } else { "Pick a session on the left, or start a chat" })
                 .into_any_element(),
         } };
-        let menu = self.render_menu(window, cx);
+        let menu = self.room_menu(cx).or_else(|| self.render_menu(window, cx)); // ux2-b
         let dialog = self.render_dialog(window, cx);
         let issue = self.render_issue();
         let primary = if on_session {
@@ -1813,6 +1819,7 @@ impl Render for Shell {
             .relative()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.remember_focus(window, cx);
+                if this.room_menu_key(event, window, cx) { return; } // ux2-b
                 if this.panel_layout_shortcut(event,window,cx) {return;}
                 if this.catalogue_menu_key(event, window, cx) { return; } // ux-w1
                 if !this.covered() && this.entry_shortcut(event, window, cx) { return; } // ux-w1
