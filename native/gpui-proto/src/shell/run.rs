@@ -96,6 +96,8 @@ pub struct RunState {
     menu: Option<RunMenu>,
     last_entries: BTreeMap<RunScope, RunEntry>,
     default_entries: BTreeMap<RunScope, RunEntry>,
+    default_lookup: Option<RunScope>,
+    default_generation: u64,
     next_ticket: u64,
     search: Option<RunSearch>,
     start_ticket: u64,
@@ -313,6 +315,9 @@ impl RunState {
     /// Scope changes invalidate every result whose user intent belonged to the
     /// former project/worktree, including an A → B → A return.
     pub(super) fn scope_changed(&mut self) {
+        self.default_generation = self.default_generation.wrapping_add(1);
+        self.default_lookup = None;
+        self.default_entries.clear();
         self.next_ticket += 1;
         self.start_ticket += 1;
         self.control_ticket += 1;
@@ -649,7 +654,7 @@ impl Shell {
             _sub: sub,
         });
         let ticket = self.runs.menu.as_ref().unwrap().ticket;
-        self.load_run_entries(scope, ticket, cx);
+        self.load_run_entries(scope, Some(ticket), cx);
         // Recent command IDs reorder the catalogue when available. The
         // catalogue itself remains usable while this secondary request loads.
         self.load_recent_runs(self.runs.menu.as_ref().unwrap().scope.clone(), cx);
@@ -869,7 +874,21 @@ impl Shell {
         .detach();
     }
 
-    fn load_run_entries(&mut self, scope: RunScope, ticket: u64, cx: &mut Context<Self>) {
+    pub(super) fn sync_default_run(&mut self, cx: &mut Context<Self>) {
+        let Some(scope) = RunScope::current(self) else { return };
+        if self.runs.default_lookup.as_ref() == Some(&scope)
+            || self.runs.last_entries.contains_key(&scope)
+            || self.last_run_from_sessions(&scope).is_some()
+            || self.store.read(cx).client().is_none()
+        {
+            return;
+        }
+        self.runs.default_lookup = Some(scope.clone());
+        self.load_run_entries(scope, None, cx);
+    }
+
+    fn load_run_entries(&mut self, scope: RunScope, menu_ticket: Option<u64>, cx: &mut Context<Self>) {
+        let generation = self.runs.default_generation;
         let store = self.store.read(cx);
         let saved = store.request(
             "quickLaunch.list",
@@ -905,17 +924,32 @@ impl Shell {
                 }
             };
             let _ = this.update(cx, |this, cx| {
-                if !this.runs.matches(&scope, ticket) {
+                if let Some(ticket) = menu_ticket {
+                    if !this.runs.matches(&scope, ticket) {
+                        return;
+                    }
+                } else if generation != this.runs.default_generation
+                    || this.runs.default_lookup.as_ref() != Some(&scope)
+                {
+                    return;
+                }
+                if let Ok(entries) = &result {
+                    if let Some(default) = default_dev_entry(entries) {
+                        this.runs.default_entries.insert(scope.clone(), default);
+                    } else {
+                        this.runs.default_entries.remove(&scope);
+                    }
+                    if menu_ticket.is_some() && this.runs.default_lookup.as_ref() == Some(&scope) {
+                        this.runs.default_generation = this.runs.default_generation.wrapping_add(1);
+                    }
+                }
+                if menu_ticket.is_none() {
+                    cx.notify();
                     return;
                 }
                 this.runs.menu.as_mut().unwrap().view = match result {
                     Err(reason) => RunMenuView::LookupFailed(reason),
                     Ok(mut entries) => {
-                        if let Some(default) = default_dev_entry(&entries) {
-                            this.runs.default_entries.insert(scope.clone(), default);
-                        } else {
-                            this.runs.default_entries.remove(&scope);
-                        }
                         let recent = this
                             .runs
                             .recents
@@ -1975,7 +2009,7 @@ impl Shell {
                                         ticket,
                                         view: RunMenuView::Loading,
                                     });
-                                    this.load_run_entries(scope.clone(), ticket, cx);
+                                    this.load_run_entries(scope.clone(), Some(ticket), cx);
                                     cx.notify();
                                 }
                             }))

@@ -194,6 +194,9 @@ enum PaneFocus {
 }
 
 impl Panes {
+    pub(super) fn leave_fullscreen(&mut self) {
+        self.fullscreen = None;
+    }
     pub(super) fn new(cx: &mut Context<Shell>) -> Self {
         Self {
             active_tab_focus: Some(cx.focus_handle()),
@@ -837,7 +840,7 @@ impl Shell {
                                     .bg(p.primary)
                                     .hover(move |row| row.bg(p.primary))
                                     .on_click(cx.listener(
-                                        |this, _, _, cx| {
+                                        |this, _, window, cx| {
                                             if this.fullscreen {
                                                 this.fullscreen = false;
                                                 this.panes.fullscreen = None;
@@ -846,6 +849,11 @@ impl Shell {
                                                 this.fullscreen = true;
                                             }
                                             this.panes.menu = None;
+                                            // The menu's opener disappears in fullscreen.
+                                            // Give Escape a live focus target in the new layout.
+                                            this.overlay_visible = false;
+                                            this.previous_focus = None;
+                                            this.focus.focus(window, cx);
                                             cx.notify();
                                         },
                                     )),

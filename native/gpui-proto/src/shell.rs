@@ -1465,6 +1465,7 @@ impl Render for Shell {
         }
         self.sync_panel_if_needed(window, cx);
         self.sync_header_git(cx);
+        self.sync_default_run(cx);
         self.sync_terminal_preview_servers(cx);
         self.sync_browser_scope(window, cx);
         self.update_overlay_focus(window, cx);
@@ -1653,6 +1654,16 @@ impl Render for Shell {
                     cx.notify();
                     return;
                 }
+                if key == "escape" && this.fullscreen && !this.covered()
+                    && !this.shortcut_belongs_to_control(window, cx)
+                {
+                    this.fullscreen = false;
+                    this.panes.leave_fullscreen();
+                    this.focus_session(window, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "tab"
                     && event.keystroke.modifiers.control
                     && !this.covered()
@@ -1706,12 +1717,6 @@ impl Render for Shell {
                 this.remember_focus(window, cx);
                 if let Some((browser, _)) = &this.browser {
                     browser.read(cx).take_keyboard();
-                }
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if this.fullscreen && event.keystroke.key == "escape" {
-                    this.fullscreen = false;
-                    cx.notify();
                 }
             }))
             .child(
