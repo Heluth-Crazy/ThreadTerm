@@ -822,7 +822,7 @@ impl Render for TerminalView {
                                     .child(copy)
                                     .child(mac::shortcut("Ctrl+C", tokens, false))
                                     .on_click(cx.listener(|view, _, _, cx| {
-                                        view.copy(!view.ended, cx);
+                                        view.copy(false, cx);
                                         view.context_menu = None;
                                         cx.notify();
                                     })),
