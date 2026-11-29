@@ -196,18 +196,6 @@ impl Shell {
             .pl(px(10.))
             .flex()
             .items_center()
-            .when(self.sidebar_collapsed, |bar| {
-                bar.child(
-                    tip(
-                        icon_button("show-sidebar", "panel-left", &p),
-                        if zh { "显示侧栏" } else { "Show sidebar" },
-                    )
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.sidebar_collapsed = false;
-                        cx.notify();
-                    })),
-                )
-            })
             .child(
                 div()
                     .id("back")

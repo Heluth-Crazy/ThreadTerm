@@ -5,7 +5,8 @@
 //! late receipt cannot replace newer user state.
 
 use super::queue::{RemoveFailure, remove_failure};
-use super::{DraftRestoreAction, draft_restore_action, group_delivery_parts, unseen_older_items};
+use super::{DraftRestoreAction, PendingSend, draft_restore_action, group_delivery_parts, retry_params, unseen_older_items};
+use std::collections::HashSet;
 use threadterm_client::protocol::ChatItem;
 
 fn item(id: &str) -> ChatItem {
@@ -52,6 +53,26 @@ fn failed_send_merges_the_submitted_and_newer_drafts() {
     // This is the same merge used by `finish_send_receipt` ->
     // `restore_failed_send`: typing while the request is outstanding survives.
     assert_eq!(super::attachments::join_drafts("sent text", "next draft"), "sent text\n\nnext draft");
+}
+
+#[test]
+fn retry_reuses_the_exact_payload_and_operation_id() {
+    let pending = PendingSend {
+        display: "original draft".into(),
+        text: "serialized original".into(),
+        images: Vec::new(),
+        mentions: Vec::new(),
+        context_ids: HashSet::new(),
+        queued: false,
+        resume: false,
+        operation_id: "same-operation".into(),
+        error: "transport closed".into(),
+    };
+    let body = retry_params("session-a", &pending, 7);
+    assert_eq!(body["sessionId"], "session-a");
+    assert_eq!(body["text"], "serialized original");
+    assert_eq!(body["operationId"], "same-operation");
+    assert_eq!(body["leaseEpoch"], 7);
 }
 
 #[test]

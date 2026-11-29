@@ -100,7 +100,7 @@ pub struct SessionDelegation {
 }
 
 /// A turn's captured change: checkpoints before and after it and how many files differ.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)] // ux-w3: Turn retains the captured review range.
 #[serde(rename_all = "camelCase")]
 pub struct ChatTurnReview {
     pub from: String,
@@ -176,6 +176,7 @@ pub struct ProviderCapability {
     pub install: Option<Value>,
     #[serde(rename = "signIn")]
     pub sign_in: Option<Value>,
+    pub remote_sign_in: Option<Value>, // ux-w3: prefer the remote command on paired computers.
     pub homepage: Option<String>,
 }
 

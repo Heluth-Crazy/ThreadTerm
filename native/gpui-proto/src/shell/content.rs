@@ -407,6 +407,20 @@ impl Shell {
         self.open_content_at(Content::File { path }, location, w, cx);
     }
 
+    /// The sidebar file list can pin a document as it opens it. The content
+    /// editor is the authoritative workbench for the right-hand tab, while
+    /// the ordinary workspace workbench might not exist at all.
+    pub(super) fn pin_content_document(&mut self, path: String, cx: &mut Context<Self>) {
+        let editor = self
+            .active
+            .as_ref()
+            .and_then(|id| self.content.sessions.get(id))
+            .and_then(|state| state.editor.as_ref().map(|(editor, _)| editor.clone()));
+        if let Some(editor) = editor {
+            editor.update(cx, |editor, cx| editor.pin_document_if_unpinned(path, cx));
+        }
+    }
+
     pub(super) fn open_external_document(
         &mut self,
         path: String,
@@ -1040,7 +1054,13 @@ mod tests {
         pane.select(file.clone());
         pane.select_details(None);
         pane.select_details(None);
-        assert_eq!(pane.items.iter().filter(|item| *item == &Content::Details).count(), 1);
+        assert_eq!(
+            pane.items
+                .iter()
+                .filter(|item| *item == &Content::Details)
+                .count(),
+            1
+        );
         assert_eq!(pane.selected(), Some(&Content::Details));
         let (previous, _) = pane.close_details();
         assert_eq!(previous, Some(file.clone()));

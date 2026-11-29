@@ -48,19 +48,13 @@ pub(super) fn remove_failure(code: Option<&str>, message: &str) -> RemoveFailure
 
 impl Queue {
     fn status(&self, zh: bool, running: bool) -> Option<&'static str> {
-        let labels = match self.blocked.as_deref() {
+        let labels = match self.blocked.as_deref().or(self.pause_reason.as_deref()) {
             Some("approval") => ("Waiting for your approval", "等待你批准"),
+            Some("question") | Some("answer") | Some("userInput") | Some("elicitation") => ("Waiting for your answer", "等待你回答"),
+            _ if self.paused => ("Queue paused", "队列已暂停"),
             Some("plan") => ("Waiting for your plan review", "等待你审阅计划"),
             Some("working") if !running => ("Agent is still working", "代理仍在运行"),
             Some("unavailable") => ("Sending is unavailable", "暂时无法发送"),
-            _ if self.paused => match self.pause_reason.as_deref() {
-                Some("stopped") => ("Paused after stopping", "停止后已暂停"),
-                Some("failed") => ("Paused after a send failed", "发送失败，已暂停"),
-                Some("restarted") => ("Paused after runtime restart", "运行时重启后已暂停"),
-                Some("disconnected") => ("Paused after disconnecting", "连接断开后已暂停"),
-                Some("user") => ("Paused manually", "已手动暂停"),
-                _ => ("Paused", "已暂停"),
-            },
             _ => return None,
         };
         Some(if zh { labels.1 } else { labels.0 })
@@ -190,9 +184,13 @@ impl ChatView {
         click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
         let p = self.p;
+        let primary = id == "queue-resume";
+        let focus = self.control_focus(&id, cx);
         div()
             .id(SharedString::from(id.clone()))
             .accessibility_id(id)
+            .track_focus(&focus)
+            .focus_visible(move |s| s.border_2().border_color(p.primary))
             .role(Role::Button)
             .aria_label(label.to_owned())
             .h(px(22.))
@@ -207,9 +205,13 @@ impl ChatView {
             .bg(p.control)
             .text_size(px(12.))
             .text_color(p.text)
+            .when(primary, |s| s.bg(p.primary).border_color(p.primary).text_color(p.on_accent))
             .when(!enabled, |s| s.opacity(0.45))
             .when(enabled, |s| {
-                s.cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(move |s, _, w, cx| click(s, w, cx)))
+                s.cursor_pointer()
+                    .hover(move |s| s.bg(if primary { p.primary.opacity(0.9) } else { p.fill_hover }))
+                    .active(move |s| s.bg(if primary { p.primary.opacity(0.8) } else { p.fill_selected }))
+                    .on_click(cx.listener(move |s, _, w, cx| click(s, w, cx)))
             })
             .child(label.to_owned())
             .into_any_element()
@@ -223,6 +225,16 @@ impl ChatView {
         let say = |en, cn| if zh { cn } else { en };
         let enabled = self.writable(cx) && self.queue_controls.busy.is_none();
         let paused = self.queue.paused;
+        let reason = if self.queue.blocked.as_deref() == Some("approval")
+            && self
+                .turns
+                .iter()
+                .any(|turn| turn.approvals.iter().any(|request| request.status == "pending" && matches!(request.interaction.as_str(), "question" | "userInput" | "elicitation")))
+        {
+            Some(if zh { "等待你回答" } else { "Waiting for your answer" })
+        } else {
+            self.queue.status(zh, self.active_turn(cx).is_some())
+        };
         let header = div()
             .flex()
             .items_center()
@@ -233,16 +245,18 @@ impl ChatView {
             } else {
                 format!("Queued ({})", self.queue.items.len())
             }))
-            .when_some(self.queue.status(zh, self.active_turn(cx).is_some()), |s, reason| {
+            .when_some(reason, |s, reason| {
                 s.child(div().text_size(px(12.)).text_color(p.muted).child(reason))
             })
-            .child(self.queue_button(
-                "queue-pause-resume".into(),
-                if paused { say("Resume queue", "恢复队列") } else { say("Pause queue", "暂停队列") },
-                enabled && (!paused || self.queue.blocked.as_deref() != Some("unavailable")),
-                cx,
-                move |s, _, cx| s.change_queue(if paused { "resume" } else { "pause" }, String::new(), json!({}), cx),
-            ));
+            .when(paused, |header| {
+                header.child(self.queue_button(
+                    "queue-resume".into(),
+                    say("Resume queue", "恢复队列"),
+                    enabled && !self.stopped(cx),
+                    cx,
+                    move |s, _, cx| s.change_queue("resume", String::new(), json!({}), cx),
+                ))
+            });
         let mut rows = div().id("queue-items").mt(px(8.)).max_h(px(200.)).overflow_y_scroll().flex().flex_col().gap(px(4.));
         for (at, item) in self.queue.items.iter().enumerate() {
             let base = div().flex_none().border_t_1().border_color(p.border).pt(px(4.));
@@ -298,23 +312,25 @@ impl ChatView {
             } else if failed.is_some() {
                 say("Retry", "重试")
             } else {
-                say("Delete", "删除")
+                say("Withdraw", "撤回")
             };
             actions = actions.child(self.queue_button(format!("unqueue-{id}"), label, can_change, cx, move |s, _, cx| {
                 s.change_queue("remove", id.clone(), json!({}), cx)
             }));
-            for (key, label, index) in [
-                ("up", say("Up", "上移"), at.checked_sub(1)),
-                ("down", say("Down", "下移"), (at + 1 < self.queue.items.len()).then_some(at + 1)),
-            ] {
-                let id = item.id.clone();
-                actions = actions.child(self.queue_button(
-                    format!("{key}-{id}"),
-                    label,
-                    can_change && index.is_some(),
-                    cx,
-                    move |s, _, cx| s.change_queue("move", id.clone(), json!({"toIndex":index}), cx),
-                ));
+            if self.queue.items.len() > 1 {
+                for (key, label, index) in [
+                    ("up", say("Up", "上移"), at.checked_sub(1)),
+                    ("down", say("Down", "下移"), (at + 1 < self.queue.items.len()).then_some(at + 1)),
+                ] {
+                    let id = item.id.clone();
+                    actions = actions.child(self.queue_button(
+                        format!("{key}-{id}"),
+                        label,
+                        can_change && index.is_some(),
+                        cx,
+                        move |s, _, cx| s.change_queue("move", id.clone(), json!({"toIndex":index}), cx),
+                    ));
+                }
             }
             if self.queue.blocked.is_none() {
                 let id = item.id.clone();
@@ -365,7 +381,7 @@ impl ChatView {
                 .id("chat-queue")
                 .role(Role::Group)
                 .w_full()
-                .max_w(px(920.))
+                .max_w(px(760.))
                 .flex_none()
                 .rounded(px(14.))
                 .border_1()
@@ -391,5 +407,13 @@ mod tests {
         let queue: Queue=serde_json::from_value(serde_json::json!({"paused":true,"blocked":"approval","pauseReason":"user","items":[{"id":"a","revision":3,"text":"one"}]})).unwrap();
         assert_eq!(queue.status(true, false), Some("等待你批准"));
         assert_eq!(queue.items[0].revision, 3);
+    }
+
+    #[test]
+    fn a_question_names_an_answer_and_manual_pause_uses_one_label() {
+        let waiting: Queue = serde_json::from_value(serde_json::json!({"blocked":"question"})).unwrap();
+        let paused: Queue = serde_json::from_value(serde_json::json!({"paused":true,"pauseReason":"user"})).unwrap();
+        assert_eq!(waiting.status(true, false), Some("等待你回答"));
+        assert_eq!(paused.status(true, false), Some("队列已暂停"));
     }
 }

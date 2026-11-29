@@ -1,5 +1,6 @@
 //! File and diff projections for the session content pane. // ux-w2
 use super::*;
+use crate::git::checkpoint_pair;
 
 impl Workbench {
     pub fn set_navigation_host(&mut self) {
@@ -105,13 +106,20 @@ impl Workbench {
             );
         } else if matches!(scope, "staged" | "unstaged" | "working") {
             self.open_diff(Target::Git(path, scope == "staged"), cx);
+        } else if let Some((from, to)) =
+            checkpoint_pair(scope).filter(|(from, to)| !from.is_empty() && !to.is_empty())
+        {
+            self.open_turn_review_diff(path, from.to_owned(), to.to_owned(), cx);
         } else {
             let checkpoint = scope.strip_prefix("checkpoint:").unwrap_or(scope);
-            let (from, to) = match checkpoint.split_once(':') {
-                Some((from, to)) => (from.to_owned(), Some(to.to_owned())),
-                None => (checkpoint.to_owned(), None),
-            };
-            self.open_diff(Target::Review { path, from, to }, cx);
+            self.open_diff(
+                Target::Review {
+                    path,
+                    from: checkpoint.to_owned(),
+                    to: None,
+                },
+                cx,
+            );
         }
     }
 }

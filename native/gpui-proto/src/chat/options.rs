@@ -47,19 +47,25 @@ fn boolean_on(value: &str) -> bool {
 
 /// `optionCategory`: the runtime's category, else the legacy guess from the id and name.
 pub fn category(option: &UiOption) -> &str {
-    if !option.category.is_empty() {
-        return &option.category;
-    }
     let (id, name) = (option.id.to_lowercase(), option.name.to_lowercase());
-    if id.contains("model") || name.contains("model") {
-        "model"
-    } else if id.contains("think") || id.contains("reason") || name.contains("think") || name.contains("reason") {
+    // Some providers describe these as `other` despite the stable option IDs.
+    // Prefer the semantic ID so the composer keeps model and effort together.
+    if id.contains("think") || id.contains("reason") || id.contains("effort") || name.contains("think") || name.contains("reason") {
         "thinking"
+    } else if id.contains("model") || name.contains("model") {
+        "model"
+    } else if !option.category.is_empty() {
+        &option.category
     } else if id.contains("mode") || name.contains("mode") {
         "mode"
     } else {
         "other"
     }
+}
+
+pub fn is_permission(option: &UiOption) -> bool {
+    let id = option.id.to_ascii_lowercase();
+    category(option) == "mode" || ["sandbox", "permission", "approval"].iter().any(|key| id.contains(key))
 }
 
 /// `isBooleanOption`: the two-value `true`/`false` contract (or legacy On/Off rows).
@@ -69,17 +75,13 @@ pub fn is_boolean(option: &UiOption) -> bool {
             && option.choices.iter().all(|(value, _)| matches!(value.to_lowercase().as_str(), "true" | "false" | "on" | "off")))
 }
 
-pub fn is_on(option: &UiOption) -> bool {
-    boolean_on(&option.value)
-}
-
 /// `optionTitle`.
 pub fn title(option: &UiOption, zh: bool) -> String {
     let copy = |en: &str, cn: &str| if zh { cn.to_owned() } else { en.to_owned() };
     let id = option.id.to_lowercase();
     match id.as_str() {
         "model" => copy("Model", "模型"),
-        _ if id.contains("think") => copy("Thinking level", "思考程度"),
+        _ if category(option) == "thinking" => copy("Effort", "强度"),
         "collaboration" => copy("Collaboration", "协作模式"),
         "approvalpolicy" => copy("Approval policy", "审批策略"),
         "mode" if option.name.eq_ignore_ascii_case("approval policy") => copy("Approval policy", "审批策略"),
@@ -149,7 +151,7 @@ pub fn partition(options: &[UiOption]) -> Groups {
 #[cfg(test)]
 mod tests {
     use super::super::UiOption;
-    use super::{chip_text, is_boolean, partition, thinking_text, title};
+    use super::{category, chip_text, is_boolean, partition, thinking_text, title};
 
     fn option(id: &str, name: &str, value: &str, choices: &[(&str, &str)]) -> UiOption {
         UiOption {
@@ -192,5 +194,12 @@ mod tests {
     fn an_unlisted_model_says_so() {
         let model = option("model", "Model", "old-model", &[("new-model", "New")]);
         assert_eq!(chip_text(&model, false), "old-model (no longer listed)");
+    }
+
+    #[test]
+    fn runtime_other_reasoning_effort_still_groups_with_model() {
+        let mut effort = option("reasoning_effort", "Effort", "high", &[("low", "Low"), ("high", "High")]);
+        effort.category = "other".into();
+        assert_eq!(category(&effort), "thinking");
     }
 }

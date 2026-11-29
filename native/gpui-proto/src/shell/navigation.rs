@@ -112,7 +112,7 @@ impl Shell {
     fn session_focus(&self, cx: &App) -> Option<FocusHandle> {
         let id = self.active.as_ref()?;
         if let Some(chat) = self.views.get(id) {
-            return Some(chat.read(cx).composer().read(cx).focus_handle(cx));
+            return Some(chat.read(cx).return_focus()); // ux-w3
         }
         self.terminals
             .get(id)
@@ -126,10 +126,15 @@ impl Shell {
             || self.catalogue_scope.is_some()
             || w.focused(cx).is_none()
             || self.focus.is_focused(w)
+            || self.active_chat().is_some_and(|chat| chat.read(cx).contains_focus(w, cx)) // ux-w3
             || self.session_focus(cx).is_some_and(|h| h.is_focused(w))
     }
 
     pub(super) fn focus_session(&self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat() { // ux-w3
+            chat.update(cx, |chat, cx| chat.activate_focus(w, cx));
+            return;
+        }
         self.session_focus(cx)
             .unwrap_or_else(|| self.focus.clone())
             .focus(w, cx);
@@ -163,8 +168,9 @@ impl Shell {
         // The dismissal click still belongs to the outgoing overlay's focus tree.
         // Reattach after GPUI has committed the underlying view, unless another
         // field or overlay has already taken focus.
+        let visit = self.draft_visit; // ux-w3
         cx.on_next_frame(w, move |s, w, cx| {
-            if !s.covered() && (w.focused(cx).is_none() || s.focus.is_focused(w)) {
+            if s.draft_visit == visit && !s.covered() && (w.focused(cx).is_none() || s.focus.is_focused(w)) {
                 target.focus(w, cx);
             }
         });

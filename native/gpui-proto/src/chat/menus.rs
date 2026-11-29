@@ -2,7 +2,7 @@
 //! suggestions and option picker one anchored surface and prevents the native
 //! composer from falling back to an OS picker for actions the desktop exposes.
 
-use super::{ChatView, MODEL_MENU, UiOption};
+use super::{ChatView, MODEL_MENU, PERMISSION_MENU, UiOption};
 use crate::icon;
 use crate::store::operation_id;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -25,6 +25,54 @@ pub(super) struct ReviewPicker {
 }
 
 impl ChatView {
+    pub(super) fn permission_menu_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.choosing.as_deref() != Some(PERMISSION_MENU) {
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.choosing = None;
+            self.permission_chip_focus.focus(window, cx);
+            cx.notify();
+            return true;
+        }
+        if !matches!(key, "up" | "down" | "home" | "end" | "enter" | "space") {
+            return false;
+        }
+        // Each option contributes a section heading followed by its choices.
+        let mut rows = Vec::new();
+        for (section, option) in self.ui.options.iter().filter(|option| super::options::is_permission(option)).enumerate() {
+            for (value, _) in &option.choices {
+                let handle = self.control_focus(&format!("choice-{}-{value}", option.id), cx);
+                rows.push((rows.len() + section + 1, handle, option.id.clone(), value.clone()));
+            }
+        }
+        if rows.is_empty() {
+            return false;
+        }
+        let current = rows.iter().position(|(_, handle, _, _)| handle.is_focused(window));
+        let target = match key {
+            "home" => 0,
+            "end" => rows.len() - 1,
+            "up" => current.unwrap_or(0).checked_sub(1).unwrap_or(rows.len() - 1),
+            "down" => current.map_or(0, |i| (i + 1) % rows.len()),
+            _ => {
+                if let Some(index) = current {
+                    let (_, _, option, value) = &rows[index];
+                    self.set_option(option.clone(), value.clone(), cx);
+                } else {
+                    self.choosing = None;
+                }
+                self.permission_chip_focus.focus(window, cx);
+                cx.notify();
+                return true;
+            }
+        };
+        self.menu_scroll.scroll_to_item(rows[target].0);
+        rows[target].1.focus(window, cx);
+        true
+    }
+
     pub(super) fn menu_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.composer.update(cx, |editor, cx| editor.marked_text_range(window, cx).is_some()) {
             return false;
@@ -794,9 +842,33 @@ impl ChatView {
         if choosing == MODEL_MENU {
             return self.render_model_menu(cx);
         }
-        let shown: Vec<&UiOption> = self.ui.options.iter().filter(|option| option.id == choosing).collect();
+        let shown: Vec<&UiOption> = if choosing == PERMISSION_MENU {
+            self.ui.options.iter().filter(|option| super::options::is_permission(option)).collect()
+        } else {
+            self.ui.options.iter().filter(|option| option.id == choosing).collect()
+        };
         (!shown.is_empty()).then(|| {
-            let mut menu = panel().id("option-menu").w(px(230.)).max_h(px(300.)).overflow_y_scroll();
+            let return_permission_focus = choosing == PERMISSION_MENU;
+            let permission_focus = self.permission_chip_focus.clone();
+            let mut menu = panel()
+                .id("option-menu")
+                .w(px(230.))
+                .max_h(px(300.))
+                .overflow_y_scroll()
+                .track_scroll(&self.menu_scroll)
+                .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                    this.choosing = None;
+                    cx.notify();
+                }))
+                .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    if this.permission_menu_key(event, window, cx) {
+                        cx.stop_propagation();
+                    } else if event.keystroke.key == "escape" {
+                        this.choosing = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }));
             for option in shown {
                 let current = option.value.clone();
                 menu = menu.child(
@@ -810,8 +882,17 @@ impl ChatView {
                 menu = menu.children(option.choices.iter().map(|(value, name)| {
                     let (option_id, value_set) = (option.id.clone(), value.clone());
                     let selected = *value == current;
-                    row(SharedString::from(format!("choice-{}-{value}", option.id)))
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_option(option_id.clone(), value_set.clone(), cx)))
+                    let permission_focus = permission_focus.clone();
+                    let id = format!("choice-{}-{value}", option.id);
+                    row(SharedString::from(id.clone())).role(Role::Button).accessibility_id(id.clone())
+                        .track_focus(&self.control_focus(&id, cx)).focus_visible(move |s| s.border_2().border_color(p.primary))
+                        .active(move |s| s.bg(p.fill_selected))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_option(option_id.clone(), value_set.clone(), cx);
+                            if return_permission_focus {
+                                window.focus(&permission_focus, cx);
+                            }
+                        }))
                         .child(
                             div()
                                 .flex_1()

@@ -428,6 +428,13 @@ impl Shell {
                     }))
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                         let next = match event.keystroke.key.as_str() {
+                            "enter" if event.keystroke.modifiers == Modifiers::alt() && this.sessions.iter().any(|s| s.id == keyboard_open) => {
+                                let opener = window.focused(cx);
+                                this.open_session(keyboard_open.clone(), window, cx);
+                                this.open_session_details(opener, window, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
                             "enter" | "space" => Some(keyboard_open.clone()),
                             "left" | "up" => this.tabs.iter().position(|tab| tab == &keyboard_open)
                                 .and_then(|index| index.checked_sub(1)).and_then(|index| this.tabs.get(index)).cloned(),
@@ -1099,6 +1106,7 @@ impl Shell {
             return;
         };
         self.panes.menu = None;
+        let visit = self.draft_visit; // ux-w3: a late fork stays a notification after navigation.
         let request = self.store.read(cx).request(
             "chat.fork",
             serde_json::json!({
@@ -1121,7 +1129,11 @@ impl Shell {
                         if !this.sessions.iter().any(|session| session.id == id) {
                             this.sessions.push(child);
                         }
-                        this.pending_open = Some(id);
+                        if this.draft_visit == visit && this.page == Page::Session && !this.covered() {
+                            this.pending_open = Some(id);
+                        } else {
+                            this.created_notices.push((id, None));
+                        }
                     }
                     cx.notify();
                 });

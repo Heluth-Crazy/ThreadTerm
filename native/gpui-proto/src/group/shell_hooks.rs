@@ -73,12 +73,7 @@ impl Shell {
         if self.page != Page::Session || self.active.as_deref() != Some(tab) {
             return;
         }
-        if self.panel_view(cx) != Some(WbView::Files) {
-            self.toggle_panel(WbView::Files, w, cx);
-        }
-        if let Some(panel) = self.wb() {
-            panel.update(cx, |p, cx| p.open_file(path, None, cx));
-        }
+        self.open_content(crate::shell::content::Content::File { path }, w, cx);
     }
 
     pub(super) fn group_scope(&self, cx: &App) -> Option<WbScope> {

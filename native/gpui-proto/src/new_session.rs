@@ -1,5 +1,6 @@
 //! Session creation with provider readiness guidance and explicit worktree selection.
 
+use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
@@ -10,8 +11,14 @@ use crate::shell::Shell;
 use crate::store::{Store, operation_id};
 use crate::{icon, tile};
 
-/// The location inherited by every new draft entry point. // ux-stub
-#[derive(Clone, Default)]
+mod form;
+mod options;
+use options::DraftOptions;
+
+/// The context a new-session draft carries when it is opened from another surface.
+/// Fields are deliberately optional because an unscoped session may begin by choosing
+/// a project from the visible location row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DraftScope {
     pub machine: Option<String>,
     pub project_id: Option<String>,
@@ -20,22 +27,68 @@ pub struct DraftScope {
 }
 
 impl Shell {
-    /// Opens a fresh draft without sending the user through the session picker. // ux-stub
+    /// Common creation entry point for the sidebar, tab strip, command palette and landing.
     pub fn open_new_draft(
         &mut self,
         scope: DraftScope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let _ = scope.machine;
-        self.landing_new_session(
-            scope.project_id,
-            scope.worktree_path,
-            scope.agent,
-            String::new(),
-            window,
-            cx,
-        );
+        self.prepare_new_draft(scope, window, cx);
+    }
+}
+
+pub(crate) fn resolve_draft_scope(
+    explicit: DraftScope,
+    current: Option<DraftScope>,
+    saved: Option<DraftScope>,
+) -> DraftScope {
+    // A branch belongs to its project. Inheriting each field independently can
+    // pair a newly chosen project with the previous session's worktree.
+    let fallback = current.as_ref().or(saved.as_ref());
+    let project_id = explicit
+        .project_id
+        .clone()
+        .or_else(|| fallback?.project_id.clone());
+    let inherited_path = [current.as_ref(), saved.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter(|scope| project_id.is_some() && scope.project_id == project_id)
+        .find_map(|scope| scope.worktree_path.clone());
+    DraftScope {
+        machine: explicit.machine.or_else(|| fallback?.machine.clone()),
+        project_id,
+        worktree_path: explicit.worktree_path.or(inherited_path),
+        agent: explicit
+            .agent
+            .or_else(|| current.as_ref()?.agent.clone())
+            .or_else(|| saved?.agent),
+    }
+}
+
+pub(crate) fn read_last_draft_scope(root: Option<&std::path::Path>) -> Option<DraftScope> {
+    let value =
+        serde_json::from_slice::<Value>(&std::fs::read(root?.join("last-draft-scope.json")).ok()?)
+            .ok()?;
+    Some(DraftScope {
+        machine: value["machine"].as_str().map(str::to_owned),
+        project_id: value["projectId"].as_str().map(str::to_owned),
+        worktree_path: value["worktreePath"].as_str().map(str::to_owned),
+        agent: value["agent"].as_str().map(str::to_owned),
+    })
+}
+
+fn save_last_draft_scope(root: Option<&std::path::Path>, scope: &DraftScope) {
+    let Some(root) = root else { return };
+    if std::fs::create_dir_all(root).is_err() {
+        return;
+    }
+    let path = root.join("last-draft-scope.json");
+    let value = json!({"machine": scope.machine, "projectId": scope.project_id, "worktreePath": scope.worktree_path, "agent": scope.agent});
+    if let Ok(mut temporary) = tempfile::NamedTempFile::new_in(root) {
+        if serde_json::to_writer(temporary.as_file_mut(), &value).is_ok() {
+            let _ = temporary.persist(path);
+        }
     }
 }
 
@@ -89,38 +142,17 @@ pub struct NewSession {
     pub(crate) cwd: Option<String>,
     preferred_provider: Option<String>,
     draft: Option<String>,
+    draft_input: Option<Entity<TextareaState>>,
     busy: bool,
     error: Option<String>,
     pending_created: Option<Session>,
     create_receipt: Option<(Value, String)>,
-    install_link: Option<String>,
+    send_receipt: Option<String>,
+    form: form::FormState,
+    options: DraftOptions,
 }
 
 impl NewSession {
-    pub fn new(
-        store: Entity<Store>,
-        shell: WeakEntity<Shell>,
-        p: Palette,
-        zh: bool,
-        project: Option<String>,
-    ) -> Self {
-        Self {
-            store,
-            shell,
-            p,
-            zh,
-            project,
-            cwd: None,
-            preferred_provider: None,
-            draft: None,
-            busy: false,
-            error: None,
-            pending_created: None,
-            create_receipt: None,
-            install_link: None,
-        }
-    }
-
     /// Defaults supplied by the Workbench landing composer.
     pub fn landing(
         store: Entity<Store>,
@@ -141,11 +173,14 @@ impl NewSession {
             cwd,
             preferred_provider: provider,
             draft: draft.filter(|text| !text.trim().is_empty()),
+            draft_input: None,
             busy: false,
             error: None,
             pending_created: None,
             create_receipt: None,
-            install_link: None,
+            send_receipt: None,
+            form: form::FormState::default(),
+            options: DraftOptions::default(),
         }
     }
 
@@ -161,7 +196,71 @@ impl NewSession {
                 .map(|capability| if capability.chat { "chat" } else { "terminal" })
                 .unwrap_or("chat")
         };
-        self.create_request(provider, mode, None, cx);
+        self.create_request(provider, mode, None, false, cx);
+    }
+
+    fn send_and_start(&mut self, cx: &mut Context<Self>) {
+        let Some(provider) = self.preferred_provider.clone() else {
+            self.error = Some(if self.zh {
+                "请选择智能体".into()
+            } else {
+                "Choose an agent".into()
+            });
+            cx.notify();
+            return;
+        };
+        let mode = if provider == "shell" {
+            "terminal"
+        } else {
+            self.store
+                .read(cx)
+                .providers
+                .iter()
+                .find(|capability| capability.id == provider)
+                .map(|capability| if capability.chat { "chat" } else { "terminal" })
+                .unwrap_or("chat")
+        };
+        self.create_request(provider, mode, None, true, cx);
+    }
+
+    pub(crate) fn select_provider(&mut self, provider: String, cx: &mut Context<Self>) {
+        self.preferred_provider = Some(provider.clone());
+        self.options = DraftOptions::default();
+        let store = self.store.clone();
+        cx.spawn(async move |this, cx| {
+            let options = DraftOptions::seed_from_provider(&store, &provider, cx).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.preferred_provider.as_deref() == Some(provider.as_str()) {
+                    this.options = options;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn select_draft_option(
+        &mut self,
+        option_id: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.options.select(option_id, value) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn draft_options(&self) -> &DraftOptions {
+        &self.options
+    }
+
+    pub(crate) fn refresh_providers(&self, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let refresh = store.read(cx).request("provider.refresh", json!({}));
+        cx.spawn(async move |_, cx| {
+            if refresh.await.is_ok() { store.update(cx, |s,cx| s.reload(false,cx)); }
+        }).detach();
     }
 
     pub(crate) fn remedy(
@@ -173,44 +272,38 @@ impl NewSession {
         if self.busy {
             return;
         }
-        match availability(provider, self.zh).1 {
-            "install"
-                if provider.homepage.as_deref().is_some_and(|url| {
-                    url.starts_with("https://") || url.starts_with("http://")
-                }) =>
-            {
-                self.install_link = provider.homepage.clone();
-                cx.notify();
-            }
-            "signIn"
-                if provider
-                    .sign_in
-                    .as_ref()
-                    .is_some_and(valid_provider_command) =>
-            {
-                let command = provider
-                    .sign_in
-                    .as_ref()
-                    .expect("validated sign-in command");
-                let title = format!(
-                    "{} {}",
-                    provider.name,
-                    if self.zh { "登录" } else { "sign-in" }
-                );
-                self.create_request(
-                    "custom".into(),
-                    "terminal",
-                    Some(json!({
-                        "title": title,
-                        "executable": command["executable"],
-                        "args": command["args"],
-                    })),
-                    cx,
-                );
-            }
-            _ => {
-                let _ = self.shell.update(cx, |s, cx| s.group_settings(window, cx));
-            }
+        let action = availability(provider, self.zh).1;
+        let sign_in = sign_in_command(provider, self.store.read(cx).is_peer());
+        let command = match action {
+            "install" => provider.install.as_ref(),
+            "signIn" => sign_in,
+            _ => None,
+        };
+        if let Some(command) = command.filter(|cmd| valid_provider_command(cmd)) {
+            let title = match (action, self.zh) {
+                ("signIn", true) => "登录",
+                ("signIn", false) => "sign-in",
+                (_, true) => "安装",
+                (_, false) => "install",
+            };
+            self.create_request(
+                if action == "signIn" { "custom" } else { "shell" }.into(), "terminal",
+                Some(json!({"title":format!("{} {title}",provider.name),
+                    "executable":command["executable"],"args":command["args"],"cwd":command["cwd"]})),
+                false, cx,
+            );
+        } else if action == "install"
+            && let Some(url) = provider
+                .homepage
+                .as_deref()
+                .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        {
+            self.form.awaiting_external_install = true;
+            cx.open_url(url);
+        } else {
+            let _ = self
+                .shell
+                .update(cx, |s, cx| s.open_draft_settings(window, cx));
         }
     }
 
@@ -219,35 +312,62 @@ impl NewSession {
         provider: String,
         mode: &'static str,
         command: Option<Value>,
+        send_immediately: bool,
         cx: &mut Context<Self>,
     ) {
         if self.busy {
             return;
+        }
+        if let Some(input) = &self.draft_input {
+            self.draft =
+                Some(input.read(cx).value().to_string()).filter(|text| !text.trim().is_empty());
         }
         let store = self.store.read(cx);
         let project = self
             .project
             .as_ref()
             .and_then(|id| store.projects.iter().find(|project| &project.id == id))
-            .cloned()
+            .cloned();
+        let remedy = command.is_some();
+        let cwd = command
+            .as_ref()
+            .and_then(|cmd| cmd["cwd"].as_str())
+            .map(str::to_owned)
             .or_else(|| {
-                self.project
-                    .is_none()
-                    .then(|| store.projects.first().cloned())
+                project
+                    .as_ref()
+                    .map(|p| creation_cwd(self.cwd.as_deref(), &p.path))
+            })
+            .or_else(|| {
+                remedy
+                    .then(|| store.projects.first().map(|p| p.path.clone()))
                     .flatten()
             });
-        let Some(project) = project else {
-            self.error = Some(if self.zh {
-                "先添加一个项目".into()
-            } else {
-                "Add a project first".into()
-            });
+        let Some(cwd) = cwd else {
+            self.error = Some(
+                if self.zh {
+                    "请先选择项目"
+                } else {
+                    "Choose a project first"
+                }
+                .into(),
+            );
             cx.notify();
             return;
         };
-        let cwd = creation_cwd(self.cwd.as_deref(), &project.path);
-        let mut params =
-            json!({"projectId": project.id, "cwd": cwd, "provider": provider, "mode": mode});
+        let mut params = json!({"cwd":cwd, "provider":provider, "mode":mode});
+        let selected_scope = if remedy {
+            None
+        } else {
+            let project = project.expect("a session location belongs to a project");
+            params["projectId"] = json!(&project.id);
+            Some(DraftScope {
+                project_id: Some(project.id),
+                worktree_path: Some(cwd),
+                agent: Some(provider),
+                ..Default::default()
+            })
+        };
         let draft = (mode == "chat").then(|| self.draft.clone()).flatten();
         if let Some(title) = command
             .as_ref()
@@ -282,17 +402,28 @@ impl NewSession {
         if let Some((_, receipt)) = &self.create_receipt {
             params["operationId"] = json!(receipt);
         }
+        if send_immediately && self.send_receipt.is_none() {
+            self.send_receipt = Some(operation_id());
+        }
+        let send_receipt = if send_immediately {
+            self.send_receipt.clone()
+        } else {
+            None
+        };
+        let visit = self.shell.upgrade().map(|shell| shell.read(cx).draft_visit);
         self.busy = true;
         self.error = None;
         let existing = self.pending_created.clone();
+        let is_chat = mode == "chat";
         let request = existing
             .is_none()
             .then(|| store.request("session.create", params));
-        let (store, shell, picker, zh) = (
+        let (store, shell, picker, zh, options) = (
             self.store.clone(),
             self.shell.clone(),
             cx.entity_id(),
             self.zh,
+            self.options.clone(),
         );
         cx.spawn(async move |this, cx| {
             let created = match (existing, request) {
@@ -317,15 +448,45 @@ impl NewSession {
                         store.reload_soon(cx);
                         cx.notify();
                     });
-                    // The landing composer carries a draft. Claim briefly, write it with a receipt, then release before opening the chat.
-                    let saved = match draft {
-                        Some(draft) => save_draft(&store, &id, &draft, zh, cx).await,
-                        None => Ok(()),
+                    let saved = if is_chat {
+                        initialize_chat(
+                            &store,
+                            &id,
+                            draft.as_deref(),
+                            send_receipt.as_deref(),
+                            &options,
+                            zh,
+                            cx,
+                        )
+                        .await
+                    } else {
+                        Ok(())
                     };
                     match saved {
                         Ok(()) => {
-                            let _ = shell
-                                .update(cx, |shell, cx| shell.created_if_picker(picker, id, cx));
+                            if let Some(scope) = &selected_scope {
+                                let root = store.read_with(cx, |s, _| s.browser_profile_root());
+                                save_last_draft_scope(root.as_deref(), scope);
+                            }
+                            let _ = this.update(cx, |form, cx| {
+                                form.busy = false;
+                                form.pending_created = None;
+                                form.create_receipt = None;
+                                form.send_receipt = None;
+                                cx.notify();
+                            });
+                            let _ = shell.update(cx, |shell, cx| {
+                                if remedy
+                                    && visit == Some(shell.draft_visit)
+                                    && let Some(form) = shell
+                                        .visible_draft(cx)
+                                        .filter(|form| form.entity_id() == picker)
+                                {
+                                    shell.register_draft_remedy(id, form, cx);
+                                } else {
+                                    shell.created_if_picker(picker, visit, id, cx);
+                                }
+                            });
                         }
                         Err(message) => {
                             let shown = this.update(cx, |this, cx| {
@@ -334,7 +495,15 @@ impl NewSession {
                                 this.error = Some(message.clone());
                                 cx.notify();
                             });
-                            if shown.is_err() {
+                            if shown.is_err()
+                                || !shell
+                                    .read_with(cx, |s, cx| {
+                                        visit == Some(s.draft_visit)
+                                            && s.visible_draft(cx)
+                                                .is_some_and(|form| form.entity_id() == picker)
+                                    })
+                                    .unwrap_or(false)
+                            {
                                 let _ = shell.update(cx, |shell, cx| {
                                     shell.created_notices.push((id, Some(message)));
                                     cx.notify();
@@ -448,65 +617,141 @@ fn localize_create_error(message: &str, zh: bool) -> String {
     }
 }
 
-async fn save_draft(
+/// Initializes a freshly-created chat under one lease. A supplied receipt means
+/// the draft is sent. Without one, text stays a recoverable draft.
+async fn initialize_chat(
     store: &Entity<Store>,
-    session_id: &str,
-    draft: &str,
+    id: &str,
+    draft: Option<&str>,
+    send_receipt: Option<&str>,
+    options: &DraftOptions,
     zh: bool,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
-    let session_id = session_id.to_owned();
-    let draft = draft.to_owned();
+    let needs_lease = draft.is_some() || send_receipt.is_some() || !options.selections().is_empty();
+    if !needs_lease {
+        return Ok(());
+    }
     let client = store
         .read_with(cx, |store, _| store.client())
         .ok_or_else(|| draft_error(DraftError::Disconnected, zh))?;
+    let id = id.to_owned();
     let claim = client
         .request(
             "session.claim",
-            json!({"sessionId": session_id, "clientId": client.principal}),
+            json!({"sessionId": id, "clientId": client.principal}),
         )
         .await
-        .map_err(|_| draft_error(DraftError::Claim, zh))?;
+        .map_err(|error| initial_failure(DraftError::Claim, &error.message, zh))?;
     let epoch = claim
         .get("leaseEpoch")
         .and_then(Value::as_i64)
         .ok_or_else(|| draft_error(DraftError::Claim, zh))?;
     let outcome = async {
-        let read = store
-            .read_with(cx, |store, _| store.request("chat.draft.read", json!({"sessionId": session_id})))
-            .await
-            .map_err(|_| draft_error(DraftError::Read, zh))?;
-        let existing = read.get("text").and_then(Value::as_str).unwrap_or_default();
-        if existing == draft { return Ok(()); }
-        if !existing.is_empty() { return Err(draft_error(DraftError::AlreadyExists, zh)); }
-        let revision = read.get("revision").and_then(Value::as_i64).unwrap_or(0);
-        store
-            .read_with(cx, |store, _| store.request("chat.draft.save", json!({"sessionId": session_id, "text": draft, "expectedRevision": revision, "leaseEpoch": epoch, "operationId": operation_id()})))
-            .await
-            .map_err(|_| draft_error(DraftError::Save, zh))?;
+        let must_connect = send_receipt.is_some() || !options.selections().is_empty();
+        if must_connect {
+            store.read_with(cx, |store, _| store.request("chat.connect", json!({"sessionId": id, "leaseEpoch": epoch, "operationId": operation_id(), "resume": false})))
+                .await.map_err(|error| initial_failure(DraftError::Connect, &error.message, zh))?;
+            if !options.selections().is_empty() {
+                options.apply_after_connect(store, &id, epoch, cx).await
+                    .map_err(|detail| initial_failure(DraftError::Options, &detail, zh))?;
+            }
+        }
+        match (draft.filter(|text| !text.is_empty()), send_receipt) {
+            (Some(text), Some(receipt)) => {
+                let sent = store.read_with(cx, |store, _| store.request("chat.send", json!({"sessionId": id, "text": text, "leaseEpoch": epoch, "operationId": receipt}))).await;
+                if let Err(error) = sent {
+                    return Err(initial_failure(DraftError::Send, &error.message, zh));
+                }
+                clear_matching_initial_draft(store, &id, text, epoch, cx).await;
+            }
+            (Some(text), None) => save_initial_draft(store, &id, text, epoch, cx).await
+                .map_err(|detail| initial_failure(DraftError::Save, &detail, zh))?,
+            _ => {}
+        }
         Ok(())
     }.await;
+    if outcome.is_err() {
+        if let Some(text) = draft.filter(|text| !text.is_empty()) {
+            let _ = save_initial_draft(store, &id, text, epoch, cx).await;
+        }
+    }
     let release = store
         .read_with(cx, |store, _| {
             store.request(
                 "session.release",
-                json!({"sessionId": session_id, "leaseEpoch": epoch}),
+                json!({"sessionId": id, "leaseEpoch": epoch}),
             )
         })
         .await;
+    if let Err(error) = outcome {
+        return Err(error);
+    }
     if release.is_err() {
         return Err(draft_error(DraftError::Release, zh));
     }
-    outcome
+    Ok(())
+}
+
+async fn save_initial_draft(
+    store: &Entity<Store>,
+    id: &str,
+    draft: &str,
+    epoch: i64,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    let state = store
+        .read_with(cx, |store, _| {
+            store.request("chat.draft.read", json!({"sessionId": id}))
+        })
+        .await
+        .map_err(|error| error.message)?;
+    let existing = state["text"].as_str().unwrap_or_default();
+    if existing == draft {
+        return Ok(());
+    }
+    if !existing.is_empty() {
+        return Err("draft_conflict".into());
+    }
+    let revision = state["revision"].as_i64().unwrap_or(0);
+    store.read_with(cx, |store, _| store.request("chat.draft.save", json!({"sessionId": id, "text": draft, "expectedRevision": revision, "leaseEpoch": epoch, "operationId": operation_id()})))
+        .await.map(|_| ()).map_err(|error| error.message)
+}
+
+async fn clear_matching_initial_draft(
+    store: &Entity<Store>,
+    id: &str,
+    draft: &str,
+    epoch: i64,
+    cx: &mut AsyncApp,
+) {
+    let Ok(state) = store
+        .read_with(cx, |store, _| {
+            store.request("chat.draft.read", json!({"sessionId": id}))
+        })
+        .await
+    else {
+        return;
+    };
+    if state["text"].as_str() != Some(draft) {
+        return;
+    }
+    let revision = state["revision"].as_i64().unwrap_or(0);
+    let _ = store.read_with(cx, |store, _| store.request("chat.draft.save", json!({"sessionId": id, "text":"", "expectedRevision": revision, "leaseEpoch": epoch, "operationId": operation_id()}))).await;
+}
+
+fn initial_failure(kind: DraftError, detail: &str, zh: bool) -> String {
+    format!("{} · {}", draft_error(kind, zh), detail)
 }
 
 enum DraftError {
     Disconnected,
     Claim,
-    Read,
     Save,
+    Connect,
+    Options,
+    Send,
     Release,
-    AlreadyExists,
 }
 
 fn draft_error(error: DraftError, zh: bool) -> String {
@@ -519,24 +764,35 @@ fn draft_error(error: DraftError, zh: bool) -> String {
             "Could not acquire the new chat. Try again.",
             "无法获取新聊天的控制权。请重试。",
         ),
-        DraftError::Read => (
-            "Could not read the chat draft. Try again.",
-            "无法读取聊天草稿。请重试。",
-        ),
+
         DraftError::Save => (
             "Could not save the chat draft. Try again.",
             "无法保存聊天草稿。请重试。",
+        ),
+        DraftError::Connect => (
+            "Could not connect the new chat. Try again.",
+            "无法连接新聊天。请重试。",
+        ),
+        DraftError::Options => (
+            "Could not apply the selected chat options.",
+            "无法应用所选聊天选项。",
+        ),
+        DraftError::Send => (
+            "The first message was not sent. It was saved as a draft.",
+            "首条消息未能发出，已保存为草稿。",
         ),
         DraftError::Release => (
             "Could not release the new chat. Try again.",
             "无法释放新聊天的控制权。请重试。",
         ),
-        DraftError::AlreadyExists => (
-            "This chat already has a draft. Open it to replace the draft.",
-            "此聊天已有草稿。请先打开聊天再替换草稿。",
-        ),
     };
     if zh { cn.into() } else { en.into() }
+}
+
+fn sign_in_command(provider: &ProviderCapability, peer: bool) -> Option<&Value> {
+    let (local, remote) = (provider.sign_in.as_ref(), provider.remote_sign_in.as_ref());
+    let order = if peer { [remote, local] } else { [local, remote] };
+    order.into_iter().flatten().find(|cmd| valid_provider_command(cmd))
 }
 
 pub(crate) fn availability(
@@ -550,9 +806,13 @@ pub(crate) fn availability(
         return (
             if zh { "未安装" } else { "Not installed" },
             if provider
-                .homepage
-                .as_deref()
-                .is_some_and(|url| url.starts_with("https://") || url.starts_with("http://"))
+                .install
+                .as_ref()
+                .is_some_and(valid_provider_command)
+                || provider
+                    .homepage
+                    .as_deref()
+                    .is_some_and(|url| url.starts_with("https://") || url.starts_with("http://"))
             {
                 "install"
             } else {
@@ -563,11 +823,7 @@ pub(crate) fn availability(
     if provider.auth.as_deref() == Some("unauthenticated") {
         return (
             if zh { "未登录" } else { "Signed out" },
-            if provider
-                .sign_in
-                .as_ref()
-                .is_some_and(valid_provider_command)
-            {
+            if sign_in_command(provider, false).is_some() {
                 "signIn"
             } else {
                 "settings"
@@ -580,527 +836,6 @@ pub(crate) fn availability(
     ("", "ready")
 }
 
-impl Render for NewSession {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.p;
-        let zh = self.zh;
-        let store = self.store.read(cx);
-        let projects: Vec<(String, String)> = store
-            .projects
-            .iter()
-            .map(|project| (project.id.clone(), project.name.clone()))
-            .collect();
-        let current = self
-            .project
-            .clone()
-            .or_else(|| projects.first().map(|(id, _)| id.clone()));
-        let selected_cwd = self.cwd.clone().or_else(|| {
-            current.as_ref().and_then(|id| {
-                store
-                    .projects
-                    .iter()
-                    .find(|project| &project.id == id)
-                    .map(|project| project.path.clone())
-            })
-        });
-        let branches = current
-            .as_ref()
-            .and_then(|id| store.trees.get(id))
-            .cloned()
-            .unwrap_or_default();
-        let shell = self.shell.clone();
-        let locked = self.busy || self.pending_created.is_some();
-        div()
-            .id("new-session-form")
-            .accessibility_id("new-session-form") // ux-w1: scoped draft opened from a branch.
-            .role(Role::Dialog)
-            .w(px(448.))
-            .max_w(px((f32::from(window.viewport_size().width) - 32.).max(260.)))
-            .max_h(px((f32::from(window.viewport_size().height) - 146.)
-                .max(160.)
-                .min(720.)))
-            .overflow_y_scroll()
-            .p(px(18.))
-            .rounded(px(12.))
-            .bg(p.raised)
-            .border_1()
-            .border_color(p.border)
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child(if zh { "新建会话" } else { "New session" }),
-                    )
-                    // ux-stub: W3 renders this link on the full draft surface.
-                    .child(gpui_kit::base::Button::new("open-existing-session")
-                        .accessibility_id("open-existing-session")
-                        .accessibility_label(if zh { "打开已有会话" } else { "Open existing session" })
-                        .text_size(px(12.)).text_color(p.primary).px(px(6.)).rounded(px(5.))
-                        .hover(move |s| s.bg(p.fill_hover)).active(move |s| s.bg(p.fill_selected))
-                        .focus_visible(move |s| s.border_2().border_color(p.primary))
-                        .child(if zh { "打开已有会话" } else { "Open existing session" })
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            let _ = this.shell.update(cx, |shell, cx| {
-                                shell.close_picker(cx);
-                                shell.pick_session(w, cx);
-                            });
-                        })))
-                    .child(
-                        div()
-                            .id("close-new")
-                            .accessibility_id("new-session-close")
-                            .role(Role::Button)
-                            .aria_label(if zh {
-                                "关闭新建会话"
-                            } else {
-                                "Close new session"
-                            })
-                            .size(px(24.))
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.fill_hover))
-                            .on_click(move |_, _, cx| {
-                                let _ = shell.update(cx, |shell, cx| shell.close_picker(cx));
-                            })
-                            .child(icon("x", 14., p.muted)),
-                    ),
-            )
-            .when_some(self.install_link.clone(), |form, url| {
-                form.child(
-                    div()
-                        .flex_none()
-                        .p(px(12.))
-                        .rounded(px(8.))
-                        .bg(p.soft)
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(if zh {
-                            "在浏览器中打开此提供商的网站？"
-                        } else {
-                            "Open this provider website in your browser?"
-                        })
-                        .child(div().text_color(p.muted).child(url.clone()))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .id("cancel-provider-link")
-                                        .accessibility_id("provider-link-cancel")
-                                        .role(Role::Button)
-                                        .cursor_pointer()
-                                        .child(if zh { "取消" } else { "Cancel" })
-                                        .on_click(cx.listener(|s, _, _, cx| {
-                                            s.install_link = None;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("open-provider-link")
-                                        .accessibility_id("provider-link-open")
-                                        .role(Role::Button)
-                                        .cursor_pointer()
-                                        .text_color(p.primary)
-                                        .child(if zh { "打开链接" } else { "Open link" })
-                                        .on_click(cx.listener(move |s, _, _, cx| {
-                                            cx.open_url(&url);
-                                            s.install_link = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                )
-            })
-            .child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
-                "项目"
-            } else {
-                "Project"
-            }))
-            .child(div().flex().flex_wrap().flex_none().gap(px(6.)).children(
-                projects.into_iter().map(|(id, name)| {
-                    let selected = current.as_deref() == Some(id.as_str());
-                    div()
-                        .id(SharedString::from(format!("project-choice-{id}")))
-                        .accessibility_id(SharedString::from(format!("project-choice-{id}")))
-                        .role(Role::Button)
-                        .aria_label(format!("{} {name}", if zh { "项目" } else { "Project" }))
-                        .h(px(28.))
-                        .px(px(10.))
-                        .rounded(px(7.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(12.5))
-                        .cursor_pointer()
-                        .when(selected, |this| {
-                            this.bg(p.primary.opacity(0.16)).text_color(p.primary)
-                        })
-                        .when(!selected, |this| this.bg(p.soft).text_color(p.text))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if locked {
-                                return;
-                            }
-                            this.cwd = None;
-                            this.project = Some(id.clone());
-                            cx.notify();
-                        }))
-                        .child(icon(
-                            "folder",
-                            13.,
-                            if selected { p.primary } else { p.muted },
-                        ))
-                        .child(SharedString::from(name))
-                }),
-            ))
-            .when(!branches.is_empty(), |root| {
-                root.child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
-                    "工作目录"
-                } else {
-                    "Working directory"
-                }))
-                .child(
-                    div().flex().flex_wrap().flex_none().gap(px(6.)).children(
-                        branches
-                            .into_iter()
-                            .filter(|tree| !tree.missing)
-                            .map(|tree| {
-                                let selected = selected_cwd.as_deref() == Some(tree.path.as_str());
-                                let path = tree.path.clone();
-                                let label =
-                                    tree.branch.clone().unwrap_or_else(|| tree.path.clone());
-                                div()
-                                    .id(SharedString::from(format!("worktree-choice-{}", tree.id)))
-                                    .accessibility_id(SharedString::from(format!(
-                                        "worktree-choice-{}",
-                                        tree.id
-                                    )))
-                                    .role(Role::Button)
-                                    .aria_label(format!(
-                                        "{} {label}",
-                                        if zh {
-                                            "工作目录"
-                                        } else {
-                                            "Working directory"
-                                        }
-                                    ))
-                                    .h(px(28.))
-                                    .px(px(10.))
-                                    .rounded(px(7.))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .text_size(px(12.5))
-                                    .cursor_pointer()
-                                    .when(selected, |this| {
-                                        this.bg(p.primary.opacity(0.16)).text_color(p.primary)
-                                    })
-                                    .when(!selected, |this| this.bg(p.soft).text_color(p.text))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if locked {
-                                            return;
-                                        }
-                                        this.cwd = Some(path.clone());
-                                        cx.notify();
-                                    }))
-                                    .child(icon(
-                                        "git-branch",
-                                        13.,
-                                        if selected { p.primary } else { p.muted },
-                                    ))
-                                    .child(SharedString::from(label))
-                            }),
-                    ),
-                )
-            })
-            .child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
-                "智能体"
-            } else {
-                "Agent"
-            }))
-            .child(div().flex().flex_col().flex_none().gap(px(4.)).children(
-                store.providers.iter().map(|provider| {
-                    let provider = provider.clone();
-                    let provider_id = provider.id.clone();
-                    let (state, action) = availability(&provider, zh);
-                    let busy = locked;
-                    let preferred =
-                        self.preferred_provider.as_deref() == Some(provider.id.as_str());
-                    let ready = action == "ready";
-                    div()
-                        .id(SharedString::from(format!("agent-choice-{}", provider.id)))
-                        .accessibility_id(SharedString::from(format!(
-                            "agent-choice-{}",
-                            provider.id
-                        )))
-                        .role(Role::Button)
-                        .aria_label(format!(
-                            "{} {}",
-                            if zh { "智能体" } else { "Agent" },
-                            provider.name
-                        ))
-                        .min_h(px(42.))
-                        .flex_none()
-                        .px(px(10.))
-                        .rounded(px(8.))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .when(ready && !busy, |this| {
-                            this.cursor_pointer().hover(move |s| s.bg(p.fill_hover))
-                        })
-                        .when(busy, |this| this.opacity(0.5))
-                        .when(preferred, |this| this.border_1().border_color(p.primary))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.busy && this.pending_created.is_none() && ready {
-                                this.create(provider_id.clone(), cx);
-                            }
-                        }))
-                        .child(tile(&provider.id, 20., &p))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .text_color(p.text)
-                                        .child(SharedString::from(provider.name.clone())),
-                                )
-                                .when(!state.is_empty(), |line| {
-                                    line.child(
-                                        div().text_size(px(11.)).text_color(p.muted).child(state),
-                                    )
-                                }),
-                        )
-                        .when(!ready, |row| {
-                            row.child({
-                                let provider = provider.clone();
-                                div()
-                                    .id(SharedString::from(format!("agent-remedy-{}", provider.id)))
-                                    .accessibility_id(SharedString::from(format!(
-                                        "agent-remedy-{}",
-                                        provider.id
-                                    )))
-                                    .role(Role::Button)
-                                    .h(px(26.))
-                                    .px(px(8.))
-                                    .rounded(px(6.))
-                                    .bg(p.soft)
-                                    .text_size(px(11.5))
-                                    .text_color(p.primary)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(p.fill_hover))
-                                    .child(if action == "install" {
-                                        if zh { "安装" } else { "Install" }
-                                    } else if action == "signIn" {
-                                        if zh { "登录" } else { "Sign in" }
-                                    } else if zh {
-                                        "设置"
-                                    } else {
-                                        "Settings"
-                                    })
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        cx.stop_propagation();
-                                        if this.pending_created.is_none() {
-                                            this.remedy(&provider, w, cx);
-                                        }
-                                    }))
-                            })
-                        })
-                        .when(ready, |row| row.child(icon("chevron-right", 13., p.faint)))
-                }),
-            ))
-            .child(
-                div()
-                    .id("agent-choice-shell")
-                    .accessibility_id("agent-choice-shell")
-                    .role(Role::Button)
-                    .aria_label(if zh { "终端" } else { "Terminal" })
-                    .h(px(42.))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.fill_hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !locked {
-                            this.create("shell".into(), cx);
-                        }
-                    }))
-                    .child(tile("shell", 20., &p))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(13.))
-                            .text_color(p.text)
-                            .child(if zh { "终端" } else { "Terminal" }),
-                    )
-                    .child(icon("chevron-right", 13., p.faint)),
-            )
-            .child({
-                let project = current.clone();
-                let shell = self.shell.clone();
-                div()
-                    .id("new-group")
-                    .accessibility_id("new-group")
-                    .role(Role::Button)
-                    .aria_label(if zh { "群聊" } else { "Group chat" })
-                    .h(px(38.))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.fill_hover))
-                    .on_click(move |_, window, cx| {
-                        if locked {
-                            return;
-                        }
-                        let _ = shell.update(cx, |shell, cx| {
-                            shell.start_group(project.clone(), None, window, cx)
-                        });
-                    })
-                    .child(icon("users", 20., p.primary))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(13.))
-                            .text_color(p.text)
-                            .child(if zh { "群聊" } else { "Group chat" }),
-                    )
-                    .child(icon("chevron-right", 13., p.faint))
-            })
-            .child(
-                div()
-                    .id("agent-choice-custom")
-                    .accessibility_id("agent-choice-custom")
-                    .role(Role::Button)
-                    .tab_stop(true)
-                    .h(px(42.))
-                    .flex_none()
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.fill_hover))
-                    .child(tile("custom", 20., &p))
-                    .child(div().flex_1().child(if zh { "预设" } else { "Preset" }))
-                    .child(icon("chevron-down", 13., p.faint))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if !locked {
-                            s.preferred_provider = Some("custom".into());
-                            cx.notify();
-                        }
-                    })),
-            )
-            .when(
-                self.preferred_provider.as_deref() == Some("custom"),
-                |root| {
-                    root.child(
-                        div().flex_none().flex().flex_wrap().gap(px(4.)).children(
-                            [
-                                "npm run dev",
-                                "yarn dev",
-                                "pnpm dev",
-                                "docker compose up",
-                                "python -m http.server",
-                                "node server.js",
-                            ]
-                            .into_iter()
-                            .map(|command| {
-                                div()
-                                    .id(SharedString::from(format!("preset-{command}")))
-                                    .role(Role::Button)
-                                    .aria_label(command)
-                                    .tab_stop(true)
-                                    .h(px(28.))
-                                    .px(px(8.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .text_size(px(12.))
-                                    .bg(p.soft)
-                                    .child(command)
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        if locked {
-                                            return;
-                                        }
-                                        let (executable, args) = if cfg!(windows) {
-                                            ("cmd.exe", vec!["/D", "/S", "/K", command])
-                                        } else {
-                                            ("/bin/sh", vec!["-ic", command])
-                                        };
-                                        s.create_request(
-                                            "custom".into(),
-                                            "terminal",
-                                            Some(json!({"executable":executable,"args":args})),
-                                            cx,
-                                        )
-                                    }))
-                            }),
-                        ),
-                    )
-                },
-            )
-            .when_some(self.pending_created.clone(), |root, session| {
-                root.child(
-                    div()
-                        .id("retry-session-draft")
-                        .accessibility_id("retry-session-draft")
-                        .role(Role::Button)
-                        .aria_label(if zh {
-                            "重试保存草稿"
-                        } else {
-                            "Retry saving draft"
-                        })
-                        .cursor_pointer()
-                        .text_color(p.primary)
-                        .child(if zh {
-                            "聊天已创建 · 重试保存草稿"
-                        } else {
-                            "Chat created · Retry saving draft"
-                        })
-                        .on_click(
-                            cx.listener(move |s, _, _, cx| s.create(session.provider.clone(), cx)),
-                        ),
-                )
-            })
-            .when_some(self.error.clone(), |root, error| {
-                root.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(0xff6961))
-                        .child(SharedString::from(error)),
-                )
-            })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1111,7 +846,8 @@ mod tests {
     }
 
     use super::{
-        availability, creation_cwd, draft_title, should_open_created, valid_provider_command,
+        DraftScope, availability, creation_cwd, draft_title, read_last_draft_scope,
+        resolve_draft_scope, save_last_draft_scope, should_open_created, valid_provider_command,
     };
     use serde_json::json;
     use threadterm_client::protocol::ProviderCapability;
@@ -1148,6 +884,62 @@ mod tests {
     }
 
     #[test]
+    fn draft_scope_prefers_explicit_then_current_then_persisted() {
+        let resolved = resolve_draft_scope(
+            DraftScope {
+                agent: Some("shell".into()),
+                ..Default::default()
+            },
+            Some(DraftScope {
+                project_id: Some("current".into()),
+                worktree_path: Some("D:/current".into()),
+                agent: Some("codex".into()),
+                ..Default::default()
+            }),
+            Some(DraftScope {
+                project_id: Some("saved".into()),
+                worktree_path: Some("D:/saved".into()),
+                agent: Some("kimi".into()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(resolved.project_id.as_deref(), Some("current"));
+        assert_eq!(resolved.worktree_path.as_deref(), Some("D:/current"));
+        assert_eq!(resolved.agent.as_deref(), Some("shell"));
+    }
+
+    #[test]
+    fn switching_project_never_inherits_another_projects_worktree() {
+        let current = DraftScope {
+            project_id: Some("a".into()),
+            worktree_path: Some("D:/feature-a".into()),
+            ..Default::default()
+        };
+        let explicit = DraftScope {
+            project_id: Some("b".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_draft_scope(explicit, Some(current), None).worktree_path,
+            None
+        );
+        assert!(!should_open_created(Some((11, 2)), (11, 1)));
+    }
+
+    #[test]
+    fn native_profile_scope_survives_runtime_settings_rejection() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = DraftScope {
+            project_id: Some("project".into()),
+            worktree_path: Some("D:/project/feature".into()),
+            agent: Some("codex".into()),
+            ..Default::default()
+        };
+        save_last_draft_scope(Some(root.path()), &scope);
+        assert_eq!(read_last_draft_scope(Some(root.path())), Some(scope));
+    }
+
+    #[test]
     fn readiness_matches_desktop_for_shell_custom_and_remedies() {
         let shell = capability(
             json!({"id":"shell","name":"Shell","installed":false,"chat":false,"terminal":false}),
@@ -1172,6 +964,12 @@ mod tests {
         );
         assert_eq!(availability(&signed_out, true), ("未登录", "signIn"));
         assert!(valid_provider_command(signed_out.sign_in.as_ref().unwrap()));
+
+        let paired = capability(json!({"id":"codex","name":"Codex","installed":true,"auth":"unauthenticated",
+            "signIn":{"executable":"codex","args":["login"]},
+            "remoteSignIn":{"executable":"codex","args":["login","--device-auth"]}}));
+        assert_eq!(super::sign_in_command(&paired, true).unwrap()["args"][1], "--device-auth");
+        assert_eq!(super::sign_in_command(&paired, false).unwrap()["args"], json!(["login"]));
 
         let invalid = capability(
             json!({"id":"codex","name":"Codex","installed":true,"chat":true,"terminal":true,"auth":"unauthenticated","signIn":{"executable":"codex","args":"login"}}),

@@ -28,6 +28,7 @@ mod sidebar_chrome;
 pub use sidebar_views::SidebarView;
 mod catalogue_visibility;
 pub mod content;
+mod chat_links;
 mod header;
 mod header_branch;
 mod navigation;
@@ -143,6 +144,8 @@ pub struct Shell {
     window: AnyWindowHandle,
     opened_first: bool,
     picker: Option<Entity<NewSession>>,
+    pub(crate) draft_visit: u64, // ux-w3: a receipt belongs to one visit, including the cached landing.
+    pub(crate) draft_remedy: Option<(String, Entity<NewSession>, bool)>, // ux-w3
     session_picker: Option<session_picker::SessionPicker>, // parity-p4
     landing: Option<Entity<workbench_landing::WorkbenchLanding>>, // parity-p4
     pub(crate) created_notices: Vec<(String, Option<String>)>, // parity-p4
@@ -386,9 +389,11 @@ impl Shell {
             window: window.window_handle(),
             opened_first: false,
             picker: None,
+            draft_visit: 0,
+            draft_remedy: None,
             landing: None,
             session_picker: None,
-            created_notices: Vec::new(), // parity-p4
+            created_notices: Vec::new(),
             pending_open: None,
             #[cfg(windows)]
             desktop: None,
@@ -734,6 +739,7 @@ impl Shell {
                 self.runs.scope_changed();
             }
         }
+        self.check_draft_remedy(cx); // ux-w3
         cx.notify();
     }
 
@@ -764,6 +770,9 @@ impl Shell {
     fn set_palette(&mut self, p: Palette, cx: &mut Context<Self>) {
         self.p = p;
         self.sidebar_views.set_palette(p, cx); // ux-w1
+        for draft in self.picker.iter().cloned().chain(self.landing.as_ref().map(|l| l.read(cx).draft.clone())) { // ux-w3
+            draft.update(cx, |d, cx| d.set_colors(p, self.zh, cx));
+        }
         if let Some(view) = &self.landing { view.update(cx, |v,cx| { v.p = p; cx.notify(); }); } // parity-p4
         if self.machine.is_none() && let Some(hub) = &self.computers { hub.update(cx, |hub, cx| { hub.p = p; cx.notify() }); }
         apply_theme(&p, cx);
@@ -864,22 +873,20 @@ impl Shell {
     }
 
     pub(crate) fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft_visit += 1; // ux-w3
         let (store, p, shell) = (self.store.clone(), self.p, cx.weak_entity());
         self.picker = None;
         self.session_picker = None; // parity-p4
         match page {
-            Page::Landing if self.landing.is_none() => {
-                self.landing = Some(cx.new(|cx| {
-                    workbench_landing::WorkbenchLanding::new(store, shell, p, window, cx)
-                }))
-            } // parity-p4
-            Page::Inbox if self.inbox_page.is_none() => {
-                self.inbox_page = Some(cx.new(|cx| InboxPage::new(store, shell, p, window, cx)))
-            } // parity-p4
-            Page::Terminals => {
-                self.terminals_page =
-                    Some(cx.new(|cx| TerminalsPage::new(store, shell, p, window, cx)))
-            } // parity-p4
+            Page::Landing if self.landing.is_none() => { // ux-w3: the landing hosts the same form as the new-tab action.
+                self.open_new_draft(Default::default(), window, cx);
+                if let Some(draft) = self.picker.take() {
+                    draft.update(cx, |d, _| d.set_embedded());
+                    self.landing = Some(cx.new(|cx| workbench_landing::WorkbenchLanding::new(store, shell, p, draft, window, cx)));
+                }
+            }
+            Page::Inbox if self.inbox_page.is_none() => self.inbox_page = Some(cx.new(|cx| InboxPage::new(store, shell, p, window, cx))), // parity-p4
+            Page::Terminals => self.terminals_page = Some(cx.new(|cx| TerminalsPage::new(store, shell, p, window, cx))), // parity-p4
             _ => {}
         }
         self.visible_room(None, cx);
@@ -914,13 +921,17 @@ impl Shell {
     }
 
     pub fn open_session(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft_visit += 1; // ux-w3
+        if let Some(chat) = self.active_chat() { // ux-w3: capture the outgoing tree while it is mounted.
+            chat.update(cx, |chat, cx| chat.remember_chat_focus(window, cx));
+        }
         if let Some(group_id) = id.strip_prefix("group:")
             && !self.rooms.contains_key(&id)
         {
             self.open_group(group_id, window, cx);
             return;
         }
-        let focus_session = self.should_focus_session(window, cx);
+        let focus_session = self.active.as_ref() != Some(&id) || self.should_focus_session(window, cx); // ux-w3
         let old_run = self.run_scope();
         self.header_branch = None;
         if let Some(wb) = self.wb() {
@@ -996,12 +1007,41 @@ impl Shell {
             let shell = cx.entity().downgrade();
             let panel_shell = shell.clone();
             let link_shell = shell.clone();
+            let review_shell = shell.clone(); // ux-w3
+            let sign_in_shell = shell.clone(); // ux-w3
+            let origin = id.to_owned(); // ux-w3
+            let review_origin = origin.clone();
+            let link_origin = origin.clone();
+            let open_origin = origin.clone(); // ux-w3
             view.update(cx, |view, _| {
                 view.on_link = Some(std::rc::Rc::new(move |url: String, window: &mut Window, cx: &mut App| {
-                    let _ = link_shell.update(cx, |shell, cx| shell.open_link(url, window, cx));
+                    let _ = link_shell.update(cx, |shell, cx| shell.open_chat_link(&link_origin, url, window, cx)); // ux-w3
+                }));
+                view.on_review_turn = Some(std::rc::Rc::new(move |range, window, cx| { // ux-w3
+                    let _ = review_shell.update(cx, |shell, cx| shell.show_turn_changes(&review_origin, range, window, cx));
+                }));
+                view.on_sign_in = Some(std::rc::Rc::new(move |window, cx| { // ux-w3
+                    let _ = sign_in_shell.update(cx, |shell, cx| {
+                        let Some(agent) = shell.store.read(cx).session(&origin).map(|s| s.provider.clone()) else { return };
+                        shell.open_settings("agents", window, cx);
+                        if let Some(dialog) = &shell.settings_dialog {
+                            dialog.update(cx, |d, cx| d.sign_in_to_chat_agent(agent, cx));
+                        }
+                    });
                 }));
                 view.on_open = Some(std::rc::Rc::new(move |id: String, window: &mut Window, cx: &mut App| {
-                    let _ = shell.update(cx, |shell, cx| shell.open_session(id, window, cx));
+                    // ux-w3: navigation reads the old chat's focus. Finish its click listener first.
+                    let shell = shell.clone();
+                    let origin = open_origin.clone();
+                    window.defer(cx, move |w, cx| { let _ = shell.update(cx, |s, cx| {
+                        if s.page == Page::Session && s.catalogue_scope.is_none() && !s.covered()
+                            && s.active.as_deref() == Some(&origin) {
+                            s.open_session(id, w, cx);
+                        } else {
+                            s.created_notices.push((id, None));
+                            cx.notify();
+                        }
+                    }); });
                 }));
                 // Opens the panel on the view; already open there, it stays open.
                 view.on_panel = Some(std::rc::Rc::new(move |target: WbView, window: &mut Window, cx: &mut App| {
@@ -1403,6 +1443,7 @@ impl Shell {
     fn close_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(at) = self.tabs.iter().position(|tab| tab == id) else { return };
         self.note_background_session_hint(id, cx);
+        let was_active = self.active.as_deref() == Some(id) && self.page == Page::Session && self.catalogue_scope.is_none(); // ux-w3
         self.tabs.remove(at);
         self.workspace_tab_closed(id);
         self.mru.remove(id);
@@ -1426,6 +1467,7 @@ impl Shell {
                 self.focus.focus(window,cx);
             }
         }
+        self.finish_draft_remedy(id, was_active, cx); // ux-w3
         cx.notify();
     }
 
@@ -1434,6 +1476,7 @@ impl Shell {
     }
 
     pub fn close_picker(&mut self, cx: &mut Context<Self>) {
+        self.draft_visit += 1; // ux-w3
         self.group_overlay = None;
         self.picker = None;
         cx.notify();
@@ -1461,8 +1504,15 @@ impl Render for Shell {
                 crate::machines::Action::Open => (),
                 crate::machines::Action::Session(id) => self.open_session(id, window, cx),
                 crate::machines::Action::New(project, path) => {
-                    let machine = Some(self.machine.as_ref().map_or("local", |m| &m.id).to_owned()); // ux-w1
-                    self.open_new_draft(crate::new_session::DraftScope { machine, project_id: project, worktree_path: path, agent: None }, window, cx);
+                    self.open_new_draft(crate::new_session::DraftScope { // ux-w3
+                        project_id: project, worktree_path: path, ..Default::default()
+                    }, window, cx);
+                }
+                crate::machines::Action::Draft(scope, text) => { // ux-w3
+                    self.open_new_draft(scope, window, cx);
+                    if let Some(form) = &self.picker {
+                        form.update(cx, |d, _| d.set_initial_text(text));
+                    }
                 }
                 crate::machines::Action::AddProject => {
                     let shell = cx.weak_entity();
@@ -1719,10 +1769,18 @@ impl Render for Shell {
                     cx.stop_propagation();
                     return;
                 }
-                if event.keystroke.key == "escape"
-                    && (s.group_overlay.is_some() || s.picker.is_some())
-                {
+                if event.keystroke.key != "escape" || s.settings_dialog.is_some() || s.session_picker.is_some() {
+                    return;
+                }
+                if s.project_form.take().is_some() {
+                    if let Some(form) = s.visible_draft(cx) {
+                        form.update(cx, |draft, cx| draft.focus_project(window, cx));
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if s.group_overlay.is_some() || s.picker.is_some() {
                     s.close_picker(cx);
+                    cx.stop_propagation();
                 }
             }))
             .size_full()
@@ -1780,14 +1838,8 @@ impl Render for Shell {
                                 .child(self.header(None, compact, cx)),
                         )
                     })
-                    .when(
-                        catalog_page && self.sidebar_collapsed && !self.fullscreen,
-                        |root| root.child(workbench_landing::show_sidebar(self.p, cx)),
-                    ),
+,
             )
-            .when_some(self.project_form.clone(), |this, form| {
-                this.child(crate::machines::project_overlay(form, cx))
-            })
             .when_some(menu, |this, menu| this.child(menu))
             .when_some(dialog, |this, dialog| this.child(dialog))
             .when_some(self.render_notifications(cx), |this, popover| {
@@ -1840,6 +1892,9 @@ impl Render for Shell {
             .when_some(self.render_session_picker(window, cx), |root, picker| {
                 root.child(picker)
             }) // parity-p4
+            .when_some(self.project_form.clone(), |this, form| {
+                this.child(crate::machines::project_overlay(form, cx))
+            })
             .when_some(self.settings_dialog.clone(), |root, dialog| {
                 root.child(dialog)
             })

@@ -679,6 +679,7 @@ impl Workbench {
         self.load_review(cx);
         cx.notify();
     }
+
     pub(super) fn create_review_checkpoint(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
@@ -777,5 +778,24 @@ fn status_selection_paths(status: &Status) -> (HashSet<String>, HashSet<String>,
     (staged, changes, untracked)
 }
 
+pub(super) fn checkpoint_pair(scope: &str) -> Option<(&str, &str)> {
+    scope.strip_prefix("checkpoint:")?.split_once(':')
+}
+
 #[cfg(test)]
 mod scm_tests;
+
+#[cfg(test)]
+mod turn_range_tests {
+    use super::checkpoint_pair;
+
+    #[test]
+    fn content_scope_keeps_both_captured_checkpoints() {
+        assert_eq!(
+            checkpoint_pair("checkpoint:before:after"),
+            Some(("before", "after"))
+        );
+        assert_eq!(checkpoint_pair("checkpoint:before"), None);
+        assert_eq!(checkpoint_pair("branch"), None);
+    }
+}

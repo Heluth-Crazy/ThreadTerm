@@ -3,7 +3,7 @@
 use super::content::Content;
 use super::*;
 use crate::new_session::DraftScope;
-use threadterm_client::protocol::RuntimeEvent;
+use threadterm_client::protocol::{ChatTurnReview, RuntimeEvent};
 use threadterm_workbench::{
     review::{ReviewEvent, ReviewView},
     sidebar::{FileSelection, RevealInFiles},
@@ -56,8 +56,11 @@ impl SidebarViews {
         if let Some(review) = &self.review
             && (event.event.starts_with("git.")
                 || event.event.starts_with("review.")
-                || (event.event == "state.changed"
+                || (matches!(event.event.as_str(), "state.changed" | "session.status")
                     && self.owner.as_ref().is_some_and(|owner| {
+                        // A quick-launch session reports its lifecycle through
+                        // session.status. Its project match is enough to
+                        // refresh verification for this scoped review.
                         event.data["projectId"].as_str() == Some(&owner.folder.project_id)
                             || (event.data["sessionId"].is_string()
                                 && event.data["sessionId"].as_str() == owner.session.as_deref())
@@ -130,11 +133,18 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn sidebar_entry_description(&self, view: SidebarView, pending: usize, cx: &App) -> String {
+    pub(super) fn sidebar_entry_description(
+        &self,
+        view: SidebarView,
+        pending: usize,
+        cx: &App,
+    ) -> String {
         use SidebarView::*;
         let description = match (view, self.zh) {
             (Sessions, true) => return format!("会话：聊天、终端、群聊 · {pending} 项需要我"),
-            (Sessions, false) => return format!("Sessions: chats, terminals and groups · {pending} need attention"),
+            (Sessions, false) => {
+                return format!("Sessions: chats, terminals and groups · {pending} need attention");
+            }
             (Files, true) => "浏览当前工作树的文件 · Ctrl+Shift+E",
             (Files, false) => "Browse current worktree files · Ctrl+Shift+E",
             (Search, true) => "搜索当前工作树的文件内容 · Ctrl+Shift+F",
@@ -145,7 +155,11 @@ impl Shell {
         if let Some(scope) = self.panel_scope(cx)
             && let Some(project) = self.projects.iter().find(|p| p.id == scope.project_id)
         {
-            format!("{description} · {} › {}", project.name, self.branch_name(&scope))
+            format!(
+                "{description} · {} › {}",
+                project.name,
+                self.branch_name(&scope)
+            )
         } else {
             description.into()
         }
@@ -327,8 +341,8 @@ impl Shell {
                     shell.open_session(id, window, cx);
                 }
                 shell.open_document_at(file.path.clone(), file.location, window, cx);
-                if file.pin && let Some(panel) = shell.workspace_workbench(cx) {
-                    panel.update(cx, |panel, cx| panel.pin_document_if_unpinned(file.path.clone(), cx));
+                if file.pin {
+                    shell.pin_content_document(file.path.clone(), cx);
                 }
             },
         )
@@ -352,6 +366,31 @@ impl Shell {
             .detach();
         }
         *slot = Some(list);
+    }
+
+    /// Retain the immutable checkpoint pair attached to a chat turn after the
+    /// generic Git entry has selected its usual working-tree scope.
+    pub(super) fn show_sidebar_turn_range(
+        &mut self,
+        session: &str,
+        range: &ChatTurnReview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active.as_deref() != Some(session) {
+            return;
+        }
+        if self.sidebar_views.selected != SidebarView::Git {
+            self.show_sidebar_view(SidebarView::Git, window, cx);
+        }
+        if self.sidebar_target_is_current(cx)
+            && let Some(review) = &self.sidebar_views.review
+        {
+            review.update(cx, |review, cx| {
+                review.select_turn_range(&range.from, &range.to, cx)
+            });
+        }
+        cx.notify();
     }
 
     /// Session snapshots retain the command that produced current work. This

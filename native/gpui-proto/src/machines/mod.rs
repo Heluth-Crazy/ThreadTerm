@@ -42,6 +42,7 @@ pub enum Action {
     Open,
     Session(String),
     New(Option<String>, Option<String>),
+    Draft(crate::new_session::DraftScope, String), // ux-w3: carry the unsent text to the selected machine
     AddProject,
 }
 #[derive(Default)]
@@ -196,7 +197,7 @@ impl Computers {
             window: window.window_handle(),
         }
     }
-    fn entries(&self) -> &[Machine] {
+    pub(crate) fn entries(&self) -> &[Machine] { // ux-w3
         self.registry.as_ref().map_or(&[], |r| &r.entries)
     }
     fn retire(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -534,7 +535,7 @@ impl Computers {
             });
         });
     }
-    fn open(&mut self, id: &str, action: Action, cx: &mut Context<Self>) -> Result<()> {
+    pub(crate) fn open(&mut self, id: &str, action: Action, cx: &mut Context<Self>) -> Result<()> {
         if id == "local" {
             self.navigate(self.window, self.owner.clone(), action, cx);
             return Ok(());

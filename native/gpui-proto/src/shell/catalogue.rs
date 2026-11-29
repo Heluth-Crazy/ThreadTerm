@@ -21,7 +21,11 @@ pub struct CatalogueState {
 
 impl CatalogueState {
     pub(super) fn focused_session(&self) -> Option<&str> {
-        self.selected_row.as_deref()?.strip_prefix("session-")
+        let row = self.selected_row.as_deref()?;
+        row.strip_prefix("session-").or_else(|| {
+            row.strip_prefix("session-alias/")
+                .and_then(|alias| alias.split_once('/').map(|(_, session_id)| session_id))
+        })
     }
 
     pub(super) fn with_recent(recent: bool, cx: &mut Context<Shell>) -> Self {
@@ -63,8 +67,8 @@ impl Shell {
         let Some(row) = self.catalogue_state.selected_row.clone() else {
             return;
         };
-        if let Some(id) = row.strip_prefix("session-") {
-            self.open_session(id.to_owned(), window, cx);
+        if let Some(id) = self.catalogue_state.focused_session().map(str::to_owned) {
+            self.open_session(id, window, cx);
             return;
         }
         if let Some(id) = row.strip_prefix("project-") {
@@ -103,11 +107,10 @@ impl Shell {
     fn session_status_word(&self, session: &Session, cx: &App) -> Option<StatusWord> {
         StatusWord::for_session(session, self.store.read(cx))
     }
-    fn session_row(&self, session: &Session, depth: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn session_row(&self, session: &Session, depth: usize, row_id: String, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let active = self.active.as_deref() == Some(session.id.as_str());
-        let show_actions = self.catalogue_state.selected_row.as_deref()
-            == Some(&format!("session-{}", session.id));
+        let show_actions = self.catalogue_state.selected_row.as_deref() == Some(row_id.as_str());
         let id = session.id.clone();
         let attention = sidebar::attention(session);
         let ended = sidebar::ended(session);
@@ -160,8 +163,8 @@ impl Shell {
             .iter()
             .any(|child| sidebar::activity_state(child) == "running");
         div()
-            .id(SharedString::from(format!("session-{}", session.id)))
-            .accessibility_id(format!("session-{}", session.id))
+            .id(SharedString::from(row_id.clone()))
+            .accessibility_id(row_id)
             .role(Role::Button)
             .aria_label(session.title.clone())
             // ux-w2 · the inspector belongs to the row that has keyboard focus.
@@ -201,14 +204,18 @@ impl Shell {
             // Decide where typing goes on activation. The focusable shell would
             // otherwise take focus on the press, hiding the previous editor.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.catalogue_state.selected_row = Some(format!("session-{id}"));
-                this.open_session(id.clone(), window, cx);
+            .on_click(cx.listener({
+                let row_id = row_id.clone();
+                move |this, _, window, cx| {
+                    this.catalogue_state.selected_row = Some(row_id.clone());
+                    this.open_session(id.clone(), window, cx);
+                }
             }))
             .on_mouse_down(MouseButton::Right, {
                 let id = session.id.clone();
+                let row_id = row_id.clone();
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.catalogue_state.selected_row = Some(format!("session-{id}"));
+                    this.catalogue_state.selected_row = Some(row_id.clone());
                     this.catalogue_state.tree_focus.focus(window, cx);
                     this.previous_focus = Some(this.catalogue_state.tree_focus.downgrade());
                     this.open_session_menu(&id, event.position, cx);
@@ -596,6 +603,9 @@ impl Shell {
         };
         let mut out = Vec::new();
         self.catalogue_state.visible_rows.borrow_mut().clear();
+        // ux-w3: one delegate can also belong to a group. Both rows open the same
+        // session but must have distinct element subtrees in the accessibility tree.
+        let mut session_occurrences = HashMap::new();
         let scroll_target = self.catalogue_state.scroll_target.take();
         for entry in tree.rows() {
             // Two navigation links and the catalogue heading precede these rows.
@@ -607,7 +617,12 @@ impl Shell {
                 Row::OlderSessions { key, .. } => format!("older-{key}"),
                 Row::DelegateFold { key, .. } => format!("delegate-{key}"),
                 Row::Group(group) => format!("group-row-{}", group.id),
-                Row::Session { session, .. } => format!("session-{}", session.id),
+                Row::Session { session, .. } => {
+                    let count = session_occurrences.entry(session.id.as_str()).or_insert(0usize);
+                    *count += 1;
+                    if *count == 1 { format!("session-{}", session.id) }
+                    else { format!("session-alias/{count}/{}", session.id) }
+                }
             };
             self.catalogue_state
                 .visible_rows
@@ -934,7 +949,7 @@ impl Shell {
                         .child(div().flex_1().truncate().child(g.title.clone()))
                         .into_any_element()
                 }
-                Row::Session { session, depth } => self.session_row(session, depth, cx),
+                Row::Session { session, depth } => self.session_row(session, depth, row_id.clone(), cx),
             });
             if scroll_target.as_deref() == Some(row_id.as_str()) {
                 self.catalogue_state.tree_scroll.scroll_to_item(row_index);
@@ -1038,12 +1053,13 @@ impl Shell {
                                 this.catalogue_state.focused_session().map(str::to_owned)
                         {
                             let scroll = &this.catalogue_state.tree_scroll;
+                            let selected_row = this.catalogue_state.selected_row.as_deref();
                             let index = this
                                 .catalogue_state
                                 .visible_rows
                                 .borrow()
                                 .iter()
-                                .position(|r| r == &format!("session-{id}"));
+                                .position(|row| selected_row == Some(row));
                             let at = index
                                 .and_then(|i| scroll.bounds_for_item(3 + i))
                                 .map_or(point(px(200.), px(140.)), |bounds| {
@@ -1239,7 +1255,7 @@ impl Shell {
                             sessions
                                 .into_iter()
                                 .take(12)
-                                .map(|session| self.session_row(session, 0, cx))
+                                .map(|session| self.session_row(session, 0, format!("session-{}", session.id), cx))
                                 .collect()
                         } else {
                             self.tree(cx)

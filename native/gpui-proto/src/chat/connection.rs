@@ -1,12 +1,42 @@
 use super::*;
 
 const DETAILS: &str = "\0connection";
+const RECOVERY_DETAILS: &str = "\0recovery-details";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryKind {
+    SignIn,
+    Continue,
+    Reconnect,
+    RetrySend,
+    ReloadHistory,
+}
+
+fn recovery_kind(connection: &str, error: &Value, stopped: bool) -> RecoveryKind {
+    let detail = format!("{} {}", error["code"].as_str().unwrap_or_default(), error["message"].as_str().unwrap_or_default()).to_lowercase();
+    if detail.contains("unauthenticated") || detail.contains("sign in") || detail.contains("login") {
+        RecoveryKind::SignIn
+    } else if stopped || connection == "released" {
+        RecoveryKind::Continue
+    } else {
+        RecoveryKind::Reconnect
+    }
+}
 
 impl ChatView {
     pub(super) fn apply_connection(&mut self, state: Value) {
         self.connection = state["phase"].as_str().unwrap_or_default().to_owned();
         if state["error"]["message"].as_str().is_some_and(|m| self.notice.as_deref() == Some(m)) {
             self.notice = None;
+        }
+        // A successful sign-in/reconnect clears the old auth diagnosis while
+        // retaining the exact failed send for a now-valid retry.
+        if self.connection == "ready" {
+            if let Some(pending) = &mut self.failed_send {
+                if matches!(recovery_kind("failed", &serde_json::json!({"message": pending.error}), false), RecoveryKind::SignIn) {
+                    pending.error.clear();
+                }
+            }
         }
         self.connection_details = state;
     }
@@ -22,56 +52,226 @@ impl ChatView {
         cx.notify();
     }
 
-    pub(super) fn connection_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.connection != "failed" {
+    /// A single, compact recovery surface directly above the composer. Raw runtime
+    /// errors remain available on demand, rather than turning the whole chat red.
+    pub(super) fn recovery_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let stopped = self.stopped(cx);
+        let session = self.store.read(cx).session(&self.session_id).cloned()?;
+        let released = session.released;
+        let history_error = match &self.phase {
+            Phase::Failed(message) => Some(message.clone()),
+            _ => None,
+        };
+        if self.failed_send.is_none()
+            && history_error.is_none()
+            && !matches!(self.connection.as_str(), "failed" | "unavailable")
+            && !stopped
+            && !released
+        {
             return None;
         }
         let p = self.p;
-        let session = self.store.read(cx).session(&self.session_id)?;
         let zh = self.zh;
         let err = &self.connection_details["error"];
-        let message =
-            err["message"].as_str().unwrap_or(if zh { "无法连接智能体" } else { "Could not connect to the agent" }).to_owned();
+        let kind = if let Some(pending) = &self.failed_send {
+            // An authentication failure is fixed by sign-in, never by replaying
+            // the same request against an unauthenticated provider.
+            let failed_error = serde_json::json!({"message": pending.error});
+            match recovery_kind("failed", &failed_error, false) {
+                RecoveryKind::SignIn => RecoveryKind::SignIn,
+                _ => RecoveryKind::RetrySend,
+            }
+        } else if history_error.is_some() {
+            RecoveryKind::ReloadHistory
+        } else {
+            recovery_kind(&self.connection, err, stopped || released)
+        };
+        let provider = self
+            .store
+            .read(cx)
+            .providers
+            .iter()
+            .find(|candidate| candidate.id == session.provider)
+            .map(|candidate| candidate.name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| session.provider.clone());
+        let (message, action) = match kind {
+            RecoveryKind::SignIn => (
+                if zh { format!("{provider} 需要重新登录") } else { format!("{provider} needs to sign in again") },
+                if zh { format!("登录 {provider}") } else { format!("Sign in to {provider}") },
+            ),
+            RecoveryKind::Continue => (
+                if zh { "会话已停止，可以继续".into() } else { "The session is stopped and can continue".into() },
+                if zh { "继续".into() } else { "Continue".into() },
+            ),
+            RecoveryKind::Reconnect => (
+                if zh { "会话未能载入".into() } else { "The session could not load".into() },
+                if zh { "重新连接".into() } else { "Reconnect".into() },
+            ),
+            RecoveryKind::RetrySend => (
+                if zh { "消息未能发出".into() } else { "The message could not be sent".into() },
+                if zh { "重试这条".into() } else { "Retry this message".into() },
+            ),
+            RecoveryKind::ReloadHistory => (
+                if zh { "会话未能载入".into() } else { "The session could not load".into() },
+                if zh { "重新载入".into() } else { "Reload".into() },
+            ),
+        };
+        let raw_error = self.failed_send.as_ref().map(|pending| pending.error.clone()).filter(|error| !error.is_empty())
+            .or(history_error)
+            .or_else(|| err["message"].as_str().map(|message| match err["code"].as_str() {
+                Some(code) => format!("{code}: {message}"),
+                None => message.to_owned(),
+            }))
+            .unwrap_or_else(|| if released { if zh { "会话已释放".into() } else { "Session resources were released".into() } } else { String::new() });
+        let thread_id = self.connection_details["nativeId"].as_str().or(session.native_id.as_deref()).unwrap_or_default();
+        let raw_details = if thread_id.is_empty() { raw_error } else { format!("{raw_error}\nthread: {thread_id}") };
+        let details_open = self.choosing.as_deref() == Some(RECOVERY_DETAILS);
+        let action_focus = self.control_focus("recovery-action", cx);
+        let details_focus = self.control_focus("recovery-details", cx);
         Some(
             div()
-                .mx(px(16.))
+                .relative()
+                .w_full()
+                .max_w(px(760.))
+                .mx(px(12.))
                 .mb(px(8.))
-                .px(px(12.))
-                .py(px(8.))
-                .min_h(px(44.))
+                .px(px(14.))
+                .h(px(40.))
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(8.))
                 .rounded(px(8.))
-                .border_1()
-                .border_color(p.border)
-                .bg(p.raised)
+                .bg(p.warning.opacity(if p.dark { 0.18 } else { 0.12 }))
                 .text_size(px(12.))
-                .text_color(p.danger)
-                .child(crate::tiles::tile(&session.provider, 18., &p))
-                .child(div().min_w_0().child(message))
-                .when(err["retryable"].as_bool() != Some(false) && self.writable(cx), |s| {
+                .text_color(p.text)
+                .child(icon("circle-alert", 15., p.warning))
+                .child(div().flex_1().min_w_0().truncate().child(message))
+                .when(matches!(kind, RecoveryKind::ReloadHistory | RecoveryKind::SignIn) || self.writable(cx) && self.busy.is_none(), |s| {
                     s.child(
                         div()
-                            .id("retry-connection")
+                            .id("recovery-action")
+                            .track_focus(&action_focus)
+                            .focus_visible(move |s| s.border_2().border_color(p.primary))
                             .role(Role::Button)
-                            .accessibility_id("retry-connection")
+                            .accessibility_id("recovery-action")
+                            .aria_label(action.clone())
                             .px(px(11.))
                             .text_size(px(12.5))
                             .h(px(26.))
                             .flex_none()
                             .rounded(px(6.))
-                            .bg(p.control)
-                            .text_color(p.text)
+                            .bg(p.primary)
+                            .text_color(hsla(0., 0., 1., 1.))
                             .flex()
                             .items_center()
-                            .border_1()
-                            .border_color(p.border)
                             .cursor_pointer()
-                            .hover(move |s| s.bg(p.fill_hover))
-                            .on_click(cx.listener(|s, _, _, cx| s.reconnect(cx)))
-                            .child(if zh { "重试连接" } else { "Retry connection" }),
+                            .hover(move |s| s.bg(p.primary.opacity(0.85)))
+                            .active(move |s| s.bg(p.primary.opacity(0.70)))
+                            .on_click(cx.listener(move |s, _, window, cx| match kind {
+                                // Sign-in is surfaced here even when the provider requires an
+                                // external flow. Shell binds the provider's existing flow.
+                                RecoveryKind::SignIn => {
+                                    if let Some(open_sign_in) = s.on_sign_in.clone() {
+                                        open_sign_in(window, cx);
+                                    } else {
+                                        s.notice = Some(if s.zh { "请在智能体设置中完成登录后重新连接。" } else { "Finish signing in from agent settings, then reconnect." }.into());
+                                        s.choosing = Some(RECOVERY_DETAILS.into());
+                                        cx.notify();
+                                    }
+                                }
+                                RecoveryKind::Continue => s.reconnect(cx),
+                                RecoveryKind::Reconnect => s.reconnect(cx),
+                                RecoveryKind::RetrySend => s.retry_failed_send(window, cx),
+                                RecoveryKind::ReloadHistory => s.load(cx),
+                            }))
+                            .child(action),
+                    )
+                })
+                .child(
+                    div()
+                        .id("recovery-details")
+                        .track_focus(&details_focus)
+                        .focus_visible(move |s| s.border_2().border_color(p.primary))
+                        .role(Role::Button)
+                        .accessibility_id("recovery-details")
+                        .aria_label(if zh { "错误详情" } else { "Error details" })
+                        .aria_expanded(details_open)
+                        .px(px(4.))
+                        .cursor_pointer()
+                        .hover(move |s| s.text_color(p.primary))
+                        .active(move |s| s.bg(p.fill_selected))
+                        .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
+                            if event.keystroke.key == "escape" && s.choosing.as_deref() == Some(RECOVERY_DETAILS) {
+                                s.choosing = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            s.choosing = (s.choosing.as_deref() != Some(RECOVERY_DETAILS)).then(|| RECOVERY_DETAILS.into());
+                            s.control_focus("recovery-details", cx).focus(window, cx);
+                            cx.notify();
+                        }))
+                        .child(if details_open { if zh { "收起" } else { "Hide" } } else if zh { "详情" } else { "Details" }),
+                )
+                .when(details_open && !raw_details.is_empty(), |s| {
+                    s.child(
+                        deferred(
+                            div()
+                                .absolute()
+                                .top_full()
+                                .right(px(0.))
+                                .mt(px(4.))
+                                .w(px(360.))
+                                .p(px(10.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(p.border)
+                                .bg(p.raised)
+                                .shadow_md()
+                                .text_size(px(11.5))
+                                .text_color(p.muted)
+                                .on_key_down(cx.listener({
+                                    let details_focus = details_focus.clone();
+                                    move |this, event: &KeyDownEvent, window, cx| {
+                                        if event.keystroke.key == "escape" {
+                                            this.choosing = None;
+                                            window.focus(&details_focus, cx);
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    }
+                                }))
+                                .on_mouse_down_out(cx.listener({
+                                    let details_focus = details_focus.clone();
+                                    move |this, _, window, cx| {
+                                        this.choosing = None;
+                                        window.focus(&details_focus, cx);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(div().font_family(crate::MONO_FONT).child(raw_details.clone()))
+                                .child(
+                                    div().id("copy-recovery-error").accessibility_id("copy-recovery-error").track_focus(&self.control_focus("copy-recovery-error",cx))
+                                        .focus_visible(move |s| s.border_2().border_color(p.primary)).hover(move |s| s.bg(p.fill_hover)).active(move |s| s.bg(p.fill_selected)).mt(px(6.)).role(Role::Button).cursor_pointer().text_color(p.primary)
+                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(raw_details.clone())))
+                                        .child(if zh { "复制错误" } else { "Copy error" }),
+                                )
+                                .when(kind == RecoveryKind::RetrySend, |details| {
+                                    details.child(
+                                        div().id("edit-failed-send").accessibility_id("edit-failed-send").track_focus(&self.control_focus("edit-failed-send",cx))
+                                        .focus_visible(move |s| s.border_2().border_color(p.primary)).hover(move |s| s.bg(p.fill_hover)).active(move |s| s.bg(p.fill_selected)).mt(px(6.)).role(Role::Button).cursor_pointer().text_color(p.primary)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.restore_failed_send(window, cx);
+                                                this.choosing = None;
+                                                this.composer.read(cx).focus_handle(cx).focus(window, cx);
+                                            }))
+                                            .child(if zh { "编辑这条消息" } else { "Edit this message" }),
+                                    )
+                                }),
+                        ),
                     )
                 })
                 .into_any_element(),
@@ -195,5 +395,17 @@ impl ChatView {
                 d.child(deferred(div().absolute().bottom(px(32.)).right_0().child(card)))
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RecoveryKind, recovery_kind};
+    use serde_json::Value;
+    #[test]
+    fn recovery_action_follows_the_actual_cause() {
+        assert_eq!(recovery_kind("failed", &serde_json::json!({"message":"unauthenticated"}), false), RecoveryKind::SignIn);
+        assert_eq!(recovery_kind("failed", &serde_json::json!({"message":"thread not loaded"}), false), RecoveryKind::Reconnect);
+        assert_eq!(recovery_kind("ready", &Value::Null, true), RecoveryKind::Continue);
     }
 }
