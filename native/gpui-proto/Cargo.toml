@@ -9,12 +9,15 @@ description = "ThreadTerm main window in GPUI: a read-only client of the running
 threadterm-mac = { path = "../threadterm-mac" }
 anyhow = "1"
 base64 = "0.22"
+data-url = "0.3"
 chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 uuid = "1"
 url = "2"
+percent-encoding = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+resvg = { version = "0.46", default-features = false }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 futures = "0.3"
 raw-window-handle = "0.6"
@@ -34,4 +37,4 @@ windows = { version = "0.61.3", features = ["Win32_System_Com", "Win32_UI_Shell"
 wry = { version = "0.58", default-features = false, features = ["devtools"] }
 webview2-com = "0.39"
 webview2-windows = { package = "windows", version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Memory"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

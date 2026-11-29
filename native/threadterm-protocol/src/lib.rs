@@ -238,6 +238,33 @@ pub struct Snapshot {
     pub inbox: Vec<InboxItem>,
 }
 
+/// A runtime-resolved local source location attached to a chat part.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct FileReference {
+    pub path: String,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+    #[serde(default)]
+    pub source_search: bool,
+}
+
+// Historical parts may predate reference validation. A malformed optional
+// reference should not keep the message itself out of a transcript snapshot.
+fn file_references<'de, D>(deserializer: D) -> Result<Vec<FileReference>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Value::Array(references) = Value::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    Ok(references
+        .into_iter()
+        .take(256)
+        .filter_map(|reference| serde_json::from_value(reference).ok())
+        .collect())
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatPart {
@@ -249,6 +276,8 @@ pub struct ChatPart {
     pub tool_id: Option<String>,
     pub status: Option<String>,
     pub data: Option<Value>,
+    #[serde(default, deserialize_with = "file_references")]
+    pub file_references: Vec<FileReference>,
     /// Codex marks prose as `commentary` or `final_answer`.
     pub phase: Option<String>,
     #[serde(default)]

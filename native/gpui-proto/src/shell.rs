@@ -44,6 +44,7 @@ mod workbench_surfaces;
 pub use right_panel::{ReviewScope, Surface};
 
 mod chat_links;
+pub(crate) use chat_links::{file_location, is_chat_link};
 mod header;
 mod frame;
 mod header_branch;
@@ -1089,15 +1090,22 @@ impl Shell {
             let shell = cx.entity().downgrade();
             let panel_shell = shell.clone();
             let link_shell = shell.clone();
+            let file_reference_shell = shell.clone();
             let review_shell = shell.clone(); // ux-w3
             let sign_in_shell = shell.clone(); // ux-w3
             let origin = id.to_owned(); // ux-w3
             let review_origin = origin.clone();
             let link_origin = origin.clone();
+            let file_reference_origin = origin.clone();
             let open_origin = origin.clone(); // ux-w3
             view.update(cx, |view, _| {
                 view.on_link = Some(std::rc::Rc::new(move |url: String, window: &mut Window, cx: &mut App| {
                     let _ = link_shell.update(cx, |shell, cx| shell.open_chat_link(&link_origin, url, window, cx)); // ux-w3
+                }));
+                view.on_file_reference = Some(std::rc::Rc::new(move |reference, window: &mut Window, cx: &mut App| {
+                    let _ = file_reference_shell.update(cx, |shell, cx| {
+                        shell.open_chat_file_reference(&file_reference_origin, reference, window, cx)
+                    });
                 }));
                 view.on_review_turn = Some(std::rc::Rc::new(move |range, file, window, cx| { // ux2-c
                     let _ = review_shell.update(cx, |shell, cx| shell.show_turn_changes(&review_origin, range, file, window, cx));

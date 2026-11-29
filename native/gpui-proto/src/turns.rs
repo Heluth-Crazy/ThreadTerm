@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use threadterm_client::protocol::{ChatItem, ChatPart, ChatTurnReview};
+use threadterm_client::protocol::{ChatItem, ChatPart, ChatTurnReview, FileReference};
 
 /// An image attached to a user message: inline (`data.images`) or kept by the runtime (`data.imageRefs`, read with
 /// `chat.image.read`), as `chatImages.ts` describes.
@@ -204,8 +204,12 @@ pub struct Turn {
     pub key: String,
     pub user: Option<String>,
     pub user_images: Vec<ImageRef>,
+    /// Persisted references on the user's message, shown as explicit file chips.
+    pub user_references: Vec<FileReference>,
     pub fold: Option<Fold>,
     pub answer: String,
+    /// Persisted references on the assistant prose seated as the answer.
+    pub answer_references: Vec<FileReference>,
     pub fork_item_id: Option<String>,
     /// A provider status payload, such as the response to Codex `/status`.
     pub status_card: Option<serde_json::Value>,
@@ -352,14 +356,73 @@ pub fn tool_blocks(part: &ChatPart, zh: bool) -> Vec<(&'static str, String)> {
         }
         (!map.is_empty()).then(|| serde_json::Value::Object(map))
     });
-    let display = |v: &serde_json::Value| v.as_str().map(str::to_owned)
-        .unwrap_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default());
+    // Main strips control codes from plain transcript output. Use the same
+    // policy for every provider's arguments and results, including JSON strings.
+    let display = |value: &serde_json::Value| {
+        if let Some(text) = value.as_str() {
+            return strip_ansi(text);
+        }
+        fn clean(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::String(text) => *text = strip_ansi(text),
+                serde_json::Value::Array(values) => values.iter_mut().for_each(clean),
+                serde_json::Value::Object(values) => values.values_mut().for_each(clean),
+                _ => {}
+            }
+        }
+        let mut value = value.clone();
+        clean(&mut value);
+        serde_json::to_string_pretty(&value).unwrap_or_default()
+    };
     let mut blocks = Vec::new();
     if let Some(args) = args { blocks.push((if zh { "参数" } else { "Arguments" }, display(&args))); }
     let result = first(&output_keys).or_else(|| data.get("partialResult")).map(display)
-        .or_else(|| part.text.clone().filter(|v| !v.trim().is_empty()));
+        .or_else(|| part.text.as_deref().filter(|v| !v.trim().is_empty()).map(strip_ansi));
     if let Some(result) = result { blocks.push((if zh { "结果" } else { "Result" }, result)); }
     blocks
+}
+
+/// Strip CSI, control strings and escape sequences from plain tool output.
+fn strip_ansi(text: &str) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let control = match ch {
+            '\u{1b}' => chars.next(),
+            '\u{9b}' => Some('['),
+            '\u{9d}' => Some(']'),
+            '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => Some('P'),
+            _ => {
+                clean.push(ch);
+                continue;
+            }
+        };
+        match control {
+            Some('[') => {
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                while let Some(next) = chars.next() {
+                    if matches!(next, '\u{7}' | '\u{9c}') {
+                        break;
+                    }
+                    if next == '\u{1b}' && chars.next_if_eq(&'\\').is_some() {
+                        break;
+                    }
+                }
+            }
+            Some(' '..='/') => {
+                while chars.next_if(|next| (' '..='/').contains(next)).is_some() {}
+                chars.next_if(|next| ('0'..='~').contains(next));
+            }
+            Some(_) | None => {}
+        }
+    }
+    clean
 }
 
 /// The fold row for a tool call: what it did and on what, as `toolActivity.ts::toolEntry` words it (a subset).
@@ -616,6 +679,35 @@ fn is_card(part: &ChatPart) -> bool {
     part.data.as_ref().and_then(|data| data.get("kind")).and_then(|kind| kind.as_str()) == Some("plan")
 }
 
+const MAX_FILE_REFERENCES: usize = 32;
+const MAX_FILE_REFERENCE_PATH: usize = 16 * 1024;
+const MAX_FILE_POSITION: u32 = 1_000_000;
+
+fn persisted_file_references<'a>(parts: impl IntoIterator<Item = &'a ChatPart>) -> Vec<FileReference> {
+    let mut references = Vec::new();
+    for reference in parts
+        .into_iter()
+        .flat_map(|part| part.file_references.iter())
+        .take(256)
+    {
+        let valid_position = |position: Option<u32>| position.is_none_or(|value| (1..=MAX_FILE_POSITION).contains(&value));
+        if reference.path.trim().is_empty()
+            || reference.path.len() > MAX_FILE_REFERENCE_PATH
+            || reference.path.chars().any(char::is_control)
+            || !valid_position(reference.line)
+            || !valid_position(reference.column)
+            || references.contains(reference)
+        {
+            continue;
+        }
+        references.push(reference.clone());
+        if references.len() == MAX_FILE_REFERENCES {
+            break;
+        }
+    }
+    references
+}
+
 pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
     let mut steps: Vec<Step> = Vec::new();
     let mut approvals: Vec<Approval> = Vec::new();
@@ -713,6 +805,11 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
     Turn {
         key: first.id.clone(),
         user_images: if is_user(first) { images_of(first) } else { Vec::new() },
+        user_references: if is_user(first) {
+            persisted_file_references(&first.parts)
+        } else {
+            Vec::new()
+        },
         user,
         fold: (process || fold.commentary > 0).then_some(fold),
         fork_item_id: body.iter().rev().find(|item| {
@@ -723,6 +820,16 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
                     && p.text.as_deref().is_some_and(|text| answer_parts.contains(&text)))
         }).map(|item| item.id.clone()),
         answer: answer_parts.join("\n\n"),
+        answer_references: persisted_file_references(
+            body.iter()
+                .filter(|item| item.role == "assistant")
+                .flat_map(|item| item.parts.iter())
+                .filter(|part| {
+                    part.kind == "text"
+                        && !is_card(part)
+                        && part.text.as_deref().is_some_and(|text| answer_parts.contains(&text))
+                }),
+        ),
         status_card,
         errors,
         elapsed_ms: body.iter().rev().find_map(|item| item.elapsed_ms),
@@ -944,6 +1051,19 @@ mod tests {
     }
 
     #[test]
+    fn tool_disclosures_strip_terminal_escape_sequences_from_every_output_path() {
+        let saved = item(json!({"id":"a","role":"assistant","parts":[
+            {"type":"tool","toolName":"command","data":{"arguments":"\u{1b}[1mrun\u{1b}[0m","result":"\u{1b}[32mok\u{1b}[0m\n\u{1b}]0;title\u{7}done"}},
+            {"type":"tool","toolName":"command","text":"\u{1b}[31mfailed\u{1b}[0m"}
+        ]}));
+        let first = super::tool_blocks(&saved.parts[0], false);
+        assert_eq!(first[0].1, "run");
+        assert_eq!(first[1].1, "ok\ndone");
+        assert_eq!(super::tool_blocks(&saved.parts[1], false)[0].1, "failed");
+        assert_eq!(super::strip_ansi("before\u{1b}["), "before");
+    }
+
+    #[test]
     fn tool_steps_use_an_action_and_target_instead_of_protocol_names() {
         let saved = item(json!({"id":"a","role":"assistant","parts":[
             {"type":"tool","toolName":"read_file","data":{"arguments":{"path":"README.md"}}},
@@ -1039,5 +1159,24 @@ mod tests {
             item(json!({"id":"final","role":"assistant","turnId":"t","turnStatus":"completed","parts":[{"type":"text","text":"done","phase":"final_answer"}]})),
         ], true);
         assert_eq!(turns[0].fork_item_id.as_deref(), Some("final"));
+    }
+
+    #[test]
+    fn persisted_file_references_follow_user_and_final_answer_parts() {
+        let turns = segment(&[
+            item(json!({"id":"user","role":"user","parts":[{
+                "type":"text","text":"Review the files.",
+                "fileReferences":[{"path":"src/lib.rs","line":12},{"path":"src/lib.rs","line":12},{"path":"bad\u{0000}.rs"},{"path":"legacy.rs","line":"malformed"}]
+            }]})),
+            item(json!({"id":"answer","role":"assistant","turnStatus":"completed","parts":[
+                {"type":"text","text":"I changed it.","phase":"final_answer","fileReferences":[{"path":"src/lib.rs","line":12},{"path":"src/main.rs","line":8,"column":3}]},
+                {"type":"text","text":"A note.","phase":"commentary","fileReferences":[{"path":"notes.md","line":1}]}
+            ]})),
+        ], false);
+        let turn = &turns[0];
+        assert_eq!(turn.user_references.len(), 1);
+        assert_eq!(turn.user_references[0].path, "src/lib.rs");
+        assert_eq!(turn.answer_references.len(), 2);
+        assert_eq!(turn.answer_references[1].column, Some(3));
     }
 }

@@ -58,6 +58,10 @@ build step to embed DirectX shader bytecode by default in every build profile. S
 developers can opt into reading and compiling the vendored HLSL at runtime with the
 `gpui-pre-windows/runtime-shader-compilation` Cargo feature. The licenses are in
 `native/vendor/gpui-pre/LICENSE-APACHE` and `native/vendor/gpui-pre-windows/LICENSE-APACHE`.
+The workspace also patches `gpui-base` 0.11.0, published from GPUI Kit commit
+`e97fe438129c5e4ccab504f2e6fafd9a4e396bba`. Its local copy adds opt-in Markdown
+and rendering hooks for the chat transcript. The license and patch notes are in
+`native/vendor/gpui-base/LICENSE-APACHE` and `native/vendor/gpui-base/README.md`.
 [GPUI Kit](https://github.com/longbridge/gpui-kit)
 
 ## Licence text
