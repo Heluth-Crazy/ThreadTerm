@@ -1,17 +1,19 @@
 use super::*;
+use threadterm_mac as mac;
 
 pub(super) fn column() -> Div {
     div().flex().flex_col().gap(px(12.)).min_w_0()
 }
 pub(crate) fn card(p: Palette) -> Div {
+    let t: mac::Tokens = p.into();
     column()
         .flex_none()
         .w_full()
         .p(px(16.))
-        .rounded(px(8.))
+        .rounded(px(mac::radius::GROUP))
         .border_1()
         .border_color(p.border)
-        .bg(p.bg)
+        .bg(t.group_fill())
 }
 pub(super) fn row() -> Div {
     div()
@@ -21,6 +23,41 @@ pub(super) fn row() -> Div {
         .items_center()
         .justify_between()
         .gap(px(12.))
+}
+
+fn popup_next_index(key: &str, current: usize, len: usize) -> Option<usize> {
+    match key {
+        "down" => Some((current + 1) % len),
+        "up" => Some((current + len - 1) % len),
+        "home" => Some(0),
+        "end" => Some(len - 1),
+        _ => None,
+    }
+}
+
+impl Dialog {
+    pub(super) fn popup_trigger_focus(&mut self, id: &str, cx: &mut Context<Self>) -> FocusHandle {
+        self.popup_triggers
+            .entry(id.to_owned())
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::popup_next_index;
+
+    #[test]
+    fn popup_navigation_advances_theme_and_default_shell_choices() {
+        let theme_choices = ["system", "light", "dark", "preset:code-blue-light"];
+        let shell_choices = ["system", "powershell", "cmd"];
+
+        assert_eq!(popup_next_index("down", 0, theme_choices.len()), Some(1));
+        assert_eq!(popup_next_index("end", 0, theme_choices.len()), Some(3));
+        assert_eq!(popup_next_index("down", 2, shell_choices.len()), Some(0));
+        assert_eq!(popup_next_index("home", 2, shell_choices.len()), Some(0));
+    }
 }
 pub(super) fn labels(
     title: impl Into<SharedString>,
@@ -147,6 +184,7 @@ impl Dialog {
         cx: &mut Context<Self>,
     ) -> Div {
         let p = self.p;
+        let selected_value = value.to_owned();
         let active = options
             .iter()
             .find(|(k, _)| k == value)
@@ -154,20 +192,28 @@ impl Dialog {
             .unwrap_or_else(|| value.to_owned());
         let id = id.into();
         let opened = self.popup.as_ref() == Some(&id);
-        let upwards = self.draft["menuUpwards"] == true;
+        let upwards = self.popup_upwards;
         let height = (options.len() as f32 * 26. + 8.).min(244.);
         let highlighted = self.target_is(&id);
         let anchor = self.scroll_anchor(&id);
         let trigger = id.clone();
         let pick = std::rc::Rc::new(on_pick);
+        let selected_index = options
+            .iter()
+            .position(|(key, _)| key == value)
+            .unwrap_or(0);
+        let popup_index = self.popup_index.min(options.len().saturating_sub(1));
+        let trigger_focus = self.popup_trigger_focus(&id, cx);
+        let popup_focus = self.popup_focus.clone();
         div()
             .relative()
             .flex_none()
             .child(
                 button(id.clone(), active, p)
+                    .track_focus(&trigger_focus)
                     .anchor_scroll(Some(anchor))
                     .gap(px(8.))
-                    .min_w(px(if id == "default-shell" { 192. } else { 52. }))
+                    .min_w(px(if id == "default-shell" { 132. } else { 52. }))
                     .justify_between()
                     .child(icon("chevrons-up-down", 12., p.muted))
                     .when(highlighted, |d| {
@@ -179,18 +225,28 @@ impl Dialog {
                         let bottom = (f32::from(w.viewport_size().height)
                             + (f32::from(w.viewport_size().height) * 0.9).min(610.))
                             * 0.5;
-                        s.draft["menuUpwards"] =
-                            json!(f32::from(e.position().y) + height + 14. > bottom);
+                        s.popup_upwards = f32::from(e.position().y) + height + 14. > bottom;
                         s.popup = (!opened).then(|| trigger.clone());
+                        s.popup_index = selected_index;
+                        if s.popup.is_some() {
+                            s.popup_scroll = ScrollHandle::new();
+                            s.popup_scroll.scroll_to_item(selected_index);
+                            popup_focus.focus(w, cx);
+                        } else {
+                            s.popup_trigger_focus(&trigger, cx).focus(w, cx);
+                        }
                         cx.notify()
                     })),
             )
             .when(opened, |d| {
+                let keyboard_id = id.clone();
+                let keyboard_options = options.clone();
+                let keyboard_pick = pick.clone();
                 d.child(
                     deferred(
-                        div()
+                        mac::menu(p.into())
                             .id(SharedString::from(format!("{id}-options")))
-                            .occlude()
+                            .track_focus(&self.popup_focus)
                             .absolute()
                             .when(upwards, |d| d.bottom(px(27.)))
                             .when(!upwards, |d| d.top(px(27.)))
@@ -198,24 +254,65 @@ impl Dialog {
                             .min_w(px(192.))
                             .max_h(px(244.))
                             .overflow_y_scroll()
-                            .p(px(4.))
-                            .rounded(px(7.))
-                            .border_1()
-                            .border_color(p.border)
-                            .bg(p.control)
-                            .shadow_md()
-                            .children(options.into_iter().map(|(key, label)| {
-                                let pick = pick.clone();
-                                button(format!("{id}-{key}"), label, p)
+                            .track_scroll(&self.popup_scroll)
+                            .capture_key_down(cx.listener(move |s, event: &KeyDownEvent, w, cx| {
+                                let key = event.keystroke.key.as_str();
+                                let current =
+                                    s.popup_index.min(keyboard_options.len().saturating_sub(1));
+                                let next = match key {
+                                    "escape" => {
+                                        s.popup = None;
+                                        s.popup_trigger_focus(&keyboard_id, cx).focus(w, cx);
+                                        None
+                                    }
+                                    "enter" => {
+                                        let value = keyboard_options[current].0.clone();
+                                        s.popup = None;
+                                        keyboard_pick(s, &value, w, cx);
+                                        s.popup_trigger_focus(&keyboard_id, cx).focus(w, cx);
+                                        None
+                                    }
+                                    _ => popup_next_index(key, current, keyboard_options.len()),
+                                };
+                                if next.is_none() && !matches!(key, "escape" | "enter") {
+                                    return;
+                                }
+                                if let Some(index) = next {
+                                    s.popup_index = index;
+                                    s.popup_scroll.scroll_to_item(index);
+                                }
+                                cx.notify();
+                                cx.stop_propagation();
+                            }))
+                            .children(options.into_iter().enumerate().map(
+                                |(index, (key, label))| {
+                                    let pick = pick.clone();
+                                    let trigger_id = id.clone();
+                                    mac::menu_item(
+                                        format!("{id}-{key}"),
+                                        label.clone(),
+                                        p.into(),
+                                        index == popup_index,
+                                        false,
+                                    )
+                                    .accessibility_id(format!("{id}-option-{key}"))
+                                    .role(Role::ListBoxOption)
+                                    .aria_selected(key == selected_value)
+                                    .focusable(false)
                                     .w_full()
                                     .justify_start()
-                                    .border_0()
-                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                        s.popup = None;
-                                        pick(s, &key, w, cx);
-                                        cx.notify()
-                                    }))
-                            })),
+                                    .child(mac::check(key == selected_value))
+                                    .child(label)
+                                    .on_click(cx.listener(
+                                        move |s, _, w, cx| {
+                                            s.popup = None;
+                                            pick(s, &key, w, cx);
+                                            s.popup_trigger_focus(&trigger_id, cx).focus(w, cx);
+                                            cx.notify()
+                                        },
+                                    ))
+                                },
+                            )),
                     )
                     .with_priority(2),
                 )

@@ -880,12 +880,7 @@ impl Shell {
                     cx.notify();
                 }),
             )
-            .child(body)
-            .with_animation(
-                "overview-card-fade",
-                Animation::new(std::time::Duration::from_millis(150)),
-                |element, progress| element.opacity(progress),
-            );
+            .child(body);
         let mut overlay = div().absolute().inset_0().child(card);
         if let (Some(menu), Some(at)) = (customize_menu, self.overview.customize_anchor) {
             overlay = overlay

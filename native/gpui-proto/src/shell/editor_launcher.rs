@@ -322,36 +322,19 @@ impl Shell {
             );
         }
         if self.editor_launcher.menu_open && unavailable.is_none() {
-            let mut menu = div()
-                .id("overview-editor-menu-popup")
+            let mut menu = threadterm_mac::menu(p.into())
+                .id("overview-editor-menu-popup").role(Role::Menu)
                 .absolute()
                 .right(px(0.))
                 .top(px(34.))
-                .w(px(220.))
-                .p(px(4.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(p.border)
-                .bg(p.raised)
-                .shadow_md()
-                .occlude()
-                .flex()
-                .flex_col();
+                .w(px(220.));
             for editor in self.editor_launcher.installed.iter().cloned() {
                 let id = editor.id;
                 let choose_path = path.clone();
                 menu = menu.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "overview-editor-choice-{}",
-                            id.label()
-                        )))
-                        .h(px(28.))
-                        .px(px(8.))
-                        .rounded(px(6.))
-                        .role(Role::MenuItem)
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(p.fill_hover))
+                    threadterm_mac::menu_item(SharedString::from(format!("overview-editor-choice-{}", id.label())),
+                        id.label(), p.into(), false, false)
+                        .child(threadterm_mac::check(Some(id) == self.editor_launcher.selected().map(|e| e.id)))
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             shell.editor_launcher.preferred = Some(id);
                             shell.editor_launcher.menu_open = false;

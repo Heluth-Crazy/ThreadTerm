@@ -264,18 +264,19 @@ impl Workbench {
         if let Some(menu) = self.search_menu.as_ref().filter(|m| m.row == id) {
             let first = path.to_string();
             let second = path.to_string();
-            let panel = column()
+            let tokens = (&self.theme).into();
+            let action = |id: &'static str, label: &'static str| {
+                threadterm_mac::menu_item(id, label, tokens, false, false)
+                    .accessibility_id(id)
+                    .child(label)
+            };
+            let panel = threadterm_mac::menu(tokens)
                 .id("result-context-menu")
-                .occlude()
+                .accessibility_id("result-context-menu")
+                .aria_label(self.t("Search result actions", "搜索结果操作"))
                 .role(Role::Menu)
                 .track_focus(&menu.focus)
                 .w(px(188.))
-                .p(px(4.))
-                .rounded(px(8.))
-                .shadow_md()
-                .bg(self.theme.panel)
-                .border_1()
-                .border_color(self.theme.border)
                 .on_mouse_down_out(cx.listener(|this, _, w, cx| this.close_result_menu(w, cx)))
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
@@ -285,21 +286,19 @@ impl Workbench {
                     }
                 }))
                 .child(
-                    self.text_button(
+                    action(
                         "result-show-files",
                         self.t("Reveal in Files", "在文件中显示"),
                     )
-                    .role(Role::MenuItem)
                     .on_click(
                         cx.listener(move |this, _, w, cx| this.reveal_result(&first, false, w, cx)),
                     ),
                 )
                 .child(
-                    self.text_button(
+                    action(
                         "result-show-system",
                         self.t("Reveal in Explorer", "在资源管理器中显示"),
                     )
-                    .role(Role::MenuItem)
                     .on_click(
                         cx.listener(move |this, _, w, cx| this.reveal_result(&second, true, w, cx)),
                     ),

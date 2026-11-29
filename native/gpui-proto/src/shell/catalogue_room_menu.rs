@@ -1,5 +1,6 @@
 //! Room actions shared by both catalogue projections.
 use super::*;
+use threadterm_mac as mac;
 
 pub(super) struct RoomMenu {
     id: String,
@@ -81,7 +82,7 @@ impl Shell {
                     .position(menu.anchor)
                     .snap_to_window_with_margin(px(8.))
                     .child(
-                        div()
+                        mac::menu(p.into())
                             .id("catalogue-room-menu")
                             .accessibility_id("catalogue-room-menu")
                             .role(Role::Menu)
@@ -92,33 +93,25 @@ impl Shell {
                                 cx.notify();
                             }))
                             .w(px(178.))
-                            .p(px(4.))
-                            .rounded(px(8.))
-                            .bg(menus::menu_fill(p))
-                            .border_1()
-                            .border_color(p.border)
-                            .shadow(menus::menu_shadow(p, false))
                             .children(actions.into_iter().enumerate().map(
                                 |(index, (label, glyph))| {
-                                    div()
-                                        .id(("room-menu-action", index))
-                                        .role(Role::MenuItem)
-                                        .aria_label(label)
-                                        .h(px(28.))
-                                        .px(px(8.))
-                                        .rounded(px(5.))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(9.))
-                                        .text_size(px(13.))
-                                        .cursor_pointer()
-                                        .when(menu.selected == index, |r| r.bg(p.fill_selected))
-                                        .hover(move |r| r.bg(p.fill_hover))
-                                        .on_click(cx.listener(move |shell, _, w, cx| {
-                                            shell.select_room_action(index, w, cx)
-                                        }))
-                                        .child(crate::icon(glyph, 15., p.muted))
-                                        .child(label)
+                                    let active = menu.selected == index;
+                                    mac::menu_item(
+                                        ("room-menu-action", index),
+                                        label,
+                                        p.into(),
+                                        active,
+                                        false,
+                                    )
+                                    .on_click(cx.listener(move |shell, _, w, cx| {
+                                        shell.select_room_action(index, w, cx)
+                                    }))
+                                    .child(mac::menu_ink(
+                                        crate::icon(glyph, 15., p.muted),
+                                        p.muted,
+                                        active,
+                                    ))
+                                    .child(label)
                                 },
                             )),
                     ),

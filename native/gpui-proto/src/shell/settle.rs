@@ -813,7 +813,7 @@ impl Shell {
         let first = ids.first()?.clone();
         let p = self.p;
         Some(
-            div()
+            super::corner_notice(p)
                 .id("archive-notice")
                 .accessibility_id("archive-notice")
                 .role(Role::Status)
@@ -823,11 +823,6 @@ impl Shell {
                 .max_w(px(540.))
                 .px(px(12.))
                 .py(px(7.))
-                .rounded(px(8.))
-                .bg(p.raised)
-                .border_1()
-                .border_color(p.border)
-                .shadow_md()
                 .flex()
                 .items_center()
                 .gap(px(9.))
@@ -836,21 +831,9 @@ impl Shell {
                 .child(div().min_w_0().truncate().child(text.clone()))
                 .child(div().text_color(p.muted).child("·"))
                 .child(
-                    div()
-                        .id("settle-undo")
-                        .accessibility_id("settle-undo")
-                        .role(Role::Button)
-                        .focusable()
-                        .tab_stop(true)
-                        .rounded(px(5.))
-                        .px(px(6.))
-                        .text_color(p.primary)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(p.fill_hover))
-                        .active(move |s| s.bg(p.fill_selected))
-                        .focus_visible(move |s| s.border_2().border_color(p.primary))
-                        .on_click(cx.listener(move |shell, _, _, cx| shell.unsettle(&first, cx)))
-                        .child(if self.zh { "撤销" } else { "Undo" }),
+                    threadterm_mac::button("settle-undo", if self.zh { "撤销" } else { "Undo" },
+                        p.into(), threadterm_mac::ButtonKind::Ghost).accessibility_id("settle-undo")
+                        .on_click(cx.listener(move |shell, _, _, cx| shell.unsettle(&first, cx))),
                 )
                 .into_any_element(),
         )

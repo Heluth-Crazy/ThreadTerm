@@ -1,5 +1,6 @@
 use super::*;
 use std::path::{Path, PathBuf};
+use threadterm_mac as mac;
 use threadterm_workbench::{Language, Scope, View, Workbench, WorkbenchEvent};
 
 fn runs_file() -> Option<PathBuf> {
@@ -63,9 +64,9 @@ const TOOLS: [(&str, &str, &str, &str, &str); 6] = [
     ),
     (
         "autoWake",
-        "子任务有结果时自动叫醒主 Agent",
+        "子任务有结果时自动叫醒主智能体",
         "Wake the main agent when a subtask has news",
-        "子任务完成、需要决定或长时间没动静时，自动叫醒主 Agent。",
+        "子任务完成、需要决定或长时间没动静时，自动叫醒主智能体。",
         "The main agent is woken when a subtask finishes, needs a decision or goes quiet.",
     ),
 ];
@@ -235,22 +236,34 @@ impl Dialog {
         let peer = store.is_peer();
         let settings = store.settings.clone();
         let mut chat = card(p).child(labels(
-                tr(zh, "会话内工具", "In-conversation tools"),
-                tr(
-                    zh,
-                    "设置适用于之后连接的会话。",
-                    "Applies to chats connected afterwards.",
-                ),
-                p,
-            ));
+            tr(zh, "会话内工具", "In-conversation tools"),
+            tr(
+                zh,
+                "设置适用于之后连接的会话。",
+                "Applies to chats connected afterwards.",
+            ),
+            p,
+        ));
         for (id, cn, en, hcn, hen) in TOOLS {
+            if id != "ask" {
+                chat = chat.child(mac::inset_separator(p.into()));
+            }
             let key = format!("chatTools.{id}");
             let on = settings.extra.get(&key).and_then(Value::as_bool) != Some(false);
             let name = tr(zh, cn, en);
-            chat =
-                chat.child(row().child(labels(name, tr(zh, hcn, hen), p)).child(
-                    self.settings_toggle(&key, name, on, json!({(key.clone()):!on}), true, cx),
-                ))
+            chat = chat.child(
+                row()
+                    .min_h(px(42.))
+                    .child(labels(name, tr(zh, hcn, hen), p))
+                    .child(self.settings_toggle(
+                        &key,
+                        name,
+                        on,
+                        json!({(key.clone()):!on}),
+                        true,
+                        cx,
+                    )),
+            )
         }
         let chat = self.indexed_card("settings-tools", chat);
 

@@ -31,23 +31,36 @@ mod tests {
         use threadterm_client::protocol::Session;
         let parent: Session = serde_json::from_value(json!({
             "id":"p","title":"Parent","mode":"chat","provider":"codex","status":"idle"
-        })).unwrap();
+        }))
+        .unwrap();
         let child = serde_json::from_value(json!({
             "id":"c","title":"Child","mode":"chat","provider":"codex","status":"idle",
             "delegation":{"id":"del","parentSessionId":"p","state":"completed"}
-        })).unwrap();
+        }))
+        .unwrap();
         let mut store = Store::fixture(vec![], vec![parent.clone(), child]);
         store.inbox_items = serde_json::from_value(json!([
             {"id":"exit","sessionId":"p","kind":"error"}
-        ])).unwrap();
-        assert_eq!(StatusWord::for_tab(&parent, &store), Some(StatusWord::Error));
+        ]))
+        .unwrap();
+        assert_eq!(
+            StatusWord::for_tab(&parent, &store),
+            Some(StatusWord::Error)
+        );
         store.inbox_items = serde_json::from_value(json!([
             {"id":"wait","sessionId":"p","kind":"waiting"},
             {"id":"decision","sessionId":"p","kind":"approval"}
-        ])).unwrap();
-        assert_eq!(StatusWord::for_tab(&parent, &store), Some(StatusWord::Approve));
+        ]))
+        .unwrap();
+        assert_eq!(
+            StatusWord::for_tab(&parent, &store),
+            Some(StatusWord::Approve)
+        );
         store.inbox_items.clear();
-        assert_eq!(StatusWord::for_tab(&parent, &store), Some(StatusWord::Accept));
+        assert_eq!(
+            StatusWord::for_tab(&parent, &store),
+            Some(StatusWord::Accept)
+        );
     }
 
     #[test]
@@ -263,10 +276,12 @@ impl Shell {
             .iter()
             .find(|session| session.id == id)
             .is_some_and(|session| {
-                !session.read_only && !session.released && matches!(
-                    session.status.as_str(),
-                    "starting" | "running" | "waiting" | "idle"
-                )
+                !session.read_only
+                    && !session.released
+                    && matches!(
+                        session.status.as_str(),
+                        "starting" | "running" | "waiting" | "idle"
+                    )
             });
         if still_running && !self.tab_close_hint_seen {
             self.tab_close_hint_seen = true;
@@ -355,12 +370,17 @@ impl Shell {
                 } else {
                     session.provider.clone()
                 };
-                let status_word = crate::widgets_status::StatusWord::for_tab(
-                    session,
-                    self.store.read(cx),
-                );
-                let running = status_word.is_none() && crate::sidebar::attention(session) == "running";
-                Some((id, session.title.clone(), Some(provider), status_word, running))
+                let status_word =
+                    crate::widgets_status::StatusWord::for_tab(session, self.store.read(cx));
+                let running =
+                    status_word.is_none() && crate::sidebar::attention(session) == "running";
+                Some((
+                    id,
+                    session.title.clone(),
+                    Some(provider),
+                    status_word,
+                    running,
+                ))
             })
             .map(|(id, title, provider, status_word, running)| {
                 let active = self.active.as_deref() == Some(id.as_str());
@@ -419,7 +439,10 @@ impl Shell {
                     }))
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                         let next = match event.keystroke.key.as_str() {
-                            "enter" if event.keystroke.modifiers == Modifiers::alt() && this.sessions.iter().any(|s| s.id == keyboard_open) => {
+                            "enter"
+                                if event.keystroke.modifiers == Modifiers::alt()
+                                    && this.sessions.iter().any(|s| s.id == keyboard_open) =>
+                            {
                                 let opener = window.focused(cx);
                                 this.open_session(keyboard_open.clone(), window, cx);
                                 this.open_session_details(opener, window, cx);
@@ -427,14 +450,23 @@ impl Shell {
                                 return;
                             }
                             "enter" | "space" => Some(keyboard_open.clone()),
-                            "left" | "up" => this.tabs.iter().position(|tab| tab == &keyboard_open)
-                                .and_then(|index| index.checked_sub(1)).and_then(|index| this.tabs.get(index)).cloned(),
-                            "right" | "down" => this.tabs.iter().position(|tab| tab == &keyboard_open)
-                                .and_then(|index| this.tabs.get(index + 1)).cloned(),
+                            "left" | "up" => this
+                                .tabs
+                                .iter()
+                                .position(|tab| tab == &keyboard_open)
+                                .and_then(|index| index.checked_sub(1))
+                                .and_then(|index| this.tabs.get(index))
+                                .cloned(),
+                            "right" | "down" => this
+                                .tabs
+                                .iter()
+                                .position(|tab| tab == &keyboard_open)
+                                .and_then(|index| this.tabs.get(index + 1))
+                                .cloned(),
                             "home" => this.tabs.first().cloned(),
                             "end" => this.tabs.last().cloned(),
                             "f10" if event.keystroke.modifiers.shift => {
-                                this.open_session_menu(&keyboard_context, point(px(16.), px(64.)), cx);
+                                this.open_tab_menu(&keyboard_context, point(px(16.), px(64.)), cx);
                                 cx.stop_propagation();
                                 return;
                             }
@@ -442,14 +474,16 @@ impl Shell {
                         };
                         if let Some(next) = next {
                             this.open_session(next, window, cx);
-                            if let Some(handle) = &this.panes.active_tab_focus { handle.focus(window, cx); }
+                            if let Some(handle) = &this.panes.active_tab_focus {
+                                handle.focus(window, cx);
+                            }
                             cx.stop_propagation();
                         }
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            this.open_session_menu(&context, event.position, cx);
+                            this.open_tab_menu(&context, event.position, cx);
                         }),
                     )
                     .child(provider.map_or_else(
@@ -695,43 +729,49 @@ impl Shell {
                                 .id("workspace-menu")
                                 .accessibility_id("workspace-menu")
                                 .role(Role::Menu)
-                                .aria_label(if zh {
-                                    "窗格操作"
-                                } else {
-                                    "Pane actions"
+                                .aria_label(if zh { "窗格操作" } else { "Pane actions" })
+                                .when_some(self.panes.menu_focus.clone(), |menu, focus| {
+                                    menu.track_focus(&focus)
                                 })
-                                .when_some(self.panes.menu_focus.clone(), |menu, focus| menu.track_focus(&focus))
                                 .w(px(280.))
                                 .max_w(window.viewport_size().width - px(16.))
                                 .max_h(window.viewport_size().height - px(16.))
                                 .overflow_y_scroll()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                                    match event.keystroke.key.as_str() {
-                                        "escape" => {
-                                            this.panes.menu = None;
-                                            let opener = match this.panes.menu_return {
-                                                PaneFocus::Primary => this.panes.primary_menu_focus.as_ref(),
-                                                PaneFocus::Secondary => this.panes.secondary_menu_focus.as_ref(),
-                                            };
-                                            if let Some(opener) = opener {
-                                                opener.focus(window, cx);
+                                .on_key_down(cx.listener(
+                                    |this, event: &KeyDownEvent, window, cx| {
+                                        match event.keystroke.key.as_str() {
+                                            "escape" => {
+                                                this.panes.menu = None;
+                                                let opener = match this.panes.menu_return {
+                                                    PaneFocus::Primary => {
+                                                        this.panes.primary_menu_focus.as_ref()
+                                                    }
+                                                    PaneFocus::Secondary => {
+                                                        this.panes.secondary_menu_focus.as_ref()
+                                                    }
+                                                };
+                                                if let Some(opener) = opener {
+                                                    opener.focus(window, cx);
+                                                }
                                             }
-                                        }
-                                        "down" => window.focus_next(cx),
-                                        "up" => window.focus_prev(cx),
-                                        "home" => {
-                                            if let Some(focus) = &this.panes.menu_focus {
-                                                focus.focus(window, cx);
-                                                window.focus_next(cx);
+                                            "down" => window.focus_next(cx),
+                                            "up" => window.focus_prev(cx),
+                                            "home" => {
+                                                if let Some(focus) = &this.panes.menu_focus {
+                                                    focus.focus(window, cx);
+                                                    window.focus_next(cx);
+                                                }
                                             }
+                                            "end" => {
+                                                window.focus_prev(cx);
+                                            }
+                                            _ => return,
                                         }
-                                        "end" => { window.focus_prev(cx); }
-                                        _ => return,
-                                    }
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }))
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    },
+                                ))
                                 .child(
                                     item(
                                         "workspace-fullscreen",
@@ -1029,7 +1069,10 @@ impl Shell {
                         if !this.sessions.iter().any(|session| session.id == id) {
                             this.sessions.push(child);
                         }
-                        if this.draft_visit == visit && this.page == Page::Session && !this.covered() {
+                        if this.draft_visit == visit
+                            && this.page == Page::Session
+                            && !this.covered()
+                        {
                             this.pending_open = Some(id);
                         } else {
                             this.created_notices.push((id, None));

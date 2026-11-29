@@ -987,7 +987,7 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn render_config(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_config(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let form = self.config.as_ref()?;
         let session = self
             .sessions
@@ -1013,49 +1013,14 @@ impl Shell {
             }
         }
         let chip = |id: String, label: String, on: bool, enabled: bool| {
-            gpui_kit::base::Button::new(SharedString::from(id))
-                .accessibility_label(label.clone())
-                .disabled(!enabled || form.busy)
-                .hover(move |s| s.bg(p.fill_hover))
-                .active(move |s| s.bg(p.fill_selected))
-                .focus_visible(move |s| s.border_2().border_color(p.primary))
-                .h(px(26.))
-                .px(px(9.))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .text_size(px(12.))
-                .when(on, |this| {
-                    this.bg(p.primary.opacity(0.16)).text_color(p.primary)
-                })
-                .when(!on, |this| this.bg(p.soft).text_color(p.text))
-                .when(!enabled, |this| this.opacity(0.4))
-                .when(enabled, |this| this.cursor_pointer())
-                .child(SharedString::from(label))
+            threadterm_mac::segment(SharedString::from(id), label, p.into(), on).disabled(!enabled || form.busy)
         };
         let field =
             |label: &'static str| div().text_size(px(11.5)).text_color(p.muted).child(label);
         let button = |id: &'static str, text: String, kind: u8| {
-            gpui_kit::base::Button::new(id)
-                .accessibility_label(text.clone())
-                .disabled(form.busy)
-                .hover(move |s| s.opacity(0.9))
-                .active(move |s| s.opacity(0.75))
-                .focus_visible(move |s| s.border_2().border_color(p.primary))
-                .h(px(28.))
-                .px(px(12.))
-                .rounded(px(7.))
-                .flex()
-                .items_center()
-                .text_size(px(12.5))
-                .cursor_pointer()
-                .map(|this| match kind {
-                    1 => this.bg(p.primary).text_color(rgb(0xffffff)),
-                    2 => this.bg(rgb(0xff453a)).text_color(rgb(0xffffff)),
-                    _ => this.bg(p.control).text_color(p.text),
-                })
-                .when(form.busy, |this| this.opacity(0.5))
-                .child(SharedString::from(text))
+            use threadterm_mac::ButtonKind;
+            let kind = match kind { 1 => ButtonKind::Primary, 2 => ButtonKind::Destructive, _ => ButtonKind::Default };
+            threadterm_mac::button(id, text, p.into(), kind).disabled(form.busy)
         };
         let live = session.as_ref().is_some_and(active);
         let body = if !form.loaded && form.issue.is_none() {
@@ -1121,15 +1086,8 @@ impl Shell {
                 .into_any_element()
         };
         Some(
-            div()
-                .id("config-scrim")
-                .absolute()
-                .inset_0()
-                .bg(hsla(0., 0., 0., 0.35))
-                .flex()
-                .justify_center()
-                .items_start()
-                .pt(px(70.))
+            threadterm_mac::scrim().id("config-scrim")
+                .flex().justify_center().items_start().pt(px(threadterm_mac::SHEET_TOP))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -1140,19 +1098,11 @@ impl Shell {
                     }),
                 )
                 .child(
-                    div()
-                        .id("config")
-                        .w(px(520.))
-                        .max_h(px(720.))
-                        .overflow_y_scroll()
-                        .p(px(18.))
-                        .rounded(px(12.))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.border)
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
+                    threadterm_mac::sheet_slide("launch-parameters-in",
+                        threadterm_mac::dialog("config", t("Launch parameters", "启动参数"), p.into())
+                        .w(px(520.)).max_w_full()
+                        .max_h((window.viewport_size().height - px(threadterm_mac::SHEET_TOP + 12.)).max(px(1.)))
+                        .overflow_y_scroll().p(px(18.)).gap(px(12.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
@@ -1188,10 +1138,7 @@ impl Shell {
                             )
                         })
                         .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap(px(8.))
+                            threadterm_mac::dialog_footer().p_0()
                                 .child(
                                     button("config-cancel", t("Cancel", "取消").into(), 0)
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1229,8 +1176,7 @@ impl Shell {
                                     ))
                                 }),
                         ),
-                )
-                .with_animation("launch-parameters-fade", Animation::new(std::time::Duration::from_millis(120)), |view, progress| view.opacity(progress))
+                ))
                 .into_any_element(),
         )
     }

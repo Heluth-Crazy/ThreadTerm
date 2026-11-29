@@ -204,16 +204,30 @@ fn display_arguments(agent: &Value) -> String {
 impl Dialog {
     // ux-w3: use the same provider-supplied sign-in command as the Agents page.
     pub(crate) fn sign_in_to_chat_agent(&mut self, provider: String, cx: &mut Context<Self>) {
-        self.run("provider.list", json!({}), "chat-sign-in", move |dialog, list, cx| {
-            let agent = items(&list).find(|agent| agent["id"] == provider);
-            if let Some(agent) = agent.filter(|agent| {
-                agent["signIn"]["executable"].is_string() || agent["remoteSignIn"]["executable"].is_string()
-            }) {
-                dialog.agent_command(agent.clone(), "signIn", cx);
-            } else {
-                dialog.issue = Some(tr(dialog.store.read(cx).zh(), "智能体没有提供登录命令。", "The agent has no sign-in command.").into());
-            }
-        }, cx);
+        self.run(
+            "provider.list",
+            json!({}),
+            "chat-sign-in",
+            move |dialog, list, cx| {
+                let agent = items(&list).find(|agent| agent["id"] == provider);
+                if let Some(agent) = agent.filter(|agent| {
+                    agent["signIn"]["executable"].is_string()
+                        || agent["remoteSignIn"]["executable"].is_string()
+                }) {
+                    dialog.agent_command(agent.clone(), "signIn", cx);
+                } else {
+                    dialog.issue = Some(
+                        tr(
+                            dialog.store.read(cx).zh(),
+                            "智能体没有提供登录命令。",
+                            "The agent has no sign-in command.",
+                        )
+                        .into(),
+                    );
+                }
+            },
+            cx,
+        );
     }
 
     fn ensure_agent_models(&mut self, provider: &str, cx: &mut Context<Self>) {
@@ -585,8 +599,6 @@ impl Dialog {
                         },
                         p,
                     )
-                    .bg(p.primary)
-                    .text_color(p.on_accent)
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if kind == "signIn" {
                             s.agent_command(a.clone(), kind, cx)
@@ -675,18 +687,14 @@ impl Dialog {
                 tr(zh, "更多操作", "Actions"),
             ));
             if opened {
-                let mut actions = column()
-                    .gap(px(0.))
+                let mut actions = threadterm_mac::menu(p.into())
+                    .id(format!("agent-{id}-actions-menu"))
                     .absolute()
                     .right_0()
                     .top(px(27.))
                     .w(px(176.))
-                    .bg(p.control)
-                    .rounded(px(7.))
-                    .shadow_md()
-                    .border_1()
-                    .border_color(p.border)
-                    .p(px(4.));
+                    .role(Role::Menu)
+                    .aria_label(format!("{name} {}", tr(zh, "的更多操作", "actions")));
                 for (kind, cn, en) in [
                     (
                         "signIn",
@@ -721,26 +729,34 @@ impl Dialog {
                         continue;
                     }
                     let a = agent.clone();
+                    let label = tr(zh, cn, en);
                     actions = actions.child(
-                        button(format!("agent-{id}-menu-{kind}"), tr(zh, cn, en), p)
-                            .border_0()
-                            .justify_start()
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.popup = None;
-                                match kind {
-                                    "signIn" => s.agent_command(a.clone(), kind, cx),
-                                    "update" => s.confirmation = Some((kind.into(), a.clone())),
-                                    "homepage" => cx.open_url(string(&a, kind)),
-                                    "details" => {
-                                        s.agent_list_offset = Some(s.body_scroll.offset());
-                                        s.detail = Some(string(&a, "id").to_owned())
-                                    }
-                                    _ => cx.write_to_clipboard(ClipboardItem::new_string(
-                                        string(&a[&kind[5..]], "display").into(),
-                                    )),
+                        threadterm_mac::menu_item(
+                            format!("agent-{id}-menu-{kind}"),
+                            label,
+                            p.into(),
+                            false,
+                            false,
+                        )
+                        .accessibility_id(format!("agent-{id}-menu-{kind}"))
+                        .justify_start()
+                        .child(label)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.popup = None;
+                            match kind {
+                                "signIn" => s.agent_command(a.clone(), kind, cx),
+                                "update" => s.confirmation = Some((kind.into(), a.clone())),
+                                "homepage" => cx.open_url(string(&a, kind)),
+                                "details" => {
+                                    s.agent_list_offset = Some(s.body_scroll.offset());
+                                    s.detail = Some(string(&a, "id").to_owned())
                                 }
-                                cx.notify()
-                            })),
+                                _ => cx.write_to_clipboard(ClipboardItem::new_string(
+                                    string(&a[&kind[5..]], "display").into(),
+                                )),
+                            }
+                            cx.notify()
+                        })),
                     )
                 }
                 menu = menu.child(deferred(actions.occlude()).with_priority(2));
@@ -877,13 +893,33 @@ impl Dialog {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
-                                .child(hint(if version.is_empty() { "—".into() } else { version.to_owned() }, p).min_w_0().truncate()),
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(name.clone()),
+                                )
+                                .child(
+                                    hint(
+                                        if version.is_empty() {
+                                            "—".into()
+                                        } else {
+                                            version.to_owned()
+                                        },
+                                        p,
+                                    )
+                                    .min_w_0()
+                                    .truncate(),
+                                ),
                         )
-                        .child(hint(
-                            format!("{state} · {}", if path.is_empty() { "—" } else { path }),
-                            p,
-                        ).min_w_0().truncate()),
+                        .child(
+                            hint(
+                                format!("{state} · {}", if path.is_empty() { "—" } else { path }),
+                                p,
+                            )
+                            .min_w_0()
+                            .truncate(),
+                        ),
                 )
                 .child(status_actions),
         );
@@ -1044,30 +1080,30 @@ impl Dialog {
         let model_card = self.indexed_card(&format!("agent-default-model-{id}"), model_card);
         let arguments = display_arguments(agent);
         let advanced = card(p)
-                .child(labels(
-                    tr(zh, "高级", "Advanced"),
-                    tr(
-                        zh,
-                        "可执行文件、参数和版本诊断。",
-                        "Executable, arguments, and version diagnostics.",
-                    ),
-                    p,
-                ))
-                .child(
-                    row()
-                        .child(tr(zh, "可执行文件", "Executable"))
-                        .child(hint(string(agent, "executablePath").to_owned(), p)),
-                )
-                .child(
-                    row()
-                        .child(tr(zh, "参数", "Arguments"))
-                        .child(hint(arguments, p)),
-                )
-                .child(
-                    row()
-                        .child(tr(zh, "版本诊断", "Version diagnostics"))
-                        .child(hint(string(agent, "reason").to_owned(), p)),
-                );
+            .child(labels(
+                tr(zh, "高级", "Advanced"),
+                tr(
+                    zh,
+                    "可执行文件、参数和版本诊断。",
+                    "Executable, arguments, and version diagnostics.",
+                ),
+                p,
+            ))
+            .child(
+                row()
+                    .child(tr(zh, "可执行文件", "Executable"))
+                    .child(hint(string(agent, "executablePath").to_owned(), p)),
+            )
+            .child(
+                row()
+                    .child(tr(zh, "参数", "Arguments"))
+                    .child(hint(arguments, p)),
+            )
+            .child(
+                row()
+                    .child(tr(zh, "版本诊断", "Version diagnostics"))
+                    .child(hint(string(agent, "reason").to_owned(), p)),
+            );
         let advanced = self.indexed_card(&format!("agent-advanced-{id}"), advanced);
         page.child(model_card).child(advanced)
     }
@@ -1075,7 +1111,9 @@ impl Dialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_model, display_arguments, json, model_choices, persist_default_model, run_settled};
+    use super::{
+        default_model, display_arguments, json, model_choices, persist_default_model, run_settled,
+    };
     #[test]
     fn failed_updates_remain_actionable_and_installs_follow_detection() {
         let cap = json!({"installed":true});
@@ -1090,9 +1128,18 @@ mod tests {
     }
     #[test]
     fn an_unreported_sign_in_state_stays_unknown() {
-        assert_eq!(super::sign_in_status(true, Some("unknown"), true), "登录状态未知");
-        assert_eq!(super::sign_in_status(true, None, false), "Sign-in status unknown");
-        assert_eq!(super::sign_in_status(true, Some("unauthenticated"), true), "未登录");
+        assert_eq!(
+            super::sign_in_status(true, Some("unknown"), true),
+            "登录状态未知"
+        );
+        assert_eq!(
+            super::sign_in_status(true, None, false),
+            "Sign-in status unknown"
+        );
+        assert_eq!(
+            super::sign_in_status(true, Some("unauthenticated"), true),
+            "未登录"
+        );
     }
 
     #[test]
@@ -1137,12 +1184,24 @@ mod tests {
         let b = std::thread::spawn(move || persist_default_model(&second, "codex", "gpt-5"));
         a.join().unwrap().unwrap();
         b.join().unwrap().unwrap();
-        assert_eq!(default_model(Some(root.path().to_owned()), "grok").as_deref(), Some("grok-4"));
-        assert_eq!(default_model(Some(root.path().to_owned()), "codex").as_deref(), Some("gpt-5"));
+        assert_eq!(
+            default_model(Some(root.path().to_owned()), "grok").as_deref(),
+            Some("grok-4")
+        );
+        assert_eq!(
+            default_model(Some(root.path().to_owned()), "codex").as_deref(),
+            Some("gpt-5")
+        );
     }
     #[test]
     fn advanced_arguments_do_not_mislabel_sign_in_commands() {
-        assert_eq!(display_arguments(&json!({"arguments":["--foo","bar"]})), "--foo bar");
-        assert_eq!(display_arguments(&json!({"signIn":{"display":"login"}})), "—");
+        assert_eq!(
+            display_arguments(&json!({"arguments":["--foo","bar"]})),
+            "--foo bar"
+        );
+        assert_eq!(
+            display_arguments(&json!({"signIn":{"display":"login"}})),
+            "—"
+        );
     }
 }

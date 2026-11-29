@@ -44,6 +44,9 @@ pub struct WorkbenchTheme {
     pub dark: bool,
     pub background: Hsla,
     pub panel: Hsla,
+    pub raised: Hsla,
+    pub control: Hsla,
+    pub on_accent: Hsla,
     pub text: Hsla,
     pub muted: Hsla,
     pub faint: Hsla,
@@ -60,17 +63,21 @@ pub struct WorkbenchTheme {
 impl From<&WorkbenchTheme> for threadterm_mac::Tokens {
     fn from(p: &WorkbenchTheme) -> Self {
         Self {
-            dark: p.dark, surface: p.background, raised: p.panel, control: p.panel,
+            dark: p.dark, surface: p.background, raised: p.raised, control: p.control,
             text: p.text, muted: p.muted, faint: p.faint, border: p.border,
             hover: p.hover, selected: p.selected, accent: p.accent, danger: p.danger,
-            ..Self::neutral(p.dark)
+            on_accent: p.on_accent,
         }
     }
 }
 impl Default for WorkbenchTheme {
     fn default() -> Self {
+        let tokens = threadterm_mac::Tokens::neutral(true);
         Self {
             dark: true,
+            raised: tokens.raised,
+            control: tokens.control,
+            on_accent: tokens.on_accent,
             background: rgb(0x1e1e1e).into(),
             panel: rgb(0x1e1e1e).into(),
             text: rgb(0xececec).into(),

@@ -154,6 +154,21 @@ pub fn style_button<E: IntoElement + StatefulInteractiveElement + Styled>(
         .active(move |s| s.bg(fill.blend(black().opacity(0.12))))
 }
 
+// GPUI's layout ID and its accessibility author ID are independent. Publish a
+// named control's stable ID along with its human-readable accessible name.
+fn author_id<E: StatefulInteractiveElement>(element: E, id: &ElementId) -> E {
+    if let ElementId::Name(name) = id {
+        element.accessibility_id(name.clone())
+    } else {
+        element
+    }
+}
+
+fn named_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    let id = id.into();
+    author_id(Button::new(id.clone()), &id).accessibility_label(label)
+}
+
 pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -161,7 +176,7 @@ pub fn button(
     kind: ButtonKind,
 ) -> Button {
     let label = label.into();
-    style_button(Button::new(id).accessibility_label(label.clone()), t, kind)
+    style_button(named_button(id, label.clone()), t, kind)
         .styles(|s| s.disabled(|s| s.opacity(0.45)))
         .child(label)
 }
@@ -171,8 +186,12 @@ struct Tip {
     tokens: Tokens,
 }
 impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        tooltip(self.tokens).child(self.label.clone())
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        tooltip_label(
+            self.tokens,
+            self.label.clone(),
+            window.viewport_size().width,
+        )
     }
 }
 
@@ -183,22 +202,18 @@ pub fn icon_button(
     glyph: impl IntoElement,
 ) -> Button {
     let label = label.into();
-    style_button(
-        Button::new(id).accessibility_label(label.clone()),
-        t,
-        ButtonKind::Ghost,
-    )
-    .w(px(BUTTON_HEIGHT))
-    .px_0()
-    .child(glyph)
-    .styles(|s| s.disabled(|s| s.opacity(0.45)))
-    .tooltip(move |_, cx| {
-        cx.new(|_| Tip {
-            label: label.clone(),
-            tokens: t,
+    style_button(named_button(id, label.clone()), t, ButtonKind::Ghost)
+        .w(px(BUTTON_HEIGHT))
+        .px_0()
+        .child(glyph)
+        .styles(|s| s.disabled(|s| s.opacity(0.45)))
+        .tooltip(move |_, cx| {
+            cx.new(|_| Tip {
+                label: label.clone(),
+                tokens: t,
+            })
+            .into()
         })
-        .into()
-    })
 }
 
 pub fn close_button(
@@ -287,9 +302,8 @@ pub fn menu_item(
     active: bool,
     disabled: bool,
 ) -> Button {
-    Button::new(id)
+    named_button(id, label)
         .role(Role::MenuItem)
-        .accessibility_label(label)
         .disabled(disabled)
         .group("mac-menu-row")
         .flex_none()
@@ -386,8 +400,8 @@ pub fn dialog(
     title: impl Into<SharedString>,
     t: Tokens,
 ) -> Stateful<Div> {
-    elevated(div(), Elevation::Sheet, t)
-        .id(id)
+    let id = id.into();
+    author_id(elevated(div(), Elevation::Sheet, t).id(id.clone()), &id)
         .role(Role::Dialog)
         .aria_label(title)
         .flex()
@@ -442,9 +456,7 @@ pub fn sheet_slide<E: IntoElement + Styled + 'static>(
         Animation::new(std::time::Duration::from_millis(200)),
         |e, progress| {
             let remaining = (1. - progress).powi(3);
-            e.relative()
-                .top(px(-14. * remaining))
-                .opacity(1. - remaining)
+            e.relative().top(px(-14. * remaining))
         },
     )
 }
@@ -484,9 +496,21 @@ pub fn tooltip(t: Tokens) -> Div {
         .text_color(t.text)
         .bg(t.menu_fill())
 }
+/// A single-line tip keeps the full accessible label even when its text must
+/// be ellipsized to fit a narrow viewport.
+pub fn tooltip_label(t: Tokens, label: SharedString, viewport: Pixels) -> Stateful<Div> {
+    tooltip(t)
+        .id("mac-tooltip")
+        .accessibility_id("mac-tooltip")
+        .role(Role::Tooltip)
+        .aria_label(label.clone())
+        .max_w(px(360.).min((viewport - px(12.)).max(px(1.))))
+        .child(div().min_w_0().truncate().child(label))
+}
+
 pub fn list_row(id: impl Into<ElementId>, t: Tokens, selected: bool) -> Stateful<Div> {
-    div()
-        .id(id)
+    let id = id.into();
+    author_id(div().id(id.clone()), &id)
         .role(Role::Button)
         .aria_selected(selected)
         .focusable()

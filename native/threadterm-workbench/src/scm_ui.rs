@@ -538,24 +538,26 @@ impl Workbench {
             );
         }
         if let Some(branches) = self.branches.as_ref().filter(|_| self.scm.branch_menu_open) {
+            let tokens = (&self.theme).into();
+            let mut list = threadterm_mac::menu(tokens)
+                .id("scm-branch-menu").accessibility_id("scm-branch-menu")
+                .role(Role::Menu).aria_label(self.t("Switch branch", "切换分支"));
             for branch in &branches.branches {
                 let name = branch.name.clone();
-                body = body.child(
-                    self.text_button(SharedString::from(format!("branch/{name}")), name.clone())
-                        .icon(glyph(if branch.current {
-                            Glyph::Check
-                        } else if branch.remote {
-                            Glyph::Globe
-                        } else {
-                            Glyph::GitBranch
-                        }))
-                        .disabled(self.busy || branch.current || branch.worktree_path.is_some())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.mutation("git.checkout", json!({"branch": name}), cx)
-                        })),
-                );
+                let disabled = self.busy || branch.current || branch.worktree_path.is_some();
+                let row = threadterm_mac::menu_item(
+                    SharedString::from(format!("branch/{name}")), name.clone(), tokens, false, disabled)
+                    .role(Role::RadioButton)
+                    .aria_toggled(if branch.current { Toggled::True } else { Toggled::False })
+                    .child(glyph(if branch.remote { Glyph::Globe } else { Glyph::GitBranch }))
+                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .child(threadterm_mac::check(branch.current))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.mutation("git.checkout", json!({"branch": name}), cx)
+                    }));
+                list = list.child(row);
             }
-            return body.into_any_element();
+            return body.child(list).into_any_element();
         }
         if self.scm.branch_mode {
             let committed_only = self.scm.compare.committed_only;

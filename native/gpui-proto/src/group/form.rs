@@ -344,7 +344,9 @@ impl Render for Form {
         } else {
             tr(zh, "Add agent", "添加智能体").into()
         };
-        let mut form = panel(p).child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(heading));
+        let mut form = threadterm_mac::dialog("group-form", heading.clone(), p.into())
+            .accessibility_id("group-form").w(px(500.)).max_w_full().text_size(px(13.)).p(px(18.)).gap(px(8.))
+            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(heading));
         if create {
             form = form
                 .child(tr(zh, "Name", "名称"))
@@ -430,9 +432,10 @@ impl Render for Form {
             if self.chooser == Some(i)
                 && let Some(checks) = checks
             {
-                form = form.child(line().flex_wrap().children(checks.providers.iter().map(|c| {
+                form = form.child(threadterm_mac::menu(p.into()).children(checks.providers.iter().map(|c| {
                     let provider = c.provider.clone();
-                    button(format!("choice-{i}-{provider}"), provider.clone(), p, c.usable).when(c.usable, |b| {
+                    threadterm_mac::menu_item(SharedString::from(format!("choice-{i}-{provider}")), provider.clone(), p.into(), false, !c.usable)
+                        .child(threadterm_mac::check(seat.provider == provider)).child(provider.clone()).when(c.usable, |b| {
                         b.on_click(cx.listener(move |s, _, _, cx| {
                             s.seats[i].provider.clone_from(&provider);
                             s.chooser = None;
@@ -599,14 +602,12 @@ impl Render for Form {
                     }),
                 )
                 .child(
-                    button("submit-form", submit, p, valid)
-                        .bg(p.primary)
-                        .text_color(white())
+                    threadterm_mac::button("submit-form", submit, p.into(), threadterm_mac::ButtonKind::Primary)
+                        .accessibility_id("submit-form").disabled(!valid)
                         .when(valid, |b| b.on_click(cx.listener(|s, _, _, cx| s.submit(false, cx)))),
                 ),
         )
-        .id("group-form")
-        .max_h(px(520.))
+        .max_h(px(520.).min((_w.viewport_size().height - px(threadterm_mac::SHEET_TOP + 12.)).max(px(1.))))
         .overflow_y_scroll()
     }
 }

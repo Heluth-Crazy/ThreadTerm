@@ -2,6 +2,7 @@
 mod agents;
 pub(crate) use agents::default_model;
 mod appearance;
+pub(crate) mod backgrounds;
 mod browser;
 mod colors;
 mod computers;
@@ -33,6 +34,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use threadterm_mac as mac;
 use widgets::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,9 +81,13 @@ impl From<SettingFieldDef> for SettingField {
 // from provider.list by matching_fields, so plugin agents are searchable too.
 const FIELDS: &[SettingFieldDef] = &[
     SettingFieldDef {
-        tab: "appearance", target: "settings-appearance-mode", agent: None,
-        cn: "外观模式", en: "Appearance mode",
-        description_cn: "跟随系统，或使用浅色、深色外观", description_en: "Follow the system or use light or dark appearance",
+        tab: "appearance",
+        target: "settings-appearance-mode",
+        agent: None,
+        cn: "外观模式",
+        en: "Appearance mode",
+        description_cn: "跟随系统，或使用浅色、深色外观",
+        description_en: "Follow the system or use light or dark appearance",
         aliases: "外观 appearance 自动 auto 浅色 light 深色 dark",
     },
     SettingFieldDef {
@@ -115,9 +121,13 @@ const FIELDS: &[SettingFieldDef] = &[
         aliases: "快捷键 input hotkey 全局 global ctrl k",
     },
     SettingFieldDef {
-        tab: "controls", target: "floatLastSession", agent: None,
-        cn: "浮窗快捷键", en: "Floating window shortcut",
-        description_cn: "打开最近会话浮窗的全局组合键", description_en: "Global shortcut that opens the latest session in a floating window",
+        tab: "controls",
+        target: "floatLastSession",
+        agent: None,
+        cn: "浮窗快捷键",
+        en: "Floating window shortcut",
+        description_cn: "打开最近会话浮窗的全局组合键",
+        description_en: "Global shortcut that opens the latest session in a floating window",
         aliases: "快捷键 input hotkey 浮窗 floating window",
     },
     SettingFieldDef {
@@ -141,15 +151,23 @@ const FIELDS: &[SettingFieldDef] = &[
         aliases: "通知 notification toast 系统 native",
     },
     SettingFieldDef {
-        tab: "background", target: "attention", agent: None,
-        cn: "需要处理的通知", en: "Needs-attention notifications",
-        description_cn: "批准、等待或失败时通知", description_en: "Notify for approvals, waiting or failures",
+        tab: "background",
+        target: "attention",
+        agent: None,
+        cn: "需要处理的通知",
+        en: "Needs-attention notifications",
+        description_cn: "批准、等待或失败时通知",
+        description_en: "Notify for approvals, waiting or failures",
         aliases: "待处理 批准 approval waiting failure attention",
     },
     SettingFieldDef {
-        tab: "background", target: "completed", agent: None,
-        cn: "完成通知", en: "Completion notifications",
-        description_cn: "回复完成或终端结束时通知", description_en: "Notify when replies finish or terminals end",
+        tab: "background",
+        target: "completed",
+        agent: None,
+        cn: "完成通知",
+        en: "Completion notifications",
+        description_cn: "回复完成或终端结束时通知",
+        description_en: "Notify when replies finish or terminals end",
         aliases: "完成 回复 reply terminal ended completed",
     },
     SettingFieldDef {
@@ -163,39 +181,63 @@ const FIELDS: &[SettingFieldDef] = &[
         aliases: "提示音 sound notification",
     },
     SettingFieldDef {
-        tab: "background", target: "login-start", agent: None,
-        cn: "登录时启动", en: "Start at sign-in",
-        description_cn: "登录 Windows 后自动启动 ThreadTerm", description_en: "Start ThreadTerm automatically after signing in to Windows",
+        tab: "background",
+        target: "login-start",
+        agent: None,
+        cn: "登录时启动",
+        en: "Start at sign-in",
+        description_cn: "登录 Windows 后自动启动 ThreadTerm",
+        description_en: "Start ThreadTerm automatically after signing in to Windows",
         aliases: "启动 startup login launch 开机 自启动 登录",
     },
     SettingFieldDef {
-        tab: "background", target: "start-in-tray", agent: None,
-        cn: "启动到托盘", en: "Start in tray",
-        description_cn: "登录启动时不打开主窗口", description_en: "Keep the main window hidden when starting at sign-in",
+        tab: "background",
+        target: "start-in-tray",
+        agent: None,
+        cn: "启动到托盘",
+        en: "Start in tray",
+        description_cn: "登录启动时不打开主窗口",
+        description_en: "Keep the main window hidden when starting at sign-in",
         aliases: "托盘 tray 启动 startup 后台 background",
     },
     SettingFieldDef {
-        tab: "background", target: "close-to-tray", agent: None,
-        cn: "关闭到托盘", en: "Close to tray",
-        description_cn: "关闭主窗口后继续在托盘运行", description_en: "Keep ThreadTerm running in the tray after closing the main window",
+        tab: "background",
+        target: "close-to-tray",
+        agent: None,
+        cn: "关闭到托盘",
+        en: "Close to tray",
+        description_cn: "关闭主窗口后继续在托盘运行",
+        description_en: "Keep ThreadTerm running in the tray after closing the main window",
         aliases: "托盘 tray 关闭 close 后台 background 退出 quit",
     },
     SettingFieldDef {
-        tab: "background", target: "island", agent: None,
-        cn: "任务岛", en: "Task island",
-        description_cn: "在屏幕顶部显示后台任务", description_en: "Show background tasks at the top of the screen",
+        tab: "background",
+        target: "island",
+        agent: None,
+        cn: "任务岛",
+        en: "Task island",
+        description_cn: "在屏幕顶部显示后台任务",
+        description_en: "Show background tasks at the top of the screen",
         aliases: "任务岛 task island 后台 running",
     },
     SettingFieldDef {
-        tab: "background", target: "islandAlert", agent: None,
-        cn: "任务岛提醒", en: "Task island alert",
-        description_cn: "需要处理时展开任务岛", description_en: "Expand the task island when something needs attention",
+        tab: "background",
+        target: "islandAlert",
+        agent: None,
+        cn: "任务岛提醒",
+        en: "Task island alert",
+        description_cn: "需要处理时展开任务岛",
+        description_en: "Expand the task island when something needs attention",
         aliases: "任务岛 提醒 alert expand 待处理",
     },
     SettingFieldDef {
-        tab: "background", target: "islandToasts", agent: None,
-        cn: "任务岛系统通知", en: "Task island system notifications",
-        description_cn: "任务岛显示时也弹出系统通知", description_en: "Also show system notifications while the task island is visible",
+        tab: "background",
+        target: "islandToasts",
+        agent: None,
+        cn: "任务岛系统通知",
+        en: "Task island system notifications",
+        description_cn: "任务岛显示时也弹出系统通知",
+        description_en: "Also show system notifications while the task island is visible",
         aliases: "任务岛 toast notification 系统通知",
     },
     SettingFieldDef {
@@ -219,15 +261,23 @@ const FIELDS: &[SettingFieldDef] = &[
         aliases: "轻量模式 后台 lightweight background 浮窗",
     },
     SettingFieldDef {
-        tab: "background", target: "completion-hints", agent: None,
-        cn: "AI 补全兼容性", en: "AI completion compatibility",
-        description_cn: "启用终端补全输入兼容启发式", description_en: "Enable the terminal completion input compatibility heuristic",
+        tab: "background",
+        target: "completion-hints",
+        agent: None,
+        cn: "AI 补全兼容性",
+        en: "AI completion compatibility",
+        description_cn: "启用终端补全输入兼容启发式",
+        description_en: "Enable the terminal completion input compatibility heuristic",
         aliases: "补全 completion compatibility heuristic 兼容",
     },
     SettingFieldDef {
-        tab: "background", target: "conpty-host", agent: None,
-        cn: "终端控制台主机", en: "Terminal console host",
-        description_cn: "选择随附的 OpenConsole 或系统控制台主机", description_en: "Choose the bundled OpenConsole or the system console host",
+        tab: "background",
+        target: "conpty-host",
+        agent: None,
+        cn: "终端控制台主机",
+        en: "Terminal console host",
+        description_cn: "选择随附的 OpenConsole 或系统控制台主机",
+        description_en: "Choose the bundled OpenConsole or the system console host",
         aliases: "openconsole conpty 控制台 console host",
     },
     SettingFieldDef {
@@ -241,15 +291,23 @@ const FIELDS: &[SettingFieldDef] = &[
         aliases: "grok 代理 proxy 网络 network http https",
     },
     SettingFieldDef {
-        tab: "agents", target: "grok-proxy-url", agent: Some("grok"),
-        cn: "Grok 代理地址", en: "Grok proxy URL",
-        description_cn: "设置新 Grok 会话使用的 HTTP 或 HTTPS 代理", description_en: "Set the HTTP or HTTPS proxy used by new Grok sessions",
+        tab: "agents",
+        target: "grok-proxy-url",
+        agent: Some("grok"),
+        cn: "Grok 代理地址",
+        en: "Grok proxy URL",
+        description_cn: "设置新 Grok 会话使用的 HTTP 或 HTTPS 代理",
+        description_en: "Set the HTTP or HTTPS proxy used by new Grok sessions",
         aliases: "grok 代理地址 proxy url http https",
     },
     SettingFieldDef {
-        tab: "agents", target: "grok-no-proxy", agent: Some("grok"),
-        cn: "Grok 绕过主机", en: "Grok bypass hosts",
-        description_cn: "设置不经过代理的主机", description_en: "Set hosts that bypass the proxy",
+        tab: "agents",
+        target: "grok-no-proxy",
+        agent: Some("grok"),
+        cn: "Grok 绕过主机",
+        en: "Grok bypass hosts",
+        description_cn: "设置不经过代理的主机",
+        description_en: "Set hosts that bypass the proxy",
         aliases: "grok no_proxy no proxy 绕过主机 bypass hosts",
     },
     SettingFieldDef {
@@ -263,21 +321,33 @@ const FIELDS: &[SettingFieldDef] = &[
         aliases: "antigravity 登录 sign in auth oauth agent platform gemini api key 密钥",
     },
     SettingFieldDef {
-        tab: "agents", target: "auth-project", agent: Some("antigravity"),
-        cn: "Google Cloud 项目", en: "Google Cloud project",
-        description_cn: "设置 Antigravity Agent Platform 项目", description_en: "Set the Antigravity Agent Platform project",
+        tab: "agents",
+        target: "auth-project",
+        agent: Some("antigravity"),
+        cn: "Google Cloud 项目",
+        en: "Google Cloud project",
+        description_cn: "设置 Antigravity Agent Platform 项目",
+        description_en: "Set the Antigravity Agent Platform project",
         aliases: "antigravity project 项目 google cloud vertex agent platform",
     },
     SettingFieldDef {
-        tab: "agents", target: "auth-location", agent: Some("antigravity"),
-        cn: "Google Cloud 位置", en: "Google Cloud location",
-        description_cn: "设置 Antigravity Agent Platform 位置", description_en: "Set the Antigravity Agent Platform location",
+        tab: "agents",
+        target: "auth-location",
+        agent: Some("antigravity"),
+        cn: "Google Cloud 位置",
+        en: "Google Cloud location",
+        description_cn: "设置 Antigravity Agent Platform 位置",
+        description_en: "Set the Antigravity Agent Platform location",
         aliases: "antigravity location region 位置 区域 google cloud",
     },
     SettingFieldDef {
-        tab: "agents", target: "auth-secret", agent: Some("antigravity"),
-        cn: "Antigravity API 密钥", en: "Antigravity API key",
-        description_cn: "保存或移除 Antigravity API 密钥", description_en: "Save or remove the Antigravity API key",
+        tab: "agents",
+        target: "auth-secret",
+        agent: Some("antigravity"),
+        cn: "Antigravity API 密钥",
+        en: "Antigravity API key",
+        description_cn: "保存或移除 Antigravity API 密钥",
+        description_en: "Save or remove the Antigravity API key",
         aliases: "antigravity api key 密钥 gemini google",
     },
     SettingFieldDef {
@@ -311,27 +381,43 @@ const FIELDS: &[SettingFieldDef] = &[
         aliases: "浏览器 browser eval javascript 页面代码 执行",
     },
     SettingFieldDef {
-        tab: "browser", target: "unload-minutes", agent: None,
-        cn: "闲置页面卸载", en: "Unload inactive pages",
-        description_cn: "设置隐藏页面保持加载的分钟数", description_en: "Set how many minutes hidden pages stay loaded",
+        tab: "browser",
+        target: "unload-minutes",
+        agent: None,
+        cn: "闲置页面卸载",
+        en: "Unload inactive pages",
+        description_cn: "设置隐藏页面保持加载的分钟数",
+        description_en: "Set how many minutes hidden pages stay loaded",
         aliases: "浏览器 browser 闲置 inactive unload memory 分钟",
     },
     SettingFieldDef {
-        tab: "browser", target: "link-target", agent: None,
-        cn: "链接打开位置", en: "Open links in",
-        description_cn: "选择内置浏览器或系统浏览器", description_en: "Choose the built-in browser or the system browser",
+        tab: "browser",
+        target: "link-target",
+        agent: None,
+        cn: "链接打开位置",
+        en: "Open links in",
+        description_cn: "选择内置浏览器或系统浏览器",
+        description_en: "Choose the built-in browser or the system browser",
         aliases: "浏览器 browser 链接 links system builtin 默认",
     },
     SettingFieldDef {
-        tab: "browser", target: "dev-server-offers", agent: None,
-        cn: "开发服务器建议", en: "Development server suggestions",
-        description_cn: "识别本机开发服务器地址时提供浏览器操作", description_en: "Offer browser actions for detected local development servers",
+        tab: "browser",
+        target: "dev-server-offers",
+        agent: None,
+        cn: "开发服务器建议",
+        en: "Development server suggestions",
+        description_cn: "识别本机开发服务器地址时提供浏览器操作",
+        description_en: "Offer browser actions for detected local development servers",
         aliases: "localhost 本机 开发服务器 dev server preview 预览",
     },
     SettingFieldDef {
-        tab: "browser", target: "clear-browser-data", agent: None,
-        cn: "清除浏览数据", en: "Clear browsing data",
-        description_cn: "清除内置浏览器 Cookie、网站存储和缓存", description_en: "Clear cookies, site storage and cache from the built-in browser",
+        tab: "browser",
+        target: "clear-browser-data",
+        agent: None,
+        cn: "清除浏览数据",
+        en: "Clear browsing data",
+        description_cn: "清除内置浏览器 Cookie、网站存储和缓存",
+        description_en: "Clear cookies, site storage and cache from the built-in browser",
         aliases: "清除 clear cookie cache 缓存 网站存储 browser data",
     },
     SettingFieldDef {
@@ -345,15 +431,23 @@ const FIELDS: &[SettingFieldDef] = &[
         aliases: "电脑 computer 手机 phone network 设备 connection mobile access",
     },
     SettingFieldDef {
-        tab: "devices", target: "phone-tailscale", agent: None,
-        cn: "Tailscale 网络限制", en: "Tailscale network restriction",
-        description_cn: "只接受 Tailscale 网络中的设备", description_en: "Accept only devices on the Tailscale network",
+        tab: "devices",
+        target: "phone-tailscale",
+        agent: None,
+        cn: "Tailscale 网络限制",
+        en: "Tailscale network restriction",
+        description_cn: "只接受 Tailscale 网络中的设备",
+        description_en: "Accept only devices on the Tailscale network",
         aliases: "网络 network tailscale vpn 设备 connection",
     },
     SettingFieldDef {
-        tab: "devices", target: "phone-permission", agent: None,
-        cn: "新设备权限", en: "New device access",
-        description_cn: "选择新配对设备的只读或完全控制权限", description_en: "Choose read-only or full-control access for newly paired devices",
+        tab: "devices",
+        target: "phone-permission",
+        agent: None,
+        cn: "新设备权限",
+        en: "New device access",
+        description_cn: "选择新配对设备的只读或完全控制权限",
+        description_en: "Choose read-only or full-control access for newly paired devices",
         aliases: "手机 phone pairing 配对 权限 permission readonly full control",
     },
     SettingFieldDef {
@@ -367,21 +461,33 @@ const FIELDS: &[SettingFieldDef] = &[
         aliases: "数据 data 用量 usage 历史 history outside provider",
     },
     SettingFieldDef {
-        tab: "usage", target: "usage-providers", agent: None,
-        cn: "用量提供商", en: "Usage providers",
-        description_cn: "选择要读取本机历史的提供商", description_en: "Choose which providers' local history is read",
+        tab: "usage",
+        target: "usage-providers",
+        agent: None,
+        cn: "用量提供商",
+        en: "Usage providers",
+        description_cn: "选择要读取本机历史的提供商",
+        description_en: "Choose which providers' local history is read",
         aliases: "用量 usage providers history 历史 codex claude kimi grok",
     },
     SettingFieldDef {
-        tab: "usage", target: "usage-week", agent: None,
-        cn: "每周起始日", en: "Week starts on",
-        description_cn: "设置用量周汇总起始日", description_en: "Set the first day used by weekly usage totals",
+        tab: "usage",
+        target: "usage-week",
+        agent: None,
+        cn: "每周起始日",
+        en: "Week starts on",
+        description_cn: "设置用量周汇总起始日",
+        description_en: "Set the first day used by weekly usage totals",
         aliases: "用量 usage 周 week monday sunday 星期一 星期日",
     },
     SettingFieldDef {
-        tab: "usage", target: "usage-prices", agent: None,
-        cn: "模型单价", en: "Model prices",
-        description_cn: "覆盖每百万 token 的内置美元单价", description_en: "Override bundled USD prices per million tokens",
+        tab: "usage",
+        target: "usage-prices",
+        agent: None,
+        cn: "模型单价",
+        en: "Model prices",
+        description_cn: "覆盖每百万 token 的内置美元单价",
+        description_en: "Override bundled USD prices per million tokens",
         aliases: "用量 usage 模型 model price pricing token 单价 价格",
     },
     SettingFieldDef {
@@ -395,15 +501,23 @@ const FIELDS: &[SettingFieldDef] = &[
         aliases: "收尾 归档 archive 自动归档",
     },
     SettingFieldDef {
-        tab: "usage", target: "idle-release", agent: None,
-        cn: "空闲会话释放", en: "Release idle sessions",
-        description_cn: "设置空闲智能体进程自动停止的时间", description_en: "Set when idle agent processes are stopped automatically",
+        tab: "usage",
+        target: "idle-release",
+        agent: None,
+        cn: "空闲会话释放",
+        en: "Release idle sessions",
+        description_cn: "设置空闲智能体进程自动停止的时间",
+        description_en: "Set when idle agent processes are stopped automatically",
         aliases: "空闲 idle release stop process 释放 停止 进程",
     },
     SettingFieldDef {
-        tab: "usage", target: "data-storage", agent: None,
-        cn: "存储", en: "Storage",
-        description_cn: "查看会话、项目、草稿和偏好所占存储", description_en: "Review storage used by sessions, projects, drafts and preferences",
+        tab: "usage",
+        target: "data-storage",
+        agent: None,
+        cn: "存储",
+        en: "Storage",
+        description_cn: "查看会话、项目、草稿和偏好所占存储",
+        description_en: "Review storage used by sessions, projects, drafts and preferences",
         aliases: "存储 storage size 大小 database 数据库 cache 缓存",
     },
     SettingFieldDef {
@@ -437,9 +551,13 @@ const FIELDS: &[SettingFieldDef] = &[
         aliases: "工具 tools 文件 read write shell browser git web",
     },
     SettingFieldDef {
-        tab: "tools", target: "tool-project", agent: None,
-        cn: "外部工具项目", en: "External tool project",
-        description_cn: "选择资源管理器和本地 Git 使用的项目", description_en: "Choose the project used by Explorer and local Git",
+        tab: "tools",
+        target: "tool-project",
+        agent: None,
+        cn: "外部工具项目",
+        en: "External tool project",
+        description_cn: "选择资源管理器和本地 Git 使用的项目",
+        description_en: "Choose the project used by Explorer and local Git",
         aliases: "外部工具 external tools project 项目 explorer git",
     },
     SettingFieldDef {
@@ -462,9 +580,38 @@ fn dynamic_agent_fields(agents: &Value) -> Vec<SettingField> {
             let id = string(agent, "id");
             let name = string(agent, "name");
             [
-                SettingField { tab: "agents", target: format!("agent-status-{id}"), agent: Some(id.into()), cn: format!("{name} 状态"), en: format!("{name} status"), description_cn: "查看版本、登录状态和可执行文件路径".into(), description_en: "Review version, sign-in status and executable path".into(), aliases: format!("{id} {name} 状态 status version 版本 path 路径 login 登录") },
-                SettingField { tab: "agents", target: format!("agent-default-model-{id}"), agent: Some(id.into()), cn: format!("{name} 新会话默认模型"), en: format!("{name} default model for new sessions"), description_cn: "选择之后创建的聊天使用的模型".into(), description_en: "Choose the model used by chats created later".into(), aliases: format!("{id} {name} 默认模型 default model 新会话") },
-                SettingField { tab: "agents", target: format!("agent-advanced-{id}"), agent: Some(id.into()), cn: format!("{name} 高级"), en: format!("{name} advanced"), description_cn: "查看可执行文件、参数和版本诊断".into(), description_en: "Review executable, arguments and version diagnostics".into(), aliases: format!("{id} {name} 高级 advanced executable arguments 参数 diagnostics 诊断") },
+                SettingField {
+                    tab: "agents",
+                    target: format!("agent-status-{id}"),
+                    agent: Some(id.into()),
+                    cn: format!("{name} 状态"),
+                    en: format!("{name} status"),
+                    description_cn: "查看版本、登录状态和可执行文件路径".into(),
+                    description_en: "Review version, sign-in status and executable path".into(),
+                    aliases: format!("{id} {name} 状态 status version 版本 path 路径 login 登录"),
+                },
+                SettingField {
+                    tab: "agents",
+                    target: format!("agent-default-model-{id}"),
+                    agent: Some(id.into()),
+                    cn: format!("{name} 新会话默认模型"),
+                    en: format!("{name} default model for new sessions"),
+                    description_cn: "选择之后创建的聊天使用的模型".into(),
+                    description_en: "Choose the model used by chats created later".into(),
+                    aliases: format!("{id} {name} 默认模型 default model 新会话"),
+                },
+                SettingField {
+                    tab: "agents",
+                    target: format!("agent-advanced-{id}"),
+                    agent: Some(id.into()),
+                    cn: format!("{name} 高级"),
+                    en: format!("{name} advanced"),
+                    description_cn: "查看可执行文件、参数和版本诊断".into(),
+                    description_en: "Review executable, arguments and version diagnostics".into(),
+                    aliases: format!(
+                        "{id} {name} 高级 advanced executable arguments 参数 diagnostics 诊断"
+                    ),
+                },
             ]
         })
         .collect()
@@ -477,9 +624,12 @@ fn agents_from_value(list: &Value) -> Vec<&Value> {
 }
 
 fn field_matches(field: &SettingField, query: &str) -> bool {
-    format!("{} {} {} {} {} {}", field.cn, field.en, field.description_cn, field.description_en, field.aliases, field.target)
-        .to_lowercase()
-        .contains(query)
+    format!(
+        "{} {} {} {} {} {}",
+        field.cn, field.en, field.description_cn, field.description_en, field.aliases, field.target
+    )
+    .to_lowercase()
+    .contains(query)
 }
 
 fn matching_fields(query: &str, agents: &Value, peer: bool, windows: bool) -> Vec<SettingField> {
@@ -626,6 +776,11 @@ pub struct Dialog {
     search: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
     popup: Option<String>,
+    popup_index: usize,
+    popup_upwards: bool,
+    popup_scroll: ScrollHandle,
+    popup_focus: FocusHandle,
+    popup_triggers: HashMap<String, FocusHandle>,
     notes: HashMap<&'static str, Entity<gpui_kit::component::input::TextareaState>>,
     color_pickers: HashMap<String, Entity<gpui_kit::component::color_picker::ColorPickerState>>,
     data_poll: Option<Task<()>>,
@@ -739,6 +894,11 @@ impl Dialog {
             search,
             _subscriptions: subs,
             popup: None,
+            popup_index: 0,
+            popup_upwards: false,
+            popup_scroll: ScrollHandle::new(),
+            popup_focus: cx.focus_handle(),
+            popup_triggers: HashMap::new(),
             fields: HashMap::new(),
             browser_prefs: None,
             tool_git: None,
@@ -857,9 +1017,7 @@ impl Dialog {
         div().child(
             card.id(SharedString::from(format!("settings-anchor-{target}")))
                 .anchor_scroll(Some(anchor))
-                .when(highlighted, |card| {
-                    card.border_2().border_color(primary)
-                }),
+                .when(highlighted, |card| card.border_2().border_color(primary)),
         )
     }
 
@@ -899,12 +1057,16 @@ impl Dialog {
         let window = w.window_handle();
         let rendered_anchor = anchor.clone();
         cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(Duration::from_millis(16)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
             let _ = window.update(cx, |_, window, cx| rendered_anchor.scroll_to(window, cx));
         })
         .detach();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(1400)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(1400))
+                .await;
             let _ = this.update(cx, |s, cx| {
                 if s.search_flash == Some(flash_started) {
                     s.search_flash = None;
@@ -1099,6 +1261,9 @@ impl Dialog {
 impl Render for Dialog {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
+        let mac_tokens: mac::Tokens = p.into();
+        let search_focus_visible =
+            self.search.read(cx).focus_handle(cx).is_focused(w) && w.last_input_was_keyboard();
         let zh = self.store.read(cx).zh();
         let computer_name = self.setting_computer_name(cx);
         let peer = self.store.read(cx).is_peer();
@@ -1113,12 +1278,8 @@ impl Render for Dialog {
             tr(zh, "）", ")")
         );
         let query = self.search.read(cx).value();
-        let field_results = matching_fields(
-            &query,
-            self.resource("provider.list"),
-            peer,
-            cfg!(windows),
-        );
+        let field_results =
+            matching_fields(&query, self.resource("provider.list"), peer, cfg!(windows));
         let tabs: Vec<_> = TABS
             .into_iter()
             .filter(|t| visible(*t, peer, cfg!(windows), zh, &query))
@@ -1168,25 +1329,24 @@ impl Render for Dialog {
                             .hover(move |row| row.bg(p.fill_hover))
                             .active(move |row| row.bg(p.fill_selected))
                             .focus_visible(move |row| row.border_2().border_color(p.primary))
-                            .on_click(cx.listener(|settings, _, _, cx| {
-                                settings.open_usage_page(cx)
-                            }))
+                            .on_click(
+                                cx.listener(|settings, _, _, cx| settings.open_usage_page(cx)),
+                            )
                             .flex()
                             .items_center()
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(tr(zh, "用量", "Usage")))
                                     .child(
                                         div()
-                                            .text_size(px(11.))
-                                            .text_color(p.muted)
-                                            .child(tr(
-                                                zh,
-                                                "提供商历史、周汇总和模型单价",
-                                                "Provider history, weekly totals and model prices",
-                                            )),
-                                    ),
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(tr(zh, "用量", "Usage")),
+                                    )
+                                    .child(div().text_size(px(11.)).text_color(p.muted).child(tr(
+                                        zh,
+                                        "提供商历史、周汇总和模型单价",
+                                        "Provider history, weekly totals and model prices",
+                                    ))),
                             )
                             .child(icon("chevron-right", 15., p.muted)),
                     )
@@ -1195,178 +1355,221 @@ impl Render for Dialog {
             }
             _ => self.appearance(zh, w, cx),
         };
-        let nav = div()
-            .id("settings-nav")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.nav_scroll)
-            .px(px(10.))
-            .when(!field_results.is_empty(), |nav| {
-                nav.child(hint(
-                    tr(zh, "匹配的设置字段", "Matching settings fields"),
-                    p,
-                ))
-                .children(field_results.iter().enumerate().map(|(index, field)| {
-                    let field = field.clone();
-                    let active = self.search_target.as_deref() == Some(field.target.as_str())
-                        || (self.search_target.is_none() && index == self.search_index);
-                    let target = field.target.clone();
-                    let name = if zh { field.cn.clone() } else { field.en.clone() };
-                    let description = if zh {
-                        field.description_cn.clone()
-                    } else {
-                        field.description_en.clone()
-                    };
+        let nav =
+            div()
+                .id("settings-nav")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.nav_scroll)
+                .px(px(10.))
+                .when(!field_results.is_empty(), |nav| {
+                    nav.child(hint(
+                        tr(zh, "匹配的设置字段", "Matching settings fields"),
+                        p,
+                    ))
+                    .children(field_results.iter().enumerate().map(|(index, field)| {
+                        let field = field.clone();
+                        let active = self.search_target.as_deref() == Some(field.target.as_str())
+                            || (self.search_target.is_none() && index == self.search_index);
+                        let target = field.target.clone();
+                        let name = if zh {
+                            field.cn.clone()
+                        } else {
+                            field.en.clone()
+                        };
+                        let description = if zh {
+                            field.description_cn.clone()
+                        } else {
+                            field.description_en.clone()
+                        };
+                        div()
+                            .id(format!("settings-field-{target}"))
+                            .accessibility_id(format!("settings-field-{target}"))
+                            .role(Role::Button)
+                            .tab_stop(true)
+                            .aria_label(name.clone())
+                            .cursor_pointer()
+                            .focusable()
+                            .rounded(px(mac::radius::ROW))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .mb(px(3.))
+                            .when(active, |d| d.bg(p.fill_selected))
+                            .when(!active, |d| d.hover(move |d| d.bg(p.fill_hover)))
+                            .focus_visible(move |d| mac::focus_ring(d, mac_tokens))
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.open_field(field.clone(), index, w, cx)
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.muted)
+                                    .child(description),
+                            )
+                    }))
+                })
+                .when(!field_results.is_empty(), |nav| {
+                    nav.child(div().h(px(1.)).bg(p.border).my(px(7.)))
+                })
+                .children(tabs.iter().enumerate().map(|(i, t)| {
+                    let t = *t;
+                    let active = t.id == self.tab;
+                    let name = tr(zh, t.cn, t.en);
+                    let id = format!("settings-tab-{}", t.id);
+                    let focus_key = id.clone();
+                    let tab_focus = self.popup_trigger_focus(&focus_key, cx);
                     div()
-                        .id(format!("settings-field-{target}"))
-                        .accessibility_id(format!("settings-field-{target}"))
-                        .role(Role::Button)
-                        .tab_stop(true)
-                        .aria_label(name.clone())
-                        .cursor_pointer()
+                        .id(SharedString::from(id.clone()))
+                        .accessibility_id(id)
+                        .role(Role::Tab)
+                        .aria_selected(active)
+                        .aria_label(name)
+                        .track_focus(&tab_focus)
+                        .h(px(28.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .px(px(8.))
+                        .when(i > 0 && tabs[i - 1].group != t.group, |v| v.mt(px(10.)))
                         .rounded(px(6.))
-                        .p(px(7.))
-                        .mb(px(3.))
-                        .when(active, |d| {
-                            d.bg(p.fill_selected).border_l_2().border_color(p.primary)
-                        })
-                        .when(!active, |d| d.hover(move |d| d.bg(p.fill_hover)))
+                        .focusable()
+                        .focus_visible(move |row| mac::focus_ring(row, mac_tokens))
+                        .cursor_pointer()
+                        .when(active, |v| v.bg(p.primary).text_color(p.on_accent))
+                        .when(!active, |v| v.hover(move |s| s.bg(p.fill_hover)))
                         .on_click(cx.listener(move |s, _, w, cx| {
-                            s.open_field(field.clone(), index, w, cx)
+                            s.popup_trigger_focus(&focus_key, cx).focus(w, cx);
+                            if t.id == "usage" {
+                                s.usage_detail = false;
+                                s.data_page_offset = None;
+                            }
+                            s.activate(t.id, cx)
                         }))
                         .child(
                             div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(name),
+                                .size(px(20.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(white().opacity(if p.dark { 0.12 } else { 0.22 }))
+                                .bg(linear_gradient(
+                                    180.,
+                                    linear_color_stop(
+                                        rgb(t.tint).blend(white().opacity(0.14).into()),
+                                        0.,
+                                    ),
+                                    linear_color_stop(rgb(t.tint), 1.),
+                                ))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg()
+                                        .path(match t.id {
+                                            "background" => "settings/controls.svg".into(),
+                                            "devices" => "settings/computers.svg".into(),
+                                            _ => format!("settings/{}.svg", t.id),
+                                        })
+                                        .size(px(13.))
+                                        .text_color(white()),
+                                ),
                         )
+                        .child(name)
+                }))
+                .when(tabs.is_empty() && field_results.is_empty(), |d| {
+                    d.child(hint(tr(zh, "没有匹配的设置", "No matching settings"), p))
+                });
+        let side = mac::edge_fill(
+            div()
+                .w(px(if f32::from(w.viewport_size().width) < 760. {
+                    170.
+                } else {
+                    228.
+                }))
+                .h_full()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .border_r_1()
+                .border_color(p.border)
+                .bg(p.sidebar)
+                .child(
+                    mac::field(mac_tokens)
+                        .when(search_focus_visible, |field| {
+                            mac::focus_ring(field, mac_tokens)
+                        })
+                        .mx(px(10.))
+                        .mt(px(9.))
+                        .mb(px(10.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(icon("search", 14., p.muted))
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.search)
+                                    .appearance(false)
+                                    .accessibility_id("settings-search"),
+                            ),
+                        )
+                        .when(!query.is_empty(), |field| {
+                            field.child(
+                                mac::icon_button(
+                                    "settings-search-clear",
+                                    tr(zh, "清除搜索", "Clear search"),
+                                    mac_tokens,
+                                    icon("x", 12., p.muted),
+                                )
+                                .on_click(cx.listener(
+                                    |s, _, w, cx| {
+                                        s.search
+                                            .update(cx, |search, cx| search.set_value("", w, cx));
+                                        s.search_index = 0;
+                                        s.search_target = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("settings-machine-context")
+                        .accessibility_id("settings-machine-context")
+                        .aria_label(machine_context.clone())
+                        .mx(px(10.))
+                        .mt(px(2.))
+                        .mb(px(8.))
+                        .px(px(8.))
+                        .min_h(px(24.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(11.))
+                        .text_color(p.muted)
+                        .child(div().flex_none().child(icon("monitor", 13., p.muted)))
                         .child(
                             div()
-                                .text_size(px(11.))
-                                .text_color(p.muted)
-                                .child(description),
-                        )
-                }))
-            })
-            .when(!field_results.is_empty(), |nav| {
-                nav.child(div().h(px(1.)).bg(p.border).my(px(7.)))
-            })
-            .children(tabs.iter().enumerate().map(|(i, t)| {
-                let t = *t;
-                let active = t.id == self.tab;
-                let name = tr(zh, t.cn, t.en);
-                let id = format!("settings-tab-{}", t.id);
-                div()
-                    .id(SharedString::from(id.clone()))
-                    .accessibility_id(id)
-                    .role(Role::Tab)
-                    .aria_selected(active)
-                    .aria_label(name)
-                    .h(px(28.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .px(px(8.))
-                    .when(i > 0 && tabs[i - 1].group != t.group, |v| v.mt(px(10.)))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .when(active, |v| v.bg(p.primary).text_color(p.on_accent))
-                    .when(!active, |v| v.hover(move |s| s.bg(p.fill_hover)))
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        w.focus(&s.focus, cx);
-                        if t.id == "usage" {
-                            s.usage_detail = false;
-                            s.data_page_offset = None;
-                        }
-                        s.activate(t.id, cx)
-                    }))
-                    .child(
-                        div()
-                            .size(px(20.))
-                            .rounded(px(5.))
-                            .bg(rgb(t.tint))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                svg()
-                                    .path(match t.id {
-                                        "background" => "settings/controls.svg".into(),
-                                        "devices" => "settings/computers.svg".into(),
-                                        _ => format!("settings/{}.svg", t.id),
-                                    })
-                                    .size(px(13.))
-                                    .text_color(white()),
-                            ),
-                    )
-                    .child(name)
-            }))
-            .when(tabs.is_empty() && field_results.is_empty(), |d| {
-                d.child(hint(tr(zh, "没有匹配的设置", "No matching settings"), p))
-            });
-        let side = div()
-            .w(px(if f32::from(w.viewport_size().width) < 760. {
-                170.
-            } else {
-                228.
-            }))
-            .h_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .border_r_1()
-            .border_color(p.border)
-            .bg(p.sidebar)
-            .child(
-                div()
-                    .mx(px(10.))
-                    .mt(px(9.))
-                    .mb(px(10.))
-                    .px(px(8.))
-                    .h(px(28.))
-                    .flex_none()
-                    .rounded(px(7.))
-                    .bg(p.fill_selected)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(icon("search", 14., p.muted))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.search)
-                                .appearance(false)
-                                .accessibility_id("settings-search"),
+                                .flex_1()
+                                .min_w_0()
+                                .line_height(px(15.))
+                                .child(machine_context),
                         ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("settings-machine-context")
-                    .accessibility_id("settings-machine-context")
-                    .aria_label(machine_context.clone())
-                    .mx(px(10.))
-                    .mt(px(2.))
-                    .mb(px(8.))
-                    .px(px(8.))
-                    .min_h(px(24.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(px(11.))
-                    .text_color(p.muted)
-                    .child(div().flex_none().child(icon("monitor", 13., p.muted)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .line_height(px(15.))
-                            .child(machine_context),
-                    ),
-            )
-            .child(nav);
+                )
+                .child(nav),
+            mac::radius::WINDOW,
+            0.,
+            mac::Edge::Left,
+        );
         let mut header_title = div()
             .min_w_0()
             .flex()
@@ -1388,9 +1591,7 @@ impl Render for Dialog {
                         .px(px(4.))
                         .text_color(p.muted)
                         .hover(move |button| button.bg(p.fill_hover))
-                        .on_click(cx.listener(|settings, _, _, cx| {
-                            settings.back_to_agent_list(cx)
-                        }))
+                        .on_click(cx.listener(|settings, _, _, cx| settings.back_to_agent_list(cx)))
                         .child(tr(zh, "智能体", "Agents")),
                 )
                 .child(icon("chevron-right", 13., p.faint))
@@ -1410,9 +1611,7 @@ impl Render for Dialog {
                         .px(px(4.))
                         .text_color(p.muted)
                         .hover(move |button| button.bg(p.fill_hover))
-                        .on_click(cx.listener(|settings, _, _, cx| {
-                            settings.back_to_data_page(cx)
-                        }))
+                        .on_click(cx.listener(|settings, _, _, cx| settings.back_to_data_page(cx)))
                         .child(tr(zh, "数据与用量", "Data & usage")),
                 )
                 .child(icon("chevron-right", 13., p.faint))
@@ -1428,194 +1627,210 @@ impl Render for Dialog {
             header_title = header_title.child(title);
         }
         let viewport = w.viewport_size();
-        crate::fade_overlay("settings-open", div()
-            .id("settings-scrim")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(hsla(0., 0., 0., 0.35))
-            .on_click(cx.listener(|s, _, w, cx| s.close(w, cx)))
-            .child(
-                div()
-                    .id("settings-window")
-                    .relative()
-                    .role(Role::Dialog)
-                    .aria_label(tr(zh, "设置", "Settings"))
-                    .tab_group()
-                    .track_focus(&self.focus)
-                    .occlude()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .capture_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
-                        let key = e.keystroke.key.as_str();
-                        if key == "escape" {
-                            if s.tool_git.take().is_some()
-                                || s.popup.take().is_some()
-                                || s.confirmation.take().is_some()
+        crate::fade_overlay(
+            "settings-open",
+            div()
+                .id("settings-scrim")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(black().opacity(0.05))
+                .on_click(cx.listener(|s, _, w, cx| s.close(w, cx)))
+                .child(
+                    mac::window(mac_tokens)
+                        .id("settings-window")
+                        .relative()
+                        .role(Role::Dialog)
+                        .aria_label(tr(zh, "设置", "Settings"))
+                        .tab_group()
+                        .track_focus(&self.focus)
+                        .occlude()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .capture_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+                            let key = e.keystroke.key.as_str();
+                            if key == "escape" {
+                                if let Some(id) = s.popup.take() {
+                                    if let Some(focus) = s.popup_triggers.get(&id) {
+                                        focus.focus(w, cx);
+                                    }
+                                    cx.notify()
+                                } else if s.tool_git.take().is_some()
+                                    || s.confirmation.take().is_some()
+                                {
+                                    cx.notify()
+                                } else if s.tab == "agents" && s.detail.is_some() {
+                                    s.back_to_agent_list(cx)
+                                } else if s.tab == "usage" && s.usage_detail {
+                                    s.back_to_data_page(cx)
+                                } else if !s.search.read(cx).value().is_empty() {
+                                    s.search
+                                        .update(cx, |search, cx| search.set_value("", w, cx));
+                                    s.search_index = 0;
+                                    s.search_target = None;
+                                    cx.notify()
+                                } else {
+                                    s.close(w, cx)
+                                }
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if let Some(k) = s.popup.clone().filter(|k| {
+                                matches!(k.as_str(), "showMainWindow" | "floatLastSession")
+                            }) {
+                                s.capture_shortcut(&k, &e.keystroke, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if s.popup.is_some() {
+                                return;
+                            }
+                            if !field_results.is_empty()
+                                && s.search.read(cx).focus_handle(cx).is_focused(w)
                             {
-                                cx.notify()
-                            } else if s.tab == "agents" && s.detail.is_some() {
-                                s.back_to_agent_list(cx)
-                            } else if s.tab == "usage" && s.usage_detail {
-                                s.back_to_data_page(cx)
-                            } else if !s.search.read(cx).value().is_empty() {
-                                s.search
-                                    .update(cx, |search, cx| search.set_value("", w, cx));
-                                s.search_index = 0;
-                                s.search_target = None;
-                                cx.notify()
-                            } else {
-                                s.close(w, cx)
+                                match key {
+                                    "down" => {
+                                        s.search_index = (s.search_index + 1) % field_results.len();
+                                        s.search_target = None;
+                                        s.search_flash = None;
+                                        s.nav_scroll.scroll_to_item(s.search_index + 1);
+                                    }
+                                    "up" => {
+                                        s.search_index = (s.search_index + field_results.len() - 1)
+                                            % field_results.len();
+                                        s.search_target = None;
+                                        s.search_flash = None;
+                                        s.nav_scroll.scroll_to_item(s.search_index + 1);
+                                    }
+                                    "enter" => s.open_field(
+                                        field_results[s.search_index].clone(),
+                                        s.search_index,
+                                        w,
+                                        cx,
+                                    ),
+                                    _ => return,
+                                }
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
                             }
-                            cx.stop_propagation();
-                            return;
-                        }
-                        if let Some(k) = s
-                            .popup
-                            .clone()
-                            .filter(|k| matches!(k.as_str(), "showMainWindow" | "floatLastSession"))
-                        {
-                            s.capture_shortcut(&k, &e.keystroke, cx);
-                            cx.stop_propagation();
-                            return;
-                        }
-                        if !field_results.is_empty()
-                            && s.search.read(cx).focus_handle(cx).is_focused(w)
-                        {
-                            match key {
-                                "down" => {
-                                    s.search_index = (s.search_index + 1) % field_results.len();
-                                    s.search_target = None;
-                                    s.search_flash = None;
-                                    s.nav_scroll.scroll_to_item(s.search_index + 1);
-                                }
-                                "up" => {
-                                    s.search_index = (s.search_index + field_results.len() - 1)
-                                        % field_results.len();
-                                    s.search_target = None;
-                                    s.search_flash = None;
-                                    s.nav_scroll.scroll_to_item(s.search_index + 1);
-                                }
-                                "enter" => s.open_field(
-                                    field_results[s.search_index].clone(),
-                                    s.search_index,
-                                    w,
-                                    cx,
-                                ),
+                            let focused_tab = tabs.iter().position(|tab| {
+                                s.popup_triggers
+                                    .get(&format!("settings-tab-{}", tab.id))
+                                    .is_some_and(|focus| focus.is_focused(w))
+                            });
+                            if (focused_tab.is_none() && !s.focus.is_focused(w)) || tabs.is_empty()
+                            {
+                                return;
+                            }
+                            let n = tabs.len();
+                            let i = focused_tab
+                                .or_else(|| tabs.iter().position(|t| t.id == s.tab))
+                                .unwrap_or(n - 1);
+                            let next = match key {
+                                "down" => (i + 1) % n,
+                                "up" => (i + n - 1) % n,
+                                "home" => 0,
+                                "end" => n - 1,
                                 _ => return,
-                            }
-                            cx.notify();
+                            };
+                            s.activate(tabs[next].id, cx);
+                            s.popup_trigger_focus(&format!("settings-tab-{}", tabs[next].id), cx)
+                                .focus(w, cx);
                             cx.stop_propagation();
-                            return;
-                        }
-                        if !s.focus.is_focused(w) || tabs.is_empty() {
-                            return;
-                        }
-                        let n = tabs.len();
-                        let i = tabs.iter().position(|t| t.id == s.tab).unwrap_or(n - 1);
-                        let next = match key {
-                            "down" => (i + 1) % n,
-                            "up" => (i + n - 1) % n,
-                            "home" => 0,
-                            "end" => n - 1,
-                            _ => return,
-                        };
-                        s.activate(tabs[next].id, cx);
-                        cx.stop_propagation();
-                    }))
-                    .w(px((f32::from(viewport.width) * 0.9).min(880.)))
-                    .h(px((f32::from(viewport.height) * 0.9).min(610.)))
-                    .rounded(px(10.))
-                    .overflow_hidden()
-                    .shadow_lg()
-                    .flex()
-                    .bg(p.bg)
-                    .text_color(p.text)
-                    .text_size(px(13.))
-                    .child(side)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .h(px(46.))
-                                    .flex_none()
-                                    .pl(px(18.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .window_control_area(WindowControlArea::Drag)
-                                    .child(header_title)
-                                    .child(crate::tip(
-                                        div()
-                                            .id("settings-close")
-                                            .accessibility_id("settings-close")
-                                            .aria_label(tr(zh, "关闭设置", "Close settings"))
-                                            .role(Role::Button)
-                                            .size(px(46.))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .hover(|d| d.bg(rgb(0xe81123)).text_color(white()))
-                                            .on_click(cx.listener(|s, _, w, cx| s.close(w, cx)))
-                                            .child(icon("x", 13., p.text)),
-                                        tr(zh, "关闭", "Close"),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("settings-body-{}", self.tab)))
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.body_scroll)
-                                    .px(px(28.))
-                                    .pt(px(4.))
-                                    .pb(px(28.))
-                                    .when_some(self.issue.clone(), |d, e| {
-                                        d.child(
-                                            div()
-                                                .id("settings-feedback")
-                                                .role(Role::Alert)
-                                                .text_color(rgb(0xda4942))
-                                                .child(e),
-                                        )
-                                    })
-                                    .child(body),
-                            ),
-                    )
-                    .when_some(self.tool_git.as_ref().map(|(v, _)| v.clone()), |v, wb| {
-                        v.child(
+                        }))
+                        .w(px((f32::from(viewport.width) * 0.9).min(880.)))
+                        .h(px((f32::from(viewport.height) * 0.9).min(610.)))
+                        .overflow_hidden()
+                        .flex()
+                        .bg(p.bg)
+                        .text_color(p.text)
+                        .text_size(px(13.))
+                        .child(side)
+                        .child(
                             div()
-                                .absolute()
-                                .inset_0()
-                                .occlude()
-                                .bg(p.bg)
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
                                 .flex()
                                 .flex_col()
                                 .child(
-                                    row()
-                                        .p(px(12.))
-                                        .child(tr(zh, "文件与更改", "Files and changes"))
+                                    div()
+                                        .h(px(46.))
+                                        .flex_none()
+                                        .pl(px(18.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(header_title)
                                         .child(
-                                            button("tool-git-close", tr(zh, "关闭", "Close"), p)
+                                            mac::close_button(
+                                                "settings-close",
+                                                tr(zh, "关闭设置", "Close settings"),
+                                                mac_tokens,
+                                                mac::radius::WINDOW,
+                                            )
+                                            .accessibility_id("settings-close")
+                                            .on_click(cx.listener(|s, _, w, cx| s.close(w, cx))),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "settings-body-{}",
+                                            self.tab
+                                        )))
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.body_scroll)
+                                        .px(px(28.))
+                                        .pt(px(4.))
+                                        .pb(px(28.))
+                                        .when_some(self.issue.clone(), |d, e| {
+                                            d.child(
+                                                div()
+                                                    .id("settings-feedback")
+                                                    .role(Role::Alert)
+                                                    .text_color(rgb(0xda4942))
+                                                    .child(e),
+                                            )
+                                        })
+                                        .child(body),
+                                ),
+                        )
+                        .when_some(self.tool_git.as_ref().map(|(v, _)| v.clone()), |v, wb| {
+                            v.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .occlude()
+                                    .bg(p.bg)
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        row()
+                                            .p(px(12.))
+                                            .child(tr(zh, "文件与更改", "Files and changes"))
+                                            .child(
+                                                button(
+                                                    "tool-git-close",
+                                                    tr(zh, "关闭", "Close"),
+                                                    p,
+                                                )
                                                 .on_click(cx.listener(|s, _, _, cx| {
                                                     s.tool_git = None;
                                                     cx.notify()
                                                 })),
-                                        ),
-                                )
-                                .child(div().flex_1().min_h_0().child(wb)),
-                        )
-                    }),
-            ))
+                                            ),
+                                    )
+                                    .child(div().flex_1().min_h_0().child(wb)),
+                            )
+                        }),
+                ),
+        )
     }
 }
 
@@ -1648,22 +1863,42 @@ mod tests {
     #[test]
     fn field_search_uses_descriptions_and_aliases() {
         let agents = json!([]);
-        assert_eq!(matching_fields("代理", &agents, false, true)[0].target, "grok-proxy-url");
-        assert_eq!(matching_fields("api key", &agents, false, true)[0].target, "auth-secret");
-        assert_eq!(matching_fields("提示音", &agents, false, true)[0].target, "sound");
+        assert_eq!(
+            matching_fields("代理", &agents, false, true)[0].target,
+            "grok-proxy-url"
+        );
+        assert_eq!(
+            matching_fields("api key", &agents, false, true)[0].target,
+            "auth-secret"
+        );
+        assert_eq!(
+            matching_fields("提示音", &agents, false, true)[0].target,
+            "sound"
+        );
         assert!(matching_fields("not-a-setting", &agents, false, true).is_empty());
-        assert!(matching_fields("托盘", &agents, false, true).iter().any(|field| field.target == "close-to-tray"));
-        assert_eq!(matching_fields("收尾", &agents, false, true)[0].target, "settings-auto-archive");
+        assert!(
+            matching_fields("托盘", &agents, false, true)
+                .iter()
+                .any(|field| field.target == "close-to-tray")
+        );
+        assert_eq!(
+            matching_fields("收尾", &agents, false, true)[0].target,
+            "settings-auto-archive"
+        );
     }
     #[test]
     fn field_search_keeps_platform_and_peer_tabs_hidden() {
         let agents = json!([]);
-        assert!(matching_fields("终端", &agents, false, false)
-            .iter()
-            .all(|field| field.tab != "terminal"));
-        assert!(matching_fields("手机", &agents, true, true)
-            .iter()
-            .all(|field| field.tab != "devices"));
+        assert!(
+            matching_fields("终端", &agents, false, false)
+                .iter()
+                .all(|field| field.tab != "terminal")
+        );
+        assert!(
+            matching_fields("手机", &agents, true, true)
+                .iter()
+                .all(|field| field.tab != "devices")
+        );
     }
     #[test]
     fn usage_controls_route_to_the_usage_subpage() {
@@ -1677,7 +1912,10 @@ mod tests {
             description_en: String::new(),
             aliases: String::new(),
         };
-        let data = SettingField { target: "data-storage".into(), ..usage.clone() };
+        let data = SettingField {
+            target: "data-storage".into(),
+            ..usage.clone()
+        };
         assert!(usage_detail_target(&usage));
         assert!(!usage_detail_target(&data));
     }

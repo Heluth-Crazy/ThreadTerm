@@ -106,7 +106,11 @@ impl Dialog {
         let enable_row = row()
             .id("settings-anchor-phone-enable")
             .anchor_scroll(Some(enable_anchor))
-            .when(enable_highlighted, |row| row.bg(p.primary.opacity(0.28)).border_2().border_color(p.primary))
+            .when(enable_highlighted, |row| {
+                row.bg(p.primary.opacity(0.28))
+                    .border_2()
+                    .border_color(p.primary)
+            })
             .child(label)
             .child(toggle("phone-enable", label, enabled, p).when(ready, |d| {
                 d.on_click(cx.listener(move |s, _, _, cx| s.phone_enable(!enabled, cx)))
@@ -116,7 +120,11 @@ impl Dialog {
         let tailscale_row = row()
             .id("settings-anchor-phone-tailscale")
             .anchor_scroll(Some(tailscale_anchor))
-            .when(tailscale_highlighted, |row| row.bg(p.primary.opacity(0.28)).border_2().border_color(p.primary))
+            .when(tailscale_highlighted, |row| {
+                row.bg(p.primary.opacity(0.28))
+                    .border_2()
+                    .border_color(p.primary)
+            })
             .child(policy)
             .child(toggle("phone-tailscale", policy, tail, p).when(ready, |d| {
                 d.on_click(cx.listener(move |s, _, _, cx| {
@@ -146,7 +154,10 @@ impl Dialog {
         ));
         if enabled {
             let offer = self.resource("phone-offer").clone();
-            let permission = self.draft["permission"].as_str().unwrap_or("readonly").to_owned();
+            let permission = self.draft["permission"]
+                .as_str()
+                .unwrap_or("readonly")
+                .to_owned();
             let perm = permission.clone();
             let active = offer["expiresAt"]
                 .as_str()

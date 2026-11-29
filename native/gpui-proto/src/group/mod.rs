@@ -23,25 +23,9 @@ use model::{state_label, tr};
 fn button(id: impl Into<SharedString>, label: impl Into<SharedString>, p: Palette, enabled: bool) -> Stateful<Div> {
     let id = id.into();
     let label = label.into();
-    div()
-        .id(id.clone())
-        .accessibility_id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .focusable()
-        .tab_stop(enabled)
-        .flex_none()
-        .px(px(8.))
-        .h(px(25.))
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .text_size(px(12.))
-        .text_color(p.text)
-        .bg(p.soft)
-        .when(enabled, |b| b.cursor_pointer().hover(move |s| s.bg(p.fill_selected)))
-        .when(!enabled, |b| b.opacity(0.45))
+    threadterm_mac::style_button(div().id(id.clone()), p.into(), threadterm_mac::ButtonKind::Default)
+        .accessibility_id(id).role(Role::Button).aria_label(label.clone())
+        .focusable().tab_stop(enabled).when(!enabled, |b| b.opacity(0.45))
         .child(label)
 }
 
@@ -59,19 +43,6 @@ fn line() -> Div {
 fn column() -> Div {
     div().flex().flex_col().gap(px(8.))
 }
-fn panel(p: Palette) -> Div {
-    column()
-        .w(px(500.))
-        .max_w_full()
-        .p(px(18.))
-        .rounded(px(12.))
-        .bg(p.raised)
-        .border_1()
-        .border_color(p.border)
-        .text_color(p.text)
-        .text_size(px(13.))
-}
-
 fn text_reveal_fraction(text: &str, query: &str) -> f32 {
     let lower = text.to_lowercase();
     let query = query.trim().to_lowercase();

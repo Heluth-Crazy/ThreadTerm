@@ -12,6 +12,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
 };
 use serde::Deserialize;
+use threadterm_mac as mac;
 
 pub(super) struct FileFinderState {
     pub(super) input: Entity<InputState>,
@@ -101,10 +102,18 @@ pub(crate) struct FileWorkspaceState {
     active_chat: Option<String>,
     pending_compose: Option<String>,
     pending_file_context: Option<FileContext>,
+    file_context_from_tree: bool,
     pending_comment_ids: Vec<String>,
     compose_recipient: Option<String>,
     tree_scroll: UniformListScrollHandle,
     pending_reveal: Option<String>,
+    tree_menu: Option<FileTreeMenu>,
+}
+
+#[derive(Clone)]
+struct FileTreeMenu {
+    path: String,
+    position: Point<Pixels>,
 }
 
 #[derive(Clone)]
@@ -143,10 +152,12 @@ impl Default for FileWorkspaceState {
             active_chat: None,
             pending_compose: None,
             pending_file_context: None,
+            file_context_from_tree: false,
             pending_comment_ids: Vec::new(),
             compose_recipient: None,
             tree_scroll: UniformListScrollHandle::new(),
             pending_reveal: None,
+            tree_menu: None,
         }
     }
 }
@@ -170,6 +181,8 @@ impl FileWorkspaceState {
             .or_else(|| self.compose_recipients.first().map(|(id, _)| id.clone()));
         if self.pending_compose.is_some() && self.compose_recipients.is_empty() {
             self.pending_compose = None;
+            self.pending_file_context = None;
+            self.file_context_from_tree = false;
         }
     }
 }
@@ -504,7 +517,10 @@ impl Workbench {
         if let Some(draft) = create {
             tree = tree.child(self.create_row(draft, cx));
         }
-        tree.id("files-tree")
+        if self.file_workspace.file_context_from_tree {
+            tree = tree.child(self.file_recipient_picker(cx));
+        }
+        let tree = tree.id("files-tree")
             .role(Role::Tree)
             .aria_label(self.t("Files", "文件"))
             .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
@@ -549,6 +565,8 @@ impl Workbench {
                             let key_owner = owner.clone();
                             let double_click_owner = owner.clone();
                             let double_click_path = path.clone();
+                            let context_owner = owner.clone();
+                            let context_path = path.clone();
                             this.row(format!("entry/{path}"))
                                 .role(Role::TreeItem)
                                 .aria_label(if dir {
@@ -624,6 +642,20 @@ impl Workbench {
                                         }
                                     },
                                 )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    move |event: &MouseDownEvent, _, cx| {
+                                        if !dir {
+                                            context_owner.update(cx, |this, cx| {
+                                                this.file_workspace.tree_menu = Some(FileTreeMenu {
+                                                    path: context_path.clone(),
+                                                    position: event.position,
+                                                });
+                                                cx.notify();
+                                            });
+                                        }
+                                    },
+                                )
                                 .on_click(move |_, _, cx| {
                                     key_owner.update(cx, |this, cx| {
                                         if dir {
@@ -655,6 +687,120 @@ impl Workbench {
                     .size_full(),
                 ),
             )
+            ;
+        let mut root = div().size_full().relative().child(tree);
+        if let Some(menu) = self.file_workspace.tree_menu.clone() {
+            root = root.child(self.file_tree_menu(menu, cx));
+        }
+        root.into_any_element()
+    }
+
+    fn file_tree_menu(&self, menu: FileTreeMenu, cx: &mut Context<Self>) -> AnyElement {
+        let tokens: mac::Tokens = (&self.theme).into();
+        let path = menu.path.clone();
+        let open_path = path.clone();
+        let copy_path = std::path::Path::new(&path)
+            .is_absolute()
+            .then_some(path.clone())
+            .or_else(|| {
+                self.scope
+                    .worktree_path
+                    .as_ref()
+                    .map(|root| {
+                        std::path::Path::new(root)
+                            .join(&path)
+                            .to_string_lossy()
+                            .to_string()
+                    })
+                    .or_else(|| {
+                        self.project_root
+                            .as_ref()
+                            .map(|root| root.join(&path).to_string_lossy().to_string())
+                    })
+            })
+            .unwrap_or_else(|| path.clone());
+        let reveal_path = path.clone();
+        let context_path = path.clone();
+        let has_recipient = !self.file_workspace.compose_recipients.is_empty();
+        let open = self.t("Open", "打开");
+        let copy = self.t("Copy path", "复制路径");
+        let reveal = self.t("Show in folder", "在文件夹中显示");
+        let add_context = self.t("Add to chat", "添加到对话");
+        let title = path.rsplit('/').next().unwrap_or(&path).to_owned();
+        div()
+            .id("file-tree-menu-scrim")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.file_workspace.tree_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(deferred(
+                anchored()
+                    .position(menu.position)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        mac::menu(tokens)
+                            .id("file-tree-context-menu")
+                            .accessibility_id("file-tree-context-menu")
+                            .role(Role::Menu)
+                            .aria_label(self.t("File actions", "文件操作"))
+                            .w(px(224.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(mac::menu_header(title, tokens))
+                            .child(
+                                mac::menu_item("file-menu-open", open, tokens, false, false)
+                                    .child(glyph(Glyph::File))
+                                    .child(open)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.file_workspace.tree_menu = None;
+                                        this.open_file(open_path.clone(), None, cx);
+                                    })),
+                            )
+                            .child(
+                                mac::menu_item("file-menu-copy-path", copy, tokens, false, false)
+                                    .child(glyph(Glyph::Copy))
+                                    .child(copy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_path.clone(),
+                                        ));
+                                        this.file_workspace.tree_menu = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(mac::separator(tokens))
+                            .child(
+                                mac::menu_item("file-menu-reveal", reveal, tokens, false, false)
+                                    .child(glyph(Glyph::FolderOpen))
+                                    .child(reveal)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.file_workspace.tree_menu = None;
+                                    this.reveal_workspace_file(&reveal_path, cx);
+                                    })),
+                            )
+                            .child(
+                                mac::menu_item(
+                                    "file-menu-add-context",
+                                    add_context,
+                                    tokens,
+                                    false,
+                                    !has_recipient,
+                                )
+                                .child(glyph(Glyph::MessageSquareText))
+                                .child(add_context)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.file_workspace.tree_menu = None;
+                                        this.begin_whole_file_context(context_path.clone(), cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            ))
             .into_any_element()
     }
 
@@ -840,7 +986,9 @@ impl Workbench {
                 .child(self.file_workspace_toolbar(cx))
                 .child(self.file_comment_form(window, cx))
                 .child(self.pending_file_comments(cx))
-                .child(self.file_recipient_picker(cx))
+                .when(!self.file_workspace.file_context_from_tree, |workspace| {
+                    workspace.child(self.file_recipient_picker(cx))
+                })
                 .child(self.file_history_ui(cx))
                 .child(
                     div()
@@ -1336,6 +1484,8 @@ impl Workbench {
             })
             .collect::<Vec<_>>()
             .join("\n");
+        self.file_workspace.file_context_from_tree = false;
+        self.file_workspace.pending_file_context = None;
         self.file_workspace.pending_comment_ids = ids;
         self.file_workspace.pending_compose = Some(format!("{heading}\n{text}"));
         cx.notify();
@@ -1360,6 +1510,10 @@ impl Workbench {
         let options = self.file_workspace.compose_recipients.clone();
         let owner = cx.weak_entity();
         column()
+            .id("file-recipient-picker")
+            .accessibility_id("file-recipient-picker")
+            .role(Role::Group)
+            .aria_label(self.t("Send file context to", "将文件上下文发送到"))
             .p(px(8.))
             .gap(px(4.))
             .border_b_1()
@@ -1419,6 +1573,7 @@ impl Workbench {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.file_workspace.pending_compose = None;
                                 this.file_workspace.pending_file_context = None;
+                                this.file_workspace.file_context_from_tree = false;
                                 cx.notify()
                             })),
                     ),
@@ -1430,6 +1585,7 @@ impl Workbench {
         let Some(text) = self.file_workspace.pending_compose.take() else {
             return;
         };
+        self.file_workspace.file_context_from_tree = false;
         if let Some(context) = self.file_workspace.pending_file_context.take() {
             cx.emit(WorkbenchEvent::AttachFileContext {
                 session_id,
@@ -1491,6 +1647,32 @@ impl Workbench {
             return;
         };
         self.file_workspace.pending_comment_ids.clear();
+        self.file_workspace.file_context_from_tree = false;
+        self.file_workspace.pending_file_context = Some(context);
+        self.file_workspace.pending_compose = Some(String::new());
+        cx.notify();
+    }
+
+    /// Attach a tree-menu file without relying on the editor target. Panel and
+    /// sidebar hosts intentionally keep that target elsewhere, so opening the
+    /// document first could attach a previously selected file (or nothing).
+    fn begin_whole_file_context(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.file_workspace.compose_recipients.is_empty() {
+            self.issue = Some(
+                self.t(
+                    "No chat session is available to receive this file.",
+                    "没有可接收此文件的聊天会话。",
+                )
+                .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(context) = FileContext::new(path, None, None, false, None) else {
+            return;
+        };
+        self.file_workspace.pending_comment_ids.clear();
+        self.file_workspace.file_context_from_tree = true;
         self.file_workspace.pending_file_context = Some(context);
         self.file_workspace.pending_compose = Some(String::new());
         cx.notify();
@@ -1521,6 +1703,35 @@ impl Workbench {
                 })
             }
         };
+        if let Some(location) = location {
+            cx.reveal_path(&location);
+        } else {
+            self.issue = Some(
+                self.t(
+                    "This file cannot be revealed outside its workspace.",
+                    "无法在工作区外显示此文件。",
+                )
+                .to_owned(),
+            );
+            cx.notify();
+        }
+    }
+
+    /// Resolve a tree-relative path against the selected workspace without
+    /// changing the document target. Canonicalization keeps reveal confined to
+    /// that workspace even when the tree contains a symlink.
+    fn reveal_workspace_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        let root = self
+            .scope
+            .worktree_path
+            .as_deref()
+            .map(std::path::Path::new)
+            .or(self.project_root.as_deref());
+        let location = root.and_then(|root| {
+            let root = root.canonicalize().ok()?;
+            let file = root.join(path).canonicalize().ok()?;
+            file.starts_with(&root).then_some(file)
+        });
         if let Some(location) = location {
             cx.reveal_path(&location);
         } else {

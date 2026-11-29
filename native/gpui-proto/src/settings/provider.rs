@@ -89,9 +89,9 @@ impl Dialog {
                 let input = self.field(field, initial, w, cx);
                 let anchor = self.scroll_anchor(field);
                 let highlighted = self.target_is(field);
-                c = c
-                    .child(
-                        div().child(column()
+                c = c.child(
+                    div().child(
+                        column()
                             .id(SharedString::from(format!("settings-anchor-{field}")))
                             .anchor_scroll(Some(anchor))
                             .when(highlighted, |field| {
@@ -103,8 +103,9 @@ impl Dialog {
                             })
                             .child(t(key))
                             .child(Input::new(&input).accessibility_id(field))
-                            .child(hint(t(h), p))),
-                    );
+                            .child(hint(t(h), p)),
+                    ),
+                );
             }
         }
         let draft_mode = mode.to_owned();
@@ -209,18 +210,20 @@ impl Dialog {
                 let anchor = self.scroll_anchor(&id);
                 let highlighted = self.target_is(&id);
                 c = c.child(
-                    div().child(column()
-                        .id(SharedString::from(format!("settings-anchor-{id}")))
-                        .anchor_scroll(Some(anchor))
-                        .when(highlighted, |field| {
-                            field
-                                .p(px(6.))
-                                .rounded(px(6.))
-                                .border_2()
-                                .border_color(p.primary)
-                        })
-                        .child(t(k))
-                        .child(Input::new(&input).accessibility_id(id))),
+                    div().child(
+                        column()
+                            .id(SharedString::from(format!("settings-anchor-{id}")))
+                            .anchor_scroll(Some(anchor))
+                            .when(highlighted, |field| {
+                                field
+                                    .p(px(6.))
+                                    .rounded(px(6.))
+                                    .border_2()
+                                    .border_color(p.primary)
+                            })
+                            .child(t(k))
+                            .child(Input::new(&input).accessibility_id(id)),
+                    ),
                 )
             }
         }
@@ -237,26 +240,28 @@ impl Dialog {
             let secret_highlighted = self.target_is("auth-secret");
             c = c
                 .child(
-                    div().child(column()
-                        .id("settings-anchor-auth-secret")
-                        .anchor_scroll(Some(secret_anchor))
-                        .when(secret_highlighted, |field| {
-                            field
-                                .p(px(6.))
-                                .rounded(px(6.))
-                                .border_2()
-                                .border_color(p.primary)
-                        })
-                        .child(labels(
-                            t("apiKey"),
-                            t(if a["apiKeySet"] == true {
-                                "keyStored"
-                            } else {
-                                "keyMissing"
-                            }),
-                            p,
-                        ))
-                        .child(Input::new(&secret).accessibility_id("auth-secret"))),
+                    div().child(
+                        column()
+                            .id("settings-anchor-auth-secret")
+                            .anchor_scroll(Some(secret_anchor))
+                            .when(secret_highlighted, |field| {
+                                field
+                                    .p(px(6.))
+                                    .rounded(px(6.))
+                                    .border_2()
+                                    .border_color(p.primary)
+                            })
+                            .child(labels(
+                                t("apiKey"),
+                                t(if a["apiKeySet"] == true {
+                                    "keyStored"
+                                } else {
+                                    "keyMissing"
+                                }),
+                                p,
+                            ))
+                            .child(Input::new(&secret).accessibility_id("auth-secret")),
+                    ),
                 )
                 .child(
                     row()

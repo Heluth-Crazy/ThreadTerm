@@ -62,16 +62,13 @@ struct HoverTip {
     text: SharedString,
 }
 
+impl Global for Palette {}
+
 impl Render for HoverTip {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::global(cx);
-        let dark = theme.mode.is_dark();
-        let fill = if dark { rgba(0x28282aeb) } else { rgba(0xf4f4f6eb) };
-        div().font(ui_font()).h(px(26.)).px(px(8.)).flex().items_center().whitespace_nowrap()
-            .text_size(px(12.)).line_height(px(16.)).text_color(theme.colors.foreground)
-            .bg(fill).border_1().border_color(if dark {rgba(0xffffff24)} else {rgba(0x00000024)})
-            .rounded(px(6.)).shadow(vec![BoxShadow {color:hsla(0.,0.,0.,0.28), offset:point(px(0.),px(12.)),
-                blur_radius:px(34.),spread_radius:px(-6.),inset:false}]).child(self.text.clone())
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = cx.global::<Palette>().to_owned().into();
+        threadterm_mac::tooltip_label(tokens, self.text.clone(), window.viewport_size().width)
+            .font(ui_font())
     }
 }
 
@@ -103,7 +100,7 @@ use tiles::tile;
 
 /// A hover tip on an icon-only button (the desktop app's `HoverTip`: no icon-only button without one).
 fn tip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
-    button.tooltip(move |window, cx| tooltip(text, window, cx))
+    button.aria_label(text).tooltip(move |window, cx| tooltip(text, window, cx))
 }
 
 fn icon_button(id: impl Into<ElementId>, name: &str, p: &Palette) -> Stateful<Div> {
@@ -135,6 +132,7 @@ fn load_fixture() -> (Vec<ProjectRow>, Vec<Session>, Vec<ChatItem>) {
 }
 
 pub fn apply_theme(p: &Palette, cx: &mut App) {
+    cx.set_global(*p);
     Theme::change(if p.dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
     let theme = Theme::global_mut(cx);
     theme.font_family = UI_FONT.into();
@@ -222,6 +220,13 @@ fn main() {
     gpui_kit::application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         chat::bind_menu_keys(cx); // ux2-c: the composer popovers own their navigation keys.
+        // The active sheet handles Tab itself, including inputs that have
+        // their own bindings. Let these keys reach its capture handler.
+        cx.bind_keys(
+            ["CatalogueSheet", "CatalogueSheet > Input"].into_iter().flat_map(|context| {
+                ["tab", "shift-tab"].map(|key| KeyBinding::new(key, NoAction, Some(context)))
+            }),
+        );
         // Leave text editing and terminal control sequences with their focused control.
         cx.bind_keys([KeyBinding::new("ctrl-k", shell::OpenCommand, Some("!Input && !Terminal"))]); // ux-w4
         apply_theme(&palette, cx);

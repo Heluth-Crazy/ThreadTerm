@@ -272,20 +272,16 @@ impl Shell {
             )
             .when(self.machine_switcher_open, |footer| {
                 footer.child(
-                    div()
+                    threadterm_mac::popover(p.into())
                         .id("machine-switcher-menu")
+                        .accessibility_id("machine-switcher-menu")
+                        .role(Role::Menu)
+                        .aria_label(if zh { "切换电脑" } else { "Switch computer" })
                         .absolute()
                         .bottom(px(42.))
                         .left(px(8.))
                         .w(px(210.))
-                        .p(px(5.))
-                        .rounded(px(8.))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.border)
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
+                        .p(px(threadterm_mac::MENU_PADDING))
                         .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
                             shell.machine_switcher_open = false;
                             cx.notify();
@@ -294,23 +290,14 @@ impl Shell {
                             let id = machine.id.clone();
                             let name = machine.name.clone();
                             let target = hub.clone();
-                            div()
-                                .id(SharedString::from(format!("machine-choice-{id}")))
-                                .role(Role::Button)
-                                .aria_label(name.clone())
-                                .h(px(28.))
-                                .px(px(7.))
-                                .rounded(px(5.))
-                                .flex()
-                                .items_center()
-                                .gap(px(7.))
-                                .cursor_pointer()
-                                .when(index == self.machine_switcher_selection, |row| {
-                                    row.bg(p.fill_selected)
-                                })
-                                .hover(move |row| row.bg(p.fill_hover))
-                                .active(move |row| row.bg(p.fill_selected))
-                                .focus_visible(move |row| row.border_2().border_color(p.primary))
+                            let active = index == self.machine_switcher_selection;
+                            threadterm_mac::menu_item(
+                                SharedString::from(format!("machine-choice-{id}")),
+                                name.clone(),
+                                p.into(),
+                                active,
+                                false,
+                            )
                                 .on_click(cx.listener(move |shell, _, _, cx| {
                                     shell.machine_switcher_open = false;
                                     if let Some(hub) = target.as_ref() {
@@ -320,11 +307,9 @@ impl Shell {
                                     }
                                     cx.notify();
                                 }))
-                                .child(div().size(px(7.)).rounded_full().bg(if machine.online {
-                                    p.running
-                                } else {
-                                    p.muted
-                                }))
+                                .child(div().size(px(7.)).rounded_full()
+                                    .bg(if active { white() } else if machine.online { p.running } else { p.muted })
+                                    .group_hover("mac-menu-row", |s| s.bg(white())))
                                 .child(div().flex_1().truncate().child(name))
                                 .child(if machine.online {
                                     ""

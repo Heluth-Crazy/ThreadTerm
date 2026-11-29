@@ -1184,9 +1184,6 @@ impl Shell {
                     el.child(self.tool_chooser(true, cx))
                 })
                 .when_some(self.render_panel_tab_menu(cx), |el, menu| el.child(menu))
-                .when_some(self.render_dirty_panel_close(cx), |el, dialog| {
-                    el.child(dialog)
-                })
                 .into_any_element(),
         )
     }

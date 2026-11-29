@@ -1,23 +1,9 @@
 use super::*;
 use crate::widgets_status::{StatusWord, status_word};
 
-fn notice_menu_item(id: String, label: &str, p: Palette) -> Stateful<Div> {
-    div()
-        .id(SharedString::from(id.clone()))
+fn notice_menu_item(id: String, label: &str, p: Palette) -> gpui_kit::base::Button {
+    mac::menu_item(id.clone(), label, p.into(), false, false)
         .accessibility_id(id)
-        .role(Role::MenuItem)
-        .tab_stop(true)
-        .h(px(30.))
-        .px(px(8.))
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .text_size(px(12.))
-        .text_color(p.text)
-        .cursor_pointer()
-        .hover(move |surface| surface.bg(p.fill_hover))
-        .active(move |surface| surface.bg(p.fill_selected))
-        .focus_visible(move |surface| surface.border_2().border_color(p.primary))
         .child(label.to_owned())
 }
 
@@ -1174,6 +1160,7 @@ impl Render for InboxPage {
                 }))
                 .relative()
                 .size_full()
+                .px(px(16.))
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
                 .flex()
@@ -1357,6 +1344,7 @@ impl Render for InboxPage {
             }))
             .relative()
             .size_full()
+            .px(px(16.))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .flex()
@@ -1497,84 +1485,76 @@ impl InboxPage {
             .get(&item.id)
             .filter(|s| !s.is_empty())
             .cloned();
-        deferred(crate::fade_overlay("inbox-record-open",
-            div()
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x00000055))
+        let title = if zh { "记录详情" } else { "Record details" };
+        deferred(crate::fade_overlay(
+            "inbox-record-open",
+            mac::scrim()
+                .id("inbox-record-scrim")
                 .flex()
-                .items_center()
                 .justify_center()
-                .child(
-                    div()
+                .items_start()
+                .pt(px(mac::SHEET_TOP))
+                .on_click(cx.listener(|page, _, _, cx| {
+                    page.notice_detail = None;
+                    cx.notify();
+                }))
+                .child(mac::sheet_slide(
+                    "inbox-record-sheet-in",
+                    mac::dialog("inbox-record-sheet", title, p.into())
                         .w(px(420.))
-                        .p(px(16.))
-                        .rounded(px(12.))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.border)
-                        .shadow_md()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(mac::dialog_header().child(title))
                         .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text)
-                                .child(if zh { "记录详情" } else { "Record details" }),
+                            mac::dialog_body()
+                                .gap(px(10.))
+                                .child(div().text_size(px(12.)).text_color(p.muted).child(format!(
+                                    "{} · {}",
+                                    inbox_label(&item.kind, zh).0,
+                                    session_time(&item.created_at, zh)
+                                )))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(p.text)
+                                        .child(item.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.muted)
+                                        .child(item.session_id.clone()),
+                                )
+                                .when_some(diagnostic, |body, text| {
+                                    body.child(
+                                        div()
+                                            .id("inbox-error-diagnostic")
+                                            .max_h(px(180.))
+                                            .overflow_y_scroll()
+                                            .p(px(8.))
+                                            .bg(p.soft)
+                                            .text_size(px(12.))
+                                            .text_color(p.text)
+                                            .child(text),
+                                    )
+                                }),
                         )
-                        .child(div().text_size(px(12.)).text_color(p.muted).child(format!(
-                            "{} · {}",
-                            inbox_label(&item.kind, zh).0,
-                            session_time(&item.created_at, zh)
-                        )))
                         .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(p.text)
-                                .child(item.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(p.muted)
-                                .child(item.session_id.clone()),
-                        )
-                        .when_some(diagnostic, |panel, text| {
-                            panel.child(
-                                div()
-                                    .id("inbox-error-diagnostic")
-                                    .max_h(px(180.))
-                                    .overflow_y_scroll()
-                                    .p(px(8.))
-                                    .bg(p.soft)
-                                    .text_size(px(12.))
-                                    .text_color(p.text)
-                                    .child(text),
-                            )
-                        })
-                        .child(
-                            div().flex().justify_end().child(
-                                div()
-                                    .id("notice-record-close")
-                                    .h(px(28.))
-                                    .px(px(10.))
-                                    .rounded(px(7.))
-                                    .bg(p.soft)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, cx| {
-                                        let _ = close.update(cx, |page, cx| {
-                                            page.notice_detail = None;
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(if zh { "关闭" } else { "Close" }),
+                            mac::dialog_footer().child(
+                                mac::button(
+                                    "notice-record-close",
+                                    if zh { "关闭" } else { "Close" },
+                                    p.into(),
+                                    mac::ButtonKind::Default,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    let _ = close.update(cx, |page, cx| {
+                                        page.notice_detail = None;
+                                        cx.notify();
+                                    });
+                                }),
                             ),
                         ),
-                ),
+                )),
         ))
     }
     fn header(&self, pending: usize, new_count: usize, zh: bool, cx: &mut Context<Self>) -> Div {
@@ -1618,45 +1598,54 @@ impl InboxPage {
                 .child(label)
         };
         div()
-            .h(px(42.))
-            .mb(px(4.))
+            .h(px(46.))
             // The shell reserves this top-right region for native caption controls.
             .pr(px(138.))
             .flex_none()
             .flex()
             .items_center()
             .child(
-                div().flex_1().flex().child(
-                    div()
-                        .id("inbox-title")
-                        .accessibility_id("inbox-title")
-                        .role(Role::Label)
-                        .aria_label(format!(
-                            "{} {pending}",
-                            if zh { "需要我" } else { "Needs you" }
-                        ))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(18.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(if zh { "需要我" } else { "Needs you" })
-                        .when(pending > 0, |title| {
-                            title.child(
-                                div()
-                                    .h(px(18.))
-                                    .px(px(7.))
-                                    .rounded(px(9.))
-                                    .bg(p.warning.opacity(if p.dark { 0.22 } else { 0.12 }))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(11.))
-                                    .text_color(p.warning)
-                                    .flex()
-                                    .items_center()
-                                    .child(pending.to_string()),
-                            )
-                        }),
-                ),
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("inbox-title")
+                            .accessibility_id("inbox-title")
+                            .role(Role::Label)
+                            .aria_label(format!(
+                                "{} {pending}",
+                                if zh { "需要我" } else { "Needs you" }
+                            ))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if zh { "需要我" } else { "Needs you" })
+                            .when(pending > 0, |title| {
+                                title.child(
+                                    div()
+                                        .h(px(18.))
+                                        .px(px(7.))
+                                        .rounded(px(9.))
+                                        .bg(p.warning.opacity(if p.dark { 0.22 } else { 0.12 }))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(11.))
+                                        .text_color(p.warning)
+                                        .flex()
+                                        .items_center()
+                                        .child(pending.to_string()),
+                                )
+                            }),
+                    )
+                    .child(div().text_size(px(11.)).text_color(p.muted).child(if zh {
+                        format!("{pending} 项待处理")
+                    } else {
+                        format!("{pending} pending")
+                    })),
             )
             .when(new_count > 0 && pending_tab, |row| {
                 row.child(
@@ -1706,16 +1695,18 @@ impl InboxPage {
                     .hover(move |s| s.bg(p.fill_hover))
                     .active(move |s| s.bg(p.fill_selected))
                     .focus_visible(move |s| s.border_2().border_color(p.primary))
+                    .tooltip(move |window, cx| {
+                        crate::tooltip(if zh { "规则" } else { "Rules" }, window, cx)
+                    })
                     .on_click(cx.listener(|page, _, window, cx| page.open_rules(window, cx)))
                     .child(icon("settings", 14., p.muted)),
             )
             .child(
-                div()
+                mac::segment_track(p.into())
                     .id("inbox-tabs")
                     .ml(px(8.))
-                    .p(px(2.))
-                    .rounded(px(8.))
-                    .bg(p.soft)
+                    .border_1()
+                    .border_color(p.border)
                     .flex()
                     .gap(px(2.))
                     .role(Role::TabList)
@@ -2037,9 +2028,8 @@ impl InboxPage {
             }));
         div().relative().child(trigger).when(open,|root| {
             let one=read.clone(); let group=session.clone(); let detail=item.clone();
-            let menu=div().id("inbox-notice-actions").accessibility_id("inbox-notice-actions").role(Role::Menu).occlude()
-                .absolute().right_0().top(px(25.)).w(px(190.)).p(px(5.)).rounded(px(8.)).bg(p.control)
-                .border_1().border_color(p.border).shadow_md().flex().flex_col()
+            let menu=mac::menu(p.into()).id("inbox-notice-actions").accessibility_id("inbox-notice-actions").role(Role::Menu)
+                .absolute().right_0().top(px(25.)).w(px(190.))
                 .on_mouse_down_out(cx.listener(|page,_,_,cx|{page.notice_menu=None;cx.notify();}))
                 .child(notice_menu_item(format!("notice-read-{read}"),if zh {"标为已读"} else {"Mark read"},p)
                     .on_click(cx.listener(move |page,_,_,cx|page.notice_change(one.clone(),"inbox.read",json!({"ids":[one],"operationId":operation_id()}),cx))))
@@ -2858,41 +2848,39 @@ impl InboxPage {
 
     fn send_back_dialog(&self, child: Session, zh: bool, cx: &mut Context<Self>) -> Deferred {
         let p = self.p;
+        let tokens: mac::Tokens = p.into();
         let note = self.send_back_note.read(cx).value().trim().to_owned();
         let ready = !note.is_empty() && self.decision_busy.is_none();
         let id = child.id.clone();
-        deferred(crate::fade_overlay("inbox-answer-open",
-            div()
+        let title = if zh {
+            "打回子任务"
+        } else {
+            "Send task back"
+        };
+        deferred(
+            mac::scrim()
                 .id("inbox-send-back-modal")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(hsla(0., 0., 0., 0.35))
                 .flex()
-                .items_center()
+                .items_start()
                 .justify_center()
-                .child(
-                    div()
+                .pt(px(mac::SHEET_TOP))
+                .on_click(cx.listener(|page, _, _, cx| {
+                    if page.decision_busy.is_none() {
+                        page.send_back = None;
+                        cx.notify();
+                    }
+                }))
+                .child(mac::sheet_slide(
+                    "inbox-send-back-sheet",
+                    mac::dialog("inbox-send-back-sheet", title, tokens)
                         .w(px(420.))
-                        .p(px(18.))
-                        .rounded(px(12.))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.border)
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
+                        .max_w_full()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(mac::dialog_header()
+                        .child(title))
                         .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(if zh {
-                                    "打回子任务"
-                                } else {
-                                    "Send task back"
-                                }),
-                        )
+                            mac::dialog_body()
+                        .gap(px(12.))
                         .child(
                             div()
                                 .text_size(px(12.))
@@ -2900,52 +2888,41 @@ impl InboxPage {
                                 .child(child.title.clone()),
                         )
                         .child(
-                            div()
+                                    mac::field(tokens)
                                 .h(px(70.))
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(p.border)
                                 .child(
                                     Input::new(&self.send_back_note)
                                         .appearance(false)
                                         .accessibility_id("inbox-send-back-note"),
                                 ),
                         )
-                        .when_some(self.failures.get(&id).cloned(), |root, error| {
-                            root.child(div().text_size(px(11.)).text_color(p.danger).child(error))
-                        })
+                        .when_some(self.failures.get(&id).cloned(), |body, error| {
+                                    body.child(div().text_size(px(11.)).text_color(p.danger).child(error),
+                                    )
+                        }),
+                        )
                         .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap(px(8.))
+                            mac::dialog_footer()
                                 .child(
-                                    div()
-                                        .id("inbox-send-back-cancel")
-                                        .h(px(28.))
-                                        .px(px(10.))
-                                        .rounded(px(6.))
-                                        .bg(p.soft)
-                                        .cursor_pointer()
+                                    mac::button("inbox-send-back-cancel",
+                                        if zh { "取消" } else { "Cancel" },
+                                        tokens,
+                                        mac::ButtonKind::Default,
+                                    )
+                                        .disabled(self.decision_busy.is_some())
                                         .on_click(cx.listener(|page, _, _, cx| {
                                             page.send_back = None;
                                             cx.notify();
-                                        }))
-                                        .flex()
-                                        .items_center()
-                                        .child(if zh { "取消" } else { "Cancel" }),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    div()
-                                        .id("inbox-send-back-submit")
-                                        .h(px(28.))
-                                        .px(px(10.))
-                                        .rounded(px(6.))
-                                        .bg(p.primary)
-                                        .text_color(p.on_accent)
-                                        .opacity(if ready { 1. } else { 0.45 })
-                                        .when(ready, |button| {
-                                            button.cursor_pointer().on_click(cx.listener({
+                                    mac::button("inbox-send-back-submit",
+                                        if zh { "打回" } else { "Send back" },
+                                        tokens,
+                                        mac::ButtonKind::Primary,
+                                    )
+                                        .disabled(!ready).on_click(cx.listener({
                                                 let child = child.clone();
                                                 let note = note.clone();
                                                 move |page, _, _, cx| {
@@ -2956,15 +2933,11 @@ impl InboxPage {
                                                         cx,
                                                     )
                                                 }
-                                            }))
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .child(if zh { "打回" } else { "Send back" }),
+                                            })),
                                 ),
                         ),
-                ),
-        ))
+                )),
+        )
     }
 
     fn stalled_note(
@@ -3120,24 +3093,16 @@ impl InboxPage {
         let enabled = self.rules_enabled;
         let saving = self.rules_saving;
         deferred(crate::fade_overlay("inbox-rules-open",
-            div()
+            mac::scrim()
                 .id("inbox-rules-modal")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(hsla(0., 0., 0., 0.35))
                 .flex()
-                .items_center()
                 .justify_center()
+                .items_start()
+                .pt(px(mac::SHEET_TOP))
                 .child(
-                    div()
+                    mac::dialog("inbox-rules-sheet", if zh { "提醒规则" } else { "Reminder rules" }, p.into())
                         .w(px(420.))
                         .p(px(18.))
-                        .rounded(px(12.))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.border)
-                        .shadow_lg()
                         .flex()
                         .flex_col()
                         .gap(px(12.))

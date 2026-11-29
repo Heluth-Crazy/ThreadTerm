@@ -1,5 +1,6 @@
 //! Selection and safe bulk actions for right-panel tabs.
 use super::*;
+use threadterm_mac as mac;
 
 impl Shell {
     pub(super) fn select_panel_tab(
@@ -197,20 +198,13 @@ impl Shell {
                 self.session_content()?.items.clone(),
             ),
         ];
-        let mut menu = div()
+        let mut menu = mac::menu(p.into())
             .id("panel-tab-menu")
             .role(Role::Menu)
             .absolute()
             .left(position.x)
             .top(position.y)
             .w(px(220.))
-            .p(px(6.))
-            .rounded(px(8.))
-            .bg(p.raised)
-            .border_1()
-            .border_color(p.border)
-            .shadow_md()
-            .occlude()
             .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
                 shell.content.tab_menu = None;
                 shell.content.tab_menu_position = None;
@@ -273,115 +267,84 @@ impl Shell {
         let save_error = self.content.panel_save_error.clone();
         let p = self.p;
         let zh = self.zh;
-        let button = |id: &'static str, label: &'static str| {
-            gpui_kit::base::Button::new(id)
-                .accessibility_id(id)
-                .accessibility_label(label)
-                .h(px(28.))
-                .px(px(10.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .hover(move |row| row.bg(p.fill_hover))
-                .child(label)
+        use threadterm_mac as mac;
+        let tokens = p.into();
+        let title = if zh {
+            "有未保存的更改"
+        } else {
+            "Unsaved changes"
         };
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .id("dirty-panel-dialog")
-                .role(Role::Dialog)
-                .aria_label(if zh {
-                    "有未保存的更改"
-                } else {
-                    "Unsaved changes"
-                })
-                .bg(hsla(0., 0., 0., 0.35))
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(340.))
-                        .p(px(16.))
-                        .rounded(px(10.))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.border)
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .child(if zh {
-                            "有未保存的更改"
-                        } else {
-                            "There are unsaved changes"
-                        })
-                        .when_some(save_error, |card, error| {
-                            card.child(div().text_color(p.danger).text_size(px(12.)).child(error))
-                        })
-                        .when(saving, |card| {
-                            card.child(if zh { "正在保存…" } else { "Saving…" })
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap(px(8.))
-                                .child(
-                                    button(
-                                        "dirty-close-cancel",
-                                        if zh { "取消" } else { "Cancel" },
-                                    )
-                                    .on_click(cx.listener(
-                                        |shell, _, _, cx| {
-                                            shell.content.dirty_close = None;
-                                            shell.content.panel_save_pending.clear();
-                                            shell.content.panel_save_error = None;
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    button(
-                                        "dirty-close-discard",
-                                        if zh { "丢弃" } else { "Discard" },
-                                    )
-                                    .when(!saving, |button| {
-                                        button.on_click(cx.listener(move |shell, _, window, cx| {
-                                            shell.discard_dirty_panel_tabs(
-                                                discard_items.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        }))
-                                    }),
-                                )
-                                .child(
-                                    button(
-                                        "dirty-close-save",
-                                        if zh {
-                                            "保存并关闭"
-                                        } else {
-                                            "Save and close"
-                                        },
-                                    )
-                                    .when(!saving, |button| {
-                                        button.on_click(cx.listener(move |shell, _, window, cx| {
-                                            shell.save_dirty_panel_tabs(
-                                                save_items.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        }))
-                                    }),
-                                ),
-                        ),
+        let footer = mac::dialog_footer()
+            .child(
+                mac::button(
+                    "dirty-close-cancel",
+                    if zh { "取消" } else { "Cancel" },
+                    tokens,
+                    mac::ButtonKind::Default,
                 )
+                .disabled(saving)
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.content.dirty_close = None;
+                    shell.content.panel_save_pending.clear();
+                    shell.content.panel_save_error = None;
+                    cx.notify();
+                })),
+            )
+            .child(
+                mac::button(
+                    "dirty-close-discard",
+                    if zh { "丢弃" } else { "Discard" },
+                    tokens,
+                    mac::ButtonKind::Destructive,
+                )
+                .disabled(saving)
+                .on_click(cx.listener(move |shell, _, w, cx| {
+                    shell.discard_dirty_panel_tabs(discard_items.clone(), w, cx)
+                })),
+            )
+            .child(
+                mac::button(
+                    "dirty-close-save",
+                    if zh {
+                        "保存并关闭"
+                    } else {
+                        "Save and close"
+                    },
+                    tokens,
+                    mac::ButtonKind::Primary,
+                )
+                .disabled(saving)
+                .on_click(cx.listener(move |shell, _, w, cx| {
+                    shell.save_dirty_panel_tabs(save_items.clone(), w, cx)
+                })),
+            );
+        let body = mac::dialog_body()
+            .when_some(save_error, |el, error| {
+                el.child(div().text_color(p.danger).text_size(px(12.)).child(error))
+            })
+            .when(saving, |el| {
+                el.child(if zh { "正在保存…" } else { "Saving…" })
+            });
+        Some(
+            mac::scrim()
+                .flex()
+                .items_start()
+                .justify_center()
+                .pt(px(mac::SHEET_TOP))
+                .px(px(12.))
+                .child(mac::sheet_slide(
+                    "dirty-panel-slide",
+                    mac::dialog("dirty-panel-dialog", title, tokens)
+                        .w(px(400.))
+                        .max_w_full()
+                        .tab_group()
+                        .child(mac::dialog_header().child(title))
+                        .child(body)
+                        .child(footer),
+                ))
                 .into_any_element(),
         )
     }
-
     fn save_dirty_panel_tabs(
         &mut self,
         items: Vec<Content>,

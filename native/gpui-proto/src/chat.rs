@@ -3110,6 +3110,21 @@ impl ChatView {
                     }),
             )
             .when_some(self.render_composer_menu(window, cx), |s, menu| {
+                if matches!(self.choosing.as_deref(), Some(menus::REVIEW_MENU | "live-feedback-confirm")) {
+                    let size = window.viewport_size();
+                    let sheet = threadterm_mac::scrim().id("composer-sheet-backdrop")
+                        .flex().items_start().justify_center().pt(px(threadterm_mac::SHEET_TOP))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.choosing = None;
+                            cx.notify();
+                        }))
+                        .child(threadterm_mac::sheet_slide("composer-sheet-in",
+                            div().id("composer-sheet-content")
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(menu)));
+                    let overlay = div().relative().w(size.width).h(size.height).child(sheet);
+                    return s.child(deferred(anchored().position(point(px(0.), px(0.))).child(overlay)));
+                }
                 let anchor = match self.choosing.as_deref() {
                     Some(MODEL_MENU) => div().absolute().right(px(63.)).bottom(px(40.)),
                     Some(_) => div().absolute().left(px(7.)).bottom(px(40.)),

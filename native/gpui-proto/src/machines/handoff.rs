@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use serde_json::Value;
 use std::time::Duration;
+use threadterm_mac as mac;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Card {
@@ -216,10 +217,14 @@ pub(crate) fn render_notices(
                                 .flex()
                                 .gap(px(8.))
                                 .child(
-                                    gpui_kit::base::Button::new(SharedString::from(format!(
-                                        "handoff-open-{}",
-                                        card.request_id
-                                    )))
+                                    mac::style_button(
+                                        gpui_kit::base::Button::new(SharedString::from(format!(
+                                            "handoff-open-{}",
+                                            card.request_id
+                                        ))),
+                                        p.into(),
+                                        mac::ButtonKind::Primary,
+                                    )
                                     .role(Role::Button)
                                     .accessibility_id(SharedString::from(format!(
                                         "handoff-open-{}",
@@ -248,10 +253,14 @@ pub(crate) fn render_notices(
                                     })),
                                 )
                                 .child(
-                                    gpui_kit::base::Button::new(SharedString::from(format!(
-                                        "handoff-decline-{}",
-                                        card.request_id
-                                    )))
+                                    mac::style_button(
+                                        gpui_kit::base::Button::new(SharedString::from(format!(
+                                            "handoff-decline-{}",
+                                            card.request_id
+                                        ))),
+                                        p.into(),
+                                        mac::ButtonKind::Default,
+                                    )
                                     .role(Role::Button)
                                     .accessibility_id(SharedString::from(format!(
                                         "handoff-decline-{}",
@@ -263,7 +272,6 @@ pub(crate) fn render_notices(
                                     .rounded(px(5.))
                                     .px(px(10.))
                                     .py(px(4.))
-                                    .hover(move |row| row.bg(p.fill_hover))
                                     .text_size(px(12.))
                                     .text_color(p.text)
                                     .child(if zh { "忽略" } else { "Ignore" })
