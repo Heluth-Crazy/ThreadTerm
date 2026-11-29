@@ -31,6 +31,26 @@ fn link_target(href: &str) -> Option<LinkTarget> {
 }
 
 impl Shell {
+    // ux2-c: this transcript hook survives A replacing right_panel.rs. It
+    // matches ReviewEvent::OpenDiff's `Content::Diff` destination while
+    // retaining the exact persisted checkpoint pair.
+    fn open_turn_file(
+        &mut self,
+        range: &ChatTurnReview,
+        path: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_content(
+            Content::Diff {
+                path,
+                scope: format!("checkpoint:{}:{}", range.from, range.to),
+            },
+            w,
+            cx,
+        );
+    }
+
     pub(super) fn open_chat_link(
         &mut self,
         session: &str,
@@ -59,9 +79,10 @@ impl Shell {
                         match result {
                             Ok(file) => {
                                 if let Some(path) = file["path"].as_str() {
-                                    s.open_content(
-                                        Content::File {
+                                    s.open_surface(
+                                        Surface::File {
                                             path: path.to_owned(),
+                                            line: None,
                                         },
                                         w,
                                         cx,
@@ -90,14 +111,29 @@ impl Shell {
         &mut self,
         session: &str,
         range: ChatTurnReview,
+        file: Option<String>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.active.as_deref() != Some(session) {
             return;
         }
-        self.open_content(Content::Review,w,cx); // ux2-a: preserve the originating checkpoint pair.
-        self.choose_turn_range(&range,w,cx);
+        // ux2-c: defer the surface change until the originating ChatView is released.
+        // A's `choose_turn_range`
+        // hook consumes this immutable pair without switching to live Git.
+        let owner = session.to_owned();
+        let shell = cx.entity().downgrade();
+        w.defer(cx, move |w, cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                if shell.active.as_deref() == Some(&owner) {
+                    shell.open_surface(Surface::Review { scope: ReviewScope::ThisTurn }, w, cx);
+                    shell.choose_turn_range(&range, w, cx);
+                    if let Some(path) = file {
+                        shell.open_turn_file(&range, path, w, cx);
+                    }
+                }
+            });
+        });
     }
 }
 

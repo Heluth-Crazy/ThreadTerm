@@ -1072,8 +1072,8 @@ impl Shell {
                 view.on_link = Some(std::rc::Rc::new(move |url: String, window: &mut Window, cx: &mut App| {
                     let _ = link_shell.update(cx, |shell, cx| shell.open_chat_link(&link_origin, url, window, cx)); // ux-w3
                 }));
-                view.on_review_turn = Some(std::rc::Rc::new(move |range, window, cx| { // ux-w3
-                    let _ = review_shell.update(cx, |shell, cx| shell.show_turn_changes(&review_origin, range, window, cx));
+                view.on_review_turn = Some(std::rc::Rc::new(move |range, file, window, cx| { // ux2-c
+                    let _ = review_shell.update(cx, |shell, cx| shell.show_turn_changes(&review_origin, range, file, window, cx));
                 }));
                 view.on_sign_in = Some(std::rc::Rc::new(move |window, cx| { // ux-w3
                     let _ = sign_in_shell.update(cx, |shell, cx| {

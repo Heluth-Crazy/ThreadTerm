@@ -133,7 +133,7 @@ impl ChatView {
             div()
                 .relative()
                 .w_full()
-                .max_w(px(760.))
+                .max_w(px(CHAT_COLUMN))
                 .mx(px(12.))
                 .mb(px(8.))
                 .px(px(14.))

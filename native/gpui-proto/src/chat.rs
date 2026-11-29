@@ -17,10 +17,11 @@ mod connection;
 mod mention_context;
 mod mentions;
 mod menus;
+pub(crate) use menus::bind_menu_keys;
 mod model_menu;
 mod navigation;
 mod options;
-pub(crate) mod overview; // ux2-a: shared task status and elapsed-time text.
+pub(crate) mod overview;
 mod page_comments;
 mod queue;
 #[cfg(test)]
@@ -45,11 +46,10 @@ use threadterm_workbench::FileContext; // parity-p3
 
 use crate::palette::Palette;
 use crate::store::{LeaseState, Store, StoreEvent, operation_id};
-use crate::turns::{self, ImageRef, Turn};
+use crate::turns::{self, ImageRef, Turn, TurnChanges};
 
 /// The `choosing` key of the model chip's menu (models and thinking levels together).
 const MODEL_MENU: &str = "\u{0}model-menu";
-const PERMISSION_MENU: &str = "\u{0}permission-menu";
 
 /// `chatImages.ts`: at most four images, 4 MiB of data URLs in all.
 const MAX_IMAGES: usize = 4;
@@ -69,7 +69,27 @@ fn decode_data_url(url: &str) -> Option<Arc<Image>> {
     Some(Arc::new(Image::from_bytes(format, bytes)))
 }
 
-use crate::{MONO_FONT, icon};
+use self::chat_icon as icon;
+use crate::MONO_FONT;
+
+// ux2-icons: share the chat stroke weight until the app-wide icon loader lands.
+pub(crate) fn chat_icon(name: &str, size: f32, color: Hsla) -> Svg {
+    svg()
+        .path(SharedString::from(format!("ux2-c/icons/{name}.svg")))
+        .size(px(size))
+        .flex_none()
+        .text_color(color)
+}
+
+const CHAT_COLUMN: f32 = 760.;
+const CHAT_GUTTER: f32 = 12.;
+
+// At 12 px, Segoe UI model labels with a descender sit half a pixel lower
+// beside the same glyph than the mixed CJK/Latin labels.
+fn model_icon_offset(label: &str) -> Pixels {
+    let latin = label.chars().all(|c| c.is_ascii() || c == '·');
+    px(if latin && label.contains(['g', 'j', 'p', 'q', 'y']) { 0.5 } else { 0. })
+}
 
 /// `ChatSessionOption`: a model, mode or thinking choice the agent offers.
 #[derive(Clone, Debug)]
@@ -82,6 +102,9 @@ struct UiOption {
     /// `boolean` or `select`; empty on old rows.
     kind: String,
     choices: Vec<(String, String)>,
+    /// Runtime model catalogue grouping. Preserved separately so legacy choice
+    /// tuples remain available to the rest of the composer.
+    choice_groups: HashMap<String, String>,
     recommended: Option<String>,
 }
 
@@ -116,7 +139,25 @@ impl Ui {
                         choices: o
                             .get("choices")
                             .and_then(Value::as_array)
-                            .map(|c| c.iter().map(|c| (text(c, "value"), text(c, "name"))).collect())
+                            .map(|c| {
+                                c.iter()
+                                    .map(|c| (text(c, "value"), text(c, "name")))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        choice_groups: o
+                            .get("choices")
+                            .and_then(Value::as_array)
+                            .map(|choices| {
+                                choices
+                                    .iter()
+                                    .filter_map(|choice| {
+                                        Some((text(choice, "value"), text(choice, "group"))).filter(
+                                            |(value, group)| !value.is_empty() && !group.is_empty(),
+                                        )
+                                    })
+                                    .collect()
+                            })
                             .unwrap_or_default(),
                     })
                     .filter(|o| !o.id.is_empty() && !o.choices.is_empty())
@@ -169,7 +210,23 @@ struct PendingSend {
     queued: bool,
     resume: bool,
     operation_id: String,
+    epoch: i64,
+    uncertain: bool,
     error: String,
+}
+
+#[derive(Clone)]
+enum TurnChangesState {
+    Loading,
+    Ready(TurnChanges),
+    Failed(String),
+}
+
+#[derive(Clone)]
+struct TurnChangesEntry {
+    from: String,
+    to: String,
+    state: TurnChangesState,
 }
 
 fn retry_params(session_id: &str, pending: &PendingSend, epoch: i64) -> Value {
@@ -195,6 +252,9 @@ pub struct ChatView {
     items: Vec<ChatItem>,
     starts: Vec<usize>,
     turns: Vec<Turn>,
+    /// Visible completed turns lazily fetch their own frozen checkpoint range.
+    /// The key is the stable turn key, never the current worktree state.
+    turn_changes: HashMap<String, TurnChangesEntry>,
     /// Each turn's Markdown / bubble state, with the text it holds.
     answers: HashMap<String, (String, Entity<TextViewState>)>,
     list: ListState,
@@ -234,6 +294,7 @@ pub struct ChatView {
     /// What is being sent right now (`send`, `cancel`, an approval id), so its button waits.
     busy: Option<String>,
     notice: Option<String>,
+    status_message: Option<String>,
     /// Decoded message images by `ImageRef::key` (`None`: could not be read), and the ones being read.
     images: HashMap<String, Option<Arc<Image>>>,
     images_pending: HashSet<String>,
@@ -245,6 +306,7 @@ pub struct ChatView {
     in_flight_message: Option<String>,
     file_contexts: Vec<FileContext>, // parity-p3
     ui: Ui,
+    ui_revision: u64,
     /// The session's project files for `@` (`filesystem.files`), read the first time `@` is typed.
     files: Option<Vec<String>>,
     files_loading: bool,
@@ -258,7 +320,9 @@ pub struct ChatView {
     /// Opens the workbench panel on a view (the overview's change rows).
     pub on_panel: Option<Rc<dyn Fn(threadterm_workbench::View, &mut Window, &mut App)>>,
     /// Opens the Git sidebar scoped to one completed turn.
-    pub on_review_turn: Option<Rc<dyn Fn(ChatTurnReview, &mut Window, &mut App)>>,
+    /// Opens a saved turn range. A file path requests focus after the Review
+    /// surface is ready, while `None` opens the range summary.
+    pub on_review_turn: Option<Rc<dyn Fn(ChatTurnReview, Option<String>, &mut Window, &mut App)>>,
     /// Opens a web link of the transcript (the shell shows it in the panel's browser).
     pub on_link: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
     /// Starts this chat provider's existing sign-in flow from a recovery action.
@@ -278,9 +342,9 @@ pub struct ChatView {
     composer_generation: u64,
     mention_ticket: u64,
     menu_dismissed: Option<String>,
+    slash: mentions::SlashMenuState,
     model_menu: model_menu::State,
     model_chip_focus: FocusHandle,
-    permission_chip_focus: FocusHandle,
     /// Messages waiting to be sent after the running turn (`chat.queue`): id and text.
     queue: queue::Queue,
     queue_controls: queue::Controls,
@@ -299,25 +363,36 @@ impl ChatView {
         let composer = cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder).auto_grow(1, 8).submit_on_enter(true));
         let stored_file_contexts = FileContext::load(&session_id); // parity-p3
         let mut subscriptions = vec![
-            cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    this.draft_edited = true;
-                    this.composer_generation += 1;
-                    this.menu_index = 0;
-                    this.menu_dismissed = None;
-                    this.save_draft_soon(cx);
-                    // The `/` menu and the send button follow the text.
-                    cx.notify();
-                }
-                // With the `@` list open, Enter takes the keyboard-selected result.
-                InputEvent::PressEnter { shift: false, .. } => {
-                    if this.choosing.is_none() {
-                        this.send(window, cx);
+            cx.subscribe_in(
+                &composer,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        this.draft_edited = true;
+                        this.composer_generation += 1;
+                        // The input also emits Change after our own command completion.
+                        // Keep the completed word dismissed even when the caret precedes a suffix.
+                        if this.menu_dismissed.as_deref() != Some(this.composer.read(cx).value().as_ref()) {
+                            this.menu_dismissed = None;
+                            this.status_message = None;
+                            this.slash_draft_changed(cx);
+                        }
+                        this.save_draft_soon(cx);
+                        // The `/` menu and the send button follow the text.
+                        cx.notify();
                     }
-                }
-                _ => {}
+                    // With the `@` list open, Enter takes the keyboard-selected result.
+                    InputEvent::PressEnter { shift: false, .. } => {
+                        if this.choosing.is_none() {
+                            this.send(window, cx);
+                        }
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| {
+                this.on_store(event, window, cx)
             }),
-            cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| this.on_store(event, window, cx)),
         ];
         let editor_focus = composer.read(cx).focus_handle(cx);
         let navigation = navigation::Navigation::new(cx);
@@ -342,6 +417,7 @@ impl ChatView {
             items: Vec::new(),
             starts: Vec::new(),
             turns: Vec::new(),
+            turn_changes: HashMap::new(),
             answers: HashMap::new(),
             list,
             navigation,
@@ -372,6 +448,7 @@ impl ChatView {
             resume: false,
             busy: None,
             notice: None,
+            status_message: None,
             images: HashMap::new(),
             images_pending: HashSet::new(),
             attachments: Vec::new(),
@@ -379,6 +456,7 @@ impl ChatView {
             in_flight_message: None,
             file_contexts: stored_file_contexts, // parity-p3
             ui: Ui::default(),
+            ui_revision: 0,
             picks: HashMap::new(),
             files: None,
             files_loading: false,
@@ -401,9 +479,9 @@ impl ChatView {
             composer_generation: 0,
             mention_ticket: 0,
             menu_dismissed: None,
+            slash: Default::default(),
             model_menu: Default::default(),
             model_chip_focus: cx.focus_handle().tab_stop(true),
-            permission_chip_focus: cx.focus_handle().tab_stop(true),
             queue: queue::Queue::default(),
             queue_controls: queue::Controls::default(),
             _subscriptions: subscriptions,
@@ -613,8 +691,10 @@ impl ChatView {
                 }
             }
             "chat.ui" => {
-                if event.data.get("sessionId").and_then(Value::as_str) == Some(self.session_id.as_str()) {
-                    self.ui = Ui::parse(&event.data);
+                if event.data.get("sessionId").and_then(Value::as_str)
+                    == Some(self.session_id.as_str())
+                {
+                    self.apply_ui_state(&event.data, cx);
                     cx.notify();
                 }
             }
@@ -801,6 +881,8 @@ impl ChatView {
     fn rebuild(&mut self) {
         self.starts = turns::turn_starts(&self.items);
         self.turns = turns::segment(&self.items, self.zh);
+        self.turn_changes
+            .retain(|key, _| self.turns.iter().any(|turn| &turn.key == key));
     }
 
     fn refresh_turn(&mut self, turn: usize, cx: &mut Context<Self>) {
@@ -810,6 +892,93 @@ impl ChatView {
         if self.answers.contains_key(&self.turns[turn].key) {
             self.answer_state(turn, cx);
         }
+    }
+
+    /// Start one bounded request for a rendered settled turn. Its `from` and
+    /// `to` values came from that turn's persisted review record, so later
+    /// worktree changes cannot rewrite the transcript card.
+    fn turn_changes_state(
+        &mut self,
+        turn: &Turn,
+        cx: &mut Context<Self>,
+    ) -> Option<TurnChangesState> {
+        let range = turn.review.as_ref()?.clone();
+        if range.file_count == 0 || turn.live() {
+            return None;
+        }
+        if let Some(entry) = self.turn_changes.get(&turn.key)
+            && entry.from == range.from
+            && entry.to == range.to
+        {
+            return Some(entry.state.clone());
+        }
+        if !self.live {
+            let state = TurnChangesState::Ready(TurnChanges::default());
+            self.turn_changes.insert(
+                turn.key.clone(),
+                TurnChangesEntry {
+                    from: range.from,
+                    to: range.to,
+                    state: state.clone(),
+                },
+            );
+            return Some(state);
+        }
+        let key = turn.key.clone();
+        let from = range.from.clone();
+        let to = range.to.clone();
+        self.turn_changes.insert(
+            key.clone(),
+            TurnChangesEntry {
+                from: from.clone(),
+                to: to.clone(),
+                state: TurnChangesState::Loading,
+            },
+        );
+        let session_id = self.session_id.clone();
+        let request = self.store.read(cx).request(
+            "review.changes",
+            json!({"sessionId": session_id, "from": from.clone(), "to": to.clone()}),
+        );
+          let zh = self.zh;
+        cx.spawn(async move |this, cx| {
+            let state = match request.await {
+                Ok(value) => TurnChanges::from_review(&value)
+                    .map(TurnChangesState::Ready)
+                      .unwrap_or_else(|| TurnChangesState::Failed(
+                          if zh { "未返回本轮文件列表" } else { "The checkpoint returned no file list" }.into()
+                      )),
+                Err(error) => TurnChangesState::Failed(error.message),
+            };
+            let _ = this.update(cx, |this, cx| {
+                // A transcript refresh can remove this historical turn while
+                // the request is in flight. Do not resurrect it.
+                if this.turns.iter().any(|turn| {
+                    turn.key == key
+                        && turn
+                            .review
+                            .as_ref()
+                            .is_some_and(|range| range.from == from && range.to == to)
+                }) {
+                    this.turn_changes
+                        .insert(key.clone(), TurnChangesEntry { from, to, state });
+                    if let Some(index) = this.turns.iter().position(|turn| turn.key == key) {
+                        this.list.remeasure_items(index..index + 1);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        Some(TurnChangesState::Loading)
+    }
+
+    fn retry_turn_changes(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.turn_changes.remove(key);
+        if let Some(turn) = self.turns.iter().find(|turn| turn.key == key).cloned() {
+            self.turn_changes_state(&turn, cx);
+        }
+        cx.notify();
     }
 
     /// The turn's answer state, created on first render and brought up to date with the turn's text.
@@ -890,12 +1059,32 @@ impl ChatView {
         }
     }
 
+    fn apply_ui_state(&mut self, state: &Value, cx: &App) {
+        self.ui_revision += 1;
+        self.ui = Ui::parse(state);
+        self.slash_catalogue_refreshed(cx);
+    }
+
+    fn repair_permissions(&self) -> bool {
+        self.connection_details
+            .pointer("/error/code")
+            .and_then(Value::as_str)
+            == Some("chat_permission_restore_failed")
+    }
+
     fn read_ui(&mut self, cx: &mut Context<Self>) {
-        let request = self.store.read(cx).request("chat.options", json!({"sessionId": self.session_id}));
+        self.ui_revision += 1;
+        let revision = self.ui_revision;
+        let request = self
+            .store
+            .read(cx)
+            .request("chat.options", json!({"sessionId": self.session_id}));
         cx.spawn(async move |this, cx| {
             if let Ok(state) = request.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.ui = Ui::parse(&state);
+                    if this.ui_revision == revision {
+                        this.apply_ui_state(&state, cx);
+                    }
                     cx.notify();
                 });
             }
@@ -904,12 +1093,24 @@ impl ChatView {
     }
 
     fn set_option(&mut self, option: String, value: String, cx: &mut Context<Self>) {
-        // Model and effort share one editor. Keep that popover available while
-        // a value updates so the next adjustment remains in the same context.
-        if self.choosing.as_deref() != Some(MODEL_MENU) {
-            self.choosing = None;
+        if self.model_menu.is_applying() || !self.writable(cx) || self.busy.is_some() {
+            return;
+        }
+        let Some(entry) = self
+            .ui
+            .options
+            .iter()
+            .find(|entry| entry.id == option && entry.choices.iter().any(|(v, _)| v == &value))
+        else {
+            return;
+        };
+        if self.connection != "ready"
+            && !(self.repair_permissions() && options::is_permission(entry))
+        {
+            return;
         }
         let Some(epoch) = self.epoch(cx) else { return };
+        self.model_menu.applying(value.clone());
         let request = self.store.read(cx).request(
             "chat.option.set",
             json!({"sessionId": self.session_id, "optionId": option, "value": value, "leaseEpoch": epoch, "operationId": operation_id()}),
@@ -919,9 +1120,18 @@ impl ChatView {
             let _ = this.update(cx, |this, cx| {
                 match outcome {
                     Ok(state) => {
-                        this.ui = Ui::parse(&state);
+                        if let Some(error) = state.pointer("/error/message").and_then(Value::as_str)
+                        {
+                            this.model_menu.failed(error.to_owned());
+                        } else {
+                            this.apply_ui_state(&state, cx);
+                            this.model_menu.applied();
+                        }
                     }
-                    Err(error) => this.notice = Some(error.message),
+                    Err(error) => {
+                        let message = error.message;
+                        this.model_menu.failed(message);
+                    }
                 }
                 cx.notify();
             });
@@ -1109,7 +1319,9 @@ impl ChatView {
         match draft_restore_action(self.draft_edited, &current, &text) {
             DraftRestoreAction::Set => {
                 self.mention_context = mentions;
-                self.composer.update(cx, |editor, cx| editor.set_value(text, window, cx));
+                self.mark_restored_slash_draft(&text);
+                self.composer
+                    .update(cx, |editor, cx| editor.set_value(text, window, cx));
             }
             DraftRestoreAction::Offer => self.recovered_draft = Some((text, mentions)),
             DraftRestoreAction::None if !self.draft_edited => self.mention_context = mentions,
@@ -1174,13 +1386,11 @@ impl ChatView {
 
     /// Enter: sends the composer text, or queues it while a turn runs. A released chat is resumed first.
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw_text = self.composer.read(cx).value().trim().to_owned();
-        let serialized = mention_context::serialize_submission(&raw_text, &self.mention_context);
-        let Some(text) = FileContext::envelope(&self.file_contexts, &serialized) else { // parity-p3
-            self.notice = Some(if self.zh { "上下文和消息不能超过 128 KiB。".into() } else { "Context attachments and message must not exceed 128 KiB.".into() });
-            cx.notify();
+        // Input can emit PressEnter before the OS commits its candidate.
+        if self.composer_is_composing(window, cx) {
             return;
-        };
+        }
+        let raw_text = self.composer.read(cx).value().trim().to_owned();
         if (raw_text.is_empty()
             && self.attachments.is_empty()
             && !mention_context::copied(&self.mention_context)
@@ -1196,6 +1406,23 @@ impl ChatView {
             cx.notify();
             return;
         }
+        if self.handle_local_slash_submission(&raw_text, window, cx) {
+            return;
+        }
+        if self.handle_native_slash_preflight(&raw_text, cx) {
+            return;
+        }
+        let serialized = mention_context::serialize_submission(&raw_text, &self.mention_context);
+        let Some(text) = FileContext::envelope(&self.file_contexts, &serialized) else {
+            // parity-p3
+            self.notice = Some(if self.zh {
+                "上下文和消息不能超过 128 KiB。".into()
+            } else {
+                "Context attachments and message must not exceed 128 KiB.".into()
+            });
+            cx.notify();
+            return;
+        };
         let Some(epoch) = self.epoch(cx) else { return };
         if !self.mention_context.is_empty() && text.len() > 128 * 1024 {
             self.notice = Some(
@@ -1239,6 +1466,8 @@ impl ChatView {
             queued: queue,
             resume,
             operation_id: send_operation_id,
+            epoch,
+            uncertain: false,
             error: String::new(),
         };
         self.composer.update(cx, |editor, cx| editor.set_value("", window, cx));
@@ -1283,6 +1512,17 @@ impl ChatView {
                 self.save_draft(cx);
             }
             Err(error) => {
+                use crate::new_session::{SendRetryOperation, send_retry_operation};
+                if !pending.uncertain
+                    && send_retry_operation(error.code.as_deref(), &error.message)
+                        == SendRetryOperation::Replace
+                {
+                    // The runtime rejected this attempt before it could send. Its operation
+                    // binding still contains the old lease, even when that lease has ended.
+                    pending.operation_id = operation_id();
+                } else {
+                    pending.uncertain = true;
+                }
                 pending.error = error.to_string();
                 self.failed_send = Some(pending);
             }
@@ -1304,7 +1544,9 @@ impl ChatView {
         self.attachments = images;
         let current = self.composer.read(cx).value().to_string();
         let joined = attachments::join_drafts(&text, &current);
-        self.composer.update(cx, |editor, cx| editor.set_value(joined, window, cx));
+        self.mark_restored_slash_draft(&joined);
+        self.composer
+            .update(cx, |editor, cx| editor.set_value(joined, window, cx));
         self.save_draft_soon(cx);
         cx.notify();
     }
@@ -1315,11 +1557,21 @@ impl ChatView {
         if self.busy.is_some() {
             return;
         }
-        let Some(pending) = self.failed_send.take() else { return };
+        let Some(mut pending) = self.failed_send.take() else {
+            return;
+        };
         let Some(epoch) = self.epoch(cx) else {
             self.failed_send = Some(pending);
             return;
         };
+        if pending.uncertain && pending.epoch != epoch {
+            self.notice = Some(if self.zh { "发送回执未知，控制权已变更。请先核对会话记录或队列。" }
+                else { "The send receipt is unknown and the lease changed. Check the transcript or queue first." }.into());
+            self.failed_send = Some(pending);
+            cx.notify();
+            return;
+        }
+        pending.epoch = epoch;
         self.busy = Some("send".into());
         self.notice = None;
         self.in_flight_message = Some(pending.display.clone());
@@ -1339,18 +1591,68 @@ impl ChatView {
         cx.notify();
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
-        let (Some(epoch), Some(turn_id)) = (self.epoch(cx), self.active_turn(cx).and_then(|turn| turn.turn_id.clone())) else {
+    fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(turn_id) = self.active_turn(cx).and_then(|turn| turn.turn_id.clone()) else {
             return;
         };
+        self.stop_turn(turn_id, None, window, cx);
+    }
+
+    fn stop_turn(
+        &mut self,
+        turn_id: String,
+        draft: Option<(u64, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(epoch) = self.epoch(cx) else { return };
+        if self
+            .active_turn(cx)
+            .and_then(|turn| turn.turn_id.as_deref())
+            != Some(turn_id.as_str())
+        {
+            self.notice = Some(
+                if self.zh {
+                    "原回合已结束，请重新选择 /stop。"
+                } else {
+                    "The selected turn has ended. Choose /stop again."
+                }
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
         self.busy = Some("cancel".into());
-        let request = self.store.read(cx).request("chat.cancel", json!({"sessionId": self.session_id, "turnId": turn_id, "leaseEpoch": epoch}));
-        cx.spawn(async move |this, cx| {
+        let request = self.store.read(cx).request(
+            "chat.cancel",
+            json!({"sessionId": self.session_id, "turnId": turn_id, "leaseEpoch": epoch}),
+        );
+        cx.spawn_in(window, async move |this, cx| {
             let outcome = request.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
-                if let Err(error) = outcome {
-                    this.notice = Some(error.message);
+                match outcome {
+                    Ok(_) => {
+                        if let Some((generation, text)) = draft.as_ref()
+                            && this.composer_generation == *generation
+                            && this.composer.read(cx).value().as_ref() == text.as_str()
+                        {
+                            this.composer
+                                .update(cx, |composer, cx| composer.set_value("", window, cx));
+                        }
+                        this.slash.stop_turn = None;
+                        this.notice = None;
+                        this.status_message = Some(
+                            if this.zh {
+                                "已停止，队列已暂停。"
+                            } else {
+                                "Stopped. The queue is paused."
+                            }
+                            .into(),
+                        );
+                        this.read_queue(cx);
+                    }
+                    Err(error) => this.notice = Some(error.message),
                 }
                 cx.notify();
             });
@@ -1521,6 +1823,8 @@ impl ChatView {
         };
         let prose = matches!(step.kind, "thinking" | "commentary");
         let expanded = self.open_folds.contains(&id);
+        // Align the icon box with mixed CJK text and Latin paths on this baseline.
+        let step_icon = |glyph: &str, size, color| icon(glyph, size, color).relative().top(px(0.5));
         // Protocol identifiers belong in saved data. The transcript shows the
         // resolved action and target.
         let title = if prose {
@@ -1533,9 +1837,12 @@ impl ChatView {
         let row = div()
             .id(SharedString::from(id.clone()))
             .accessibility_id(id.clone())
-            .when(!prose, |row| row.ml(px(-6.)).pl(px(6.)).role(Role::Button).aria_label(title.clone()))
+            .when(!prose, |row| {
+                row.role(Role::Button).aria_label(title.clone())
+            })
             .flex()
-            .gap(px(8.))
+            .min_w_0()
+            .gap(px(9.))
             .min_h(px(26.))
             .py(px(3.))
             .items_center()
@@ -1552,52 +1859,100 @@ impl ChatView {
                     cx.notify();
                 }))
             })
-            .child(div().flex_none().child(icon(glyph, if prose { 14. } else { 16. }, p.faint)))
+            .child(step_icon(glyph, 15., p.faint))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(if prose {
-                        SharedString::from(step.detail.clone().unwrap_or_else(|| step.title.clone()))
-                    } else {
-                        SharedString::from(title)
-                    })
                     .text_size(px(12.5))
                     .text_color(p.text)
-                    .when(expanded && !prose, |this| {
-                        let blocks = step
-                            .tool_source
-                            .as_ref()
-                            .and_then(|(key, index)| self.items.iter().find(|item| &item.id == key)?.parts.get(*index))
-                            .map(|part| turns::tool_blocks(part, self.zh))
-                            .unwrap_or_default();
-                        if blocks.is_empty() {
-                            return this.child(div().text_color(p.muted).child(if self.zh {
-                                "无参数"
-                            } else {
-                                "No arguments"
-                            }));
-                        }
-                        this.children(blocks.into_iter().map(|(label, body)| {
-                            div()
-                                .mt(px(4.))
-                                .px(px(8.))
-                                .py(px(6.))
-                                .rounded(px(6.))
-                                .bg(p.soft)
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .child(div().text_size(px(11.)).text_color(p.muted).child(label))
-                                .child(div().font_family(MONO_FONT).text_size(px(11.5)).text_color(p.text).child(body))
-                        }))
-                    }),
+                    .child(title),
             )
-            .when_some(status_icon, |this, name| this.child(div().pt(px(3.)).child(icon(name, 12., status_color))))
-            .when(!prose, |this| this.child(icon(if expanded { "chevron-down" } else { "chevron-right" }, 13., p.faint)));
-        row.into_any_element()
+            .when_some(status_icon, |this, name| {
+                this.child(step_icon(name, 14., status_color))
+            })
+            .when(!prose, |this| {
+                this.child(step_icon(
+                    if expanded {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    14.,
+                    p.faint,
+                ))
+            });
+        if prose || !expanded {
+            return row.into_any_element();
+        }
+        let blocks = step
+            .tool_source
+            .as_ref()
+            .and_then(|(key, index)| {
+                self.items
+                    .iter()
+                    .find(|item| &item.id == key)?
+                    .parts
+                    .get(*index)
+            })
+            .map(|part| turns::tool_blocks(part, self.zh))
+            .unwrap_or_default();
+        let details = div()
+            .ml(px(24.))
+            .pl(px(8.))
+            .border_l_1()
+            .border_color(p.border)
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .when(blocks.is_empty(), |s| {
+                s.text_size(px(12.)).text_color(p.muted).child(if self.zh {
+                    "无参数"
+                } else {
+                    "No arguments"
+                })
+            })
+            .children(blocks.into_iter().map(|(label, body)| {
+                div()
+                    .min_w_0()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(p.soft)
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(div().text_size(px(11.)).text_color(p.muted).child(label))
+                    .child(
+                        div()
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.5))
+                            .text_color(p.text)
+                            .child(body),
+                    )
+            }));
+        div()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(row)
+            .child(details)
+            .into_any_element()
+    }
+
+    fn question_action(&self, id: String, label: &str, enabled: bool, cx: &App) -> Stateful<Div> {
+        let p = self.p;
+        div()
+            .id(SharedString::from(id.clone()))
+            .accessibility_id(id.clone())
+            .role(Role::Button)
+            .aria_label(label.to_owned())
+            .when(enabled, |s| {
+                s.track_focus(&self.control_focus(&id, cx))
+                    .focus_visible(move |s| {
+                        s.bg(p.fill_selected).border_2().border_color(p.primary)
+                    })
+            })
     }
 
     fn render_approval(&self, request: &turns::Approval, cx: &mut Context<Self>) -> AnyElement {
@@ -1621,34 +1976,82 @@ impl ChatView {
         // `ToolActivity.tsx::approvalStepLabel`: a decided request is one quiet line, not a card.
         if !pending {
             let outcome = match request.status.as_str() {
-                "dismissed" => if zh { "已忽略" } else { "Dismissed" },
-                "expired" | "failed" | "outcomeUnknown" => if zh { "已失效" } else { "No longer active" },
-                _ if asks => if zh { "已回答" } else { "Answered" },
-                _ => if zh { "已作出决定" } else { "Decided" },
+                "dismissed" => {
+                    if zh {
+                        "已忽略"
+                    } else {
+                        "Dismissed"
+                    }
+                }
+                "expired" => {
+                    if zh {
+                        "已失效"
+                    } else {
+                        "Expired"
+                    }
+                }
+                "failed" => {
+                    if zh {
+                        "失败"
+                    } else {
+                        "Failed"
+                    }
+                }
+                "outcomeUnknown" => {
+                    if zh {
+                        "结果未知"
+                    } else {
+                        "Outcome unknown"
+                    }
+                }
+                "denied" | "rejected" => {
+                    if zh {
+                        "已拒绝"
+                    } else {
+                        "Denied"
+                    }
+                }
+                "approved" | "allowed" => {
+                    if zh {
+                        "已批准"
+                    } else {
+                        "Approved"
+                    }
+                }
+                "answered" if asks => {
+                    if zh {
+                        "已回答"
+                    } else {
+                        "Answered"
+                    }
+                }
+                _ => {
+                    if zh {
+                        "已作出决定"
+                    } else {
+                        "Decided"
+                    }
+                }
             };
-            let identifier = &request.title;
+            let result = match request.answer_summary.as_deref() {
+                Some(answer) if asks && request.status == "answered" => {
+                    format!("{outcome}{}{answer}", if zh { "：" } else { ": " })
+                }
+                _ => outcome.to_owned(),
+            };
             return div()
                 .id(SharedString::from(format!("approval-result-{}", request.approval_id)))
                 .accessibility_id(format!("approval-result-{}", request.approval_id))
                 .role(Role::Group)
                 .min_h(px(22.))
                 .flex()
-                .items_center()
-                .gap(px(6.))
+                .flex_col()
+                .gap(px(2.))
                 .text_size(px(12.5))
                 .text_color(p.muted)
-                .child(div().flex_none().child(if zh { "批准" } else { "Approval" }))
-                .child(div().flex_none().child(if zh { "已作出决定：" } else { outcome }))
-                .child(
-                    div()
-                        .px(px(4.))
-                        .rounded(px(4.))
-                        .bg(p.soft)
-                        .font_family(MONO_FONT)
-                        .text_size(px(11.5))
-                        .text_color(p.text)
-                        .child(SharedString::from(identifier.to_owned())),
-                )
+                .aria_label(format!("{title} · {result}"))
+                .child(div().text_color(p.text).child(title))
+                .child(result)
                 .into_any_element();
         }
 
@@ -1658,9 +2061,9 @@ impl ChatView {
             .role(Role::Group)
             .aria_label(title.clone())
             .mt(px(14.))
-            .max_w(px(665.))
-            .pl(px(if asks { 58. } else { 14. }))
-            .pr(px(14.))
+            .w_full()
+            .min_w_0()
+            .px(px(14.))
             .py(px(14.))
             .rounded(px(10.))
             .border_1()
@@ -1679,8 +2082,8 @@ impl ChatView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .child(icon(if asks { "circle-question-mark" } else { "shield-check" }, 18., p.muted))
+                    .gap(px(9.))
+                    .child(icon(if asks { "circle-question-mark" } else { "shield-check" }, if asks { 12. } else { 16. }, p.muted))
                     .when(asks, |this| {
                         this.child(
                             div()
@@ -1743,8 +2146,7 @@ impl ChatView {
                 let enabled = writable && self.busy.is_none();
                 let button = |key: &'static str, label: &'static str, primary: bool| {
                     let (turn, approval) = (request.turn_id.clone(), request.approval_id.clone());
-                    div()
-                        .id(SharedString::from(format!("plan-{key}-{}", request.approval_id)))
+                    self.question_action(format!("plan-{key}-{}", request.approval_id), label, enabled, cx)
                         .h(px(28.))
                         .px(px(12.))
                         .rounded(px(7.))
@@ -1795,16 +2197,21 @@ impl ChatView {
                                 }),
                         )
                         .child(div().max_w(px(560.)).mt(px(10.)).flex().flex_col().gap(px(8.)).children(
-                            question.options.iter().map(|option| {
+                            question.options.iter().enumerate().map(|(index, option)| {
                                 let selected = chosen.contains(option);
                                 let (approval, qid, label, multi) =
                                     (request.approval_id.clone(), question.id.clone(), option.clone(), question.multi);
+                                let id = format!("pick-{approval}-{qid}-{option}");
+                                let choices = question.options.clone();
+                                let arrow_approval = approval.clone();
+                                let arrow_qid = qid.clone();
                                 div()
-                                    .id(SharedString::from(format!("pick-{}-{}-{option}", request.approval_id, question.id)))
-                                    .accessibility_id(format!("pick-{}-{}-{option}", request.approval_id, question.id))
+                                    .id(SharedString::from(id.clone()))
+                                    .accessibility_id(id.clone())
                                     .w_full()
                                     .min_h(px(45.2))
                                     .role(if multi { Role::CheckBox } else { Role::RadioButton })
+                                    .aria_toggled(if selected { Toggled::True } else { Toggled::False })
                                     .aria_label(option.clone())
                                     .px(px(12.))
                                     .rounded(px(6.))
@@ -1818,10 +2225,28 @@ impl ChatView {
                                     })
                                     .when(!selected, |this| this.border_color(p.border).bg(p.raised).text_color(p.text))
                                     .when(enabled, |this| {
-                                        this.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                        this.track_focus(&self.control_focus(&id, cx))
+                                            .focus_visible(move |s| s.border_2().border_color(p.primary))
+                                            .when(!multi, |s| s.on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                                                let n = choices.len();
+                                                let next = match event.keystroke.key.as_str() {
+                                                    "up" | "left" => (index + n - 1) % n,
+                                                    "down" | "right" => (index + 1) % n,
+                                                    _ => return,
+                                                };
+                                                let choice = &choices[next];
+                                                this.picks.entry(arrow_approval.clone()).or_default()
+                                                    .insert(arrow_qid.clone(), vec![choice.clone()]);
+                                                this.control_focus(&format!("pick-{arrow_approval}-{arrow_qid}-{choice}"), cx)
+                                                    .focus(window, cx);
+                                                window.prevent_default();
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            })))
+                                            .cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                                             let slot =
                                                 this.picks.entry(approval.clone()).or_default().entry(qid.clone()).or_default();
-                                            if slot.contains(&label) {
+                                            if multi && slot.contains(&label) {
                                                 slot.retain(|l| *l != label);
                                             } else if multi {
                                                 slot.push(label.clone());
@@ -1834,13 +2259,13 @@ impl ChatView {
                                     .child(if multi {
                                         icon(
                                             if selected { "square-check" } else { "square" },
-                                            13.,
+                                            14.,
                                             if selected { p.primary } else { p.muted },
                                         )
                                     } else {
                                         icon(
                                             if selected { "circle-dot" } else { "circle" },
-                                            13.,
+                                            14.,
                                             if selected { p.primary } else { p.muted },
                                         )
                                     })
@@ -1858,8 +2283,8 @@ impl ChatView {
                         .justify_end()
                         .gap(px(8.))
                         .child(
-                            div()
-                                .id(SharedString::from(format!("submit-{}", request.approval_id)))
+                            self.question_action(format!("submit-{}", request.approval_id),
+                                if zh { "提交" } else { "Submit" }, enabled && complete, cx)
                                 .h(px(22.))
                                 .px(px(8.))
                                 .rounded(px(6.))
@@ -1879,8 +2304,8 @@ impl ChatView {
                                 .child(if zh { "提交" } else { "Submit" }),
                         )
                         .child(
-                            div()
-                                .id(SharedString::from(format!("dismiss-{}", request.approval_id)))
+                            self.question_action(format!("dismiss-{}", request.approval_id),
+                                if zh { "忽略" } else { "Dismiss" }, enabled, cx)
                                 .h(px(22.))
                                 .px(px(8.))
                                 .rounded(px(6.))
@@ -1912,8 +2337,7 @@ impl ChatView {
                     let allow = choice.kind == "allow";
                     let enabled = writable && self.busy.is_none();
                     let (turn, approval, id) = (request.turn_id.clone(), request.approval_id.clone(), choice.id.clone());
-                    div()
-                        .id(SharedString::from(format!("choice-{}-{}", request.approval_id, choice.id)))
+                    self.question_action(format!("choice-{}-{}", request.approval_id, choice.id), &choice.label, enabled, cx)
                         .h(px(28.))
                         .px(px(12.))
                         .rounded(px(7.))
@@ -1955,23 +2379,78 @@ impl ChatView {
         let user_images: Vec<Option<Arc<Image>>> = turn.user_images.clone().iter().map(|image| self.image(index, image, cx)).collect();
         let style = self.text_style();
         let open = self.open_folds.contains(&turn.key);
-        let steps = turn.fold.as_ref().map(|fold| fold.steps.clone()).unwrap_or_default();
-        let has_resolved = turn.approvals.iter().any(|request| request.status != "pending");
-        let pending_question =
-            turn.approvals.iter().any(|request| request.status == "pending" && request.interaction == "question");
-        let fold_label = (!pending_question).then(|| turn.fold.as_ref()).flatten().map(|fold| {
-            let tool_count = steps.iter().filter(|step| !matches!(step.kind, "thinking" | "commentary")).count();
-            let counts = if !turn.live() && tool_count > 0 {
-                if zh { format!("使用 {tool_count} 项工具") } else if tool_count == 1 { "Used 1 tool".into() } else { format!("Used {tool_count} tools") }
+        let steps = turn
+            .fold
+            .as_ref()
+            .map(|fold| fold.steps.clone())
+            .unwrap_or_default();
+        let has_resolved = turn
+            .approvals
+            .iter()
+            .any(|request| request.status != "pending");
+        let pending_question = turn
+            .approvals
+            .iter()
+            .any(|request| request.status == "pending" && request.interaction == "question");
+        let fold_label = (!pending_question && (turn.fold.is_some() || has_resolved)).then(|| {
+            let tool_count = steps
+                .iter()
+                .filter(|step| !matches!(step.kind, "thinking" | "commentary"))
+                .count();
+            let live = turn.live() && (!steps.is_empty() || !has_resolved);
+            let counts = if !live && tool_count > 0 {
+                if zh {
+                    format!("使用 {tool_count} 项工具")
+                } else if tool_count == 1 {
+                    "Used 1 tool".into()
+                } else {
+                    format!("Used {tool_count} tools")
+                }
+            } else if steps.is_empty() && has_resolved {
+                let decided: Vec<_> = turn
+                    .approvals
+                    .iter()
+                    .filter(|a| a.status != "pending")
+                    .collect();
+                let n = decided.len();
+                if decided.iter().all(|a| {
+                    a.status == "answered"
+                        && matches!(
+                            a.interaction.as_str(),
+                            "question" | "userInput" | "elicitation"
+                        )
+                }) {
+                    if zh {
+                        format!("已回答 {n} 个问题")
+                    } else {
+                        format!("Questions answered: {n}")
+                    }
+                } else {
+                    if zh {
+                        format!("已处理 {n} 项请求")
+                    } else {
+                        format!("Resolved requests: {n}")
+                    }
+                }
             } else {
-                fold.label(zh)
+                turn.fold
+                    .as_ref()
+                    .map(|fold| fold.label(zh))
+                    .unwrap_or_default()
             };
             // The footer already owns completed-turn duration. The collapsed
             // activity summary keeps its useful count without repeating it.
-            let lead = turn.live().then(|| if zh { "正在处理".to_owned() } else { "Working".to_owned() });
+            let lead = live.then(|| {
+                if zh {
+                    "正在处理".to_owned()
+                } else {
+                    "Working".to_owned()
+                }
+            });
             (lead, counts)
         });
         let footer = self.turn_footer(&turn, index, cx);
+        let turn_changes_card = self.turn_changes_card(&turn, index, cx);
         let key = turn.key.clone();
         let group_delivery = turn.user.as_deref().and_then(group_delivery_parts).map(|(details, _)| details.to_owned());
         let pending_approvals: Vec<AnyElement> = turn
@@ -1986,16 +2465,15 @@ impl ChatView {
             .filter(|request| request.status != "pending")
             .map(|request| self.render_approval(request, cx))
             .collect();
-        // The column narrows with the chat (a panel open beside it), keeping 20 px each side.
         div()
             .w_full()
-            .px(px(20.))
+            .px(px(CHAT_GUTTER))
             .flex()
             .justify_center()
             .child(
                 div()
                     .w_full()
-                    .max_w(px(676.))
+                    .max_w(px(CHAT_COLUMN))
                     .group("chat-transcript-turn")
                     .min_w_0()
                     .pt(px(if index == 0 { 26. } else { 0. }))
@@ -2052,10 +2530,17 @@ impl ChatView {
                         this.child(
                             div().flex().justify_end().child(
                                 div()
+                                    .id(SharedString::from(format!("user-bubble-{key}")))
+                                    .accessibility_id(format!("user-bubble-{key}"))
+                                    .role(Role::Group)
+                                    .aria_label(if zh { "用户消息" } else { "User message" })
+                                    .min_w_0()
                                     .max_w(px(560.))
                                     .px(px(14.))
                                     .py(px(8.))
                                     .rounded(px(18.))
+                                    .border_1()
+                                    .border_color(p.muted.opacity(if p.dark { 0.35 } else { 0.42 }))
                                     .bg(p.bubble)
                                     .text_color(p.text)
                                     .text_size(px(13.5))
@@ -2065,7 +2550,7 @@ impl ChatView {
                         )
                     })
                     .when(!user_images.is_empty(), |this| {
-                        this.child(div().mt(px(8.)).flex().justify_end().gap(px(8.)).children(user_images.into_iter().map(|image| match image {
+                        this.child(div().mt(px(8.)).flex().flex_wrap().justify_end().gap(px(8.)).children(user_images.into_iter().map(|image| match image {
                             Some(image) => img(image).max_w(px(240.)).max_h(px(180.)).rounded(px(10.)).into_any_element(),
                             None => div()
                                 .size(px(96.))
@@ -2080,9 +2565,15 @@ impl ChatView {
                     })
                     .when_some(fold_label, |this, (lead, counts)| {
                         let has_lead = lead.is_some();
-                        let label = [lead.as_deref(), (!counts.is_empty()).then_some(counts.as_str())]
-                            .into_iter().flatten().collect::<Vec<_>>().join(" · ");
-                        let live = turn.live();
+                        let label = [
+                            lead.as_deref(),
+                            (!counts.is_empty()).then_some(counts.as_str()),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                        let live = has_lead;
                         let fold_key = key.clone();
                         this.child(
                             div()
@@ -2093,16 +2584,15 @@ impl ChatView {
                                 .active(move |s| s.bg(p.fill_selected))
                                 .role(Role::Button)
                                 .aria_label(label.clone())
+                                .aria_expanded(open)
                                 .mt(px(18.))
-                                .ml(px(-8.))
                                 .h(px(32.))
-                                .px(px(8.))
-                                .mr(px(10.))
+                                .pr(px(8.))
                                 .rounded(px(8.))
-                                .when(open, |s| s.bg(p.soft).border_1().border_color(p.border))
+                                .when(open, |s| s.bg(p.soft))
                                 .flex()
                                 .items_center()
-                                .gap(px(8.))
+                                .gap(px(9.))
                                 .text_size(px(12.5))
                                 .text_color(p.muted)
                                 .cursor_pointer()
@@ -2114,34 +2604,66 @@ impl ChatView {
                                     this.list.remeasure_items(index..index + 1);
                                     cx.notify();
                                 }))
-                                .child(icon(if live { "loader" } else { "check" }, 12., if live { p.primary } else { p.muted }))
-                                .when_some(lead, |s, lead| s.child(div().min_w_0().truncate().child(SharedString::from(lead))))
-                                .when(!counts.is_empty(), |s| s.child(div().min_w_0().truncate()
-                                    .text_color(if has_lead { p.faint } else { p.muted })
-                                    .child(SharedString::from(if has_lead { format!("· {counts}") } else { counts }))))
-                                .when(open, |this| this.child(div().flex_none().text_size(px(12.)).child(if zh { "收起" } else { "Collapse" })))
+                                .child(icon(
+                                    if live { "loader" } else { "check" },
+                                    14.,
+                                    if live { p.primary } else { p.muted },
+                                ))
+                                .when_some(lead, |s, lead| {
+                                    s.child(
+                                        div().min_w_0().truncate().child(SharedString::from(lead)),
+                                    )
+                                })
+                                .when(!counts.is_empty(), |s| {
+                                    s.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(if has_lead { p.faint } else { p.muted })
+                                            .child(SharedString::from(if has_lead {
+                                                format!("· {counts}")
+                                            } else {
+                                                counts
+                                            })),
+                                    )
+                                })
+                                .when(open, |this| {
+                                    this.child(div().flex_none().text_size(px(12.)).child(if zh {
+                                        "收起"
+                                    } else {
+                                        "Collapse"
+                                    }))
+                                })
                                 .child(div().flex_1())
                                 .child(icon(if open { "chevron-down" } else { "chevron-right" }, 13., p.faint)),
                         )
                     })
-                    .when(open && !steps.is_empty(), |this| {
+                    .when(open && (!steps.is_empty() || has_resolved), |this| {
                         this.child(
                             div()
+                                .relative()
                                 .mt(px(4.))
-                                .ml(px(5.))
-                                .mr(px(11.))
-                                .pl(px(15.))
-                                .border_l_1()
-                                .border_color(p.border)
                                 .flex()
                                 .flex_col()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(-6.))
+                                        .top_0()
+                                        .bottom_0()
+                                        .w(px(1.))
+                                        .bg(p.border),
+                                )
                                 .children(steps.iter().enumerate().map(|(step_index, step)| {
-                                    self.render_step(step, format!("step-{key}-{step_index}"), index, cx)
-                                })),
+                                    self.render_step(
+                                        step,
+                                        format!("step-{key}-{step_index}"),
+                                        index,
+                                        cx,
+                                    )
+                                }))
+                                .children(resolved_approvals),
                         )
-                    })
-                    .when(open && !resolved_approvals.is_empty(), |this| {
-                        this.child(div().ml(px(4.)).mr(px(11.)).pl(px(16.)).border_l_1().border_color(p.border).children(resolved_approvals))
                     })
                     .when(open && (!steps.is_empty() || has_resolved), |this| {
                         let key = key.clone();
@@ -2149,12 +2671,23 @@ impl ChatView {
                             div()
                                 .id(SharedString::from(format!("collapse-tools-{key}")))
                                 .accessibility_id(format!("collapse-tools-{key}"))
+                                .aria_label(if zh {
+                                    "收起工具详情"
+                                } else {
+                                    "Collapse tool details"
+                                })
+                                .track_focus(
+                                    &self.control_focus(&format!("collapse-tools-{key}"), cx),
+                                )
+                                .focus_visible(move |s| {
+                                    s.border_color(p.primary).bg(p.fill_selected)
+                                })
                                 .min_w(px(110.))
                                 .role(Role::Button)
                                 .items_center()
                                 .justify_center()
                                 .self_start()
-                                .gap(px(4.))
+                                .gap(px(6.))
                                 .px(px(8.))
                                 .rounded(px(6.))
                                 .border_1()
@@ -2168,13 +2701,19 @@ impl ChatView {
                                 .text_color(p.muted)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(p.fill_hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_folds.remove(&key);
+                                    this.control_focus(&format!("fold-{key}"), cx)
+                                        .focus(window, cx);
                                     this.list.remeasure_items(index..index + 1);
                                     cx.notify();
                                 }))
-                                .child(icon("chevron-up", 12., p.muted))
-                                .child(if zh { "收起工具详情" } else { "Collapse tool details" }),
+                                .child(icon("chevron-up", 14., p.muted))
+                                .child(if zh {
+                                    "收起工具详情"
+                                } else {
+                                    "Collapse tool details"
+                                }),
                         )
                     })
                     .children(pending_approvals)
@@ -2186,6 +2725,9 @@ impl ChatView {
                                 .accessibility_id(format!("reply-{key}"))
                                 .role(Role::Group)
                                 .aria_label(if zh { "回复" } else { "Reply" })
+                                .min_w_0()
+                                .max_w_full()
+                                .overflow_x_hidden()
                                 .mt(px(20.))
                                 .text_size(px(13.5))
                                 .line_height(px(22.3))
@@ -2221,6 +2763,7 @@ impl ChatView {
                                 ),
                         )
                     })
+                    .when_some(turn_changes_card, |this, card| this.child(card))
                     .children(turn.errors.iter().map(|error| {
                         div()
                             .mt(px(12.))
@@ -2242,24 +2785,71 @@ impl ChatView {
         let zh = self.zh;
         let writable = self.writable(cx);
         let running = self.active_turn(cx).is_some();
-        let queued = self.should_queue(cx);
         let can_send = writable && self.draft_loaded && self.busy.is_none() && self.failed_send.is_none();
         let hint = self.control_hint(cx);
-        let option_reason = if !writable { hint.clone() } else if self.connection != "ready" {
-            if zh { "连接智能体后可以调整选项" } else { "Connect the agent to change options" }.into()
-        } else { String::new() };
-        let options_enabled = option_reason.is_empty();
-        let can_repair_permissions = writable &&
-            self.connection_details.pointer("/error/code").and_then(Value::as_str) == Some("chat_permission_restore_failed");
+        let option_reason = if !writable {
+            hint.clone()
+        } else if self.connection != "ready" {
+            if zh {
+                "连接智能体后可以调整选项"
+            } else {
+                "Connect the agent to change options"
+            }
+            .into()
+        } else {
+            String::new()
+        };
+        let options_enabled = self.busy.is_none()
+            && (option_reason.is_empty()
+                || (writable
+                    && self.repair_permissions()
+                    && self.ui.options.iter().any(options::is_permission)));
         let busy_lease = matches!(self.lease(cx), Some(LeaseState::Busy | LeaseState::Lost(_)));
         let empty = self.composer.read(cx).value().trim().is_empty()
             && self.attachments.is_empty()
             && !mention_context::copied(&self.mention_context)
             && self.file_contexts.is_empty();
+        let submit_intent = self.submit_intent(cx);
+        let (submit_label, submit_icon) = match (submit_intent, zh) {
+            (mentions::SubmitIntent::Stop, true) => ("停止此轮并暂停队列", "square"),
+            (mentions::SubmitIntent::Stop, false) => ("Stop this turn and pause the queue", "square"),
+            (mentions::SubmitIntent::Fork, true) => ("分叉会话", "git-branch"),
+            (mentions::SubmitIntent::Fork, false) => ("Fork session", "git-branch"),
+            (mentions::SubmitIntent::ForkUnavailable, true) => ("当前回合结束后才能分叉", "git-branch"),
+            (mentions::SubmitIntent::ForkUnavailable, false) => ("Fork is available after the current turn ends", "git-branch"),
+            (mentions::SubmitIntent::ConfigureReview, true) => ("配置代码审查", "clipboard-check"),
+            (mentions::SubmitIntent::ConfigureReview, false) => ("Configure code review", "clipboard-check"),
+            (mentions::SubmitIntent::Queue, true) => ("加入队列", "clock"),
+            (mentions::SubmitIntent::Queue, false) => ("Add to queue", "clock"),
+            (mentions::SubmitIntent::Send, true) => ("发送", "arrow-up"),
+            (mentions::SubmitIntent::Send, false) => ("Send", "arrow-up"),
+        };
         let groups = options::partition(&self.ui.options);
-        let model_chip = groups.model.map(|at| options::chip_text(&self.ui.options[at], zh));
-        let thinking = groups.thinking.map(|at| options::thinking_text(&self.ui.options[at], zh));
+        let model_chip = groups
+            .model
+            .map(|at| options::chip_text(&self.ui.options[at], zh));
+        let thinking = groups
+            .thinking
+            .map(|at| options::thinking_text(&self.ui.options[at], zh));
+        let provider = self
+            .store
+            .read(cx)
+            .session(&self.session_id)
+            .map(|session| session.provider.clone())
+            .unwrap_or_default();
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
+        let chooser_keys = if writable && self.choosing.is_none() && focused
+            && !self.composer_is_composing(window, cx)
+        {
+            let current = self.composer.read(cx).value();
+            if self.menu_dismissed.as_deref() == Some(current.as_ref()) {
+                current.trim_start().starts_with('/').then_some("ChatCompleted")
+            } else if self.slash_query(cx).is_some() || !self.mention_matches_cached.is_empty() {
+                Some(if self.slash.selected_id.is_some() || !self.mention_matches_cached.is_empty() {
+                    "ChatSuggestions ChatCompletion"
+                } else { "ChatSuggestions" })
+            } else { None }
+        } else { None };
         let mut shadows = vec![BoxShadow {
             color: hsla(0., 0., 0., 0.08),
             offset: point(px(0.), px(2.)),
@@ -2277,10 +2867,18 @@ impl ChatView {
             });
         }
         div()
+            .id("chat-composer")
+            .accessibility_id("chat-composer")
+            .role(Role::Group)
+            .aria_label(if zh {
+                "消息输入框"
+            } else {
+                "Message composer"
+            })
             .relative()
             .flex_none()
             .w_full()
-            .max_w(px(760.))
+            .max_w(px(CHAT_COLUMN))
             .min_w_0()
             .mt(px(8.))
             .mb(px(16.))
@@ -2416,12 +3014,14 @@ impl ChatView {
             .child(
                 div()
                     .min_h(px(54.))
+                    .when_some(chooser_keys, |el, keys| el.key_context(keys))
                     .text_size(px(13.5))
                     .line_height(px(20.25))
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if this.model_menu_key(event, window, cx)
                             || (this.composer.read(cx).focus_handle(cx).is_focused(window) && this.menu_key(event, window, cx))
                         {
+                            window.prevent_default();
                             cx.stop_propagation();
                         }
                     }))
@@ -2475,96 +3075,139 @@ impl ChatView {
                     .child(div().flex_1())
                     .child({
                         let open = self.choosing.as_deref() == Some(MODEL_MENU);
-                        let available = self.ui.options.iter().any(|option| !options::is_permission(option));
+                        let available = !self.ui.options.is_empty();
                         let label = match (&model_chip, &thinking) {
                             (Some(model), Some(effort)) => format!("{model} · {effort}"),
-                            (Some(model), None) => format!("{model} · {}", if zh { "强度" } else { "Effort" }),
-                            (None, Some(effort)) => format!("{} · {effort}", if zh { "模型" } else { "Model" }),
-                            (None, None) => if zh { "模型 · 强度".into() } else { "Model · effort".into() },
+                            (Some(model), None) => model.clone(),
+                            (None, Some(effort)) => {
+                                format!(
+                                    "{} · {effort}",
+                                    if zh {
+                                        "会话选项"
+                                    } else {
+                                        "Session options"
+                                    }
+                                )
+                            }
+                            (None, None) => {
+                                if zh {
+                                    "会话选项".into()
+                                } else {
+                                    "Session options".into()
+                                }
+                            }
                         };
+                        let icon_offset = model_icon_offset(&label);
                         let unavailable = if !available {
                             if zh { "此智能体当前没有提供模型或强度选项。" } else { "This agent does not expose model or effort options now." }.to_owned()
                         } else {
                             option_reason.clone()
                         };
-                        let tooltip_label = label.clone();
+                        let permission_repair = self.connection != "ready" && self.repair_permissions();
+                        let tooltip_label = if permission_repair {
+                            if zh { "修复权限" } else { "Repair permissions" }.to_owned()
+                        } else { label.clone() };
                         div()
-                                .id("option-model")
-                                .track_focus(&self.model_chip_focus)
-                                .on_key_down(cx.listener(|s,event: &KeyDownEvent,w,cx| {
-                                    if s.model_menu_key(event,w,cx) { cx.stop_propagation(); }
-                                }))
-                                .focus_visible(move |s| s.border_2().border_color(p.primary))
-                                .accessibility_id("option-model")
-                                .role(Role::Button)
-                                .aria_label(if zh { "模型和强度" } else { "Model and effort" })
-                                .h(px(28.))
-                                .px(px(8.))
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .text_size(px(12.))
-                                .text_color(p.muted)
-                                .when(open, |this| this.bg(p.fill_selected))
-                                .when(!options_enabled || !available, |this| this.opacity(0.55))
-                                .tooltip(move |window, cx| crate::tooltip(SharedString::from(if unavailable.is_empty() { tooltip_label.clone() } else { unavailable.clone() }), window, cx))
-                                .when(options_enabled && available, |this| {
-                                    this.cursor_pointer()
-                                        .hover(move |s| s.bg(p.fill_hover))
-                                    .active(move |s| s.bg(p.fill_selected))
-                                        .on_click(cx.listener(|this, _, window, cx| this.toggle_model_menu(window, cx)))
-                                })
-                                .child(div().font_weight(FontWeight::MEDIUM).text_color(p.text).child(label))
-                                .child(icon("chevron-down", 10., p.faint))
-                    })
-                    .child({
-                        let option = self.ui.options.iter().find(|option| option.id.eq_ignore_ascii_case("sandbox"))
-                            .or_else(|| groups.mode.map(|index| &self.ui.options[index]))
-                            .or_else(|| self.ui.options.iter().find(|option| options::is_permission(option)));
-                        let open = self.choosing.as_deref() == Some(PERMISSION_MENU);
-                        let label = option.map(|option| format!("{} · {}", if zh { "权限" } else { "Permission" }, options::chip_text(option, zh)))
-                            .unwrap_or_else(|| if zh { "权限".into() } else { "Permission".into() });
-                        let reason = if can_repair_permissions { String::new() } else if option.is_none() {
-                            if zh { "此智能体当前没有提供权限选项。" } else { "This agent does not expose permission options now." }.to_owned()
-                        } else {
-                            option_reason.clone()
-                        };
-                        let available = option.is_some() && (options_enabled || can_repair_permissions);
-                        let tooltip_label = label.clone();
-                        div().id("option-permission").track_focus(&self.permission_chip_focus).focus_visible(move |s| s.border_2().border_color(p.primary)).accessibility_id("option-permission").role(Role::Button).aria_label(label.clone())
-                            .h(px(28.)).px(px(8.)).rounded(px(7.)).flex().items_center().gap(px(4.)).text_size(px(12.))
-                            .when(open, |s| s.bg(p.fill_selected)).when(!available, |s| s.opacity(0.55))
-                            .tooltip(move |window, cx| crate::tooltip(SharedString::from(if reason.is_empty() { tooltip_label.clone() } else { reason.clone() }), window, cx))
-                            .when(available, |button| button.cursor_pointer().hover(move |s| s.bg(p.fill_hover))
-                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                                if this.permission_menu_key(event, window, cx) {
+                            .id("option-model")
+                            .when(open, |el| el.key_context("ChatModelKeys"))
+                            .track_focus(&self.model_chip_focus)
+                            .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
+                                if s.model_menu_key(event, w, cx) {
+                                    w.prevent_default();
                                     cx.stop_propagation();
-                                } else if matches!(event.keystroke.key.as_str(), "enter" | "space" | "down") {
-                                    this.choosing = Some(PERMISSION_MENU.into());
-                                    cx.stop_propagation();
-                                    cx.notify();
                                 }
                             }))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.choosing = (this.choosing.as_deref() != Some(PERMISSION_MENU)).then(|| PERMISSION_MENU.into());
-                                this.permission_chip_focus.focus(window, cx);
-                                cx.notify();
-                            })).active(move |s| s.bg(p.fill_selected)))
-                            .child(icon("shield-check", 13., p.muted)).child(label).child(icon("chevron-down", 10., p.faint))
+                            .focus_visible(move |s| s.border_2().border_color(p.primary))
+                            .accessibility_id("option-model")
+                            .role(Role::Button)
+                            .aria_label(format!(
+                                "{} · {label}",
+                                if permission_repair {
+                                    if zh { "修复权限" } else { "Repair permissions" }
+                                } else if zh {
+                                    "会话选项"
+                                } else {
+                                    "Session options"
+                                }
+                            ))
+                            .aria_expanded(open)
+                            .h(px(28.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .max_w(px(260.))
+                            .gap(px(6.))
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .when(open, |this| this.bg(p.fill_selected))
+                            .when(!options_enabled || !available, |this| this.opacity(0.55))
+                            .when(!open, |chip| chip.tooltip(move |window, cx| {
+                                crate::tooltip(
+                                    SharedString::from(if unavailable.is_empty() {
+                                        tooltip_label.clone()
+                                    } else {
+                                        unavailable.clone()
+                                    }),
+                                    window,
+                                    cx,
+                                )
+                            }))
+                            .when(options_enabled && available, |this| {
+                                this.cursor_pointer()
+                                    .hover(move |s| s.bg(p.fill_hover))
+                                    .active(move |s| s.bg(p.fill_selected))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_model_menu(window, cx)
+                                    }))
+                            })
+                            .when(!provider.is_empty() && (self.overview.width.get() == 0. || self.overview.width.get() >= 540.), |this| {
+                                // ux2-icons: provider tile is the model entry's visual anchor.
+                                this.child(div().size(px(14.)).relative().top(icon_offset).child(crate::tile(&provider, 14., &p)))
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child(label),
+                            )
+                            .child(icon("chevron-down", 10., p.faint).relative().top(icon_offset))
                     })
                     .child(self.connection_chip(cx))
                     .when(running, |this| {
                         this.child(
                             div()
                                 .id("stop")
+                                .accessibility_id("stop-turn")
+                                .role(Role::Button)
+                                .aria_label(if zh {
+                                    "停止此轮并暂停队列"
+                                } else {
+                                    "Stop this turn and pause the queue"
+                                })
+                                .focusable()
+                                .tab_stop(true)
                                 .size(px(28.))
                                 .rounded_full()
                                 .bg(p.text)
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .when(writable, |this| this.cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.stop(cx))))
+                                .when(writable, |this| {
+                                    this.cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx)))
+                                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                            if !event.is_held
+                                                && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                            {
+                                                this.stop(window, cx);
+                                                cx.stop_propagation();
+                                            }
+                                        }))
+                                })
                                 .child(icon("square", 11., p.bg)),
                         )
                     })
@@ -2574,11 +3217,9 @@ impl ChatView {
                                 .id("send")
                                 .accessibility_id("composer-send")
                                 .role(Role::Button)
-                                .aria_label(match (queued, zh) {
-                                    (true, true) => "加入队列",
-                                    (true, false) => "Add to queue",
-                                    (false, true) => "发送",
-                                    (false, false) => "Send",
+                                .aria_label(submit_label)
+                                .tooltip(move |window, cx| {
+                                    crate::tooltip(SharedString::from(submit_label), window, cx)
                                 })
                                 .size(px(28.))
                                 .rounded_full()
@@ -2593,10 +3234,8 @@ impl ChatView {
                                 .child(icon(
                                     if self.busy.as_deref() == Some("send") {
                                         "loader"
-                                    } else if queued {
-                                        "clock"
                                     } else {
-                                        "arrow-up"
+                                        submit_icon
                                     },
                                     15.,
                                     hsla(0., 0., 1., 1.),
@@ -2743,6 +3382,7 @@ fn upsert(items: &mut Vec<ChatItem>, item: ChatItem) {
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.finish_activation(window, cx);
+        self.sync_model_search(window, cx);
         let p = self.p;
         if let Some((turn, fraction)) = self.jump_reveal.take() {
             cx.on_next_frame(window, move |this, _, cx| {
@@ -2843,7 +3483,8 @@ impl Render for ChatView {
             .size_full()
             .into_any_element(),
         };
-        // ux2-a: Shell mounts the session overview beside the transcript.
+        let width = self.overview.width.clone();
+        let entity = cx.entity().downgrade();
         let origin = self.render_origin(cx);
         div()
             .id("chat-session")
@@ -2852,33 +3493,97 @@ impl Render for ChatView {
             .relative()
             .flex()
             .flex_col()
+            // Use the actual chat column width for compact composer controls.
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let w = f32::from(bounds.size.width);
+                        if (width.get() - w).abs() > 0.5 {
+                            width.set(w);
+                            cx.defer(move |cx| {
+                                let _ = entity.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .when_some(origin, |this, origin| this.child(origin))
             .child(div().flex_1().min_h_0().child(transcript))
-            .when_some(self.notice.clone(), |this, notice| {
+            .when_some(self.notice.as_ref().or(self.status_message.as_ref()).cloned(), |this, notice| {
                 this.child(
-                    div()
-                        .flex()
-                        .justify_center()
-                        .px(px(12.))
-                        .child(div().w_full().max_w(px(760.)).px(px(12.)).py(px(4.)).text_size(px(12.)).text_color(rgb(0xff6961)).child(SharedString::from(notice))),
+                    div().flex().justify_center().px(px(CHAT_GUTTER)).child(
+                        div()
+                            .id("chat-notice")
+                            .accessibility_id("chat-notice")
+                            .role(if self.notice.is_some() { Role::Alert } else { Role::Status })
+                            .aria_label(notice.clone())
+                            .w_full()
+                            .max_w(px(CHAT_COLUMN))
+                            .px(px(12.))
+                            .py(px(4.))
+                            .text_size(px(12.))
+                            .text_color(if self.notice.is_some() { p.danger } else { p.muted })
+                            .child(SharedString::from(notice)),
+                    ),
                 )
             })
-            .when_some(self.render_queue(cx), |this, above| this.child(div().px(px(12.)).flex().justify_center().child(above)))
-            .when_some(self.recovery_bar(cx), |this, bar| this.child(div().px(px(12.)).flex().justify_center().child(bar)))
+            .when_some(self.render_queue(cx), |this, above| {
+                this.child(
+                    div()
+                        .px(px(CHAT_GUTTER))
+                        .flex()
+                        .justify_center()
+                        .child(above),
+                )
+            })
+            .when_some(self.recovery_bar(cx), |this, bar| {
+                this.child(div().px(px(CHAT_GUTTER)).flex().justify_center().child(bar))
+            })
             .when_some(self.in_flight_message.as_ref(), |this, text| {
                 let p = self.p;
                 let zh = self.zh;
                 let summary = text.lines().next().unwrap_or_default().trim();
                 this.child(
-                    div().px(px(12.)).flex().justify_center().child(
-                        div().w_full().max_w(px(760.)).mb(px(8.)).flex().justify_end().child(
-                            div().id("in-flight-message").accessibility_id("in-flight-message").max_w_full().h(px(22.)).px(px(8.)).rounded_full().bg(p.primary.opacity(0.10)).text_size(px(12.)).text_color(p.primary)
-                                .flex().items_center().gap(px(4.)).child(icon("loader", 12., p.primary))
-                                .child(div().min_w_0().truncate().child(format!("{}{}", if zh { "发送中：" } else { "Sending: " }, summary))),
-                        ),
+                    div().px(px(CHAT_GUTTER)).flex().justify_center().child(
+                        div()
+                            .w_full()
+                            .max_w(px(CHAT_COLUMN))
+                            .mb(px(8.))
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("in-flight-message")
+                                    .accessibility_id("in-flight-message")
+                                    .max_w_full()
+                                    .h(px(22.))
+                                    .px(px(8.))
+                                    .rounded_full()
+                                    .bg(p.primary.opacity(0.10))
+                                    .text_size(px(12.))
+                                    .text_color(p.primary)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(icon("loader", 12., p.primary))
+                                    .child(div().min_w_0().truncate().child(format!(
+                                        "{}{}",
+                                        if zh { "发送中：" } else { "Sending: " },
+                                        summary
+                                    ))),
+                            ),
                     ),
                 )
             })
-            .child(div().px(px(12.)).flex().justify_center().child(self.render_composer(window, cx)))
+            .child(
+                div()
+                    .px(px(CHAT_GUTTER))
+                    .flex()
+                    .justify_center()
+                    .child(self.render_composer(window, cx)),
+            )
     }
 }

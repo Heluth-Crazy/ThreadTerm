@@ -1,6 +1,4 @@
-//! Composer option labels and grouping (`composerOptions.ts`): one mode chip first, the other options after it, the
-//! model and thinking level together in one chip by the send button. Known provider values are localized, booleans
-//! read "Title: On/Off" and toggle in place; every other value keeps the provider's own name.
+//! Runtime model and session option labels for the composer menu.
 
 use super::UiOption;
 
@@ -50,7 +48,23 @@ pub fn category(option: &UiOption) -> &str {
     let (id, name) = (option.id.to_lowercase(), option.name.to_lowercase());
     // Some providers describe these as `other` despite the stable option IDs.
     // Prefer the semantic ID so the composer keeps model and effort together.
-    if id.contains("think") || id.contains("reason") || id.contains("effort") || name.contains("think") || name.contains("reason") {
+    if matches!(
+        id.as_str(),
+        "variant"
+            | "collaboration"
+            | "agent"
+            | "steering"
+            | "follow-up"
+            | "auto-compaction"
+            | "auto-retry"
+    ) {
+        "other"
+    } else if id.contains("think")
+        || id.contains("reason")
+        || id.contains("effort")
+        || name.contains("think")
+        || name.contains("reason")
+    {
         "thinking"
     } else if id.contains("model") || name.contains("model") {
         "model"
@@ -65,7 +79,20 @@ pub fn category(option: &UiOption) -> &str {
 
 pub fn is_permission(option: &UiOption) -> bool {
     let id = option.id.to_ascii_lowercase();
-    category(option) == "mode" || ["sandbox", "permission", "approval"].iter().any(|key| id.contains(key))
+    !is_fast(option) && (id == "reviewer"
+        || category(option) == "mode"
+        || ["sandbox", "permission", "approval"]
+            .iter()
+            .any(|key| id.contains(key)))
+}
+
+/// Fast mode is deliberately kept in the model menu footer. Providers use a
+/// few spellings, so match both the stable id and the displayed title.
+pub fn is_fast(option: &UiOption) -> bool {
+    let id = normalize(&option.id);
+    matches!(id.as_str(), "fast" | "servicetier") || id.ends_with("fastmode")
+        || option.category.eq_ignore_ascii_case("speed")
+        || option.name.eq_ignore_ascii_case("fast mode")
 }
 
 /// `isBooleanOption`: the two-value `true`/`false` contract (or legacy On/Off rows).
@@ -81,13 +108,15 @@ pub fn title(option: &UiOption, zh: bool) -> String {
     let id = option.id.to_lowercase();
     match id.as_str() {
         "model" => copy("Model", "模型"),
-        _ if category(option) == "thinking" => copy("Effort", "强度"),
+        _ if category(option) == "thinking" => copy("Reasoning effort", "推理强度"),
+        "variant" => copy("Model variant", "模型变体"),
+        "agent" => copy("Role", "角色"),
         "collaboration" => copy("Collaboration", "协作模式"),
         "approvalpolicy" => copy("Approval policy", "审批策略"),
         "mode" if option.name.eq_ignore_ascii_case("approval policy") => copy("Approval policy", "审批策略"),
         "sandbox" => copy("Sandbox", "沙箱"),
         "mode" => copy("Permission mode", "权限模式"),
-        "fast" => copy("Fast mode", "快速模式"),
+        _ if is_fast(option) => copy("Fast mode", "快速模式"),
         "reviewer" => copy("Approval reviewer", "审批审查者"),
         "auto-compaction" => copy("Auto-compaction", "自动压缩"),
         "auto-retry" => copy("Auto-retry", "自动重试"),
@@ -151,7 +180,7 @@ pub fn partition(options: &[UiOption]) -> Groups {
 #[cfg(test)]
 mod tests {
     use super::super::UiOption;
-    use super::{category, chip_text, is_boolean, partition, thinking_text, title};
+    use super::{category, chip_text, is_boolean, is_fast, partition, thinking_text, title};
 
     fn option(id: &str, name: &str, value: &str, choices: &[(&str, &str)]) -> UiOption {
         UiOption {
@@ -162,6 +191,7 @@ mod tests {
             kind: String::new(),
             recommended: None,
             choices: choices.iter().map(|(v, n)| (v.to_string(), n.to_string())).collect(),
+            choice_groups: Default::default(),
         }
     }
 
@@ -173,10 +203,13 @@ mod tests {
             option("steering", "Steering mode", "one-at-a-time", &[("one-at-a-time", "One at a time"), ("all", "All")]),
             option("model", "Model", "deepseek-v4-pro", &[("deepseek-v4-pro", "DeepSeek V4 Pro")]),
         ];
-        // Without the runtime's category, "Steering mode" reads as the mode option (the legacy guess, as the desktop).
+        // Legacy Pi catalogues also expose steering under More options.
         let groups = partition(&options);
-        assert_eq!((groups.model, groups.thinking, groups.mode), (Some(3), Some(0), Some(2)));
-        assert_eq!(groups.extras, [1]);
+        assert_eq!(
+            (groups.model, groups.thinking, groups.mode),
+            (Some(3), Some(0), None)
+        );
+        assert_eq!(groups.extras, [1, 2]);
         let mut categorized = options.clone();
         categorized[2].category = "other".into();
         let groups = partition(&categorized);
@@ -201,5 +234,27 @@ mod tests {
         let mut effort = option("reasoning_effort", "Effort", "high", &[("low", "Low"), ("high", "High")]);
         effort.category = "other".into();
         assert_eq!(category(&effort), "thinking");
+    }
+
+    #[test]
+    fn fast_mode_stays_in_the_model_menu_footer() {
+        assert!(is_fast(&option(
+            "fast",
+            "Fast mode",
+            "off",
+            &[("off", "Off"), ("on", "On")]
+        )));
+        assert!(is_fast(&option(
+            "serviceFastMode",
+            "Service tier",
+            "off",
+            &[("off", "Off")]
+        )));
+        assert!(!is_fast(&option(
+            "auto-retry",
+            "Auto-retry",
+            "off",
+            &[("off", "Off")]
+        )));
     }
 }

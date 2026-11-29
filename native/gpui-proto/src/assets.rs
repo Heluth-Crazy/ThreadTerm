@@ -34,6 +34,13 @@ const TILES: &[(&str, &[u8])] = &[
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        // ux2-c / ux2-icons: scope the Lucide weight override to the new chat controls.
+        if let Some(icon_path) = path.strip_prefix("ux2-c/") {
+            return Ok(gpui_kit::assets::AllAssets.load(icon_path)?.map(|bytes| {
+                Cow::Owned(String::from_utf8_lossy(&bytes)
+                    .replace("stroke-width=\"2\"", "stroke-width=\"1.75\"").into_bytes())
+            }));
+        }
         if let Some((_, bytes)) = TILES.iter().find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }

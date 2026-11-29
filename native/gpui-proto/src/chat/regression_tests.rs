@@ -66,6 +66,8 @@ fn retry_reuses_the_exact_payload_and_operation_id() {
         queued: false,
         resume: false,
         operation_id: "same-operation".into(),
+        epoch: 7,
+        uncertain: true,
         error: "transport closed".into(),
     };
     let body = retry_params("session-a", &pending, 7);

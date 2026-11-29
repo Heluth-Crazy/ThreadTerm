@@ -24,10 +24,11 @@ use threadterm_client::protocol::{ChatItem, ChatTurnReview, RuntimeEvent, Sessio
 use threadterm_workbench::View as WbView;
 
 use super::ChatView;
+use super::chat_icon as icon; // ux2-icons
 use crate::island::parse_utc;
 use crate::palette::Palette;
 use crate::store::operation_id;
-use crate::{icon, tile};
+use crate::tile;
 
 /// Desktop docks a 280 px card beside its 920 px message column.
 const CARD_WIDTH: f32 = 280.;
@@ -87,12 +88,18 @@ fn progress_counts(groups: &Groups) -> ProgressCounts {
         failed: groups
             .finished
             .iter()
-            .filter(|delegate| state(delegate) == "failed")
+            .chain(&groups.active)
+            .filter(|delegate| matches!(state(delegate), "failed" | "cancel_failed"))
             .count(),
         running: groups
             .active
             .iter()
-            .filter(|delegate| state(delegate) != "awaiting_user")
+            .filter(|delegate| {
+                matches!(
+                    state(delegate),
+                    "starting" | "running" | "cancelling" | "awaiting_parent"
+                )
+            })
             .count(),
     }
 }
@@ -625,14 +632,15 @@ impl ChatView {
             for delegate in groups
                 .finished
                 .iter()
-                .filter(|delegate| state(delegate) == "failed")
+                .chain(&groups.active)
+                .filter(|delegate| matches!(state(delegate), "failed" | "cancel_failed"))
             {
                 section = section.child(self.delegate_row(delegate, now, cx));
             }
             for delegate in groups
                 .active
                 .iter()
-                .filter(|delegate| state(delegate) != "awaiting_user")
+                .filter(|delegate| !matches!(state(delegate), "awaiting_user" | "cancel_failed"))
             {
                 section = section.child(self.delegate_row(delegate, now, cx));
             }
@@ -820,7 +828,7 @@ impl ChatView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.overview.open = false;
                         if let Some(open) = this.on_review_turn.clone() {
-                            open(review_for_click.clone(), window, cx);
+                            open(review_for_click.clone(), None, window, cx);
                         } else if let Some(on_panel) = this.on_panel.clone() {
                             on_panel(WbView::AgentChanges, window, cx);
                         }
@@ -967,8 +975,15 @@ impl ChatView {
 
         let chip = || {
             let label = if !delegates.is_empty() {
-                let running = progress_counts(&groups).running;
-                if running > 0 {
+                let counts = progress_counts(&groups);
+                let running = counts.running;
+                if counts.failed > 0 {
+                    if zh {
+                        format!("任务进展 · {} 失败", counts.failed)
+                    } else {
+                        format!("Task progress · {} failed", counts.failed)
+                    }
+                } else if running > 0 {
                     if zh {
                         format!("任务进展 · {running} 个进行中")
                     } else {
@@ -991,13 +1006,9 @@ impl ChatView {
                 .role(Role::Button)
                 .aria_label(label.clone())
                 .h(px(26.))
-                // Only the audited Chinese ended-delegates fixture is 96 px;
-                // running and English labels retain their natural chip width.
-                // Do not move this shell-owned anchor.
-                .when(
-                    header && zh && groups.active.is_empty() && !delegates.is_empty(),
-                    |this| this.w(px(96.)).min_w_0(),
-                )
+                .min_w_0()
+                .max_w_full()
+                .overflow_hidden()
                 .pl(px(6.))
                 .pr(px(8.))
                 .rounded(px(6.))
@@ -1037,6 +1048,8 @@ impl ChatView {
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(12.))
                         .text_color(p.text)
                         .child(SharedString::from(label)),
@@ -1044,6 +1057,8 @@ impl ChatView {
                 .when_some(preview.filter(|_| !docked), |this, preview| {
                     this.child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(11.5))
                             .text_color(p.muted)
                             .child(SharedString::from(preview)),
@@ -1420,6 +1435,9 @@ impl ChatView {
         .join("\n");
         div()
             .id(SharedString::from(format!("delegate-{id}")))
+            .accessibility_id(format!("delegate-{id}"))
+            .role(Role::Button)
+            .aria_label(format!("{} · {}", delegate.title, state_text(delegate, zh, now).0))
             .h(px(28.))
             .px(px(4.))
             .rounded(px(6.))
@@ -1672,11 +1690,12 @@ mod tests {
             ),
             delegate("needs", "awaiting_user", "2026-11-27T10:03:00Z", None),
             delegate("fail", "failed", "2026-11-27T09:30:00Z", None),
+            delegate("stop", "cancel_failed", "2026-11-27T09:31:00Z", None),
             delegate("start", "starting", "2026-11-27T10:04:00Z", None),
         ];
         let g = groups(&list);
         let ids: Vec<&str> = g.active.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, ["needs", "quiet", "run", "start"]);
+        assert_eq!(ids, ["needs", "quiet", "stop", "run", "start"]);
         assert_eq!(g.finished.len(), 2);
         assert_eq!(g.badge, 2);
         assert_eq!(g.failed_finished, 1);
@@ -1685,7 +1704,7 @@ mod tests {
             super::ProgressCounts {
                 decisions: 1,
                 delivered: 1,
-                failed: 1,
+                failed: 2,
                 running: 3,
             }
         );

@@ -364,7 +364,6 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.choose_review_scope(ReviewScope::ThisTurn, window, cx);
         if let Some(review) = self.review_surface(window, cx) {
             review.update(cx, |review, cx| {
                 review.select_turn_range(&range.from, &range.to, cx)

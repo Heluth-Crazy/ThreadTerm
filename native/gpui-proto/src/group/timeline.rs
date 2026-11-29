@@ -83,8 +83,10 @@ impl Room {
                             .accessibility_id(format!("chat-{id}"))
                             .role(Role::Button)
                             .aria_label(format!("@{}", m.handle))
+                            .focusable()
+                            .tab_stop(true)
                             .cursor_pointer()
-                            .child(tile(&m.provider, 16., &p))
+                            .child(div().size(px(16.)).relative().top(px(1.)).child(tile(&m.provider, 16., &p)))
                             .child(format!("@{}", m.handle))
                             .on_click(move |_, w, cx| {
                                 let _ = shell.update(cx, |s, cx| s.open_session(id.clone(), w, cx));

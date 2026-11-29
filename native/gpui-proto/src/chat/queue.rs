@@ -379,9 +379,10 @@ impl ChatView {
         Some(
             div()
                 .id("chat-queue")
+                .accessibility_id("chat-queue")
                 .role(Role::Group)
                 .w_full()
-                .max_w(px(760.))
+                .max_w(px(CHAT_COLUMN))
                 .flex_none()
                 .rounded(px(14.))
                 .border_1()

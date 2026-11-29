@@ -148,8 +148,41 @@ pub struct NewSession {
     pending_created: Option<Session>,
     create_receipt: Option<(Value, String)>,
     send_receipt: Option<String>,
+    initial_send_uncertain: bool,
     form: form::FormState,
     options: DraftOptions,
+}
+
+/// A retry may use a new operation identity only when the runtime explicitly
+/// confirms that the original request never entered admission. Transport and
+/// malformed-response failures remain uncertain and must preserve their id.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SendRetryOperation {
+    Reuse,
+    Replace,
+}
+
+/// Shared with the existing-chat retry path. Runtime errors can arrive with a
+/// structured code or only a diagnostic string, depending on the transport.
+pub(crate) fn send_retry_operation(
+    code: Option<&str>,
+    message: &str,
+) -> SendRetryOperation {
+    let known_pre_admission = [
+        "session_read_only_resume_required",
+        "chat_not_open",
+        "stale_lease",
+        "turn_in_progress",
+    ];
+    let detail = message.rsplit_once(" · ").map_or(message, |(_, detail)| detail);
+    let diagnostic = detail.split(':').next().unwrap_or_default().trim();
+    if code.is_some_and(|code| known_pre_admission.contains(&code))
+        || known_pre_admission.contains(&diagnostic)
+    {
+        SendRetryOperation::Replace
+    } else {
+        SendRetryOperation::Reuse
+    }
 }
 
 impl NewSession {
@@ -179,6 +212,7 @@ impl NewSession {
             pending_created: None,
             create_receipt: None,
             send_receipt: None,
+            initial_send_uncertain: false,
             form: form::FormState::default(),
             options: DraftOptions::default(),
         }
@@ -479,6 +513,7 @@ impl NewSession {
                                 form.pending_created = None;
                                 form.create_receipt = None;
                                 form.send_receipt = None;
+                                form.initial_send_uncertain = false;
                                 cx.notify();
                             });
                             let _ = shell.update(cx, |shell, cx| {
@@ -494,11 +529,40 @@ impl NewSession {
                                 }
                             });
                         }
-                        Err(message) => {
+                        Err(InitialChatFailure::SentCleanup(message)) => {
+                            let _ = this.update(cx, |form, cx| {
+                                form.busy = false;
+                                form.pending_created = None;
+                                form.create_receipt = None;
+                                form.send_receipt = None;
+                                form.initial_send_uncertain = false;
+                                cx.notify();
+                            });
+                            let _ = shell.update(cx, |shell, cx| {
+                                shell.created_notices.push((id.clone(), Some(message)));
+                                shell.created_if_picker(picker, visit, id, cx);
+                            });
+                        }
+                        Err(failure) => {
+                            let (message, retry) = failure.into_parts();
+                            let replace = matches!(&retry, Some((code, detail))
+                                if send_retry_operation(code.as_deref(), detail) == SendRetryOperation::Replace);
+                            let uncertain = send_immediately && retry.is_some() && !replace;
+                            let shown_message = if uncertain {
+                                initial_send_unknown(&message, zh)
+                            } else {
+                                message.clone()
+                            };
                             let shown = this.update(cx, |this, cx| {
                                 this.busy = false;
                                 this.pending_created = Some(session);
-                                this.error = Some(message.clone());
+                                // Only an explicit pre-admission rejection can receive a
+                                // fresh operation id. An absent receipt remains unknown.
+                                if replace {
+                                    this.send_receipt = None;
+                                }
+                                this.initial_send_uncertain = uncertain;
+                                this.error = Some(shown_message.clone());
                                 cx.notify();
                             });
                             if shown.is_err()
@@ -511,7 +575,7 @@ impl NewSession {
                                     .unwrap_or(false)
                             {
                                 let _ = shell.update(cx, |shell, cx| {
-                                    shell.created_notices.push((id, Some(message)));
+                                    shell.created_notices.push((id, Some(shown_message)));
                                     cx.notify();
                                 });
                             }
@@ -623,6 +687,22 @@ fn localize_create_error(message: &str, zh: bool) -> String {
     }
 }
 
+enum InitialChatFailure {
+    Retryable(String),
+    SendRejected { code: Option<String>, message: String },
+    SentCleanup(String),
+}
+
+impl InitialChatFailure {
+    fn into_parts(self) -> (String, Option<(Option<String>, String)>) {
+        match self {
+            Self::Retryable(message) => (message, None),
+            Self::SendRejected { code, message } => (message.clone(), Some((code, message))),
+            Self::SentCleanup(message) => (message, None),
+        }
+    }
+}
+
 /// Initializes a freshly-created chat under one lease. A supplied receipt means
 /// the draft is sent. Without one, text stays a recoverable draft.
 async fn initialize_chat(
@@ -634,7 +714,7 @@ async fn initialize_chat(
     default_model: Option<&str>,
     zh: bool,
     cx: &mut AsyncApp,
-) -> Result<(), String> {
+) -> Result<(), InitialChatFailure> {
     let needs_lease = draft.is_some()
         || send_receipt.is_some()
         || !options.selections().is_empty()
@@ -644,7 +724,7 @@ async fn initialize_chat(
     }
     let client = store
         .read_with(cx, |store, _| store.client())
-        .ok_or_else(|| draft_error(DraftError::Disconnected, zh))?;
+        .ok_or_else(|| InitialChatFailure::Retryable(draft_error(DraftError::Disconnected, zh)))?;
     let id = id.to_owned();
     let claim = client
         .request(
@@ -652,36 +732,41 @@ async fn initialize_chat(
             json!({"sessionId": id, "clientId": client.principal}),
         )
         .await
-        .map_err(|error| initial_failure(DraftError::Claim, &error.message, zh))?;
+        .map_err(|error| InitialChatFailure::Retryable(initial_failure(DraftError::Claim, &error.message, zh)))?;
     let epoch = claim
         .get("leaseEpoch")
         .and_then(Value::as_i64)
-        .ok_or_else(|| draft_error(DraftError::Claim, zh))?;
-    let outcome = async {
+        .ok_or_else(|| InitialChatFailure::Retryable(draft_error(DraftError::Claim, zh)))?;
+    let outcome: Result<(), InitialChatFailure> = async {
         let must_connect = send_receipt.is_some()
             || !options.selections().is_empty()
             || default_model.is_some();
         if must_connect {
             store.read_with(cx, |store, _| store.request("chat.connect", json!({"sessionId": id, "leaseEpoch": epoch, "operationId": operation_id(), "resume": false})))
-                .await.map_err(|error| initial_failure(DraftError::Connect, &error.message, zh))?;
+                .await.map_err(|error| InitialChatFailure::Retryable(initial_failure(DraftError::Connect, &error.message, zh)))?;
             if !options.selections().is_empty() {
                 options.apply_after_connect(store, &id, epoch, cx).await
-                    .map_err(|detail| initial_failure(DraftError::Options, &detail, zh))?;
+                    .map_err(|detail| InitialChatFailure::Retryable(initial_failure(DraftError::Options, &detail, zh)))?;
             }
             if let Some(model) = default_model {
-                apply_default_model(&client, &id, epoch, model, zh, cx).await?;
+                apply_default_model(&client, &id, epoch, model, zh, cx)
+                    .await
+                    .map_err(InitialChatFailure::Retryable)?;
             }
         }
         match (draft.filter(|text| !text.is_empty()), send_receipt) {
             (Some(text), Some(receipt)) => {
                 let sent = store.read_with(cx, |store, _| store.request("chat.send", json!({"sessionId": id, "text": text, "leaseEpoch": epoch, "operationId": receipt}))).await;
                 if let Err(error) = sent {
-                    return Err(initial_failure(DraftError::Send, &error.message, zh));
+                    return Err(InitialChatFailure::SendRejected {
+                        code: error.code,
+                        message: initial_failure(DraftError::Send, &error.message, zh),
+                    });
                 }
                 clear_matching_initial_draft(store, &id, text, epoch, cx).await;
             }
             (Some(text), None) => save_initial_draft(store, &id, text, epoch, cx).await
-                .map_err(|detail| initial_failure(DraftError::Save, &detail, zh))?,
+                .map_err(|detail| InitialChatFailure::Retryable(initial_failure(DraftError::Save, &detail, zh)))?,
             _ => {}
         }
         Ok(())
@@ -703,7 +788,12 @@ async fn initialize_chat(
         return Err(error);
     }
     if release.is_err() {
-        return Err(draft_error(DraftError::Release, zh));
+        let message = draft_error(DraftError::Release, zh);
+        return Err(if send_receipt.is_some() {
+            InitialChatFailure::SentCleanup(message)
+        } else {
+            InitialChatFailure::Retryable(message)
+        });
     }
     Ok(())
 }
@@ -757,6 +847,14 @@ async fn clear_matching_initial_draft(
 
 fn initial_failure(kind: DraftError, detail: &str, zh: bool) -> String {
     format!("{} · {}", draft_error(kind, zh), detail)
+}
+
+fn initial_send_unknown(detail: &str, zh: bool) -> String {
+    if zh {
+        format!("首条消息的结果未知，草稿已保留。请打开空白聊天后检查草稿。 · {detail}")
+    } else {
+        format!("The first message outcome is unknown. Its draft was kept. Open the blank chat to review it. · {detail}")
+    }
 }
 
 // ux-w4: only set an option actually advertised by this new agent connection.
@@ -892,6 +990,14 @@ pub(crate) fn availability(
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        DraftScope, availability, creation_cwd, draft_title, read_last_draft_scope,
+        resolve_draft_scope, save_last_draft_scope, send_retry_operation, should_open_created,
+        valid_provider_command, SendRetryOperation,
+    };
+    use serde_json::json;
+    use threadterm_client::protocol::ProviderCapability;
+
     #[test]
     fn pasted_text_respects_utf16_limits_at_character_boundaries() {
         assert_eq!(super::limited_input("你🙂a", 4), None);
@@ -899,12 +1005,53 @@ mod tests {
         assert_eq!(super::limited_input("你🙂a", 2), Some("你"));
     }
 
-    use super::{
-        DraftScope, availability, creation_cwd, draft_title, read_last_draft_scope,
-        resolve_draft_scope, save_last_draft_scope, should_open_created, valid_provider_command,
-    };
-    use serde_json::json;
-    use threadterm_client::protocol::ProviderCapability;
+    #[test]
+    fn retry_replaces_an_operation_only_after_known_pre_admission_rejection() {
+        for code in [
+            "session_read_only_resume_required",
+            "chat_not_open",
+            "stale_lease",
+            "turn_in_progress",
+        ] {
+            assert_eq!(
+                send_retry_operation(Some(code), "runtime rejected request"),
+                SendRetryOperation::Replace,
+                "{code}",
+            );
+        }
+        assert_eq!(
+            send_retry_operation(None, "transport closed before a receipt"),
+            SendRetryOperation::Reuse,
+        );
+        assert_eq!(
+            send_retry_operation(None, "The first message was not sent. It was saved as a draft. · stale_lease"),
+            SendRetryOperation::Replace,
+        );
+        assert_eq!(
+            send_retry_operation(Some("operation_conflict"), "operationId was already used with different parameters"),
+            SendRetryOperation::Reuse,
+        );
+        assert_eq!(
+            send_retry_operation(None, "delivery acknowledgement lost after stale_lease"),
+            SendRetryOperation::Reuse,
+        );
+        assert!(super::initial_send_unknown("operation_conflict", true).contains("结果未知"));
+    }
+
+    #[test]
+    fn initial_chat_failures_distinguish_retryable_send_and_cleanup_paths() {
+        let (message, send) = super::InitialChatFailure::Retryable("connect failed".into()).into_parts();
+        assert_eq!(message, "connect failed");
+        assert!(send.is_none());
+
+        let (message, send) = super::InitialChatFailure::SendRejected {
+            code: Some("stale_lease".into()),
+            message: "send rejected".into(),
+        }
+        .into_parts();
+        assert_eq!(message, "send rejected");
+        assert_eq!(send, Some((Some("stale_lease".into()), "send rejected".into())));
+    }
 
     #[test]
     fn saved_model_must_be_advertised_for_this_connection() {
