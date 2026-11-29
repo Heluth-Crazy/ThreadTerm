@@ -67,6 +67,16 @@ impl Dialog {
             let _ = other;
         }
         let native = note["native"] == true;
+        let notifications_required = tr(
+            zh,
+            "启用系统通知后可使用以下选项。",
+            "Turn on system notifications to use the options below.",
+        );
+        let island_notifications_required = tr(
+            zh,
+            "启用系统通知后可使用此选项。",
+            "Turn on system notifications to use this option.",
+        );
         let mut switch =
             |id: &str, cn: &str, en: &str, default: bool, enabled: bool, cx: &mut Context<Self>| {
                 let on = note[id].as_bool().unwrap_or(default);
@@ -76,18 +86,19 @@ impl Dialog {
                 row()
                     .min_h(px(42.))
                     .child(name.to_owned())
-                    .child(self.settings_toggle(
-                        id,
-                        name,
-                        on,
-                        json!({"notifications":next}),
-                        enabled,
-                        cx,
-                    ))
+                    .child(
+                        self.settings_toggle(id, name, on, json!({"notifications":next}), enabled, cx)
+                            .when(!enabled, |toggle| toggle.aria_description(island_notifications_required)),
+                    )
             };
         let notifications=card(p).child(labels(tr(zh,"通知","Notifications"),tr(zh,"ThreadTerm 在后台时显示；点击通知会打开对应会话。你在 ThreadTerm 里时，由待处理和应用内提醒告诉你。","Shown while ThreadTerm is in the background; click one to open its session. While you are in ThreadTerm, the inbox and in-app banners tell you instead."),p))
             .child(switch("native","允许系统通知","Allow system notifications",false,true,cx))
             .child(mac::inset_separator(p.into()))
+            .when(!native, |card| card.child(hint(notifications_required, p)
+                .id("notification-prerequisite")
+                .accessibility_id("notification-prerequisite")
+                .role(Role::Label)
+                .aria_label(notifications_required)))
             .child(switch("attention","需要你处理（批准、等待、失败）","Needs your attention (approvals, waiting, failures)",true,native,cx))
             .child(mac::inset_separator(p.into()))
             .child(switch("completed","完成（回复、终端结束）","Finished (replies, ended terminals)",true,native,cx))
@@ -100,6 +111,11 @@ impl Dialog {
         let island=card(p).child(labels(tr(zh,"任务岛","Task island"),tr(zh,"ThreadTerm 在后台时，在屏幕顶部显示运行中和需要你处理的任务。","While ThreadTerm is in the background, the top of the screen shows what is running and what needs you."),p))
             .child(switch("island","任务岛","Task island",true,true,cx)).child(mac::inset_separator(p.into())).child(switch("islandAlert","需要你处理时展开提醒","Expand when something needs you",true,true,cx))
             .child(mac::inset_separator(p.into()))
+            .when(!native, |card| card.child(hint(island_notifications_required, p)
+                .id("island-notification-prerequisite")
+                .accessibility_id("island-notification-prerequisite")
+                .role(Role::Label)
+                .aria_label(island_notifications_required)))
             .child(switch("islandToasts","任务岛显示时也弹出系统通知","Also show system notifications while the island is on",false,native,cx))
             .child(mac::inset_separator(p.into()))
             .child(switch("taskbarBadge","任务栏图标显示运行和待处理状态","Show running and needs-you on the taskbar icon",true,true,cx));

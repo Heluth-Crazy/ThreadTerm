@@ -158,6 +158,7 @@ impl Dialog {
     ) -> Stateful<Div> {
         let highlighted = self.target_is(id);
         let anchor = self.scroll_anchor(id);
+        let interactive = enabled && !self.saving;
         toggle(id.to_owned(), label.to_owned(), on, self.p)
             .anchor_scroll(Some(anchor))
             // The desktop switch control is 24 px tall. Together with the
@@ -169,8 +170,8 @@ impl Dialog {
                     .border_2()
                     .border_color(self.p.primary)
             })
-            .when(!enabled || self.saving, |d| d.opacity(0.45))
-            .when(enabled && !self.saving, |d| {
+            .when(!interactive, |d| d.opacity(0.45).cursor_default().tab_stop(false))
+            .when(interactive, |d| {
                 d.on_click(cx.listener(move |s, _, _, cx| s.patch(patch.clone(), cx)))
             })
     }
@@ -205,11 +206,22 @@ impl Dialog {
         let popup_index = self.popup_index.min(options.len().saturating_sub(1));
         let trigger_focus = self.popup_trigger_focus(&id, cx);
         let popup_focus = self.popup_focus.clone();
+        let tokens: mac::Tokens = p.into();
+        let control = div()
+            .id(SharedString::from(id.clone()))
+            .accessibility_id(id.clone())
+            .role(Role::Button)
+            .tab_stop(true)
+            .aria_label(active.clone())
+            .child(active);
         div()
             .relative()
             .flex_none()
             .child(
-                button(id.clone(), active, p)
+                mac::style_button(control, tokens, mac::ButtonKind::Default)
+                    .border_color(tokens.hairline())
+                    .px(px(10.))
+                    .text_size(px(12.))
                     .track_focus(&trigger_focus)
                     .anchor_scroll(Some(anchor))
                     .gap(px(8.))

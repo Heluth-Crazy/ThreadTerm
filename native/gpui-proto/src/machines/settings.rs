@@ -92,6 +92,7 @@ impl Render for Computers {
             );
         if enabled {
             let policy = row(p)
+                .px_0()
                 .child(labels(
                     t(
                         "Only accept devices on my Tailscale network",
@@ -124,6 +125,7 @@ impl Render for Computers {
                 )
             };
             let cross_network = row(p)
+                .px_0()
                 .child(labels(t("Connect across networks", "跨网络连接"), Some(across_hint), p))
                 .child(toggle("machine-across",t("Cross-network connections","跨网络连接"),across,p)
                     .when(tailscale, |button| button.opacity(0.45))
