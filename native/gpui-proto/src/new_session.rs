@@ -10,6 +10,21 @@ use crate::shell::Shell;
 use crate::store::{Store, operation_id};
 use crate::{icon, tile};
 
+// ux-stub: W3 owns the new-session draft.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DraftScope {
+    pub machine: Option<String>,
+    pub project_id: Option<String>,
+    pub worktree_path: Option<String>,
+    pub agent: Option<String>,
+}
+
+impl Shell {
+    pub fn open_new_draft(&mut self, scope: DraftScope, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_landing_draft(scope, window, cx);
+    }
+}
+
 /// runtime.snapshot deliberately returns an empty provider list while its shared capability
 /// probe runs. Keep the first Workbench usable without delaying the rest of the catalogue.
 pub(crate) fn await_provider_detection(client: threadterm_client::Client, cx: &mut Context<Store>) {

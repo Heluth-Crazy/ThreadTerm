@@ -772,6 +772,7 @@ impl Dialog {
     fn activate(&mut self, id: &'static str, cx: &mut Context<Self>) {
         if id != self.tab {
             self.end_colors(cx);
+            self.body_scroll.set_offset(Default::default());
         }
         let id = match id {
             "plugins" => "tools",
@@ -1071,6 +1072,7 @@ impl Dialog {
             return;
         }
         self.data_page_offset = Some(self.body_scroll.offset());
+        self.body_scroll.set_offset(Default::default());
         self.usage_detail = true;
         self.search_target = None;
         self.search_flash = None;
@@ -1150,12 +1152,12 @@ impl Render for Dialog {
             "usage" => {
                 let p = self.p;
                 column()
-                    .child(self.archive_preferences(zh, cx))
                     .child(
                         div()
                             .id("settings-usage-open")
                             .accessibility_id("settings-usage-open")
                             .role(Role::Button)
+                            .aria_label(tr(zh, "用量", "Usage"))
                             .tab_stop(true)
                             .cursor_pointer()
                             .rounded(px(8.))
@@ -1188,6 +1190,7 @@ impl Render for Dialog {
                             )
                             .child(icon("chevron-right", 15., p.muted)),
                     )
+                    .child(self.archive_preferences(zh, cx))
                     .child(self.data(zh, w, cx))
             }
             _ => self.appearance(zh, w, cx),
@@ -1417,13 +1420,15 @@ impl Render for Dialog {
                     div()
                         .id("settings-usage-breadcrumb")
                         .accessibility_id("settings-usage-breadcrumb")
+                        .role(Role::Label)
+                        .aria_label(tr(zh, "用量", "Usage"))
                         .child(tr(zh, "用量", "Usage")),
                 );
         } else {
             header_title = header_title.child(title);
         }
         let viewport = w.viewport_size();
-        div()
+        crate::fade_overlay("settings-open", div()
             .id("settings-scrim")
             .occlude()
             .absolute()
@@ -1609,7 +1614,7 @@ impl Render for Dialog {
                                 .child(div().flex_1().min_h_0().child(wb)),
                         )
                     }),
-            )
+            ))
     }
 }
 

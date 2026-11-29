@@ -93,6 +93,16 @@ fn toolbar_tip(button: Stateful<Div>, text: &'static str, _p: Palette) -> Statef
 
 // ── Small building blocks ────────────────────────────────────────────────────────────────────────
 
+// ux-w4: opening overlays remain interactive throughout the fade.
+pub(crate) fn fade_overlay<E: IntoElement + Styled + 'static>(
+    id: &'static str,
+    overlay: E,
+) -> impl IntoElement {
+    overlay.with_animation(id, Animation::new(std::time::Duration::from_millis(120)), |element, progress| {
+        element.opacity(progress)
+    })
+}
+
 pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
     svg()
         .path(SharedString::from(format!("icons/{name}.svg")))
@@ -227,8 +237,8 @@ fn main() {
 
     gpui_kit::application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
-        // Ctrl K opens the command palette from anywhere in the window (`App.tsx`).
-        cx.bind_keys([KeyBinding::new("ctrl-k", shell::OpenCommand, None)]);
+        // Leave text editing and terminal control sequences with their focused control.
+        cx.bind_keys([KeyBinding::new("ctrl-k", shell::OpenCommand, Some("!Input && !Terminal"))]); // ux-w4
         apply_theme(&palette, cx);
         if island {
             island::open(island_demo, cx);

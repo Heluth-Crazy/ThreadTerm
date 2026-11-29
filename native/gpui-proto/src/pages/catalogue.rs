@@ -1158,7 +1158,7 @@ impl TerminalsPage {
                         .child(div().flex_1().min_w_0().truncate().child(option.label)),
                 );
             }
-            button = button.child(deferred(menu).with_priority(3));
+            button = button.child(deferred(crate::fade_overlay("catalogue-filter-open", menu)).with_priority(3));
         }
         button.into_any_element()
     }
@@ -1246,7 +1246,7 @@ impl TerminalsPage {
                 let _ = page.update(cx, |page, cx| page.toggle_history(window, cx));
             }),
         );
-        Some(deferred(menu).with_priority(4).into_any_element())
+        Some(deferred(crate::fade_overlay("catalogue-menu-open", menu)).with_priority(4).into_any_element())
     }
 
     fn render_card_menu(&self, session: &Session, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1408,7 +1408,7 @@ impl TerminalsPage {
                 }
             }),
         );
-        Some(deferred(menu).with_priority(4).into_any_element())
+        Some(deferred(crate::fade_overlay("catalogue-menu-open", menu)).with_priority(4).into_any_element())
     }
 
     fn render_inspector(

@@ -1134,6 +1134,12 @@ impl Shell {
 
     /// One of the shell's popovers, menus or dialogs is open. The browser's page (a child window, drawn above GPUI)
     /// hides meanwhile, or it would cover them.
+    // ux-stub: W2 also uses this guard for the session header's shortcuts.
+    fn shortcut_belongs_to_control(&self, window: &Window, cx: &App) -> bool {
+        window.context_stack().iter().any(|context| context.contains("Input") || context.contains("Terminal"))
+            || self.browser.as_ref().is_some_and(|(browser, _)| browser.read(cx).page_has_focus())
+    }
+
     fn covered(&self) -> bool {
         self.settings_dialog.is_some() || self.menu.is_some()
             || self.dialog.is_some()
@@ -1414,6 +1420,7 @@ impl Render for Shell {
             .child(div().flex_1().min_h_0().child(body)).into_any_element();
         let primary = if on_session { self.workspace_body(primary, window, cx) } else { primary };
         self.panel_width.track(div(), workspace_width, |s: &mut Shell| &mut s.panel_width, cx)
+            .key_context("ThreadTerm") // ux-w4: provides a shortcut context even on a plain page.
             .relative()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.remember_focus(window, cx);
@@ -1445,7 +1452,17 @@ impl Render for Shell {
             .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, _, _| {
                 if !e.modifiers.control { this.mru.finish_cycle(); }
             }))
-            .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
+                // ux-stub: W2 handles the browser shortcut alongside its header actions.
+                let mods = event.keystroke.modifiers;
+                if event.keystroke.key == "/" && mods.control && mods.alt && !mods.shift && !mods.platform
+                    && s.page == Page::Session && s.catalogue_scope.is_none() && s.active.is_some()
+                    && !s.covered() && !s.shortcut_belongs_to_control(window, cx)
+                {
+                    s.open_content(content::Content::Browser, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" && (s.group_overlay.is_some() || s.picker.is_some()) {
                     s.close_picker(cx);
                 }
@@ -1455,7 +1472,13 @@ impl Render for Shell {
             .font(crate::ui_font())
             .text_color(p.text)
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &OpenCommand, window, cx| { if this.settings_dialog.is_none() && this.picker.is_none() && this.session_picker.is_none() { this.open_command(window, cx); } }))
+            .on_action(cx.listener(|this, _: &OpenCommand, window, cx| { // ux-w4
+                if this.covered() || this.shortcut_belongs_to_control(window, cx) {
+                    cx.propagate();
+                } else {
+                    this.open_command(window, cx);
+                }
+            }))
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
                 this.remember_focus(window, cx);
                 if let Some((browser, _)) = &this.browser {

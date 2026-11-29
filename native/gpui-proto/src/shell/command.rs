@@ -6,13 +6,13 @@
 //! rows never move under the pointer. Design Mode follows the availability of a browser annotation host.
 
 use std::collections::HashMap;
-use std::time::SystemTime;
 
+use super::sidebar_views::SidebarView;
+use crate::new_session::DraftScope;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use threadterm_client::protocol::Session;
-use threadterm_workbench::View as WbView;
+use threadterm_client::protocol::{Session, group::GroupSummary};
 
 use super::{Page, Shell};
 use crate::{icon, sidebar};
@@ -29,7 +29,8 @@ enum Action {
     Terminals,
     Inbox,
     Settings,
-    Panel(WbView),
+    Sidebar(SidebarView),
+    SearchMessages(String),
     Browser,
     Project(String),
     Session(String),
@@ -51,44 +52,42 @@ pub struct Command {
     active: usize,
     /// Keeps keyboard selection in the scrollable result viewport.
     results_scroll: ScrollHandle,
-    /// Session order captured on open (`paletteOrder`): live sessions by activity, then the rest newest first.
+    /// Visited sessions first, then recency. The order is fixed when opened.
     order: HashMap<String, usize>,
     _sub: Subscription,
 }
 
-fn time(text: &str) -> u64 {
-    crate::island::parse_utc(text)
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn time(text: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(text).ok()
 }
 
-/// `paletteOrder`: live sessions first (needing you, then working, then the rest, newest first), then ended ones.
-fn order(sessions: &[Session]) -> HashMap<String, usize> {
-    let rank = |s: &Session| match sidebar::attention(s) {
-        "needs" => 0,
-        "running" => 1,
-        _ => 2,
-    };
-    let (mut live, mut rest): (Vec<&Session>, Vec<&Session>) = sessions
+/// Freeze the ranking for the lifetime of the palette. A new runtime event can
+/// update a label without moving the row the user is selecting.
+pub(super) fn recent_session_ids(
+    sessions: &[Session],
+    groups: &[GroupSummary],
+    recent: &[String],
+) -> Vec<String> {
+    let mut rows: Vec<_> = sessions
         .iter()
-        .filter(|s| s.code_review.is_none())
-        .partition(|s| !s.archived && !sidebar::ended(s));
-    live.sort_by(|a, b| {
-        rank(a)
-            .cmp(&rank(b))
-            .then(time(&b.updated_at).cmp(&time(&a.updated_at)))
+        .filter(|s| s.code_review.is_none() && s.group.is_none())
+        .map(|s| (s.id.clone(), time(&s.updated_at)))
+        .chain(
+            groups
+                .iter()
+                .map(|g| (crate::group::tab_key(&g.id), time(&g.updated_at))),
+        )
+        .collect();
+    rows.sort_by(|(a, at), (b, bt)| {
+        let rank = |id| {
+            recent
+                .iter()
+                .position(|key| key == id)
+                .unwrap_or(usize::MAX)
+        };
+        rank(a).cmp(&rank(b)).then(bt.cmp(at)).then(a.cmp(b))
     });
-    rest.sort_by(|a, b| {
-        time(&b.updated_at)
-            .cmp(&time(&a.updated_at))
-            .then(a.id.cmp(&b.id))
-    });
-    live.into_iter()
-        .chain(rest)
-        .enumerate()
-        .map(|(at, s)| (s.id.clone(), at))
-        .collect()
+    rows.into_iter().map(|(id, _)| id).collect()
 }
 
 impl Shell {
@@ -99,11 +98,12 @@ impl Shell {
         let zh = self.zh;
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(if zh {
-                "搜索命令、项目、会话，或切换终端…"
+                "搜索会话和命令…"
             } else {
-                "Search commands, projects, sessions, or switch terminals…"
+                "Search sessions and commands…"
             })
         });
+        self.remember_focus(window, cx);
         input.update(cx, |input, cx| input.focus(window, cx));
         let sub =
             cx.subscribe_in(
@@ -121,11 +121,16 @@ impl Shell {
                     _ => {}
                 },
             );
+        self.notifications_open = false;
         self.command = Some(Command {
             input,
             active: 0,
             results_scroll: ScrollHandle::new(),
-            order: order(&self.sessions),
+            order: recent_session_ids(&self.sessions, &self.groups, &self.recent_sessions)
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| (id, i))
+                .collect(),
             _sub: sub,
         });
         cx.notify();
@@ -139,7 +144,7 @@ impl Shell {
     fn entries(&self, cx: &App) -> Vec<Entry> {
         let zh = self.zh;
         let t = |en: &'static str, cn: &'static str| if zh { cn } else { en };
-        let unread = self.inbox;
+        let pending = self.store.read(cx).pending_count();
         let mut out = vec![
             Entry {
                 key: "browser:design-mode".into(),
@@ -154,8 +159,8 @@ impl Shell {
             Entry {
                 key: "new".into(),
                 group: t("Actions", "动作"),
-                label: t("New terminal", "新建终端").into(),
-                detail: t("Create a session", "创建后直达会话").into(),
+                label: t("New session", "新会话").into(),
+                detail: t("Start a draft", "打开会话草稿").into(),
                 glyph: "plus",
                 provider: None,
                 tone: None,
@@ -174,7 +179,7 @@ impl Shell {
             Entry {
                 key: "all".into(),
                 group: t("Actions", "动作"),
-                label: t("All terminals", "打开所有终端").into(),
+                label: t("All sessions", "全部会话").into(),
                 detail: t("Browse sessions", "查找会话与记录").into(),
                 glyph: "square-terminal",
                 provider: None,
@@ -184,11 +189,11 @@ impl Shell {
             Entry {
                 key: "inbox".into(),
                 group: t("Actions", "动作"),
-                label: t("Open inbox", "打开待处理队列").into(),
+                label: t("Needs me", "需要我").into(),
                 detail: if zh {
-                    format!("{unread} 项")
+                    format!("{pending} 项")
                 } else {
-                    format!("{unread} unread")
+                    format!("{pending} pending")
                 },
                 glyph: "inbox",
                 provider: None,
@@ -206,59 +211,46 @@ impl Shell {
                 action: Action::Settings,
             },
         ];
-        if self.active.is_some() {
-            for (key, label, detail, glyph, view) in [
-                (
-                    "files",
-                    t("Files", "文件"),
-                    t("Browse the workspace", "浏览工作区文件"),
-                    "folder",
-                    WbView::Files,
-                ),
-                (
-                    "search",
-                    t("Search in files", "在文件中搜索"),
-                    "",
-                    "search",
-                    WbView::Search,
-                ),
-                (
-                    "scm",
-                    t("Source Control", "源代码管理"),
-                    "",
-                    "git-branch",
-                    WbView::SourceControl,
-                ),
-                (
-                    "changes",
-                    t("Agent changes", "Agent 改动"),
-                    t("Review changes since checkpoints", "审查检查点以来的改动"),
-                    "file-diff",
-                    WbView::AgentChanges,
-                ),
-            ] {
-                out.push(Entry {
-                    key: format!("workbench:{key}"),
-                    group: t("Workspace", "工作区"),
-                    label: label.into(),
-                    detail: detail.into(),
-                    glyph,
-                    provider: None,
-                    tone: None,
-                    action: Action::Panel(view),
-                });
-            }
+        for (key, label, shortcut, glyph, view) in [
+            (
+                "files",
+                t("Files", "文件"),
+                "Ctrl+Shift+E",
+                "folder",
+                SidebarView::Files,
+            ),
+            (
+                "search",
+                t("Search files", "搜索文件"),
+                "Ctrl+Shift+F",
+                "search",
+                SidebarView::Search,
+            ),
+            ("git", "Git", "Ctrl+Shift+G", "git-branch", SidebarView::Git),
+        ] {
+            out.push(Entry {
+                key: format!("workbench:{key}"),
+                group: t("Sidebar", "侧栏"),
+                label: label.into(),
+                detail: shortcut.into(),
+                glyph,
+                provider: None,
+                tone: None,
+                action: Action::Sidebar(view),
+            });
         }
-        out.push(Entry {
-            key: "browser".into(),
-            group: t("Workspace", "工作区"),
-            label: t("Browser", "浏览器").into(),
-            detail: t("Open web pages in the side panel", "在侧栏打开网页").into(),
-            glyph: "globe",
-            provider: None,
-            tone: None,
-            action: Action::Browser,
-        });
+        if self.active.is_some() {
+            out.push(Entry {
+                key: "browser".into(),
+                group: t("Actions", "动作"),
+                label: t("Open browser…", "打开浏览器…").into(),
+                detail: "Ctrl+Alt+/".into(),
+                glyph: "globe",
+                provider: None,
+                tone: None,
+                action: Action::Browser,
+            });
+        }
         for project in &self.projects {
             out.push(Entry {
                 key: format!("project:{}", project.id),
@@ -271,10 +263,15 @@ impl Shell {
                 action: Action::Project(project.id.clone()),
             });
         }
-        for group in &self.store.read(cx).groups {
+        let store = self.store.read(cx);
+        for group in store
+            .groups
+            .iter()
+            .filter(|group| store.group_page_visibility(group) != "removed")
+        {
             out.push(Entry {
                 key: format!("group:{}", group.id),
-                group: t("Group chats", "群聊"),
+                group: t("Sessions", "会话"),
                 label: group.title.clone(),
                 detail: t("Group chat", "群聊").into(),
                 glyph: "users",
@@ -286,16 +283,10 @@ impl Shell {
         let Some(command) = self.command.as_ref() else {
             return out;
         };
-        let mut sessions: Vec<&Session> = self
-            .sessions
-            .iter()
-            .filter(|s| s.code_review.is_none())
-            .collect();
-        let at = |s: &Session| command.order.get(&s.id).copied().unwrap_or(usize::MAX);
-        sessions.sort_by(|a, b| {
-            at(a)
-                .cmp(&at(b))
-                .then(time(&b.created_at).cmp(&time(&a.created_at)))
+        let sessions = self.sessions.iter().filter(|s| {
+            s.code_review.is_none()
+                && s.group.is_none()
+                && self.store.read(cx).page_visibility(s) != "removed"
         });
         let providers = &self.store.read(cx).providers;
         let (needs, failed) = (Hsla::from(rgb(0xff9f0a)), Hsla::from(rgb(0xff453a)));
@@ -348,17 +339,25 @@ impl Shell {
                 action: Action::Session(session.id.clone()),
             });
         }
-        // The desktop puts the contextual workspace commands before global
-        // navigation. It keeps keyboard selection stable because the command
-        // order is captured before filtering.
-        out.sort_by_key(|entry| match entry.group {
-            "浏览器" | "Browser" => 0,
-            "工作区" | "Workspace" => 1,
-            "动作" | "Actions" => 2,
-            "项目" | "Projects" => 3,
-            "群聊" | "Group chats" => 4,
-            "会话" | "Sessions" => 5,
-            _ => 6,
+        out.sort_by_key(|entry| match &entry.action {
+            Action::Session(id) => (0, command.order.get(id).copied().unwrap_or(usize::MAX)),
+            Action::Group(id) => (
+                0,
+                command
+                    .order
+                    .get(&crate::group::tab_key(id))
+                    .copied()
+                    .unwrap_or(usize::MAX),
+            ),
+            Action::NewSession
+            | Action::Inbox
+            | Action::Terminals
+            | Action::NewGroup
+            | Action::Settings
+            | Action::Browser => (1, 0),
+            Action::Sidebar(_) => (2, 0),
+            Action::Project(_) => (3, 0),
+            Action::DesignMode | Action::SearchMessages(_) => (4, 0),
         });
         out
     }
@@ -368,23 +367,65 @@ impl Shell {
         let Some(command) = self.command.as_ref() else {
             return Vec::new();
         };
-        let query = command.input.read(cx).value().trim().to_lowercase();
-        let mut sessions = 0;
-        self.entries(cx)
+        let raw_query = command.input.read(cx).value();
+        let raw_query = raw_query.trim();
+        let query = raw_query.to_lowercase();
+        let mut recent_count = 0;
+        let mut rows: Vec<_> = self
+            .entries(cx)
             .into_iter()
-            .filter(|e| {
-                format!("{} {} {}", e.label, e.detail, e.group)
+            .filter_map(|mut entry| {
+                if raw_query.is_empty() {
+                    if matches!(&entry.action, Action::Group(_) | Action::Session(_)) {
+                        let store = self.store.read(cx);
+                        let eligible = match &entry.action {
+                            Action::Session(id) => store.catalogue_session(store.session(id)?),
+                            Action::Group(id) => store
+                                .groups
+                                .iter()
+                                .find(|group| &group.id == id)
+                                .is_some_and(|group| store.catalogue_group(group)),
+                            _ => unreachable!(),
+                        };
+                        if !eligible {
+                            return None;
+                        }
+                        if recent_count >= 5 {
+                            return None;
+                        }
+                        recent_count += 1;
+                        entry.group = if self.zh {
+                            "最近会话"
+                        } else {
+                            "Recent sessions"
+                        };
+                    }
+                } else if !format!("{} {} {}", entry.label, entry.detail, entry.group)
                     .to_lowercase()
                     .contains(&query)
-            })
-            .filter(|e| {
-                if !query.is_empty() || !e.key.starts_with("session:") {
-                    return true;
+                {
+                    return None;
                 }
-                sessions += 1;
-                sessions <= 5
+                Some(entry)
             })
-            .collect()
+            .collect();
+        if !raw_query.is_empty() {
+            rows.push(Entry {
+                key: "search-messages".into(),
+                group: if self.zh { "正文" } else { "Messages" },
+                label: if self.zh {
+                    format!("在全部会话中搜索正文「{raw_query}」")
+                } else {
+                    format!("Search all session messages for “{raw_query}”")
+                },
+                detail: String::new(),
+                glyph: "search",
+                provider: None,
+                tone: None,
+                action: Action::SearchMessages(raw_query.to_owned()),
+            });
+        }
+        rows
     }
 
     fn run_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
@@ -394,23 +435,35 @@ impl Shell {
             return;
         }
         self.command = None;
+        // These commands navigate to a new surface. Escape still returns to the
+        // opener, while a completed command leaves focus at its destination.
+        if !matches!(action, Action::Settings | Action::NewGroup) {
+            self.previous_focus = None;
+            self.overlay_visible = false;
+            self.focus.focus(window, cx);
+        }
         match action {
             Action::DesignMode => unreachable!(),
-            Action::NewSession => self.new_chat(window, cx),
+            Action::NewSession => self.open_new_draft(DraftScope::default(), window, cx),
             Action::NewGroup => self.start_group(None, None, window, cx),
             Action::Group(id) => self.open_group(&id, window, cx),
             Action::Terminals => self.show_page(Page::Terminals, window, cx),
             Action::Inbox => self.show_page(Page::Inbox, window, cx),
             Action::Settings => self.open_settings("appearance", window, cx),
-            Action::Panel(view) => {
-                if self.panel_view(cx) != Some(view) {
-                    self.toggle_panel(view, window, cx);
+            Action::Sidebar(view) => self.show_sidebar_view(view, window, cx),
+            Action::SearchMessages(query) => {
+                self.show_page(Page::Terminals, window, cx);
+                if let Some(page) = &self.terminals_page {
+                    page.update(cx, |page, cx| page.search_all_sessions(query, window, cx));
                 }
             }
             Action::Browser => {
-                if !self.browser_open {
-                    self.toggle_browser(window, cx);
+                if self.page != Page::Session || self.catalogue_scope.is_some() {
+                    if let Some(session) = self.active.clone() {
+                        self.open_session(session, window, cx);
+                    }
                 }
+                self.open_content(super::content::Content::Browser, window, cx);
             }
             // A project: show it in the sidebar and open its most recent session.
             Action::Project(id) => {
@@ -472,6 +525,8 @@ impl Shell {
         let zh = self.zh;
         let rows = self.visible(cx);
         let active = command.active.min(rows.len().saturating_sub(1));
+        let selection_bg: Hsla = rgb(if p.dark { 0x243b55 } else { 0xe8f1ff }).into();
+        let selection_fg: Hsla = rgb(if p.dark { 0xd9e9ff } else { 0x173b64 }).into();
         let mut list = div()
             .id("command-results")
             .accessibility_id("command-results")
@@ -516,7 +571,13 @@ impl Shell {
                     .role(Role::ListBoxOption)
                     .focusable(false)
                     .disabled(disabled)
-                    .when(disabled, |row| row.aria_description(if zh { "此浏览器不支持设计模式。" } else { "Design Mode is unavailable in this browser." }))
+                    .when(disabled, |row| {
+                        row.aria_description(if zh {
+                            "此浏览器不支持设计模式。"
+                        } else {
+                            "Design Mode is unavailable in this browser."
+                        })
+                    })
                     .aria_selected(selected)
                     .when(selected, |row| row.aria_active_descendant())
                     .aria_label(name)
@@ -529,9 +590,14 @@ impl Shell {
                     .gap(px(10.))
                     .when(!disabled, |b| b.cursor_pointer())
                     .when(disabled, |b| b.opacity(0.5))
-                    .when(selected, |this| {
-                        this.bg(p.primary).text_color(rgb(0xffffff))
+                    .border_l_2()
+                    .border_color(transparent_black())
+                    .when(selected, |row| {
+                        row.bg(selection_bg)
+                            .border_color(p.primary)
+                            .text_color(selection_fg)
                     })
+                    .active(move |style| style.bg(p.fill_selected))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered
                             && let Some(command) = this.command.as_mut()
@@ -560,11 +626,7 @@ impl Shell {
                                 .child(icon(
                                     entry.glyph,
                                     14.,
-                                    if selected {
-                                        rgb(0xffffff).into()
-                                    } else {
-                                        p.muted
-                                    },
+                                    if selected { selection_fg } else { p.muted },
                                 )),
                         ),
                     })
@@ -575,11 +637,7 @@ impl Shell {
                             .truncate()
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if selected {
-                                rgb(0xffffff).into()
-                            } else {
-                                p.text
-                            })
+                            .text_color(if selected { selection_fg } else { p.text })
                             .child(SharedString::from(entry.label)),
                     )
                     .child(
@@ -597,11 +655,7 @@ impl Shell {
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(12.))
-                                    .text_color(if selected {
-                                        hsla(0., 0., 1., 0.82)
-                                    } else {
-                                        p.muted
-                                    })
+                                    .text_color(if selected { selection_fg } else { p.muted })
                                     .child(SharedString::from(entry.detail)),
                             ),
                     ),
@@ -675,7 +729,12 @@ impl Shell {
                                 .items_center()
                                 .border_b_1()
                                 .border_color(p.border)
-                                .when(command.input.read(cx).focus_handle(cx).is_focused(window), |field| field.border_b_2().border_color(p.primary.opacity(0.45)))
+                                .when(
+                                    command.input.read(cx).focus_handle(cx).is_focused(window),
+                                    |field| {
+                                        field.border_b_2().border_color(p.primary.opacity(0.45))
+                                    },
+                                )
                                 .child(
                                     div().flex_1().min_w_0().child(
                                         Input::new(&command.input)
@@ -707,6 +766,11 @@ impl Shell {
                                 .child(foot(if zh { "Enter 打开" } else { "Enter Open" }))
                                 .child(foot(if zh { "Esc 关闭" } else { "Esc Close" })),
                         ),
+                )
+                .with_animation(
+                    "command-appear",
+                    Animation::new(std::time::Duration::from_millis(120)),
+                    |overlay, progress| overlay.opacity(progress),
                 )
                 .into_any_element(),
         )
@@ -908,13 +972,16 @@ impl Shell {
                                             cx.notify();
                                         }))
                                         .child(
-                                            div().mt(px(6.)).flex_none().size(px(7.)).rounded_full().bg(
-                                                if read {
+                                            div()
+                                                .mt(px(6.))
+                                                .flex_none()
+                                                .size(px(7.))
+                                                .rounded_full()
+                                                .bg(if read {
                                                     p.faint.opacity(0.4)
                                                 } else {
                                                     Hsla::from(rgb(0xff9500))
-                                                },
-                                            ),
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -1002,5 +1069,39 @@ impl Shell {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recent_session_ids;
+    use serde_json::json;
+    use threadterm_client::protocol::{Session, group::GroupSummary};
+
+    #[test]
+    fn recent_sessions_and_rooms_precede_latest_activity_with_stable_ties() {
+        let mut fixture = json!([
+            {"id":"b","updatedAt":"2026-11-27T12:00:00Z"},
+            {"id":"a","updatedAt":"2026-11-27T12:00:00Z"},
+            {"id":"c","updatedAt":"2026-11-27T14:00:00.050+02:00"},
+            {"id":"visited","updatedAt":"2026-11-25T12:00:00Z"},
+            {"id":"member","group":{"id":"room","handle":"bot"}},
+            {"id":"review-worker","codeReview":{}}
+        ]);
+        for item in fixture.as_array_mut().unwrap() {
+            item["title"] = json!("Session");
+            item["provider"] = json!("codex");
+            item["mode"] = json!("chat");
+            item["status"] = json!("idle");
+        }
+        let sessions: Vec<Session> = serde_json::from_value(fixture).unwrap();
+        let groups: Vec<GroupSummary> = serde_json::from_value(json!([
+            {"id":"room","title":"Room","members":[],"updatedAt":"2026-11-28T12:00:00Z"}
+        ]))
+        .unwrap();
+        assert_eq!(
+            recent_session_ids(&sessions, &groups, &["visited".into(), "gone".into()]),
+            ["visited", "group:room", "c", "a", "b"]
+        );
     }
 }

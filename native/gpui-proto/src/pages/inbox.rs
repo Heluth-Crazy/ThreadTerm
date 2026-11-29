@@ -1551,7 +1551,7 @@ impl InboxPage {
     fn notice_record_dialog(&self, item: InboxItem, zh: bool, cx: &mut Context<Self>) -> Deferred {
         let p = self.p;
         let close = cx.weak_entity();
-        deferred(
+        deferred(crate::fade_overlay("inbox-record-open",
             div()
                 .absolute()
                 .inset_0()
@@ -1616,7 +1616,7 @@ impl InboxPage {
                             ),
                         ),
                 ),
-        )
+        ))
     }
     fn header(&self, pending: usize, new_count: usize, zh: bool, cx: &mut Context<Self>) -> Div {
         let p = self.p;
@@ -2073,7 +2073,7 @@ impl InboxPage {
                     .on_click(cx.listener(move |page,_,_,cx|page.notice_change(session.clone(),"session.update",json!({"sessionId":session,"followed":!followed,"operationId":operation_id()}),cx))))
                 .child(notice_menu_item(format!("notice-record-{read}"),if zh {"查看记录详情"} else {"Record details"},p)
                     .on_click(cx.listener(move |page,_,_,cx|{page.notice_detail=Some(detail.clone());page.notice_menu=None;cx.notify();})));
-            root.child(deferred(menu))
+            root.child(deferred(crate::fade_overlay("inbox-actions-open", menu)))
         })
     }
 
@@ -2860,7 +2860,7 @@ impl InboxPage {
         let note = self.send_back_note.read(cx).value().trim().to_owned();
         let ready = !note.is_empty() && self.decision_busy.is_none();
         let id = child.id.clone();
-        deferred(
+        deferred(crate::fade_overlay("inbox-answer-open",
             div()
                 .id("inbox-send-back-modal")
                 .absolute()
@@ -2963,7 +2963,7 @@ impl InboxPage {
                                 ),
                         ),
                 ),
-        )
+        ))
     }
 
     fn stalled_note(
@@ -3118,7 +3118,7 @@ impl InboxPage {
         let p = self.p;
         let enabled = self.rules_enabled;
         let saving = self.rules_saving;
-        deferred(
+        deferred(crate::fade_overlay("inbox-rules-open",
             div()
                 .id("inbox-rules-modal")
                 .absolute()
@@ -3284,7 +3284,7 @@ impl InboxPage {
                                 ),
                         ),
                 ),
-        )
+        ))
     }
 }
 

@@ -4,11 +4,14 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::new_session::NewSession;
+use crate::new_session::{DraftScope, NewSession};
 use crate::palette::Palette;
 use crate::shell::{Page, Shell};
 use crate::store::{Store, StoreEvent};
 use crate::{icon, tile};
+
+#[path = "workbench_landing/summary.rs"]
+mod summary;
 
 pub struct WorkbenchLanding {
     store: Entity<Store>,
@@ -451,29 +454,6 @@ impl Render for WorkbenchLanding {
                     "Choose agent".into()
                 }
             });
-        let mut recent: Vec<_> = store
-            .sessions
-            .iter()
-            .filter(|session| {
-                store.page_visibility(session) == "active" && session.code_review.is_none()
-            })
-            .cloned()
-            .collect();
-        recent.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-        if let Some(shell) = self.shell.upgrade() {
-            let shell = shell.read(cx);
-            recent.sort_by_key(|session| {
-                shell
-                    .recent_sessions
-                    .iter()
-                    .position(|id| id == &session.id)
-                    .unwrap_or(usize::MAX)
-            });
-        }
-        recent.truncate(5);
-        let pending = store.inbox;
-        let projects = store.projects.clone();
-        let no_projects = projects.is_empty();
         let no_ready_provider = ready_provider(store).is_none();
         let remedies = ["install", "signIn"]
             .into_iter()
@@ -701,107 +681,7 @@ impl Render for WorkbenchLanding {
                             ),
                     )
                 })
-                .when(!recent.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .mt(px(26.))
-                            .h(px(22.))
-                            .px(px(8.))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.faint)
-                            .flex()
-                            .items_center()
-                            .child(if zh { "最近" } else { "Recent" }),
-                    )
-                    .children(
-                        recent.into_iter().map(|session| {
-                            recent_row(session, &projects, self.shell.clone(), p, zh)
-                        }),
-                    )
-                })
-                .when(pending > 0, |this| {
-                    let shell = self.shell.clone();
-                    this.child(
-                        div()
-                            .id("landing-inbox")
-                            .accessibility_id("landing-inbox")
-                            .role(Role::Button)
-                            .h(px(32.))
-                            .mt(px(10.))
-                            .px(px(8.))
-                            .rounded(px(6.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(p.fill_hover))
-                            .on_click(move |_, window, cx| {
-                                let _ = shell.update(cx, |shell, cx| {
-                                    shell.show_page(Page::Inbox, window, cx)
-                                });
-                            })
-                            .child(div().size(px(7.)).rounded_full().bg(p.warning))
-                            .child(div().flex_1().text_size(px(12.5)).text_color(p.text).child(
-                                if zh {
-                                    format!("{pending} 项需要你")
-                                } else {
-                                    format!("{pending} need your attention")
-                                },
-                            ))
-                            .child(div().text_size(px(12.)).text_color(p.primary).child(if zh {
-                                "查看全部"
-                            } else {
-                                "View all"
-                            }))
-                            .child(icon("chevron-right", 13., p.primary)),
-                    )
-                })
-                .child({
-                    let shell = self.shell.clone();
-                    let open_project = shell.clone();
-                    div()
-                        .mt(px(18.))
-                        .px(px(8.))
-                        .h(px(18.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(14.))
-                        .text_size(px(12.))
-                        .text_color(p.muted)
-                        .child(
-                            div()
-                                .id("landing-all-terminals")
-                                .accessibility_id("landing-all-terminals")
-                                .role(Role::Button)
-                                .tab_stop(true)
-                                .cursor_pointer()
-                                .hover(move |s| s.text_color(p.text))
-                                .child(if zh { "所有终端" } else { "All terminals" })
-                                .on_click(move |_, w, cx| {
-                                    let _ = shell
-                                        .update(cx, |s, cx| s.show_page(Page::Terminals, w, cx));
-                                }),
-                        )
-                        .when(no_projects, |row| {
-                            row.child(
-                                div()
-                                    .id("landing-add-project")
-                                    .accessibility_id("landing-add-project")
-                                    .role(Role::Button)
-                                    .tab_stop(true)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.text_color(p.text))
-                                    .child(if zh { "添加项目" } else { "Add project" })
-                                    .on_click(move |_, w, cx| {
-                                        let _ = open_project
-                                            .update(cx, |s, cx| s.landing_add_project(w, cx));
-                                    }),
-                            )
-                        })
-                });
+                .child(self.session_summary(cx));
         div()
             .id("workbench-landing")
             .accessibility_id("workbench-landing")
@@ -875,101 +755,6 @@ fn chip(
         })
         .child(div().min_w_0().truncate().child(label))
         .child(icon("chevron-down", 12., p.faint))
-}
-
-fn recent_row(
-    session: threadterm_client::protocol::Session,
-    projects: &[crate::sidebar::ProjectRow],
-    shell: WeakEntity<Shell>,
-    p: Palette,
-    zh: bool,
-) -> Stateful<Div> {
-    let id = session.id.clone();
-    let project = session
-        .project_id
-        .as_ref()
-        .and_then(|id| projects.iter().find(|project| &project.id == id))
-        .map(|project| project.name.clone())
-        .unwrap_or_else(|| {
-            if zh {
-                "未归属".into()
-            } else {
-                "Unattributed".into()
-            }
-        });
-    let (label, color) = status(&session, p, zh);
-    div()
-        .id(SharedString::from(format!("landing-recent-{}", session.id)))
-        .accessibility_id(format!("landing-recent-{}", session.id))
-        .role(Role::Button)
-        .aria_label(session.title.clone())
-        .tab_stop(true)
-        .h(px(32.))
-        .flex_none()
-        .px(px(8.))
-        .rounded(px(6.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .cursor_pointer()
-        .hover(move |style| style.bg(p.fill_hover))
-        .on_click(move |_, window, cx| {
-            let _ = shell.update(cx, |shell, cx| shell.open_session(id.clone(), window, cx));
-        })
-        .child(tile(
-            if session.mode == "terminal" {
-                session.terminal_agent.as_deref().unwrap_or("shell")
-            } else {
-                &session.provider
-            },
-            16.,
-            &p,
-        ))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text)
-                .child(session.title),
-        )
-        .child(div().text_size(px(12.)).text_color(p.faint).child(format!(
-            "{project} · {}",
-            crate::pages::session_time(&session.updated_at, zh)
-        )))
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_size(px(12.))
-                .text_color(color)
-                .child(div().size(px(6.)).rounded_full().bg(color))
-                .child(label),
-        )
-}
-
-fn status(
-    session: &threadterm_client::protocol::Session,
-    p: Palette,
-    zh: bool,
-) -> (&'static str, Hsla) {
-    if session.read_only {
-        return (if zh { "只读" } else { "Read-only" }, p.muted);
-    }
-    match session.status.as_str() {
-        "starting" => (if zh { "正在启动" } else { "Starting" }, p.running),
-        "running" => (if zh { "运行中" } else { "Running" }, p.running),
-        "idle" => (if zh { "空闲" } else { "Idle" }, p.running),
-        "waiting" => (if zh { "等待中" } else { "Waiting" }, p.warning),
-        "error" => (if zh { "错误" } else { "Error" }, p.danger),
-        "interrupted" => (if zh { "已中断" } else { "Interrupted" }, p.warning),
-        _ => (if zh { "已退出" } else { "Exited" }, p.muted),
-    }
 }
 
 fn read_recents(root: &std::path::Path) -> Vec<String> {
@@ -1049,17 +834,48 @@ impl Shell {
         self.sidebar_collapsed
     }
 
+    // ux-stub: the W3 draft takes over this entry point at integration.
+    pub(crate) fn open_landing_draft(
+        &mut self,
+        scope: DraftScope,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self
+            .catalogue_scope
+            .clone()
+            .or_else(|| self.panel_scope(cx));
+        let (project, folder) = if let Some(project) = scope.project_id {
+            (Some(project), scope.worktree_path)
+        } else {
+            active
+                .map(|s| (Some(s.project_id), s.worktree_path))
+                .unwrap_or_default()
+        };
+        self.landing_new_session(project, folder, scope.agent, String::new(), w, cx);
+    }
+
     pub(super) fn new_session_in_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let scope = self.catalogue_scope.clone().or_else(|| self.panel_scope(cx));
-        let (project, cwd) = scope.map(|s| (Some(s.project_id), s.worktree_path)).unwrap_or_default();
+        let scope = self
+            .catalogue_scope
+            .clone()
+            .or_else(|| self.panel_scope(cx));
+        let (project, cwd) = scope
+            .map(|s| (Some(s.project_id), s.worktree_path))
+            .unwrap_or_default();
         self.landing_new_session(project, cwd, None, String::new(), window, cx);
     }
 
     pub(super) fn remember_session(&mut self, id: &str, cx: &App) {
-        if self.fixture || self.store.read(cx).session(id).is_none() {
+        if self.store.read(cx).session(id).is_none()
+            && !id
+                .strip_prefix("group:")
+                .is_some_and(|group| self.groups.iter().any(|g| g.id == group))
+        {
             return;
         }
-        if let Some(root) = self.store.read(cx).browser_profile_root()
+        if !self.fixture
+            && let Some(root) = self.store.read(cx).browser_profile_root()
             && let Ok(updated) = save_recent(&root, id)
         {
             self.recent_sessions = updated;

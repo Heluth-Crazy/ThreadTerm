@@ -223,6 +223,11 @@ impl Shell {
                     })),
             )
             .child(div().flex_1().min_h_0().child(child))
+            .with_animation(
+                "review-sidebar-open",
+                Animation::new(std::time::Duration::from_millis(150)),
+                |pane, progress| pane.relative().left(px(-16. * (1. - progress))),
+            )
             .into_any_element()
     }
 }
