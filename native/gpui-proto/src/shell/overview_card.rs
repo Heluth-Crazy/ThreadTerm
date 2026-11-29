@@ -665,6 +665,7 @@ impl Shell {
                         );
                     for child in children {
                         let id = child.id.clone();
+                        let keyboard_id = id.clone();
                         let provider = child.provider.clone();
                         let title = child.title.clone();
                         let (status, _) = crate::chat::overview::state_text(
@@ -675,7 +676,9 @@ impl Shell {
                         tasks = tasks.child(
                             div()
                                 .id(SharedString::from(format!("overview-task-{id}")))
+                                .accessibility_id(format!("overview-task-{id}"))
                                 .role(Role::Button)
+                                .aria_label(format!("{title} · {status}"))
                                 .focusable()
                                 .tab_stop(true)
                                 .h(px(32.))
@@ -687,6 +690,16 @@ impl Shell {
                                 .cursor_pointer()
                                 .hover(move |style| style.bg(p.fill_hover))
                                 .active(move |style| style.bg(p.fill_selected))
+                                .focus_visible(move |style| style.border_2().border_color(p.primary))
+                                .on_key_down(cx.listener(move |shell, event: &KeyDownEvent, window, cx| {
+                                    if !event.is_held
+                                        && event.keystroke.modifiers == Modifiers::default()
+                                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                    {
+                                        shell.open_session(keyboard_id.clone(), window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                }))
                                 .on_click(cx.listener(move |shell, _, window, cx| {
                                     shell.open_session(id.clone(), window, cx);
                                 }))
@@ -854,6 +867,9 @@ impl Shell {
         let max_height = (self.overview.available_height - 24.).max(MIN_CARD_HEIGHT);
         let card = div()
             .id("session-overview-card")
+            .accessibility_id("session-overview-card")
+            .role(Role::Group)
+            .aria_label(if zh { "会话概览" } else { "Session overview" })
             .absolute()
             .top(px(12.))
             .right(px(12.))
