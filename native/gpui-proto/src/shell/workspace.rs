@@ -22,22 +22,31 @@ pub(super) struct Panes {
 #[cfg(test)]
 mod tests {
     use super::{PaneFocus, Panes, Split};
-    use crate::widgets_status::{StatusWord, pending_status_word};
+    use crate::{store::Store, widgets_status::StatusWord};
 
     #[test]
     fn inbox_status_words_prioritize_actionable_decisions() {
-        assert_eq!(
-            pending_status_word(["completed".to_owned(), "failed".to_owned()], false),
-            Some(StatusWord::Error)
-        );
-        assert_eq!(
-            pending_status_word(["waiting".to_owned(), "approval".to_owned()], true),
-            Some(StatusWord::Approve)
-        );
-        assert_eq!(
-            pending_status_word(std::iter::empty(), true),
-            Some(StatusWord::Accept)
-        );
+        use serde_json::json;
+        use threadterm_client::protocol::Session;
+        let parent: Session = serde_json::from_value(json!({
+            "id":"p","title":"Parent","mode":"chat","provider":"codex","status":"idle"
+        })).unwrap();
+        let child = serde_json::from_value(json!({
+            "id":"c","title":"Child","mode":"chat","provider":"codex","status":"idle",
+            "delegation":{"id":"del","parentSessionId":"p","state":"completed"}
+        })).unwrap();
+        let mut store = Store::fixture(vec![], vec![parent.clone(), child]);
+        store.inbox_items = serde_json::from_value(json!([
+            {"id":"exit","sessionId":"p","kind":"error"}
+        ])).unwrap();
+        assert_eq!(StatusWord::for_tab(&parent, &store), Some(StatusWord::Error));
+        store.inbox_items = serde_json::from_value(json!([
+            {"id":"wait","sessionId":"p","kind":"waiting"},
+            {"id":"decision","sessionId":"p","kind":"approval"}
+        ])).unwrap();
+        assert_eq!(StatusWord::for_tab(&parent, &store), Some(StatusWord::Approve));
+        store.inbox_items.clear();
+        assert_eq!(StatusWord::for_tab(&parent, &store), Some(StatusWord::Accept));
     }
 
     #[test]
@@ -340,9 +349,9 @@ impl Shell {
                 } else {
                     session.provider.clone()
                 };
-                let status_word = crate::widgets_status::StatusWord::for_session(
+                let status_word = crate::widgets_status::StatusWord::for_tab(
                     session,
-                    &self.store.read(cx),
+                    self.store.read(cx),
                 );
                 let running = status_word.is_none() && crate::sidebar::attention(session) == "running";
                 Some((id, session.title.clone(), Some(provider), status_word, running))

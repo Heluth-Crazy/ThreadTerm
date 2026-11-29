@@ -18,25 +18,26 @@ impl StatusWord {
         session: &threadterm_client::protocol::Session,
         store: &crate::store::Store,
     ) -> Option<Self> {
-        let inbox_status = highest_status(
-            store
-                .inbox_items
-                .iter()
-                .filter(|item| item.session_id == session.id && store.needs_attention(item))
-                .filter_map(|item| store.inbox_status_word(item)),
-            store.has_pending_acceptance_for(&session.id),
-        );
+        let inbox_status = store.inbox_items.iter()
+            .filter(|item| item.session_id == session.id && store.needs_attention(item))
+            .filter_map(|item| store.inbox_status_word(item))
+            .max_by_key(|word| match word {
+                Self::Approve => 4,
+                Self::Answer => 3,
+                Self::Error => 2,
+                Self::Accept => 1,
+            });
         if inbox_status.is_some() {
             return inbox_status;
         }
         let activity = crate::sidebar::activity_state(session);
         match activity {
             "awaiting_approval" => return Some(Self::Approve),
-            "awaiting_input" => return Some(Self::Answer),
+            "awaiting_input" | "awaiting_user" => return Some(Self::Answer),
             _ => {}
         }
         let delegate = session.delegation.as_ref();
-        if matches!(session.status.as_str(), "error" | "interrupted")
+        if matches!(session.status.as_str(), "error" | "failed" | "interrupted")
             || session.exit_code.is_some_and(|code| code != 0)
             || delegate.is_some_and(|d| {
                 matches!(d.state.as_str(), "failed" | "cancel_failed" | "interrupted")
@@ -57,6 +58,14 @@ impl StatusWord {
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn for_tab(
+        session: &threadterm_client::protocol::Session,
+        store: &crate::store::Store,
+    ) -> Option<Self> {
+        Self::for_session(session, store)
+            .or_else(|| store.has_pending_acceptance_for(&session.id).then_some(Self::Accept))
     }
 
     pub fn label(self, zh: bool) -> &'static str {
@@ -84,41 +93,6 @@ impl StatusWord {
             rgb(foreground).into(),
         )
     }
-}
-
-fn highest_status(
-    words: impl IntoIterator<Item = StatusWord>,
-    acceptance_pending: bool,
-) -> Option<StatusWord> {
-    let mut chosen = acceptance_pending.then_some(StatusWord::Accept);
-    for next in words {
-        let priority = |word| match word {
-            StatusWord::Approve => 4,
-            StatusWord::Answer => 3,
-            StatusWord::Error => 2,
-            StatusWord::Accept => 1,
-        };
-        if chosen.is_none_or(|current| priority(next) > priority(current)) {
-            chosen = Some(next);
-        }
-    }
-    chosen
-}
-
-pub(crate) fn pending_status_word(
-    kinds: impl IntoIterator<Item = String>,
-    acceptance_pending: bool,
-) -> Option<StatusWord> {
-    highest_status(
-        kinds.into_iter().filter_map(|kind| match kind.as_str() {
-            "approval" => Some(StatusWord::Approve),
-            "waiting" | "input" | "question" => Some(StatusWord::Answer),
-            "error" | "failed" | "interrupted" => Some(StatusWord::Error),
-            "completed" | "accept" => Some(StatusWord::Accept),
-            _ => None,
-        }),
-        acceptance_pending,
-    )
 }
 
 /// The shared 18 px status pill.  A small textual state is more useful than a
@@ -157,6 +131,23 @@ mod tests {
     use super::StatusWord;
     use crate::store::Store;
     use threadterm_client::protocol::Session;
+
+    #[test]
+    fn child_acceptance_leaves_parent_row_and_own_decision_intact() {
+        let mut parent: Session = serde_json::from_value(serde_json::json!({
+            "id":"parent","title":"Parent","mode":"chat","provider":"codex","status":"idle"
+        })).unwrap();
+        let child: Session = serde_json::from_value(serde_json::json!({
+            "id":"child","title":"Child","mode":"chat","provider":"codex","status":"idle",
+            "delegation":{"id":"del","parentSessionId":"parent","state":"completed"}
+        })).unwrap();
+        let store = Store::fixture(vec![], vec![parent.clone(), child.clone()]);
+        assert_eq!(StatusWord::for_session(&child, &store), Some(StatusWord::Accept));
+        assert_eq!(StatusWord::for_session(&parent, &store), None);
+        assert_eq!(StatusWord::for_tab(&parent, &store), Some(StatusWord::Accept));
+        parent.status = "waiting".into();
+        assert_eq!(StatusWord::for_tab(&parent, &store), Some(StatusWord::Approve));
+    }
 
     #[test]
     fn pending_receipt_outranks_process_exit_on_the_same_row() {
