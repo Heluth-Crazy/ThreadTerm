@@ -94,7 +94,7 @@ impl SidebarViews {
         }
     }
 
-    fn element(&self) -> Option<AnyElement> {
+    pub(super) fn element(&self) -> Option<AnyElement> {
         match self.selected {
             SidebarView::Sessions => None,
             SidebarView::Files => self.files.clone().map(IntoElement::into_any_element),
@@ -115,14 +115,46 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sidebar_collapsed || self.sidebar_is_rail() {
-            self.show_sidebar_by_user();
+        use super::right_panel::{ReviewScope, Surface};
+        match view {
+            SidebarView::Sessions => {
+                self.show_sidebar_by_user();
+                self.sidebar_views.selected = SidebarView::Sessions;
+                self.catalogue_state.tree_focus.focus(window, cx);
+                cx.notify();
+            }
+            SidebarView::Files => self.open_surface(Surface::Files, window, cx),
+            SidebarView::Search => self.open_surface(Surface::Search, window, cx),
+            SidebarView::Git => self.open_surface(
+                Surface::Review {
+                    scope: ReviewScope::WorkingTree,
+                },
+                window,
+                cx,
+            ),
         }
+    }
+
+    pub(super) fn show_file_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_right_panel_legacy(SidebarView::Files, window, cx);
+        if let Some(list) = &self.sidebar_views.files {
+            list.update(cx, |list, cx| list.focus_file_finder(window, cx));
+        }
+    }
+
+    /// Prepares an existing workbench entity for the temporary right-panel
+    /// fallback. Unlike the old left-sidebar view it never expands the rail.
+    pub(super) fn open_right_panel_legacy(
+        &mut self,
+        view: SidebarView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        debug_assert_ne!(view, SidebarView::Sessions);
         self.sidebar_views.selected = view;
         self.choosing_folder = false;
         self.prepare_sidebar_view(window, cx);
         match view {
-            SidebarView::Sessions => self.catalogue_state.tree_focus.focus(window, cx),
             SidebarView::Files => {
                 if let Some(list) = &self.sidebar_views.files {
                     list.update(cx, |list, cx| list.focus_sidebar(window, cx));
@@ -136,56 +168,12 @@ impl Shell {
             SidebarView::Git => {
                 self.sidebar_views.git_aux = None;
                 if let Some(review) = &self.sidebar_views.review {
-                    review.update(cx, |review, cx| {
-                        // The Git entry and header review shortcut always begin
-                        // at the worktree scope. Refreshes and renders preserve
-                        // a scope the person chose inside the review surface.
-                        review.select_working_tree(cx);
-                        review.focus_sidebar(window, cx);
-                    });
+                    review.update(cx, |review, cx| review.focus_sidebar(window, cx));
                 }
             }
+            SidebarView::Sessions => unreachable!(),
         }
         cx.notify();
-    }
-
-    pub(super) fn sidebar_entry_description(
-        &self,
-        view: SidebarView,
-        pending: usize,
-        cx: &App,
-    ) -> String {
-        use SidebarView::*;
-        let description = match (view, self.zh) {
-            (Sessions, true) => return format!("会话：聊天、终端、群聊 · {pending} 项需要我"),
-            (Sessions, false) => {
-                return format!("Sessions: chats, terminals and groups · {pending} need attention");
-            }
-            (Files, true) => "浏览当前工作树的文件 · Ctrl+Shift+E",
-            (Files, false) => "Browse current worktree files · Ctrl+Shift+E",
-            (Search, true) => "搜索当前工作树的文件内容 · Ctrl+Shift+F",
-            (Search, false) => "Search current worktree contents · Ctrl+Shift+F",
-            (Git, true) => "审查工作区改动 · Ctrl+Shift+G",
-            (Git, false) => "Review working tree changes · Ctrl+Shift+G",
-        };
-        if let Some(scope) = self.panel_scope(cx)
-            && let Some(project) = self.projects.iter().find(|p| p.id == scope.project_id)
-        {
-            format!(
-                "{description} · {} › {}",
-                project.name,
-                self.branch_name(&scope)
-            )
-        } else {
-            description.into()
-        }
-    }
-
-    pub(super) fn show_file_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_sidebar_view(SidebarView::Files, window, cx);
-        if let Some(list) = &self.sidebar_views.files {
-            list.update(cx, |list, cx| list.focus_file_finder(window, cx));
-        }
     }
 
     pub(super) fn sidebar_shortcut(
@@ -208,10 +196,22 @@ impl Shell {
 
     pub(super) fn active_draft_scope(&self, cx: &App) -> DraftScope {
         let folder = self.panel_scope(cx);
+        let scoped_project = self.catalogue_state.scope_project.as_deref();
+        let scope_matches_open_session = scoped_project.is_none_or(|project_id| {
+            folder
+                .as_ref()
+                .is_some_and(|folder| folder.project_id == project_id)
+        });
         DraftScope {
             machine: Some(self.machine.as_ref().map_or("local", |m| &m.id).to_owned()),
-            project_id: folder.as_ref().map(|f| f.project_id.clone()),
-            worktree_path: folder.and_then(|f| f.worktree_path),
+            project_id: scoped_project
+                .map(str::to_owned)
+                .or_else(|| folder.as_ref().map(|folder| folder.project_id.clone())),
+            // A named list scope has priority over a chat in another project.
+            // Retain the current worktree only when it belongs to that scope.
+            worktree_path: scope_matches_open_session
+                .then(|| folder.and_then(|folder| folder.worktree_path))
+                .flatten(),
             agent: self
                 .active
                 .as_ref()
@@ -519,7 +519,8 @@ impl Shell {
             .active(move |s| s.bg(p.fill_selected))
             .focus_visible(move |s| s.border_2().border_color(p.primary))
             .on_click(cx.listener(|shell, _, window, cx| shell.open_command(window, cx)))
-            .child(icon("search", 14., p.muted))
+            // ux2-icons: matched 14 px icon for the 12.5 px search label.
+            .child(super::sidebar_modes::sidebar_icon("search", 14., p.muted))
             .child(
                 div()
                     .flex_1()
@@ -532,16 +533,18 @@ impl Shell {
             .child(div().text_size(px(11.)).text_color(p.faint).child("Ctrl K"))
     }
 
-    pub(super) fn sidebar_segments(
-        &self,
-        pending: usize,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    /// The two equal 24 px segments replace the legacy left-side surface
+    /// switch and the tree's old 项目 / 最近 toggle. Mode persistence, list
+    /// selection, and scroll restoration belong to `set_sidebar_mode`.
+    pub(super) fn sidebar_segments(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let zh = self.zh;
+        let selected_mode = self.catalogue_state.mode;
         div()
-            .id("sidebar-segments")
-            .role(Role::TabList)
+            .id("sidebar-mode")
+            .accessibility_id("sidebar-mode")
+            .role(Role::Group)
+            .aria_label(if zh { "侧栏模式" } else { "Sidebar mode" })
             .flex()
             .flex_none()
             .mx(px(10.))
@@ -553,28 +556,31 @@ impl Shell {
             .children(
                 [
                     (
-                        SidebarView::Sessions,
-                        "sidebar-view-sessions",
+                        super::sidebar_modes::SidebarMode::Worktree,
+                        "sidebar-mode-worktree",
+                        "工作树",
+                        "Worktree",
+                    ),
+                    (
+                        super::sidebar_modes::SidebarMode::Sessions,
+                        "sidebar-mode-sessions",
                         "会话",
                         "Sessions",
                     ),
-                    (SidebarView::Files, "sidebar-view-files", "文件", "Files"),
-                    (SidebarView::Search, "sidebar-view-search", "搜索", "Search"),
-                    (SidebarView::Git, "sidebar-view-git", "Git", "Git"),
                 ]
                 .into_iter()
-                .map(|(view, id, cn, en)| {
-                    let selected = view == self.sidebar_views.selected;
+                .map(|(mode, id, cn, en)| {
+                    let selected = mode == selected_mode;
                     let label = if zh { cn } else { en };
-                    let tooltip = self.sidebar_entry_description(view, pending, cx);
                     div()
                         .id(id)
                         .accessibility_id(id)
                         .role(Role::Tab)
                         .aria_label(label)
                         .aria_selected(selected)
+                        .track_focus(&self.catalogue_state.segment_focus[mode.index()])
                         .focusable()
-                        .tab_stop(true)
+                        .tab_stop(selected)
                         .flex_1()
                         .min_w_0()
                         .h(px(24.))
@@ -594,15 +600,24 @@ impl Shell {
                         .hover(move |s| s.bg(p.fill_hover))
                         .active(move |s| s.bg(p.fill_selected))
                         .focus_visible(move |s| s.border_2().border_color(p.primary))
-                        .tooltip(move |window, cx| crate::tooltip(tooltip.clone(), window, cx))
+                        .on_key_down(cx.listener(move |shell, event: &KeyDownEvent, window, cx| {
+                            let key = event.keystroke.key.to_ascii_lowercase();
+                            match key.as_str() {
+                                "left" => shell.catalogue_state.segment_focus
+                                    [super::sidebar_modes::SidebarMode::Worktree.index()]
+                                .focus(window, cx),
+                                "right" => shell.catalogue_state.segment_focus
+                                    [super::sidebar_modes::SidebarMode::Sessions.index()]
+                                .focus(window, cx),
+                                "space" | "enter" => shell.set_sidebar_mode(mode, window, cx),
+                                _ => return,
+                            }
+                            cx.stop_propagation();
+                        }))
                         .on_click(cx.listener(move |shell, _, window, cx| {
-                            shell.show_sidebar_view(view, window, cx)
+                            shell.set_sidebar_mode(mode, window, cx)
                         }))
                         .child(label)
-                        .when(
-                            view == SidebarView::Sessions && pending > 0 && !selected,
-                            |b| b.child(pending_badge(pending, p)),
-                        )
                 }),
             )
     }
@@ -638,8 +653,16 @@ impl Shell {
                     .text_color(p.muted)
                     .text_size(px(12.))
                     .child(div().min_w_0().truncate().child(project))
-                    .child(icon("chevron-right", 11., p.muted))
-                    .child(icon("git-branch", 12., p.muted))
+                    .child(super::sidebar_modes::sidebar_icon(
+                        "chevron-right",
+                        11.,
+                        p.muted,
+                    ))
+                    .child(super::sidebar_modes::sidebar_icon(
+                        "git-branch",
+                        12.,
+                        p.muted,
+                    ))
                     .child(div().min_w_0().truncate().child(self.branch_name(&scope))),
             )
             .when_some(
@@ -674,7 +697,11 @@ impl Shell {
                                 }
                                 cx.notify();
                             }))
-                            .child(icon("chevron-left", 13., p.muted))
+                            .child(super::sidebar_modes::sidebar_icon(
+                                "chevron-left",
+                                13.,
+                                p.muted,
+                            ))
                             .child(div().text_size(px(12.)).child(title)),
                     )
                 },
@@ -731,7 +758,7 @@ pub(super) fn pending_badge_label(n: usize) -> String {
 mod tests {
     use super::{SidebarView, pending_badge_label};
     #[test]
-    fn shortcuts_select_the_four_sidebar_views() {
+    fn shortcuts_route_the_catalogue_and_workbench_tools() {
         for (key, view) in [
             ("!", SidebarView::Sessions),
             ("1", SidebarView::Sessions),

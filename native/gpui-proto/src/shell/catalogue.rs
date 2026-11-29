@@ -1,22 +1,36 @@
 use super::catalogue_preferences::FoldKind;
 use super::*;
+use super::sidebar_modes::{ModeCursor, SidebarMode, sidebar_icon as icon}; // ux2-icons
 use crate::new_session::DraftScope;
 use crate::widgets_status::{StatusWord, quiet_spinner, status_word};
 
-pub struct CatalogueState {
-    pub(super) recent: bool,
-    selected_row: Option<String>,
-    visible_rows: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+pub(super) struct CatalogueState {
+    pub(super) mode: SidebarMode,
+    cursors: [ModeCursor; 2],
+    age_timer: Option<Task<()>>,
+    pub(super) room_menu: Option<super::catalogue_room_menu::RoomMenu>,
+    pub(super) rooms: super::catalogue_rooms::RoomsState,
+    pub(super) cards: super::catalogue_cards::CardsState,
+    pub(super) segment_focus: [FocusHandle; 2],
     /// `ProjectCatalog` keeps this view-local: changing it must never change the
     /// session/workbench scope.
     pub(super) scope_project: Option<String>,
     pub(super) scope_open: bool,
     pub(super) scope_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
-    pub(super) tree_scroll: ScrollHandle,
     pub(super) tree_focus: FocusHandle,
-    /// Stable row id requested by a disclosure click.  `ScrollHandle` resolves
-    /// the child bounds in prepaint, after the newly-expanded rows exist.
-    scroll_target: std::cell::Cell<Option<String>>,
+}
+
+impl std::ops::Deref for CatalogueState {
+    type Target = ModeCursor;
+    fn deref(&self) -> &ModeCursor {
+        &self.cursors[self.mode.index()]
+    }
+}
+
+impl std::ops::DerefMut for CatalogueState {
+    fn deref_mut(&mut self) -> &mut ModeCursor {
+        &mut self.cursors[self.mode.index()]
+    }
 }
 
 impl CatalogueState {
@@ -28,41 +42,76 @@ impl CatalogueState {
         })
     }
 
-    pub(super) fn with_recent(recent: bool, cx: &mut Context<Shell>) -> Self {
+    pub(super) fn new(prefs: catalogue_preferences::MachinePreference, cx: &mut Context<Shell>) -> Self {
         Self {
-            recent,
-            selected_row: None,
-            visible_rows: Default::default(),
-            scope_project: None,
+            mode: prefs.mode,
+            cursors: Default::default(),
+            age_timer: None,
+            room_menu: None,
+            rooms: Default::default(),
+            cards: Default::default(),
+            segment_focus: [cx.focus_handle(), cx.focus_handle()],
+            scope_project: prefs.project,
             scope_open: false,
             scope_anchor: Default::default(),
-            tree_scroll: ScrollHandle::new(),
             tree_focus: cx.focus_handle(),
-            scroll_target: Default::default(),
         }
     }
 }
 
 impl Shell {
-    fn move_tree_selection(&mut self, direction: i32, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.catalogue_state.visible_rows.borrow().clone();
-        if rows.is_empty() {
-            return;
+    fn move_tree_selection(&mut self, direction: i32, cx: &mut Context<Self>) {
+        let cursor = &mut self.catalogue_state;
+        let current = cursor.selected_row.as_ref().and_then(|key| cursor.child_index(key));
+        let mut rows = cursor.layout.iter().enumerate().filter_map(|(i, row)| Some((i, row.as_ref()?)));
+        let next = if direction > 0 {
+            rows.find(|(i, _)| current.is_none_or(|at| *i > at))
+        } else {
+            rows.rfind(|(i, _)| current.is_none_or(|at| *i < at))
+        };
+        if let Some((index, key)) = next {
+            cursor.selected_row = Some(key.clone());
+            cursor.tree_scroll.scroll_to_item(index);
+            cx.notify();
         }
-        let current = self
-            .catalogue_state
-            .selected_row
-            .as_deref()
-            .and_then(|id| rows.iter().position(|row| row == id))
-            .map(|index| index as i32);
-        let next = current.map_or(0, |index| {
-            (index + direction).clamp(0, rows.len() as i32 - 1)
-        }) as usize;
-        self.catalogue_state.selected_row = Some(rows[next].clone());
-        self.catalogue_state.tree_scroll.scroll_to_item(3 + next);
-        let _ = window;
-        cx.notify();
     }
+
+    // A direct Tab stop and the list's virtual cursor use the same row commands.
+    pub(super) fn sidebar_row_key(&mut self, row: &str, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let key = &event.keystroke;
+        let context = key.key == "contextmenu" || (key.key == "f10" && key.modifiers.shift);
+        if !context && !matches!(key.key.as_str(), "up" | "down" | "enter" | "space" | "f2") {
+            return false;
+        }
+        self.catalogue_state.selected_row = Some(row.to_owned());
+        self.catalogue_state.tree_focus.focus(window, cx);
+        if self.catalogue_menu_key(event, window, cx) { return true; }
+        if context {
+            let state = &self.catalogue_state;
+            let at = state.child_index(row).and_then(|i| state.tree_scroll.bounds_for_item(i))
+                .map_or(point(px(200.), px(140.)), |bounds| point(bounds.right(), bounds.top() + state.tree_scroll.offset().y));
+            self.previous_focus = Some(state.tree_focus.downgrade());
+            if let Some(id) = state.focused_session().map(str::to_owned) {
+                self.open_session_menu(&id, at, cx);
+            } else if let Some(id) = row.strip_prefix("group-row-") {
+                self.open_group_menu(id, at, cx);
+            } else if let Some(id) = row.strip_prefix("project-") {
+                self.open_catalogue_menu(MenuTarget::Project(id.into()), at, cx);
+            } else {
+                return false;
+            }
+        } else if key.modifiers == Modifiers::default() {
+            match key.key.as_str() {
+                "up" => self.move_tree_selection(-1, cx),
+                "down" => self.move_tree_selection(1, cx),
+                "enter" | "space" => self.activate_tree_selection(window, cx),
+                _ => return false,
+            }
+        } else { return false; }
+        cx.stop_propagation();
+        true
+    }
+
     fn activate_tree_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.catalogue_state.selected_row.clone() else {
             return;
@@ -107,10 +156,10 @@ impl Shell {
     fn session_status_word(&self, session: &Session, cx: &App) -> Option<StatusWord> {
         StatusWord::for_session(session, self.store.read(cx))
     }
-    fn session_row(&self, session: &Session, depth: usize, row_id: String, cx: &mut Context<Self>) -> AnyElement {
+    fn session_row(&self, session: &Session, depth: usize, row_id: String, keyboard: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let active = self.active.as_deref() == Some(session.id.as_str());
-        let show_actions = self.catalogue_state.selected_row.as_deref() == Some(row_id.as_str());
+        let show_actions = keyboard && self.catalogue_state.selected_row.as_deref() == Some(row_id.as_str());
         let id = session.id.clone();
         let attention = sidebar::attention(session);
         let ended = sidebar::ended(session);
@@ -166,20 +215,16 @@ impl Shell {
             .accessibility_id(row_id.clone())
             .role(Role::Button)
             .aria_label(session.title.clone())
-            // ux-w2 · the inspector belongs to the row that has keyboard focus.
             .focusable()
             .tab_stop(true)
             .focus_visible(move |s| s.border_2().border_color(p.primary))
             .on_key_down({
-                let session_id = session.id.clone();
-                cx.listener(move |s, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "enter" && event.keystroke.modifiers == Modifiers::alt() {
-                        let opener = window.focused(cx);
-                        if s.active.as_deref() != Some(&session_id) {
-                            s.open_session(session_id.clone(), window, cx);
-                        }
-                        s.open_session_details(opener, window, cx);
-                        cx.stop_propagation();
+                let key = row_id.clone();
+                cx.listener(move |shell, e: &KeyDownEvent, window, cx| {
+                    // Ordinary Enter/Space activates the focused row or its nested button in GPUI.
+                    if !matches!(e.keystroke.key.as_str(), "enter" | "space")
+                        || e.keystroke.modifiers.alt {
+                        shell.sidebar_row_key(&key, e, window, cx);
                     }
                 })
             })
@@ -198,7 +243,8 @@ impl Shell {
             .gap(px(6.))
             .cursor_pointer()
             .active(move |b| b.bg(p.fill_selected))
-            .when(active || show_actions, |this| this.bg(p.fill_selected))
+            .when(active, |this| this.bg(p.fill_selected))
+            .when(show_actions, |this| this.border_2().border_color(p.primary))
             .when(!active, |this| this.hover(move |s| s.bg(p.fill_hover)))
             // Decide where typing goes on activation. The focusable shell would
             // otherwise take focus on the press, hiding the previous editor.
@@ -452,7 +498,7 @@ impl Shell {
             }))
     }
 
-    fn catalogue_row_actions(&self, target: MenuTarget, cx: &Context<Self>) -> AnyElement {
+    fn catalogue_row_actions(&self, target: MenuTarget, keyboard: bool, cx: &Context<Self>) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
         let (key, project, path) = match &target {
@@ -466,7 +512,7 @@ impl Shell {
             ),
             MenuTarget::Session(_) => unreachable!("sessions have settle and manage actions"),
         };
-        let focused = self.catalogue_state.selected_row.as_deref() == Some(key.as_str());
+        let focused = keyboard && self.catalogue_state.selected_row.as_deref() == Some(key.as_str());
         let button = |action: &str, title: &'static str| {
             let id = SharedString::from(format!("{key}-{action}"));
             div()
@@ -524,7 +570,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn tree(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn tree(&self, window: &Window, cx: &mut Context<Self>) -> Vec<(Option<String>, AnyElement)> {
         let p = self.p;
         let zh = self.zh;
         let projects: Vec<_> = self
@@ -584,8 +630,9 @@ impl Shell {
             active: self.active.as_deref(),
             zh,
         };
+        let keyboard = self.catalogue_state.tree_focus.is_focused(window);
         let row = move |id: SharedString, pad: f32| {
-            let selected = self.catalogue_state.selected_row.as_deref() == Some(id.as_ref());
+            let selected = keyboard && self.catalogue_state.selected_row.as_deref() == Some(id.as_ref());
             div()
                 .id(id)
                 .flex_none()
@@ -602,18 +649,14 @@ impl Shell {
                 .items_center()
                 .gap(px(8.))
                 .cursor_pointer()
-                .when(selected, |row| row.bg(p.fill_selected))
+                .when(selected, |row| row.border_2().border_color(p.primary))
                 .hover(move |s| s.bg(p.fill_hover))
         };
         let mut out = Vec::new();
-        self.catalogue_state.visible_rows.borrow_mut().clear();
         // ux-w3: one delegate can also belong to a group. Both rows open the same
         // session but must have distinct element subtrees in the accessibility tree.
         let mut session_occurrences = HashMap::new();
-        let scroll_target = self.catalogue_state.scroll_target.take();
         for entry in tree.rows() {
-            // Two navigation links and the catalogue heading precede these rows.
-            let row_index = 3 + out.len();
             let row_id = match &entry {
                 Row::Project { id, .. } => format!("project-{id}"),
                 Row::Branch { key, .. } => format!("branch-{key}"),
@@ -628,11 +671,7 @@ impl Shell {
                     else { format!("session-alias/{count}/{}", session.id) }
                 }
             };
-            self.catalogue_state
-                .visible_rows
-                .borrow_mut()
-                .push(row_id.clone());
-            out.push(match entry {
+            let element = match entry {
                 Row::Project {
                     id,
                     name,
@@ -680,7 +719,7 @@ impl Shell {
                                 .text_color(p.text)
                                 .child(SharedString::from(name)),
                         )
-                        .child(self.catalogue_row_actions(MenuTarget::Project(id.clone()), cx))
+                        .child(self.catalogue_row_actions(MenuTarget::Project(id.clone()), keyboard, cx))
                         .when(!open && count > 0, |this| {
                             this.child(div().text_size(px(11.)).text_color(p.faint).child(
                                 SharedString::from(if needs > 0 {
@@ -783,7 +822,7 @@ impl Shell {
                                     .child(if zh { "已删除" } else { "Deleted" }),
                             )
                         })
-                        .child(self.catalogue_row_actions(target, cx))
+                        .child(self.catalogue_row_actions(target, keyboard, cx))
                         .into_any_element()
                 }
                 Row::OtherBranches {
@@ -941,10 +980,14 @@ impl Shell {
                 Row::Group(g) => {
                     let id = g.id.clone();
                     let key = crate::group::tab_key(&id);
+                    let menu_id = id.clone();
                     row(SharedString::from(format!("group-row-{id}")), 34.)
                         .accessibility_id(format!("group-row-{id}"))
                         .role(Role::Button)
                         .aria_label(g.title.clone())
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |s, event: &MouseDownEvent, _, cx| {
+                            s.open_group_menu(&menu_id, event.position, cx);
+                        }))
                         .when(self.active.as_ref() == Some(&key), |b| {
                             b.bg(p.fill_selected)
                         })
@@ -953,21 +996,14 @@ impl Shell {
                         .child(div().flex_1().truncate().child(g.title.clone()))
                         .into_any_element()
                 }
-                Row::Session { session, depth } => self.session_row(session, depth, row_id.clone(), cx),
-            });
-            if scroll_target.as_deref() == Some(row_id.as_str()) {
-                self.catalogue_state.tree_scroll.scroll_to_item(row_index);
-            } else if scroll_target.as_deref() == Some(format!("{row_id}:reveal").as_str()) {
-                // The first expanded branch immediately follows this fold.
-                self.catalogue_state
-                    .tree_scroll
-                    .scroll_to_top_of_item(row_index);
-            }
+                Row::Session { session, depth } => self.session_row(session, depth, row_id.clone(), keyboard, cx),
+            };
+            out.push((Some(row_id), element));
         }
         out
     }
 
-    pub(super) fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
         let store = self.store.read(cx);
@@ -1027,6 +1063,24 @@ impl Shell {
             sessions,
             Page::Terminals,
         );
+        // Refresh the age of idle cards even when the runtime has no events.
+        if self.catalogue_state.mode == SidebarMode::Sessions {
+            self.catalogue_state.age_timer.get_or_insert_with(|| cx.spawn(async move |shell, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(60)).await;
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.catalogue_state.age_timer = None;
+                    cx.notify();
+                });
+            }));
+        } else {
+            self.catalogue_state.age_timer = None;
+        }
+        let rows = match self.catalogue_state.mode {
+            SidebarMode::Worktree => self.tree(window, cx),
+            SidebarMode::Sessions => self.session_cards(window, cx),
+        };
+        let (layout, elements): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        self.reconcile_sidebar_layout(layout, window, cx);
         div()
             .w(px(244.))
             .h_full()
@@ -1039,10 +1093,18 @@ impl Shell {
             .text_size(px(13.))
             .child(self.render_sidebar_top(cx))
             .child(self.sidebar_jump(cx))
-            .child(self.sidebar_segments(pending, cx))
-            .child(if self.sidebar_views.selected == SidebarView::Sessions {
+            .child(self.sidebar_segments(cx))
+            .child(needs_me_row)
+            .child(all_sessions_row)
+            .child(self.catalogue_heading(window, cx))
+            .child(
                 div()
                     .id("tree")
+                    .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                        if this.catalogue_state.mode == SidebarMode::Sessions && this.catalogue_state.cards.pointer_over.replace(*over) != *over {
+                            cx.notify();
+                        }
+                    }))
                     .track_focus(&self.catalogue_state.tree_focus)
                     .focusable()
                     .tab_stop(true)
@@ -1050,41 +1112,9 @@ impl Shell {
                         if !this.catalogue_state.tree_focus.is_focused(window) {
                             return;
                         }
-                        let key = &event.keystroke;
-                        if (key.key == "contextmenu"
-                            || (key.key.eq_ignore_ascii_case("f10") && key.modifiers.shift))
-                            && let Some(id) =
-                                this.catalogue_state.focused_session().map(str::to_owned)
-                        {
-                            let scroll = &this.catalogue_state.tree_scroll;
-                            let selected_row = this.catalogue_state.selected_row.as_deref();
-                            let index = this
-                                .catalogue_state
-                                .visible_rows
-                                .borrow()
-                                .iter()
-                                .position(|row| selected_row == Some(row));
-                            let at = index
-                                .and_then(|i| scroll.bounds_for_item(3 + i))
-                                .map_or(point(px(200.), px(140.)), |bounds| {
-                                    point(bounds.right(), bounds.top())
-                                });
-                            this.open_session_menu(&id, at, cx);
-                            cx.stop_propagation();
-                            return;
+                        if let Some(row) = this.catalogue_state.selected_row.clone() {
+                            this.sidebar_row_key(&row, event, window, cx);
                         }
-                        let direction = match event.keystroke.key.as_str() {
-                            "up" => -1,
-                            "down" => 1,
-                            "enter" | "space" => {
-                                this.activate_tree_selection(window, cx);
-                                cx.stop_propagation();
-                                return;
-                            }
-                            _ => return,
-                        };
-                        this.move_tree_selection(direction, window, cx);
-                        cx.stop_propagation();
                     }))
                     .flex_1()
                     .min_h_0()
@@ -1093,194 +1123,10 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .pb(px(23.))
-                    .child(needs_me_row)
-                    .child(all_sessions_row)
-                    .child(
-                        div()
-                            .mt(px(14.))
-                            .flex_none()
-                            .mb(px(3.))
-                            .mx(px(10.))
-                            .h(px(22.))
-                            .pr(px(12.))
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(p.muted)
-                                    .child(if self.catalogue_state.recent {
-                                        if zh { "最近" } else { "Recent" }
-                                    } else {
-                                        if zh { "项目" } else { "Projects" }
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .w(px(74.))
-                                    .gap(px(1.))
-                                    .rounded(px(5.))
-                                    .bg(p.soft)
-                                    .child(
-                                        div()
-                                            .id("catalog-projects")
-                                            .accessibility_id("catalog-projects")
-                                            .role(Role::Tab)
-                                            .aria_label(if zh { "项目" } else { "Projects" })
-                                            .aria_selected(!self.catalogue_state.recent)
-                                            .flex_1()
-                                            .min_w_0()
-                                            .h(px(20.))
-                                            .rounded(px(4.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(11.))
-                                            .cursor_pointer()
-                                            .when(!self.catalogue_state.recent, |tab| {
-                                                tab.bg(p.raised).text_color(p.text)
-                                            })
-                                            .when(self.catalogue_state.recent, |tab| {
-                                                tab.text_color(p.muted)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.catalogue_state.recent {
-                                                    this.catalogue_state.recent = false;
-                                                    this.persist_catalogue_view();
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(if zh { "项目" } else { "Projects" }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("catalog-recent")
-                                            .accessibility_id("catalog-recent")
-                                            .role(Role::Tab)
-                                            .aria_label(if zh { "最近" } else { "Recent" })
-                                            .aria_selected(self.catalogue_state.recent)
-                                            .flex_1()
-                                            .min_w_0()
-                                            .h(px(20.))
-                                            .rounded(px(4.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(11.))
-                                            .cursor_pointer()
-                                            .when(self.catalogue_state.recent, |tab| {
-                                                tab.bg(p.raised).text_color(p.text)
-                                            })
-                                            .when(!self.catalogue_state.recent, |tab| {
-                                                tab.text_color(p.muted)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if !this.catalogue_state.recent {
-                                                    this.catalogue_state.recent = true;
-                                                    this.persist_catalogue_view();
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(if zh { "最近" } else { "Recent" }),
-                                    ),
-                            )
-                            .child(div().w(px(6.)).flex_none())
-                            .child(
-                                div()
-                                    .relative()
-                                    .child(
-                                        div()
-                                            .id("catalog-scope")
-                                            .accessibility_id("catalog-scope")
-                                            .role(Role::Button)
-                                            .aria_label(if zh {
-                                                "项目范围"
-                                            } else {
-                                                "Project scope"
-                                            })
-                                            .aria_expanded(self.catalogue_state.scope_open)
-                                            .w(px(20.))
-                                            .h(px(28.))
-                                            .rounded(px(5.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(move |button| button.bg(p.fill_hover))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.catalogue_state.scope_open =
-                                                    !this.catalogue_state.scope_open;
-                                                cx.notify();
-                                            }))
-                                            .relative()
-                                            .child({
-                                                let anchor =
-                                                    self.catalogue_state.scope_anchor.clone();
-                                                canvas(
-                                                    move |bounds, _, _| anchor.set(Some(bounds)),
-                                                    |_, _, _, _| {},
-                                                )
-                                                .absolute()
-                                                .inset_0()
-                                            })
-                                            .child(icon("ellipsis", 14., p.muted)),
-                                    )
-                                    .when(self.catalogue_state.scope_open, |el| {
-                                        el.child(
-                                            self.catalogue_scope_menu(window.viewport_size(), cx),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .children({
-                        let rows = if self.catalogue_state.recent {
-                            let mut sessions: Vec<_> = self
-                                .sessions
-                                .iter()
-                                .filter(|session| {
-                                    self.store.read(cx).page_visibility(session) == "active"
-                                        && session.code_review.is_none()
-                                        && self.catalogue_state.scope_project.as_deref().is_none_or(
-                                            |id| session.project_id.as_deref() == Some(id),
-                                        )
-                                })
-                                .collect();
-                            sessions.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-                            *self.catalogue_state.visible_rows.borrow_mut() = sessions
-                                .iter()
-                                .take(12)
-                                .map(|session| format!("session-{}", session.id))
-                                .collect();
-                            sessions
-                                .into_iter()
-                                .take(12)
-                                .map(|session| self.session_row(session, 0, format!("session-{}", session.id), cx))
-                                .collect()
-                        } else {
-                            self.tree(cx)
-                        };
-                        match &self.computers {
-                            Some(hub) => crate::machines::rows(
-                                hub,
-                                self.machine.as_ref().map_or("local", |m| &m.id),
-                                rows,
-                                cx,
-                            ),
-                            None => rows,
-                        }
-                    })
-                    // Desktop keeps the settled shelf in the catalogue's scroll
-                    // flow; a long expanded shelf must not pin over tree rows.
-                    .child(self.render_settled(cx))
-                    .into_any_element()
-            } else {
-                self.sidebar_list(cx)
-            })
+                    .children(elements)
+                    .child(self.render_settled(cx)),
+            )
             .child(self.render_sidebar_footer(cx))
+            .into_any_element()
     }
 }

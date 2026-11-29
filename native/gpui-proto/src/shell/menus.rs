@@ -596,8 +596,14 @@ impl Shell {
                 );
             }
             Run => {
-                self.open_session(s.id, window, cx);
-                self.open_run_menu(window, cx);
+                self.open_session(s.id.clone(), window, cx);
+                self.open_surface(
+                    super::right_panel::Surface::Terminal {
+                        session_id: Some(s.id),
+                    },
+                    window,
+                    cx,
+                );
             }
             Browser => {
                 self.open_session(s.id, window, cx);
@@ -608,9 +614,8 @@ impl Shell {
                 self.dialog = Some(Dialog::DeviceAccess { title: s.title });
             }
             Details => {
-                let opener = self.previous_focus.as_ref().and_then(|handle| handle.upgrade());
                 self.open_session(s.id, window, cx);
-                self.open_session_details(opener, window, cx);
+                self.open_surface(super::right_panel::Surface::Details, window, cx);
             }
             Archive if self.store.read(cx).page_visibility(&s) == "archived" => {
                 self.unsettle(id, cx)

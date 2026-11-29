@@ -411,6 +411,11 @@ impl Room {
                 match result {
                     Ok(page) => {
                         this.apply(page, false, cx);
+                        if method == "group.archive" && let Some(group) = &this.group { // ux2-b
+                            let _ = this
+                                .shell
+                                .update(cx, |shell, cx| shell.record_room_archive(group, cx));
+                        }
                         if submitted.as_deref() == Some(this.composer.read(cx).value().as_ref()) {
                             this.composer.update(cx, |s, cx| s.set_value("", w, cx));
                             this.manual = None;

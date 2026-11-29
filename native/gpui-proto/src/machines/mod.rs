@@ -578,6 +578,7 @@ impl Computers {
             cx.new(|cx| {
                 let mut shell = Shell::new(self.p, store, vec![], Options::default(), w, cx);
                 shell.machine = Some(machine);
+                shell.load_peer_sidebar_mode(); // ux2-b
                 shell.machine_action = Some(action);
                 shell
             })

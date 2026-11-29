@@ -6,6 +6,22 @@
 use super::sidebar_views::pending_badge_label;
 use super::*;
 
+/// ux2-icons. Controls in the sidebar use the shared 1.75-stroke loader.
+fn sidebar_icon_button(id: impl Into<ElementId>, name: &str, p: &Palette) -> Stateful<Div> {
+    let hover = p.fill_hover;
+    div()
+        .id(id.into())
+        .flex_none()
+        .size(px(28.))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |button| button.bg(hover))
+        .child(super::sidebar_modes::sidebar_icon(name, 15., p.muted))
+}
+
 #[derive(Default)]
 pub(super) struct SidebarRailState {
     automatic: bool,
@@ -126,11 +142,11 @@ impl Shell {
             )
             .child(
                 crate::tip(
-                    icon_button("toggle-sidebar", "panel-left-close", &p),
+                    sidebar_icon_button("toggle-sidebar", "panel-left-close", &p),
                     if zh {
-                        "收起侧栏 · Ctrl+Alt+B"
+                        "收起侧栏 · Ctrl+B"
                     } else {
-                        "Collapse sidebar · Ctrl+Alt+B"
+                        "Collapse sidebar · Ctrl+B"
                     },
                 )
                 .accessibility_id("toggle-sidebar")
@@ -147,7 +163,7 @@ impl Shell {
             .child(div().w(px(4.)))
             .child(
                 crate::tip(
-                    icon_button("new-chat", "square-pen", &p),
+                    sidebar_icon_button("new-chat", "square-pen", &p),
                     if zh { "新建会话" } else { "New session" },
                 )
                 .accessibility_id("new-chat")
@@ -237,9 +253,15 @@ impl Shell {
                         cx.notify();
                     }))
                     .child(if disconnected {
-                        icon("circle-alert", 13., rgb(0xff6961).into()).into_any_element()
+                        super::sidebar_modes::sidebar_icon(
+                            "circle-alert",
+                            13.,
+                            rgb(0xff6961).into(),
+                        )
+                        .into_any_element()
                     } else {
-                        icon("monitor", 14., p.muted).into_any_element()
+                        super::sidebar_modes::sidebar_icon("monitor", 14., p.muted)
+                            .into_any_element()
                     })
                     .child(div().flex_1().min_w_0().truncate().child(if disconnected {
                         if zh {
@@ -251,7 +273,7 @@ impl Shell {
                     } else {
                         machine_name.clone()
                     }))
-                    .child(icon(
+                    .child(super::sidebar_modes::sidebar_icon(
                         if disconnected {
                             "rotate-cw"
                         } else {
@@ -263,7 +285,7 @@ impl Shell {
             )
             .child(
                 crate::tip(
-                    icon_button("open-settings", "settings", &p),
+                    sidebar_icon_button("open-settings", "settings", &p),
                     if zh { "设置" } else { "Settings" },
                 )
                 .accessibility_id("open-settings")
@@ -373,7 +395,7 @@ impl Shell {
         self.sidebar_rail.expand_by_user();
     }
 
-    /// The explicit handle and Ctrl+Alt+B share one user-owned toggle. A rail
+    /// The explicit handle and Ctrl+B share one user-owned toggle. A rail
     /// always expands here, whether it came from a manual or automatic rule.
     pub(super) fn toggle_sidebar_by_user(&mut self) {
         if self.sidebar_is_rail() {
@@ -386,24 +408,6 @@ impl Shell {
     pub(super) fn render_sidebar_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let zh = self.zh;
-        let projects: Vec<(String, String, String)> = self
-            .projects
-            .iter()
-            .filter(|project| {
-                self.visibility
-                    .get(&("project".into(), project.id.clone()))
-                    .is_none()
-            })
-            .map(|project| {
-                let initial = project
-                    .name
-                    .chars()
-                    .next()
-                    .map(|character| character.to_string())
-                    .unwrap_or_else(|| "·".into());
-                (project.id.clone(), project.name.clone(), initial)
-            })
-            .collect();
         let pending = self.store.read(cx).pending_count();
 
         let rail_button = |id: SharedString, label: SharedString, glyph: &'static str| {
@@ -424,7 +428,8 @@ impl Shell {
                 .active(move |button| button.bg(p.fill_selected))
                 .focus_visible(move |button| button.border_2().border_color(p.primary))
                 .tooltip(move |window, cx| crate::tooltip(label.clone(), window, cx))
-                .child(icon(glyph, 18., p.muted))
+                // ux2-icons: the shared helper loads Lucide at 1.75 stroke.
+                .child(super::sidebar_modes::sidebar_icon(glyph, 18., p.muted))
         };
 
         div()
@@ -440,44 +445,29 @@ impl Shell {
             .items_center()
             .pt(px(8.))
             .gap(px(6.))
-            .children(
-                [
-                    (SidebarView::Sessions, "rail-view-sessions", "messages-square"),
-                    (SidebarView::Files, "rail-view-files", "folder-tree"),
-                    (SidebarView::Search, "rail-view-search", "search"),
-                    (SidebarView::Git, "rail-view-git", "git-branch"),
-                ]
-                .into_iter()
-                .map(|(view, id, glyph)| {
-                    rail_button(id.into(), self.sidebar_entry_description(view, pending, cx).into(), glyph)
-                        .relative()
-                        .when(view == SidebarView::Sessions && self.sidebar_views.selected != SidebarView::Sessions && pending > 0, |button| {
-                            button.child(
-                                div()
-                                    .absolute()
-                                    .right(px(-3.))
-                                    .top(px(-3.))
-                                    .min_w(px(14.))
-                                    .h(px(14.))
-                                    .rounded_full()
-                                    .bg(rgb(0xff9f0a))
-                                    .text_size(px(9.))
-                                    .text_color(p.bg)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(pending_badge_label(pending)),
-                            )
-                        })
-                        .on_click(cx.listener(move |shell, _, window, cx| {
-                            shell.show_sidebar_view(view, window, cx);
-                        }))
-                }),
+            .child(
+                rail_button(
+                    "expand-sidebar-rail".into(),
+                    if zh {
+                        "展开侧栏 · Ctrl+B"
+                    } else {
+                        "Expand sidebar · Ctrl+B"
+                    }
+                    .into(),
+                    "panel-left-open",
+                )
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.show_sidebar_by_user();
+                    cx.notify();
+                })),
             )
             .child(
                 rail_button(
                     "rail-needs-action".into(),
-                    if zh { "需要我" } else { "Needs attention" }.into(),
+                    format!(
+                        "{} {pending}",
+                        if zh { "需要我" } else { "Needs attention" }
+                    ).into(),
                     "inbox",
                 )
                 .relative()
@@ -503,110 +493,7 @@ impl Shell {
                     )
                 }),
             )
-            .child(
-                rail_button(
-                    "rail-all-sessions".into(),
-                    if zh { "全部会话" } else { "All sessions" }.into(),
-                    "layers",
-                )
-                .on_click(
-                    cx.listener(|shell, _, window, cx| {
-                        shell.show_page(Page::Terminals, window, cx)
-                    }),
-                ),
-            )
-            .child(
-                div()
-                    .id("rail-projects")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(6.))
-                    .children(projects.into_iter().map(|(id, name, initial)| {
-                        let active = self
-                            .active
-                            .as_ref()
-                            .and_then(|session_id| {
-                                self.sessions
-                                    .iter()
-                                    .find(|session| &session.id == session_id)
-                            })
-                            .and_then(|session| session.project_id.as_deref())
-                            == Some(id.as_str());
-                        let needs_attention = self.sessions.iter().any(|session| {
-                            session.project_id.as_deref() == Some(id.as_str())
-                                && self.store.read(cx).page_visibility(session) == "active"
-                                && crate::widgets_status::StatusWord::for_session(
-                                    session,
-                                    self.store.read(cx),
-                                )
-                                .is_some()
-                        });
-                        div()
-                            .id(SharedString::from(format!("rail-project-{id}")))
-                            .accessibility_id(format!("rail-project-{id}"))
-                            .role(Role::Button)
-                            .aria_label(name.clone())
-                            .focusable()
-                            .tab_stop(true)
-                            .tooltip(move |w, cx| crate::tooltip(name.clone(), w, cx))
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                shell.open_catalogue(
-                                    WbScope {
-                                        project_id: id.clone(),
-                                        worktree_path: None,
-                                    },
-                                    cx,
-                                );
-                            }))
-                            .size(px(28.))
-                            .rounded(px(7.))
-                            .bg(if active { p.fill_selected } else { p.soft })
-                            .text_size(px(11.))
-                            .text_color(p.text)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .relative()
-                            .cursor_pointer()
-                            .hover(move |button| button.bg(p.fill_hover))
-                            .active(move |b| b.bg(p.fill_selected))
-                            .focus_visible(move |b| b.border_2().border_color(p.primary))
-                            .flex_none()
-                            .child(initial)
-                            .when(needs_attention, |project| {
-                                project.child(
-                                    div()
-                                        .absolute()
-                                        .right(px(-2.))
-                                        .bottom(px(-2.))
-                                        .size(px(7.))
-                                        .rounded_full()
-                                        .bg(rgb(0xff9f0a)),
-                                )
-                            })
-                    })),
-            )
-            .child(
-                rail_button(
-                    "expand-sidebar-rail".into(),
-                    if zh {
-                        "展开侧栏 · Ctrl+Alt+B"
-                    } else {
-                        "Expand sidebar · Ctrl+Alt+B"
-                    }
-                    .into(),
-                    "panel-left-open",
-                )
-                .on_click(cx.listener(|shell, _, _, cx| {
-                    shell.show_sidebar_by_user();
-                    cx.notify();
-                })),
-            )
+            .child(div().flex_1())
             .child(
                 div()
                     .size(px(8.))

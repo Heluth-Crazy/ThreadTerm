@@ -448,6 +448,15 @@ impl ChatView {
         cx.notify();
     }
 
+    // ux2-b: the parent summary in either projection uses the same task progress card.
+    pub(crate) fn show_catalogue_progress(&mut self, cx: &mut Context<Self>) {
+        if docked(self.overview.width.get()) {
+            COLLAPSED.store(false, Ordering::Relaxed);
+        }
+        self.overview.open = true;
+        cx.notify();
+    }
+
     /// A wide chat's card (or its chip when collapsed), docked in the chat's top-right corner.
     pub(super) fn render_overview(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.overview_element(false, cx)

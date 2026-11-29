@@ -17,9 +17,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::Shell;
+use super::sidebar_modes::SidebarMode;
 
 const FILE: &str = "catalogue-preferences.json";
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MachinePreference {
+    pub(super) mode: SidebarMode,
+    pub(super) project: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct SavedSidebar {
+    mode: Option<SidebarMode>,
+    project: Option<String>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -27,7 +41,8 @@ pub(super) struct Preferences {
     pub(super) closed_projects: BTreeSet<String>,
     pub(super) closed_branches: BTreeSet<String>,
     pub(super) open_folds: BTreeSet<String>,
-    pub(super) recent: bool,
+    recent: bool,
+    sidebar_by_machine: BTreeMap<String, SavedSidebar>,
     pub(super) settled_open: bool,
     /// Preserve fields written by a newer native build during a downgrade.
     #[serde(flatten)]
@@ -41,6 +56,7 @@ impl Default for Preferences {
             closed_branches: BTreeSet::new(),
             open_folds: BTreeSet::new(),
             recent: false,
+            sidebar_by_machine: BTreeMap::new(),
             settled_open: false,
             extra: BTreeMap::new(),
         }
@@ -48,6 +64,19 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub(super) fn machine(&self, id: &str) -> MachinePreference {
+        let saved = self.sidebar_by_machine.get(id);
+        let legacy = if self.recent {
+            SidebarMode::Sessions
+        } else {
+            SidebarMode::Worktree
+        };
+        MachinePreference {
+            mode: saved.and_then(|p| p.mode).unwrap_or(legacy),
+            project: saved.and_then(|p| p.project.clone()),
+        }
+    }
+
     pub(super) fn load(root: Option<&Path>) -> Self {
         let Some(path) = root.map(|root| root.join(FILE)) else {
             return Self::default();
@@ -93,7 +122,12 @@ enum Change<'a> {
         open_folds: BTreeSet<String>,
     },
     View {
-        recent: bool,
+        machine: &'a str,
+        mode: SidebarMode,
+    },
+    Scope {
+        machine: &'a str,
+        project: Option<&'a str>,
     },
     Settled {
         open: bool,
@@ -138,7 +172,20 @@ fn update(root: Option<&Path>, change: Change<'_>) -> Result<()> {
             preferences.closed_branches = closed_branches;
             preferences.open_folds = open_folds;
         }
-        Change::View { recent } => preferences.recent = recent,
+        Change::View { machine, mode } => {
+            preferences
+                .sidebar_by_machine
+                .entry(machine.to_owned())
+                .or_default()
+                .mode = Some(mode);
+        }
+        Change::Scope { machine, project } => {
+            preferences
+                .sidebar_by_machine
+                .entry(machine.to_owned())
+                .or_default()
+                .project = project.map(str::to_owned);
+        }
         Change::Settled { open } => preferences.settled_open = open,
     }
     preferences.save(root)
@@ -181,7 +228,21 @@ impl Shell {
             update(
                 self.catalogue_preferences_root.as_deref(),
                 Change::View {
-                    recent: self.catalogue_state.recent,
+                    machine: self.machine.as_ref().map_or("local", |m| m.id.as_str()),
+                    mode: self.catalogue_state.mode,
+                },
+            ),
+        );
+    }
+
+    pub(super) fn persist_catalogue_scope(&self) {
+        self.report_catalogue_preference_error(
+            "write project scope",
+            update(
+                self.catalogue_preferences_root.as_deref(),
+                Change::Scope {
+                    machine: self.machine.as_ref().map_or("local", |m| m.id.as_str()),
+                    project: self.catalogue_state.scope_project.as_deref(),
                 },
             ),
         );
@@ -218,7 +279,14 @@ mod tests {
 
     #[test]
     fn absent_root_keeps_fixture_state_in_memory_only() {
-        update(None, Change::View { recent: true }).unwrap();
+        update(
+            None,
+            Change::View {
+                machine: "local",
+                mode: SidebarMode::Sessions,
+            },
+        )
+        .unwrap();
         update(
             None,
             Change::Fold {
@@ -245,7 +313,14 @@ mod tests {
         )
         .unwrap();
 
-        update(Some(root.path()), Change::View { recent: true }).unwrap();
+        update(
+            Some(root.path()),
+            Change::View {
+                machine: "local",
+                mode: SidebarMode::Sessions,
+            },
+        )
+        .unwrap();
         update(
             Some(root.path()),
             Change::Fold {
@@ -257,12 +332,68 @@ mod tests {
         .unwrap();
 
         let saved = Preferences::load(Some(root.path()));
-        assert!(saved.recent);
+        assert_eq!(saved.machine("local").mode, SidebarMode::Sessions);
         assert!(saved.settled_open);
         assert!(saved.closed_projects.contains("project-a"));
         assert!(saved.open_folds.contains("older:a"));
         assert!(saved.open_folds.contains("other:a"));
         assert_eq!(saved.extra["futureOption"]["kept"], true);
+    }
+
+    #[test]
+    fn mode_and_scope_are_local_to_the_machine_and_migrate_legacy_recent() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Some(root.path());
+        std::fs::write(
+            root.path().join(FILE),
+            br#"{"recent":true,"settledOpen":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Preferences::load(dir).machine("local").mode,
+            SidebarMode::Sessions
+        );
+        update(
+            dir,
+            Change::View {
+                machine: "peer",
+                mode: SidebarMode::Worktree,
+            },
+        )
+        .unwrap();
+        update(
+            dir,
+            Change::Scope {
+                machine: "local",
+                project: Some("p1"),
+            },
+        )
+        .unwrap();
+        let saved = Preferences::load(dir);
+        assert_eq!(
+            saved.machine("peer"),
+            MachinePreference {
+                mode: SidebarMode::Worktree,
+                project: None
+            }
+        );
+        assert_eq!(
+            saved.machine("local"),
+            MachinePreference {
+                mode: SidebarMode::Sessions,
+                project: Some("p1".into())
+            }
+        );
+        assert!(saved.settled_open);
+        update(
+            dir,
+            Change::Scope {
+                machine: "local",
+                project: None,
+            },
+        )
+        .unwrap();
+        assert!(Preferences::load(dir).machine("local").project.is_none());
     }
 
     #[test]

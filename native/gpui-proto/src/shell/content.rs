@@ -379,6 +379,7 @@ impl Shell {
         {
             return;
         }
+        self.sidebar_views.selected = super::SidebarView::Sessions; // ux2-b: file selections replace the tool fallback
         let opening = self.selected_content().is_none();
         self.content.dismissed = None;
         self.content.menu_open = false;

@@ -86,7 +86,7 @@ impl Shell {
             return false;
         }
         match (m.alt, m.shift, event.keystroke.key.as_str()) {
-            (true, false, "b") => self.toggle_sidebar_by_user(),
+            (false, false, "b") => self.toggle_sidebar_by_user(), // ux2-b
             (true, false, "/" | "slash") if self.active.is_some() => {
                 self.open_session_browser(window, cx);
             }

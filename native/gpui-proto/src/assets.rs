@@ -37,6 +37,14 @@ impl AssetSource for Assets {
         if let Some((_, bytes)) = TILES.iter().find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
+        // ux2-b / ux2-icons: the sidebar uses the optical weight of section 13.
+        if let Some(name) = path.strip_prefix("sidebar-lucide/") {
+            let asset = gpui_kit::assets::AllAssets.load(&format!("icons/{name}"))?;
+            return Ok(asset.map(|svg| {
+                let svg = String::from_utf8_lossy(&svg).replace(r#"stroke-width="2""#, r#"stroke-width="1.75""#);
+                Cow::Owned(svg.into_bytes())
+            }));
+        }
         gpui_kit::assets::AllAssets.load(path)
     }
 
