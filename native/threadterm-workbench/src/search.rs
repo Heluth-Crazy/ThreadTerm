@@ -516,7 +516,13 @@ impl Workbench {
                 } else {
                     Glyph::ChevronDown
                 }))
-                .child(crate::icons::file_type_icon(&path, 15., self.theme.dark))
+                .child(crate::icons::optical::file_row_icon(
+                    &path,
+                    name,
+                    &self.theme,
+                    px(-1.),
+                    window,
+                ))
                 .child(div().min_w_0().truncate().child(name.to_owned()))
                 .child(
                     div()

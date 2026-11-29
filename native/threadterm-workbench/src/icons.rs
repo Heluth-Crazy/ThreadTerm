@@ -1,4 +1,6 @@
 //! Pierre 16-grid file icons shared by workbench surfaces.
+pub mod optical;
+
 use gpui_kit::{AnyElement, Image, ImageFormat, IntoElement, Styled, img, rgb};
 use std::{
     collections::HashMap,

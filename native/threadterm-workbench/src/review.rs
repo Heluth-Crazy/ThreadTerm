@@ -4,7 +4,7 @@ mod verification;
 use crate::{
     Language, Scope, WorkbenchTheme,
     git::{branch_pair, commit_snapshot, selected_commit_payload, staged_changes},
-    icons::file_type_icon,
+    icons::optical::file_row_icon,
     model::{Change, Group, Pair, Review, ReviewFiles, Status},
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -906,11 +906,26 @@ impl ReviewView {
             .w_full()
             .min_h(px(28.))
             .px(px(6.))
-            .gap(px(9.))
             .rounded(px(6.))
             .cursor_pointer()
             .selected(active)
             .when(active, move |row| row.bg(selected))
+    }
+
+    fn file_label(&self, path: &str, window: &Window) -> Div {
+        // Review's small Button content paints half a raster pixel below its
+        // shaped ink centre (measured as half-open pixel bounds). Keep this
+        // correction local: Explorer and Search have different row geometry.
+        let icon = file_row_icon(path, path, &self.theme, px(-0.5), window);
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .text_size(px(13.))
+            .child(icon)
+            .child(div().min_w_0().truncate().child(path.to_owned()))
     }
 
     fn stage_button(
@@ -973,7 +988,12 @@ impl ReviewView {
         }
     }
 
-    fn checkpoint_rows(&self, body: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn checkpoint_rows(
+        &self,
+        body: Stateful<Div>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         if self.files_failed(self.selected_scope) {
             return body.child(self.note(self.t(
                 "Changes for this range are unavailable. The working-tree view still works.",
@@ -999,12 +1019,10 @@ impl ReviewView {
                 let open_path = path.clone();
                 let open_scope = diff_scope.clone();
                 let jump_path = path.clone();
-                let dark = self.theme.dark;
                 let row = self
                     .row(format!("review-file/{path}"), index == self.active_row)
                     .accessibility_label(format!("{} {path}", self.t("Open diff", "打开差异")))
-                    .child(file_type_icon(&path, 15., dark))
-                    .child(div().flex_1().min_w_0().truncate().child(path.clone()))
+                    .child(self.file_label(&path, window))
                     .child(self.counts(file.added, file.removed, file.binary == Some(true)))
                     .child(
                         Button::new(SharedString::from(format!("review-open-working/{path}")))
@@ -1030,7 +1048,12 @@ impl ReviewView {
             })
     }
 
-    fn branch_rows(&self, mut body: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn branch_rows(
+        &self,
+        mut body: Stateful<Div>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let Some(status) = self.status.as_ref() else {
             return body.child(self.note(self.t("Loading changes…", "正在读取改动…")));
         };
@@ -1040,7 +1063,6 @@ impl ReviewView {
         }
         for (index, change) in status.changes.iter().enumerate() {
             let path = change.path.clone();
-            let dark = self.theme.dark;
             let open_path = path.clone();
             let hover_path = path.clone();
             let groups = change.groups();
@@ -1051,8 +1073,7 @@ impl ReviewView {
             body = body.child(
                 self.row(format!("review-branch/{path}"), index == self.active_row)
                     .accessibility_label(format!("{} {path}", self.t("Open diff", "打开差异")))
-                    .child(file_type_icon(&path, 15., dark))
-                    .child(div().flex_1().min_w_0().truncate().child(path.clone()))
+                    .child(self.file_label(&path, window))
                     .child(match summary {
                         Some(summary) => {
                             self.counts(Some(summary.added), Some(summary.removed), summary.binary)
@@ -1360,9 +1381,9 @@ impl Render for ReviewView {
             )));
         } else {
             body = if self.selected_scope == ReviewScope::WorkingTree {
-                self.branch_rows(body, cx)
+                self.branch_rows(body, window, cx)
             } else {
-                self.checkpoint_rows(body, cx)
+                self.checkpoint_rows(body, window, cx)
             };
         }
 

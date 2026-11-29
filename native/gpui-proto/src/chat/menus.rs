@@ -282,7 +282,7 @@ impl ChatView {
 
     /// The `/`, `@`, add and option menus.  The caller anchors this immediately
     /// above the composer, where it cannot be clipped by the transcript list.
-    pub(super) fn render_composer_menu(&self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_composer_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.p;
         let zh = self.zh;
         let composer_text = self.composer.read(cx).value().to_string();
@@ -763,7 +763,13 @@ impl ChatView {
                         .aria_label(item.label.clone())
                         .on_click(cx.listener(move |this, _, window, cx| this.accept_mention(pick.clone(), window, cx)))
                         .child(if item.group == "files" {
-                            file_type_icon(&item.label, 14., &p)
+                            // ux2-d: align the viewport to the filename in its actual menu font.
+                            let label_font = Font { weight: FontWeight::MEDIUM, ..crate::ui_font() };
+                            let offset = threadterm_workbench::icons::optical::file_label_icon_offset(
+                                &item.label, label_font, px(12.), window,
+                            );
+                            div().relative().top(offset - px(0.5)).flex_none()
+                                .child(file_type_icon(&item.label, 14., &p)).into_any_element()
                         } else {
                             icon(glyph, 14., p.muted).into_any_element()
                         })

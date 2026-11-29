@@ -516,7 +516,7 @@ impl Workbench {
                 cx.stop_propagation();
             }))
             .child(
-                uniform_list("explorer-tree", rows.len(), move |range, _, cx| {
+                uniform_list("explorer-tree", rows.len(), move |range, window, cx| {
                     let this = entity.read(cx);
                     range
                         .map(|n| {
@@ -571,7 +571,13 @@ impl Workbench {
                                 .child(if dir {
                                     glyph(icon).into_any_element()
                                 } else {
-                                    crate::icons::file_type_icon(&path, 15., this.theme.dark)
+                                    crate::icons::optical::file_row_icon(
+                                        &path,
+                                        &entry.name,
+                                        &this.theme,
+                                        px(-1.),
+                                        window,
+                                    )
                                 })
                                 .child(div().min_w_0().truncate().child(entry.name.clone()))
                                 .when(
