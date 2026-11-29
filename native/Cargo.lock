@@ -2141,8 +2141,6 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "604d277dd339c63d13a3016d22a84622cc7511fdfd8e88573c0709088ede3500"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -7087,13 +7085,16 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "data-url",
  "embed-resource",
  "futures",
  "gpui-kit",
  "image",
+ "percent-encoding",
  "qrcode",
  "raw-window-handle",
  "regex",
+ "resvg 0.46.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",

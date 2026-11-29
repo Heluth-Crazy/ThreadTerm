@@ -1,4 +1,6 @@
 use super::*;
+use crate::chat::{markdown, markdown_state};
+use std::sync::Arc;
 use chrono::{DateTime, Local, Utc};
 use threadterm_mac as mac;
 use threadterm_client::protocol::Session;
@@ -463,7 +465,7 @@ impl Room {
             let state = match self.markdown.get(&m.id) {
                 Some((body, state)) if *body == m.body => state.clone(),
                 _ => {
-                    let state = crate::chat::markdown_state(&m.body, cx);
+                    let state = markdown_state(&m.body, markdown::Surface::Group, cx);
                     self.markdown.insert(m.id.clone(), (m.body.clone(), state.clone()));
                     state
                 }
@@ -521,17 +523,13 @@ impl Room {
                 )
                 .child(
                     body.child(
-                        TextView::new(&state)
-                            .selectable(true)
-                            .image_source(|_| ImageSource::Custom(std::sync::Arc::new(|_, _| None)))
-                            .on_link_click(move |href, _, w, cx| {
-                                if href.starts_with("https://") || href.starts_with("http://") {
-                                    let _ = link_shell.update(cx, |s, cx| s.open_link(href.to_string(), w, cx));
-                                } else if model::relative_file(href) {
-                                    let _ = link_room.update(cx, |s, cx| s.open_output(href.to_string(), w, cx));
-                                }
-                            })
-                            .code_block_actions(|_, _, _| div()),
+                        markdown::view(&state, p, zh, markdown::Surface::Group, Some(Arc::new(move |href, w, cx| {
+                            if href.starts_with("https://") || href.starts_with("http://") {
+                                let _ = link_shell.update(cx, |s, cx| s.open_link(href.to_string(), w, cx));
+                            } else if model::relative_file(href) {
+                                let _ = link_room.update(cx, |s, cx| s.open_output(href.to_string(), w, cx));
+                            }
+                        }))),
                     ),
                 );
             if !m.references.is_empty() {

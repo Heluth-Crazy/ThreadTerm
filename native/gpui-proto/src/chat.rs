@@ -27,6 +27,7 @@ mod queue;
 #[cfg(test)]
 mod regression_tests;
 mod status_card;
+pub(crate) mod markdown;
 mod turn_footer;
 
 use std::collections::{HashMap, HashSet};
@@ -37,7 +38,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
@@ -48,6 +49,7 @@ use threadterm_workbench::FileContext; // parity-p3
 use crate::palette::Palette;
 use crate::store::{LeaseState, Store, StoreEvent, operation_id};
 use crate::turns::{self, ImageRef, Turn, TurnChanges};
+use threadterm_client::protocol::FileReference;
 
 /// The `choosing` key of the model chip's menu (models and thinking levels together).
 const MODEL_MENU: &str = "\u{0}model-menu";
@@ -307,6 +309,8 @@ pub struct ChatView {
     pub on_review_turn: Option<Rc<dyn Fn(ChatTurnReview, Option<String>, &mut Window, &mut App)>>,
     /// Opens a web link of the transcript (the shell shows it in the panel's browser).
     pub on_link: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
+    /// Opens a persisted file reference through the session-scoped runtime resolver.
+    pub on_file_reference: Option<Rc<dyn Fn(FileReference, &mut Window, &mut App)>>,
     /// Starts this chat provider's existing sign-in flow from a recovery action.
     pub on_sign_in: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
     /// The `@` matches for the text as it is now (computed before drawing).
@@ -453,6 +457,7 @@ impl ChatView {
             page_comments_dirty: false,
             on_open: None,
             on_link: None,
+            on_file_reference: None,
             on_sign_in: None,
             on_panel: None,
             on_review_turn: None,
@@ -1000,7 +1005,7 @@ impl ChatView {
             }
             return state.clone();
         }
-        let state = markdown_state(text, cx);
+        let state = markdown_state(text, markdown::Surface::Conversation, cx);
         self.answers.insert(key, (text.clone(), state.clone()));
         state
     }
@@ -1023,40 +1028,93 @@ impl ChatView {
         Some(state)
     }
 
+    fn file_reference_chips(
+        &self,
+        id: &str,
+        references: &[FileReference],
+        visible_text: &str,
+    ) -> Option<AnyElement> {
+        let on_file_reference = self.on_file_reference.clone()?;
+        let mut seen = HashSet::new();
+        let mut chips = Vec::new();
+        for (index, reference) in references.iter().enumerate() {
+            let location = match (reference.line, reference.column) {
+                (Some(line), Some(column)) => format!("{}:{line}:{column}", reference.path),
+                (Some(line), None) => format!("{}:{line}", reference.path),
+                _ => reference.path.clone(),
+            };
+            if visible_text.contains(&format!("]({location})")) || !seen.insert(location.clone()) {
+                continue;
+            }
+            let open = on_file_reference.clone();
+            let reference = reference.clone();
+            let chip_id = format!("file-reference-{id}-{index}");
+            chips.push(
+                mac::file_reference_button(chip_id.clone(), location.into(), self.p.into())
+                    .accessibility_id(chip_id)
+                    .tooltip({
+                        let path = reference.path.clone();
+                        move |window, cx| crate::tooltip(path.clone(), window, cx)
+                    })
+                    .on_click(move |_, window, cx| open(reference.clone(), window, cx))
+                    .into_any_element(),
+            );
+            if chips.len() == 32 {
+                break;
+            }
+        }
+        (!chips.is_empty()).then(|| {
+            div()
+                .id(SharedString::from(format!("file-references-{id}")))
+                .mt(px(8.))
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .role(Role::Group)
+                .aria_label(if self.zh { "文件引用" } else { "File references" })
+                .children(chips)
+                .into_any_element()
+        })
+    }
+
     /// A message image, decoded once; a stored one is read from the runtime the first time it is drawn.
     fn image(&mut self, turn: usize, image: &ImageRef, cx: &mut Context<Self>) -> Option<Arc<Image>> {
         let key = image.key();
         if let Some(found) = self.images.get(&key) {
             return found.clone();
         }
-        match image {
-            ImageRef::Inline(url) => {
-                let decoded = decode_data_url(url);
-                self.images.insert(key, decoded.clone());
-                decoded
-            }
-            ImageRef::Stored { item_id, part, index } => {
-                if self.images_pending.insert(key.clone()) {
-                    let request = self.store.read(cx).request(
-                        "chat.image.read",
-                        json!({"sessionId": self.session_id, "itemId": item_id, "part": part, "index": index}),
-                    );
-                    cx.spawn(async move |this, cx| {
-                        let decoded = request.await.ok().and_then(|value| value.get("data").and_then(Value::as_str).and_then(decode_data_url));
-                        let _ = this.update(cx, |this, cx| {
-                            this.images_pending.remove(&key);
-                            this.images.insert(key, decoded);
-                            if turn < this.turns.len() {
-                                this.list.remeasure_items(turn..turn + 1);
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                }
-                None
-            }
+        if !self.images_pending.insert(key.clone()) {
+            return None;
         }
+        let (inline, request) = match image {
+            ImageRef::Inline(url) => (Some(url.clone()), None),
+            ImageRef::Stored { item_id, part, index } => (None, Some(self.store.read(cx).request(
+                "chat.image.read",
+                json!({"sessionId": self.session_id, "itemId": item_id, "part": part, "index": index}),
+            ))),
+        };
+        // The snapshot may contain a data URL or a runtime asset reference.
+        // Both decode paths use the background executor.
+        let turn_key = self.turns[turn].key.clone();
+        cx.spawn(async move |this, cx| {
+            let data = if let Some(request) = request {
+                request.await.ok().and_then(|value| value.get("data").and_then(Value::as_str).map(str::to_owned))
+            } else {
+                inline
+            };
+            let decoded = cx.background_executor().spawn(async move {
+                data.as_deref().and_then(decode_data_url)
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.images_pending.remove(&key);
+                this.images.insert(key, decoded);
+                if let Some(turn) = this.turns.iter().position(|turn| turn.key == turn_key) {
+                    this.list.remeasure_items(turn..turn + 1);
+                }
+                cx.notify();
+            });
+        }).detach();
+        None
     }
 
     fn apply_ui_state(&mut self, state: &Value, cx: &App) {
@@ -1773,34 +1831,14 @@ impl ChatView {
 
     // ── Rendering ───────────────────────────────────────────────────────────────────────────────
 
-    fn text_style(&self) -> TextViewStyle {
-        let p = self.p;
-        let code_block = StyleRefinement::default()
-            .bg(p.raised)
-            .rounded(px(mac::radius::CODE))
-            .px(px(12.))
-            .py(px(10.))
-            .border_1()
-            .border_color(p.border)
-            .font_family(MONO_FONT)
-            .text_size(px(12.))
-            .line_height(px(19.8));
-        TextViewStyle::default()
-            .paragraph_gap(rems(0.55))
-            .heading_font_size(|level, _| px(match level {
-                1 => 19.,
-                2 => 15.93,
-                _ => 14.,
-            }))
-            .code_block(code_block)
-            .inline_code(HighlightStyle { background_color: Some(p.soft), ..Default::default() })
-            .table({
-                let mut s = StyleRefinement::default().bg(hsla(0., 0., 0., 0.)).rounded(px(0.));
-                s.overflow.x = Some(Overflow::Scroll);
-                s
-            })
-            .table_head(StyleRefinement::default().bg(hsla(0., 0., 0., 0.)).font_weight(FontWeight::BOLD))
-            .table_cell(StyleRefinement::default().px(px(8.)).py(px(5.)))
+    fn markdown_navigation(&self, cx: &Context<Self>) -> Option<markdown::Navigation> {
+        self.on_link.as_ref()?;
+        let chat = cx.weak_entity();
+        Some(Arc::new(move |href, window, cx| {
+            if let Some(open) = chat.upgrade().and_then(|chat| chat.read(cx).on_link.clone()) {
+                open(href.to_owned(), window, cx);
+            }
+        }))
     }
 
     fn render_step(&self, step: &turns::Step, id: String, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1821,69 +1859,96 @@ impl ChatView {
             Some("cancelled") => (Some("circle-alert"), p.muted),
             _ => (None, p.muted),
         };
-        let prose = matches!(step.kind, "thinking" | "commentary");
         let expanded = self.open_folds.contains(&id);
         // Align the icon box with mixed CJK text and Latin paths on this baseline.
         let step_icon = |glyph: &str, size, color| icon(glyph, size, color).relative().top(px(0.5));
-        // Protocol identifiers belong in saved data. The transcript shows the
-        // resolved action and target.
-        let title = if prose {
-            step.detail.clone().unwrap_or_else(|| step.title.clone())
-        } else if let Some(detail) = step.detail.as_deref().filter(|detail| !detail.is_empty()) {
-            format!("{} {detail}", step.title)
-        } else {
-            step.title.clone()
-        };
-        let row = div()
-            .id(SharedString::from(id.clone()))
-            .accessibility_id(id.clone())
-            .when(!prose, |row| {
-                row.role(Role::Button).aria_label(title.clone())
-            })
-            .flex()
-            .min_w_0()
-            .gap(px(9.))
-            .min_h(px(28.))
-            .py(px(3.))
-            .items_center()
-            .when(!prose, |this| {
-                let toggle = id.clone();
-                mac::edge_fill(this.track_focus(&self.control_focus(&id, cx)), mac::radius::ROW, 0., mac::Edge::All)
-                    .aria_expanded(expanded)
-                    .focus_visible(move |s| mac::focus_ring(s, p.into()))
-                    .active(move |s| s.bg(p.fill_selected))
-                    .cursor_pointer().hover(move |s| s.bg(p.fill_hover)).on_click(cx.listener(move |this, _, _, cx| {
+        if step.kind == "commentary" {
+            return div()
+                .id(SharedString::from(id.clone()))
+                .accessibility_id(id.clone())
+                .min_w_0()
+                .py(px(3.))
+                .text_size(px(12.5))
+                .line_height(px(20.))
+                .child(markdown::transient(
+                    format!("commentary-{id}"),
+                    step.detail.as_ref().unwrap_or(&step.title).clone(),
+                    p,
+                    self.zh,
+                    self.markdown_navigation(cx),
+                ))
+                .into_any_element();
+        }
+        if step.kind == "thinking" {
+            let text = step.detail.as_deref().unwrap_or(&step.title);
+            let (summary, body) = markdown::thought(text);
+            let summary = if summary.is_empty() {
+                if self.zh { "思考过程" } else { "Thought process" }.to_owned()
+            } else {
+                summary
+            };
+            let row = div().min_w_0().flex().items_center().gap(px(6.))
+                .child(step_icon(glyph, 15., p.faint));
+            if body.is_empty() || body == summary {
+                return row.min_h(px(26.)).text_size(px(12.5)).text_color(p.muted)
+                    .child(div()
+                        .id(SharedString::from(format!("thinking-summary-{id}")))
+                        .min_w_0()
+                        .text_ellipsis()
+                        .tooltip({
+                            let label = summary.clone();
+                            move |_, cx| mac::tip(label.clone(), p.into(), cx)
+                        })
+                        .child(summary))
+                    .into_any_element();
+            }
+            let toggle = id.clone();
+            return div().min_w_0().flex().flex_col()
+                .child(row.child(mac::markdown_fold(
+                    SharedString::from(id.clone()), summary.into(), expanded, p.into(),
+                ).track_focus(&self.control_focus(&id, cx)).on_click(cx.listener(move |this, _, _, cx| {
                     if !this.open_folds.remove(&toggle) {
                         this.open_folds.insert(toggle.clone());
                     }
                     this.list.remeasure_items(index..index + 1);
                     cx.notify();
-                }))
-            })
-            .child(step_icon(glyph, 15., p.faint))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.5))
-                    .text_color(p.text)
-                    .child(title),
-            )
-            .when_some(status_icon, |this, name| {
-                this.child(step_icon(name, 14., status_color))
-            })
-            .when(!prose, |this| {
-                this.child(step_icon(
-                    if expanded {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    },
-                    14.,
-                    p.faint,
+                }))))
+                .when(expanded, |this| this.child(
+                    div().ml(px(24.)).pl(px(8.)).border_l_1().border_color(p.border)
+                        .pt(px(3.)).text_size(px(12.5)).line_height(px(20.))
+                        .child(markdown::transient(format!("thinking-body-{id}"), body.to_owned(), p, self.zh, self.markdown_navigation(cx)))
                 ))
-            });
-        if prose || !expanded {
+                .into_any_element();
+        }
+
+        let title = if let Some(detail) = step.detail.as_deref().filter(|detail| !detail.is_empty()) {
+            format!("{} {detail}", step.title)
+        } else {
+            step.title.clone()
+        };
+        let toggle = id.clone();
+        let row = mac::list_row(SharedString::from(id.clone()), p.into(), false)
+            .accessibility_id(id.clone())
+            .role(Role::Button)
+            .aria_label(title.clone())
+            .aria_expanded(expanded)
+            .track_focus(&self.control_focus(&id, cx))
+            .gap(px(9.))
+            .h_auto()
+            .min_h(px(28.))
+            .py(px(3.))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.open_folds.remove(&toggle) {
+                    this.open_folds.insert(toggle.clone());
+                }
+                this.list.remeasure_items(index..index + 1);
+                cx.notify();
+            }))
+            .child(step_icon(glyph, 15., p.faint))
+            .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(p.text).child(title))
+            .when_some(status_icon, |this, name| this.child(step_icon(name, 14., status_color)))
+            .child(step_icon(if expanded { "chevron-down" } else { "chevron-right" }, 14., p.faint));
+        if !expanded {
             return row.into_any_element();
         }
         let blocks = step
@@ -2108,10 +2173,13 @@ impl ChatView {
                         .py(px(6.))
                         .rounded(px(mac::radius::CODE))
                         .bg(p.soft)
-                        .text_size(px(12.5))
-                        .line_height(px(19.))
-                        .text_color(p.text)
-                        .child(SharedString::from(plan)),
+                        .child(markdown::transient(
+                            format!("approval-plan-{}", request.approval_id),
+                            plan,
+                            p,
+                            zh,
+                            self.markdown_navigation(cx),
+                        )),
                 )
             })
             .when(pending && request.interaction == "plan", |this| {
@@ -2146,15 +2214,17 @@ impl ChatView {
                         .child(
                             div()
                                 .pt(px(4.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(14.))
-                                .line_height(px(22.))
-                                .text_color(p.text)
-                                .child(if question.question.is_empty() {
-                                    question.header.clone()
-                                } else {
-                                    question.question.clone()
-                                }),
+                                .child(markdown::transient(
+                                    format!("approval-question-{}-{}", request.approval_id, question.id),
+                                    if question.question.is_empty() {
+                                        question.header.clone()
+                                    } else {
+                                        question.question.clone()
+                                    },
+                                    p,
+                                    zh,
+                                    self.markdown_navigation(cx),
+                                )),
                         )
                         .child(div().max_w(px(560.)).mt(px(10.)).flex().flex_col().gap(px(8.)).children(
                             question.options.iter().enumerate().map(|(index, option)| {
@@ -2310,7 +2380,6 @@ impl ChatView {
         let answer = (!turn.answer.is_empty()).then(|| self.answer_state(index, cx));
         let user = self.user_state(index, cx).filter(|_| turn.user.as_ref().is_some_and(|text| !text.trim().is_empty()));
         let user_images: Vec<Option<Arc<Image>>> = turn.user_images.clone().iter().map(|image| self.image(index, image, cx)).collect();
-        let style = self.text_style();
         let open = self.open_folds.contains(&turn.key);
         let steps = turn
             .fold
@@ -2385,6 +2454,16 @@ impl ChatView {
         let footer = self.turn_footer(&turn, index, cx);
         let turn_changes_card = self.turn_changes_card(&turn, index, cx);
         let key = turn.key.clone();
+        let user_reference_chips = self.file_reference_chips(
+            &format!("user-{key}"),
+            &turn.user_references,
+            "",
+        );
+        let answer_reference_chips = self.file_reference_chips(
+            &format!("answer-{key}"),
+            &turn.answer_references,
+            &turn.answer,
+        );
         let group_delivery = turn.user.as_deref().and_then(group_delivery_parts).map(|(details, _)| details.to_owned());
         let pending_approvals: Vec<AnyElement> = turn
             .approvals
@@ -2481,6 +2560,9 @@ impl ChatView {
                                     .child(TextView::new(&user).selectable(true)),
                             ),
                         )
+                    })
+                    .when_some(user_reference_chips, |this, chips| {
+                        this.child(div().flex().justify_end().child(chips))
                     })
                     .when(!user_images.is_empty(), |this| {
                         this.child(div().mt(px(8.)).flex().flex_wrap().justify_end().gap(px(8.)).children(user_images.into_iter().map(|image| match image {
@@ -2588,57 +2670,6 @@ impl ChatView {
                                 .children(resolved_approvals),
                         )
                     })
-                    .when(open && (!steps.is_empty() || has_resolved), |this| {
-                        let key = key.clone();
-                        this.child(
-                            div()
-                                .id(SharedString::from(format!("collapse-tools-{key}")))
-                                .accessibility_id(format!("collapse-tools-{key}"))
-                                .aria_label(if zh {
-                                    "收起工具详情"
-                                } else {
-                                    "Collapse tool details"
-                                })
-                                .track_focus(
-                                    &self.control_focus(&format!("collapse-tools-{key}"), cx),
-                                )
-                                .focus_visible(move |s| {
-                                    s.border_color(p.primary).bg(p.fill_selected)
-                                })
-                                .min_w(px(110.))
-                                .role(Role::Button)
-                                .items_center()
-                                .justify_center()
-                                .self_start()
-                                .gap(px(6.))
-                                .px(px(8.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(p.border)
-                                .bg(p.control)
-                                .mt(px(6.))
-                                .h(px(22.))
-                                .flex()
-                                .items_center()
-                                .text_size(px(12.))
-                                .text_color(p.muted)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.fill_hover))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_folds.remove(&key);
-                                    this.control_focus(&format!("fold-{key}"), cx)
-                                        .focus(window, cx);
-                                    this.list.remeasure_items(index..index + 1);
-                                    cx.notify();
-                                }))
-                                .child(icon("chevron-up", 14., p.muted))
-                                .child(if zh {
-                                    "收起工具详情"
-                                } else {
-                                    "Collapse tool details"
-                                }),
-                        )
-                    })
                     .children(pending_approvals)
                     .when_some(turn.status_card.as_ref(), |this, status| this.child(self.render_status_card(status)))
                     .when_some(answer, |this, state| {
@@ -2656,47 +2687,36 @@ impl ChatView {
                                 .line_height(px(22.3))
                                 .text_color(p.text)
                                 .child(
-                                    TextView::new(&state)
-                                        .selectable(true)
-                                        .style(style)
-                                        .code_block_actions(|_, _, _| div())
-                                        .on_link_click({
-                                            let chat = cx.entity().downgrade();
-                                            move |href, event, window, cx| {
-                                                // As TextView does without a handler: left or middle click, keyboard, tap.
-                                                let open = match event {
-                                                    ClickEvent::Mouse(click) => {
-                                                        matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
-                                                    }
-                                                    ClickEvent::Keyboard(_) => true,
-                                                    ClickEvent::Touch(click) => !click.long_press,
-                                                };
-                                                if !open {
-                                                    return;
-                                                }
-                                                match chat
-                                                    .upgrade()
-                                                    .and_then(|chat| chat.read(cx).on_link.clone())
-                                                {
-                                                    Some(open) => open(href.to_string(), window, cx),
-                                                    None => {}
-                                                }
-                                            }
-                                        }),
+                                    markdown::view(&state, p, zh, markdown::Surface::Conversation, self.markdown_navigation(cx)),
                                 ),
                         )
                     })
+                    .when_some(answer_reference_chips, |this, chips| this.child(chips))
                     .when_some(turn_changes_card, |this, card| this.child(card))
-                    .children(turn.errors.iter().map(|error| {
-                        div()
+                    .children(turn.errors.iter().enumerate().map(|(error_index, error)| {
+                        let id = format!("provider-error-{key}-{error_index}");
+                        let details = self.open_folds.contains(&id);
+                        let title = if zh { "服务提供方报告错误。可在详情中查看原因。" } else { "The provider reported an error. Open details to see what happened." };
+                        mac::alert(p.into())
                             .mt(px(12.))
-                            .px(px(10.))
-                            .py(px(6.))
-                            .rounded(px(8.))
-                            .bg(rgb(0xff453a).opacity(0.12))
-                            .text_size(px(12.5))
-                            .text_color(rgb(0xff6961))
-                            .child(SharedString::from(error.clone()))
+                            .min_w_0()
+                            .child(div().text_color(p.danger).child(title))
+                            .child(mac::markdown_fold(
+                                SharedString::from(id.clone()),
+                                if zh { "详情" } else { "Details" }.into(),
+                                details,
+                                p.into(),
+                            ).on_click(cx.listener({
+                                let id = id.clone();
+                                move |this, _, _, cx| {
+                                    if !this.open_folds.remove(&id) {
+                                        this.open_folds.insert(id.clone());
+                                    }
+                                    this.list.remeasure_items(index..index + 1);
+                                    cx.notify();
+                                }
+                            })))
+                            .when(details, |card| card.child(markdown::transient(id, error.clone(), p, zh, self.markdown_navigation(cx))))
                     }))
                     .when_some(footer, |row, footer| row.child(footer)),
             )
@@ -2993,8 +3013,8 @@ impl ChatView {
     }
 }
 
-pub(crate) fn markdown_state(text: &str, cx: &mut App) -> Entity<TextViewState> {
-    cx.new(|cx| TextViewState::markdown(text, cx).selectable(true))
+pub(crate) fn markdown_state(text: &str, surface: markdown::Surface, cx: &mut App) -> Entity<TextViewState> {
+    cx.new(|cx| TextViewState::markdown_with_extensions(text, markdown::parse_extensions(true, surface), cx).selectable(true))
 }
 
 fn escape_html(text: &str) -> String {

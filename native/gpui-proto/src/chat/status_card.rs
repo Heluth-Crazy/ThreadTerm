@@ -98,8 +98,156 @@ fn reset_text(window: &Value, zh: bool) -> String {
     )
 }
 
+fn status_title(data: &Value, zh: bool) -> String {
+    let provider = data
+        .get("provider")
+        .or_else(|| data.get("providerName"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            data.get("model")
+                .and_then(Value::as_str)
+                .and_then(|model| model.split(['-', '_']).next())
+        })
+        .filter(|provider| !provider.trim().is_empty());
+    match provider {
+        Some(provider) => format!("{provider} {}", if zh { "会话状态" } else { "session status" }),
+        None => if zh { "会话状态" } else { "Session status" }.to_owned(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProviderRetryKind {
+    Grok,
+    Native,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProviderRetry {
+    kind: ProviderRetryKind,
+    state: String,
+    attempt: Option<u64>,
+    max_retries: Option<u64>,
+    message: Option<String>,
+    next: Option<String>,
+}
+
+fn retry_text(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn retry_next(value: Option<&Value>) -> Option<String> {
+    retry_text(value).or_else(|| {
+        value
+            .and_then(Value::as_i64)
+            .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+            .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    })
+}
+
+fn provider_retry(data: &Value) -> Option<ProviderRetry> {
+    (data.get("kind").and_then(Value::as_str) == Some("providerRetry")).then(|| {
+        let message = retry_text(data.get("message"));
+        let next = retry_next(data.get("next"));
+        ProviderRetry {
+            kind: if message.is_some() || next.is_some() {
+                ProviderRetryKind::Native
+            } else {
+                ProviderRetryKind::Grok
+            },
+            state: retry_text(data.get("state")).unwrap_or_else(|| "retrying".into()),
+            attempt: data.get("attempt").and_then(Value::as_u64),
+            max_retries: data.get("maxRetries").and_then(Value::as_u64),
+            message,
+            next,
+        }
+    })
+}
+
 impl ChatView {
+    fn render_provider_retry(&self, retry: &ProviderRetry) -> AnyElement {
+        let p = self.p;
+        let zh = self.zh;
+        let (icon_name, color) = match retry.state.as_str() {
+            "failed" => ("circle-x", p.danger),
+            "stopped" => ("circle-alert", p.muted),
+            "complete" => ("circle-check", p.primary),
+            _ => ("loader", p.warning),
+        };
+        let count = match &retry.kind {
+            ProviderRetryKind::Grok => match (retry.attempt, retry.max_retries) {
+                (Some(attempt), Some(max)) => format!(" ({attempt}/{max})"),
+                _ => String::new(),
+            },
+            ProviderRetryKind::Native => retry
+                .attempt
+                .map(|attempt| format!(" ({} {attempt})", if zh { "尝试" } else { "Attempt" }))
+                .unwrap_or_default(),
+        };
+        let title = match (&retry.kind, retry.state.as_str()) {
+            (ProviderRetryKind::Grok, "failed") => if zh { "未能连接 Grok" } else { "Could not reach Grok" }.to_owned(),
+            (ProviderRetryKind::Grok, "stopped") => if zh { "已停止连接重试" } else { "Connection retry stopped" }.to_owned(),
+            (ProviderRetryKind::Grok, "complete") => if zh { "连接重试已结束" } else { "Connection retry finished" }.to_owned(),
+            (ProviderRetryKind::Grok, _) => format!("{}{}", if zh { "连接遇到问题，正在重试" } else { "Connection interrupted · retrying" }, count),
+            (ProviderRetryKind::Native, "failed") => if zh { "请求重试失败" } else { "Request retry failed" }.to_owned(),
+            (ProviderRetryKind::Native, "stopped") => if zh { "请求重试已停止" } else { "Request retry stopped" }.to_owned(),
+            (ProviderRetryKind::Native, "complete") => if zh { "请求重试已完成" } else { "Request retry finished" }.to_owned(),
+            (ProviderRetryKind::Native, _) => format!("{}{}", if zh { "请求正在重试" } else { "Request retrying" }, count),
+        };
+        let body = match (&retry.kind, retry.state.as_str()) {
+            (ProviderRetryKind::Grok, "retrying") => if zh {
+                "Grok 正在重新尝试请求，可使用下方停止按钮结束本轮。"
+            } else {
+                "Grok is retrying the request. You can stop this turn using the Stop button below."
+            }
+            .to_owned(),
+            (ProviderRetryKind::Grok, "failed") => if zh {
+                "请检查网络及“设置 → 工具”中的 Grok 代理。修改代理后，新建会话使其生效。"
+            } else {
+                "Check your network and the Grok proxy in Settings → Tools, then start a new session to apply proxy changes."
+            }
+            .to_owned(),
+            (ProviderRetryKind::Grok, _) => if zh { "会话内容已保留。" } else { "Your conversation has been kept." }.to_owned(),
+            (ProviderRetryKind::Native, _) => retry.message.clone().unwrap_or_default(),
+        };
+        mac::alert(p.into())
+            .id("provider-retry-status")
+            .accessibility_id("provider-retry-status")
+            .role(Role::Status)
+            .aria_label(title.clone())
+            .mt(px(14.))
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_start()
+            .gap(px(12.))
+            .child(mac::alert_icon(color, icon(icon_name, 18., color)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
+                    .when(!body.is_empty(), |this| this.child(div().text_size(px(12.)).line_height(px(18.)).text_color(p.muted).child(body)))
+                    .when_some(retry.next.clone(), |this, next| {
+                        this.child(div().text_size(px(12.)).text_color(p.muted).child(format!(
+                            "{}: {next}",
+                            if zh { "下次重试" } else { "Next retry" }
+                        )))
+                    }),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_status_card(&self, data: &Value) -> AnyElement {
+        if let Some(retry) = provider_retry(data) {
+            return self.render_provider_retry(&retry);
+        }
         let p = self.p;
         let unavailable = if self.zh { "不可用" } else { "Unavailable" };
         let account = data.get("account").unwrap_or(&Value::Null);
@@ -168,11 +316,7 @@ impl ChatView {
                 div()
                     .flex()
                     .items_center()
-                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(if self.zh {
-                        "Codex 会话状态"
-                    } else {
-                        "Codex session status"
-                    }))
+                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(status_title(data, self.zh)))
                     .child(div().text_size(px(12.)).text_color(p.muted).child(text(data.get("cliVersion"), unavailable))),
             )
             .when_some(
@@ -329,9 +473,9 @@ impl ChatView {
             }
         } else {
             limits = limits.child(div().text_size(px(12.)).text_color(p.muted).child(if self.zh {
-                "Codex 返回账户快照前，用量限制不可用。"
+                "服务提供方返回账户快照前，用量限制不可用。"
             } else {
-                "Usage limits are unavailable until Codex returns an account snapshot."
+                "Usage limits are unavailable until the provider returns an account snapshot."
             }));
         }
         if let Some(warning) = data.get("warning").and_then(Value::as_str) {
@@ -361,7 +505,7 @@ impl ChatView {
 
 #[cfg(test)]
 mod tests {
-    use super::{plan_name, pretty, reset_text, window_label};
+    use super::{ProviderRetry, ProviderRetryKind, plan_name, pretty, provider_retry, reset_text, status_title, window_label};
     use serde_json::json;
     #[test]
     fn desktop_rate_labels_and_plans_are_formatted() {
@@ -386,5 +530,46 @@ mod tests {
             .collect::<Vec<_>>()
             .join("; ");
         assert_eq!(filtered, "Connection is degraded");
+    }
+
+    #[test]
+    fn status_heading_uses_the_provider_when_the_payload_identifies_one() {
+        assert_eq!(status_title(&json!({"provider":"Grok"}), false), "Grok session status");
+        assert_eq!(status_title(&json!({"model":"claude-sonnet"}), true), "claude 会话状态");
+        assert_eq!(status_title(&json!({}), false), "Session status");
+    }
+
+    #[test]
+    fn grok_retry_payload_is_recognized_without_a_codex_status_grid() {
+        assert_eq!(
+            provider_retry(&json!({
+                "kind":"providerRetry", "state":"retrying", "attempt":2, "maxRetries":3, "errorType":"network"
+            })),
+            Some(ProviderRetry {
+                kind: ProviderRetryKind::Grok,
+                state: "retrying".into(),
+                attempt: Some(2),
+                max_retries: Some(3),
+                message: None,
+                next: None,
+            })
+        );
+    }
+
+    #[test]
+    fn native_retry_payload_keeps_a_message_and_next_retry_time() {
+        let retry = provider_retry(&json!({
+            "kind":"providerRetry", "state":"retrying", "attempt":2,
+            "message":"Rate limited", "next":1792000000000_i64
+        }))
+        .unwrap();
+        assert_eq!(retry.kind, ProviderRetryKind::Native);
+        assert_eq!(retry.message.as_deref(), Some("Rate limited"));
+        assert_eq!(retry.next.as_deref(), Some("2026-10-14T17:46:40.000Z"));
+    }
+
+    #[test]
+    fn ordinary_status_payload_is_not_misclassified_as_a_retry() {
+        assert_eq!(provider_retry(&json!({"model":"gpt-6.1-sol"})), None);
     }
 }

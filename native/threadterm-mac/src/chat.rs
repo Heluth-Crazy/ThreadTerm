@@ -1,4 +1,4 @@
-use super::{Elevation, Tokens, icon_button, radius, tokens::shadow};
+use super::{ButtonKind, Edge, Elevation, Tokens, edge_fill, icon_button, named_button, radius, style_button, tokens::shadow};
 use gpui_kit::{base::Button, prelude::FluentBuilder as _, *};
 
 pub const THUMBNAIL_RADIUS: f32 = 8.;
@@ -134,4 +134,66 @@ mod tests {
             assert_eq!(focused.style().background, resting.style().background);
         }
     }
+}
+
+// Native chat uses these controls inside selectable Markdown blocks.
+pub fn markdown_scrollbar(handle: &ScrollHandle, t: Tokens) -> Div {
+    use gpui_kit::base::{Scrollbar, ScrollbarMode};
+    div().absolute().inset_0().child(
+        Scrollbar::horizontal(handle)
+            .mode(ScrollbarMode::Always)
+            .styles(|s| {
+                s.thumb(|thumb| thumb.bg(t.muted.opacity(0.65)).width(px(6.)).radius(px(3.)))
+                    .thumb_hover(|thumb| thumb.bg(t.muted).radius(px(3.)))
+                    .thumb_active(|thumb| thumb.bg(t.text).radius(px(3.)))
+            }),
+    )
+}
+
+pub fn markdown_image(t: Tokens) -> Div {
+    edge_fill(
+        div().flex().items_center().gap(px(6.)).px(px(6.)).bg(t.raised.alpha(1.))
+            .border_1().border_color(t.hairline()),
+        radius::CODE,
+        0.,
+        Edge::All,
+    )
+}
+
+pub fn markdown_fold(
+    id: impl Into<ElementId>,
+    label: SharedString,
+    expanded: bool,
+    t: Tokens,
+) -> gpui_kit::base::Button {
+    style_button(named_button(id, label.clone()), t, ButtonKind::Ghost)
+        .justify_start()
+        .max_w_full()
+        .aria_expanded(expanded)
+        .child(if expanded { "▾" } else { "▸" })
+        .child(div().min_w_0().text_ellipsis().child(label.clone()))
+        .tooltip(move |_, cx| super::tip(label.clone(), t, cx))
+}
+
+pub fn markdown_code(t: Tokens, family: &'static str) -> StyleRefinement {
+    StyleRefinement::default()
+        .bg(t.raised)
+        .rounded(px(radius::CODE))
+        .px(px(12.))
+        .py(px(8.))
+        .border_1()
+        .border_color(t.border)
+        .font_family(family)
+        .text_size(px(12.))
+        .line_height(px(19.8))
+}
+
+pub fn markdown_inline_code() -> StyleRefinement {
+    StyleRefinement::default().px(px(3.)).rounded(px(radius::MENU_ITEM))
+}
+
+pub fn file_reference_button(id: impl Into<ElementId>, label: SharedString, t: Tokens) -> Button {
+    style_button(named_button(id, label.clone()), t, ButtonKind::Ghost)
+        .max_w_full()
+        .child(div().min_w_0().text_ellipsis().child(label))
 }
