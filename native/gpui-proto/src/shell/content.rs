@@ -1200,7 +1200,10 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .when(picture.is_none(), |panel| panel.bg(self.p.inspector))
-                .when_some(picture, |panel, picture| panel.child(picture.frost()))
+                .when_some(picture, |panel, picture| {
+                    let corner_radius = if sheet { mac::radius::SHEET - 1. } else { 0. };
+                    panel.child(picture.frost(px(corner_radius)))
+                })
                 .when(!sheet, |panel| panel.border_l_1().border_color(self.p.border))
                 .when(sheet, |panel| {
                     mac::edge_fill(panel, mac::radius::SHEET, 1., mac::Edge::All)

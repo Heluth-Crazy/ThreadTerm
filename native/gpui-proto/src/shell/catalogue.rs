@@ -1155,7 +1155,7 @@ impl Shell {
             .flex_none()
             .relative()
             .when(picture.is_none(), |sidebar| sidebar.bg(p.sidebar))
-            .when_some(picture, |sidebar, picture| sidebar.child(picture.frost()))
+            .when_some(picture, |sidebar, picture| sidebar.child(picture.frost(Pixels::ZERO)))
             .border_r_1()
             .border_color(p.border)
             .flex()

@@ -38,7 +38,6 @@ gpui-proto/src/shell/header.rs	1	0	0
 gpui-proto/src/shell/menus.rs	1	0	8
 gpui-proto/src/shell/overview.rs	1	0	0
 gpui-proto/src/shell/overview_card.rs	3	0	0
-gpui-proto/src/shell/panel_tab_actions.rs	2	0	0
 gpui-proto/src/shell/scope.rs	1	0	0
 gpui-proto/src/shell/settle.rs	4	0	0
 gpui-proto/src/shell/sidebar_chrome.rs	2	0	3

@@ -371,7 +371,7 @@ impl Shell {
             .h_full()
             .flex_none()
             .when(picture.is_none(), |rail| rail.bg(p.sidebar))
-            .when_some(picture, |rail, picture| rail.child(picture.frost()))
+            .when_some(picture, |rail, picture| rail.child(picture.frost(Pixels::ZERO)))
             .border_r_1()
             .border_color(p.border)
             .flex()

@@ -224,14 +224,14 @@ impl Request {
 
 impl Picture {
     pub(super) fn window(&self) -> impl IntoElement {
-        self.paint(false)
+        self.paint(false, Pixels::ZERO)
     }
 
-    pub(super) fn frost(&self) -> impl IntoElement {
-        self.paint(true)
+    pub(super) fn frost(&self, corner_radius: Pixels) -> impl IntoElement {
+        self.paint(true, corner_radius)
     }
 
-    fn paint(&self, frosted: bool) -> impl IntoElement {
+    fn paint(&self, frosted: bool, corner_radius: Pixels) -> impl IntoElement {
         let image = if frosted {
             self.frost.clone()
         } else {
@@ -242,8 +242,14 @@ impl Picture {
             |_, _, _| (),
             move |bounds, _, window, _| {
                 let screen = Bounds::new(Point::default(), size);
-                let _ =
-                    window.paint_image(bounds, screen, Corners::default(), image.clone(), 0, false);
+                let _ = window.paint_image(
+                    bounds,
+                    screen,
+                    Corners::all(corner_radius),
+                    image.clone(),
+                    0,
+                    false,
+                );
             },
         )
         .absolute()

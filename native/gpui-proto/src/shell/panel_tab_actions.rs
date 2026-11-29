@@ -139,7 +139,7 @@ impl Shell {
             .content
             .tab_menu_position
             .unwrap_or(point(px(8.), px(39.)));
-        let p = self.p;
+        let tokens = self.p.into();
         let zh = self.zh;
         let selected = if self.content.tab_selection.is_empty() {
             vec![target.clone()]
@@ -198,9 +198,11 @@ impl Shell {
                 self.session_content()?.items.clone(),
             ),
         ];
-        let mut menu = mac::menu(p.into())
+        let mut menu = mac::menu(tokens)
             .id("panel-tab-menu")
+            .accessibility_id("panel-tab-menu")
             .role(Role::Menu)
+            .aria_label(if zh { "侧边面板标签操作" } else { "Side panel tab actions" })
             .absolute()
             .left(position.x)
             .top(position.y)
@@ -217,16 +219,8 @@ impl Shell {
                 if zh { "复制路径" } else { "Copy path" }
             };
             menu = menu.child(
-                div()
-                    .id("copy-panel-tab-location")
-                    .role(Role::MenuItem)
-                    .h(px(30.))
-                    .px(px(9.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .hover(move |row| row.bg(p.fill_hover))
+                mac::menu_item("copy-panel-tab-location", label, tokens, false, false)
+                    .accessibility_id("copy-panel-tab-location")
                     .child(label)
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
@@ -238,16 +232,8 @@ impl Shell {
         }
         for (id, label, items) in choices {
             menu = menu.child(
-                div()
-                    .id(id)
-                    .role(Role::MenuItem)
-                    .h(px(30.))
-                    .px(px(9.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .hover(move |row| row.bg(p.fill_hover))
+                mac::menu_item(id, label, tokens, false, items.is_empty())
+                    .accessibility_id(id)
                     .child(label)
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         shell.content.tab_menu = None;
