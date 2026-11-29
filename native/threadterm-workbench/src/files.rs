@@ -1873,6 +1873,9 @@ impl Workbench {
     }
 
     pub(super) fn read_external_file(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.open_office_preview(cx) {
+            return;
+        }
         let image = self.target.as_ref().is_some_and(|target| {
             matches!(
                 target
@@ -2131,7 +2134,10 @@ impl Workbench {
     /// Closing a panel tab first moves an active unsaved buffer into the
     /// scope-keyed draft store. A later Files/Search activation can restore it.
     pub fn close_panel_document(&mut self, path: &str, cx: &mut Context<Self>) {
-        if matches!(self.target.as_ref(), Some(Target::File(current)) if current == path) {
+        let workspace_file = matches!(&self.target, Some(Target::File(current)) if current == path);
+        let external_office = matches!(&self.detail, Detail::Office(_))
+            && matches!(&self.target, Some(Target::External { path: current, .. }) if current == path);
+        if workspace_file || external_office {
             self.close_open_file(cx);
         }
     }
@@ -2333,6 +2339,9 @@ impl Workbench {
         cx.notify()
     }
     pub(super) fn read_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.open_office_preview(cx) {
+            return;
+        }
         let params = self.scope.params(json!({"path":path}));
         if matches!(
             path.rsplit('.')

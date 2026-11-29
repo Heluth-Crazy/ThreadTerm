@@ -101,6 +101,7 @@ impl Workbench {
                 .note(self.t("Loading…", "正在加载…"))
                 .into_any_element(),
             Detail::Notice(s) => self.note(s.clone()).into_any_element(),
+            Detail::Office(preview) => office::Preview::view(preview, &self.theme, self.lang, cx),
             Detail::Image(image) => img(image.clone())
                 .size_full()
                 .object_fit(ObjectFit::Contain)
