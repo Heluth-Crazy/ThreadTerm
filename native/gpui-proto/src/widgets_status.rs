@@ -18,17 +18,18 @@ impl StatusWord {
         session: &threadterm_client::protocol::Session,
         store: &crate::store::Store,
     ) -> Option<Self> {
-        let activity = crate::sidebar::activity_state(session);
-        let decision = store.inbox_items.iter().any(|item| {
-            item.session_id == session.id && item.kind == "approval" && store.needs_attention(item)
-        });
-        if decision {
-            return Some(if activity == "awaiting_input" {
-                Self::Answer
-            } else {
-                Self::Approve
-            });
+        let inbox_status = highest_status(
+            store
+                .inbox_items
+                .iter()
+                .filter(|item| item.session_id == session.id && store.needs_attention(item))
+                .filter_map(|item| store.inbox_status_word(item)),
+            store.has_pending_acceptance_for(&session.id),
+        );
+        if inbox_status.is_some() {
+            return inbox_status;
         }
+        let activity = crate::sidebar::activity_state(session);
         match activity {
             "awaiting_approval" => return Some(Self::Approve),
             "awaiting_input" => return Some(Self::Answer),
@@ -83,6 +84,41 @@ impl StatusWord {
             rgb(foreground).into(),
         )
     }
+}
+
+fn highest_status(
+    words: impl IntoIterator<Item = StatusWord>,
+    acceptance_pending: bool,
+) -> Option<StatusWord> {
+    let mut chosen = acceptance_pending.then_some(StatusWord::Accept);
+    for next in words {
+        let priority = |word| match word {
+            StatusWord::Approve => 4,
+            StatusWord::Answer => 3,
+            StatusWord::Error => 2,
+            StatusWord::Accept => 1,
+        };
+        if chosen.is_none_or(|current| priority(next) > priority(current)) {
+            chosen = Some(next);
+        }
+    }
+    chosen
+}
+
+pub(crate) fn pending_status_word(
+    kinds: impl IntoIterator<Item = String>,
+    acceptance_pending: bool,
+) -> Option<StatusWord> {
+    highest_status(
+        kinds.into_iter().filter_map(|kind| match kind.as_str() {
+            "approval" => Some(StatusWord::Approve),
+            "waiting" | "input" | "question" => Some(StatusWord::Answer),
+            "error" | "failed" | "interrupted" => Some(StatusWord::Error),
+            "completed" | "accept" => Some(StatusWord::Accept),
+            _ => None,
+        }),
+        acceptance_pending,
+    )
 }
 
 /// The shared 18 px status pill.  A small textual state is more useful than a

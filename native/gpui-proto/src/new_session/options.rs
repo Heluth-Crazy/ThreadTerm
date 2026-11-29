@@ -128,6 +128,14 @@ impl DraftOptions {
         self.rows.iter().find(|row| row.category == Category::Model)
     }
 
+    pub(crate) fn has_explicit_model(&self) -> bool {
+        self.model().is_some_and(|model| {
+            self.selected
+                .iter()
+                .any(|(option_id, _)| option_id == &model.id)
+        })
+    }
+
     pub(crate) fn thinking(&self) -> Option<&OptionRow> {
         self.rows
             .iter()

@@ -409,7 +409,37 @@ impl Render for Workbench {
                     );
             }
             if let Some(issue) = &self.issue {
-                card = card.child(self.note(issue.clone()).text_color(self.theme.danger))
+                card = card.child(
+                    line()
+                        .child(
+                            self.note(issue.clone())
+                                .text_color(self.theme.danger)
+                                .flex_1(),
+                        )
+                        .when_some(self.issue_detail.as_ref(), |row, _| {
+                            row.child(
+                                self.text_button("git-error-details", self.t("Details", "详情"))
+                                    .accessibility_id("git-error-details")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.show_issue_detail = !this.show_issue_detail;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+            }
+            if self.show_issue_detail
+                && let Some(detail) = self.issue_detail.as_ref()
+            {
+                card = card.child(
+                    self.note(detail.clone())
+                        .id("git-error-detail")
+                        .accessibility_id("git-error-detail")
+                        .font_family(self.theme.mono_font.clone())
+                        .text_size(px(11.))
+                        .max_h(px(160.))
+                        .overflow_y_scroll(),
+                );
             }
             base = base.child(card.child(column().flex_1().overflow_hidden().child(body)))
         }

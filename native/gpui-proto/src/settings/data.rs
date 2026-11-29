@@ -65,8 +65,8 @@ impl Dialog {
     }
     pub(super) fn data(&mut self, zh: bool, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = self.p;
-        let status = self.resource("data.status");
-        let procs = self.resource("session.processes");
+        let status = self.resource("data.status").clone();
+        let procs = self.resource("session.processes").clone();
         let list = &procs["sessions"];
         let count = items(list).count();
         let val = self
@@ -151,7 +151,7 @@ impl Dialog {
         }
         let mut inventory = card(p).child(labels(
             tr(zh, "存储", "Storage"),
-            string(status, "root").to_owned(),
+            string(&status, "root").to_owned(),
             p,
         ));
         let table_row = |name: String, size: String, count: String| {
@@ -182,8 +182,8 @@ impl Dialog {
                 status["counts"]["sessions"].to_string(),
             ),
             (
-                "工作区草稿",
-                "Workspace drafts",
+                "已保存的草稿",
+                "Saved drafts",
                 tr(zh, "计入数据库", "Included in database").into(),
                 status["counts"]["drafts"].to_string(),
             ),
@@ -199,6 +199,7 @@ impl Dialog {
         ] {
             inventory = inventory.child(table_row(tr(zh, cn, en).into(), size, count))
         }
+        let inventory = self.indexed_card("data-storage", inventory);
         let subscribe_bundle = !self.notes.contains_key("settings-bundle");
         let bundle = self
             .notes
@@ -283,6 +284,7 @@ impl Dialog {
                 )),
             );
         }
+        let import = self.indexed_card("settings-export", import);
         let backup = self.field("backup-path", "", w, cx);
         if let Some(path) = self.draft["newBackup"].take().as_str() {
             backup.update(cx, |v, cx| v.set_value(path.to_owned(), w, cx));
@@ -353,6 +355,7 @@ impl Dialog {
                     }),
                 ),
             );
+        let backup_card = self.indexed_card("backup-diagnostics", backup_card);
         column()
             .child(agents)
             .child(inventory)

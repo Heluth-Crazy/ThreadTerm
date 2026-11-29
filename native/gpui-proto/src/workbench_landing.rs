@@ -7,7 +7,11 @@ use crate::new_session::{DraftScope, NewSession, read_last_draft_scope, resolve_
 use crate::palette::Palette;
 use crate::shell::{Page, Shell};
 use crate::store::Store;
-use crate::{icon, tile};
+use crate::tile;
+
+
+#[path = "workbench_landing/summary.rs"]
+mod summary;
 
 pub struct WorkbenchLanding {
     store: Entity<Store>,
@@ -40,29 +44,6 @@ impl Render for WorkbenchLanding {
         let p = self.p;
         let store = self.store.read(cx);
         let zh = store.zh();
-        let mut recent: Vec<_> = store
-            .sessions
-            .iter()
-            .filter(|session| {
-                store.page_visibility(session) == "active" && session.code_review.is_none()
-            })
-            .cloned()
-            .collect();
-        recent.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-        if let Some(shell) = self.shell.upgrade() {
-            let shell = shell.read(cx);
-            recent.sort_by_key(|session| {
-                shell
-                    .recent_sessions
-                    .iter()
-                    .position(|id| id == &session.id)
-                    .unwrap_or(usize::MAX)
-            });
-        }
-        recent.truncate(5);
-        let pending = store.inbox;
-        let projects = store.projects.clone();
-        let no_projects = projects.is_empty();
         let content =
             div()
                 .w(px(680.))
@@ -74,107 +55,7 @@ impl Render for WorkbenchLanding {
                 .flex()
                 .flex_col()
                 .child(self.draft.clone())
-                .when(!recent.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .mt(px(26.))
-                            .h(px(22.))
-                            .px(px(8.))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.faint)
-                            .flex()
-                            .items_center()
-                            .child(if zh { "最近" } else { "Recent" }),
-                    )
-                    .children(
-                        recent.into_iter().map(|session| {
-                            recent_row(session, &projects, self.shell.clone(), p, zh)
-                        }),
-                    )
-                })
-                .when(pending > 0, |this| {
-                    let shell = self.shell.clone();
-                    this.child(
-                        div()
-                            .id("landing-inbox")
-                            .accessibility_id("landing-inbox")
-                            .role(Role::Button)
-                            .h(px(32.))
-                            .mt(px(10.))
-                            .px(px(8.))
-                            .rounded(px(6.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(p.fill_hover))
-                            .on_click(move |_, window, cx| {
-                                let _ = shell.update(cx, |shell, cx| {
-                                    shell.show_page(Page::Inbox, window, cx)
-                                });
-                            })
-                            .child(div().size(px(7.)).rounded_full().bg(p.warning))
-                            .child(div().flex_1().text_size(px(12.5)).text_color(p.text).child(
-                                if zh {
-                                    format!("{pending} 项需要你")
-                                } else {
-                                    format!("{pending} need your attention")
-                                },
-                            ))
-                            .child(div().text_size(px(12.)).text_color(p.primary).child(if zh {
-                                "查看全部"
-                            } else {
-                                "View all"
-                            }))
-                            .child(icon("chevron-right", 13., p.primary)),
-                    )
-                })
-                .child({
-                    let shell = self.shell.clone();
-                    let open_project = shell.clone();
-                    div()
-                        .mt(px(18.))
-                        .px(px(8.))
-                        .h(px(18.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(14.))
-                        .text_size(px(12.))
-                        .text_color(p.muted)
-                        .child(
-                            div()
-                                .id("landing-all-terminals")
-                                .accessibility_id("landing-all-terminals")
-                                .role(Role::Button)
-                                .tab_stop(true)
-                                .cursor_pointer()
-                                .hover(move |s| s.text_color(p.text))
-                                .child(if zh { "所有终端" } else { "All terminals" })
-                                .on_click(move |_, w, cx| {
-                                    let _ = shell
-                                        .update(cx, |s, cx| s.show_page(Page::Terminals, w, cx));
-                                }),
-                        )
-                        .when(no_projects, |row| {
-                            row.child(
-                                div()
-                                    .id("landing-add-project")
-                                    .accessibility_id("landing-add-project")
-                                    .role(Role::Button)
-                                    .tab_stop(true)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.text_color(p.text))
-                                    .child(if zh { "添加项目" } else { "Add project" })
-                                    .on_click(move |_, w, cx| {
-                                        let _ = open_project
-                                            .update(cx, |s, cx| s.landing_add_project(w, cx));
-                                    }),
-                            )
-                        })
-                });
+                .child(self.session_summary(cx));
         div()
             .id("workbench-landing")
             .accessibility_id("workbench-landing")
@@ -542,10 +423,15 @@ impl Shell {
     }
 
     pub(super) fn remember_session(&mut self, id: &str, cx: &App) {
-        if self.fixture || self.store.read(cx).session(id).is_none() {
+        if self.store.read(cx).session(id).is_none()
+            && !id
+                .strip_prefix("group:")
+                .is_some_and(|group| self.groups.iter().any(|g| g.id == group))
+        {
             return;
         }
-        if let Some(root) = self.store.read(cx).browser_profile_root()
+        if !self.fixture
+            && let Some(root) = self.store.read(cx).browser_profile_root()
             && let Ok(updated) = save_recent(&root, id)
         {
             self.recent_sessions = updated;

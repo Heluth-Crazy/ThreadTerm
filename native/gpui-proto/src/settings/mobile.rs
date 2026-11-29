@@ -101,31 +101,41 @@ impl Dialog {
             "Only accept devices on my Tailscale network",
         );
         let ready = !st.is_null() && !self.busy.contains("device.status");
+        let enable_anchor = self.scroll_anchor("phone-enable");
+        let enable_highlighted = self.target_is("phone-enable");
+        let enable_row = row()
+            .id("settings-anchor-phone-enable")
+            .anchor_scroll(Some(enable_anchor))
+            .when(enable_highlighted, |row| row.bg(p.primary.opacity(0.28)).border_2().border_color(p.primary))
+            .child(label)
+            .child(toggle("phone-enable", label, enabled, p).when(ready, |d| {
+                d.on_click(cx.listener(move |s, _, _, cx| s.phone_enable(!enabled, cx)))
+            }));
+        let tailscale_anchor = self.scroll_anchor("phone-tailscale");
+        let tailscale_highlighted = self.target_is("phone-tailscale");
+        let tailscale_row = row()
+            .id("settings-anchor-phone-tailscale")
+            .anchor_scroll(Some(tailscale_anchor))
+            .when(tailscale_highlighted, |row| row.bg(p.primary.opacity(0.28)).border_2().border_color(p.primary))
+            .child(policy)
+            .child(toggle("phone-tailscale", policy, tail, p).when(ready, |d| {
+                d.on_click(cx.listener(move |s, _, _, cx| {
+                    s.call(
+                        "device.tailscaleOnly.set",
+                        json!({"enabled":!tail,"operationId":operation_id()}),
+                        "device.status",
+                        cx,
+                    )
+                }))
+            }));
         let mut c = card(p)
             .child(labels(
                 tr(zh, "桌面移动连接", "Desktop mobile access"),
                 "",
                 p,
             ))
-            .child(row().child(label).child(
-                toggle("phone-enable", label, enabled, p).when(ready, |d| {
-                    d.on_click(cx.listener(move |s, _, _, cx| s.phone_enable(!enabled, cx)))
-                }),
-            ))
-            .child(
-                row()
-                    .child(policy)
-                    .child(toggle("phone-tailscale", policy, tail, p).when(ready, |d| {
-                        d.on_click(cx.listener(move |s, _, _, cx| {
-                            s.call(
-                                "device.tailscaleOnly.set",
-                                json!({"enabled":!tail,"operationId":operation_id()}),
-                                "device.status",
-                                cx,
-                            )
-                        }))
-                    })),
-            );
+            .child(enable_row)
+            .child(tailscale_row);
         c = c.child(hint(
             tr(
                 zh,
@@ -135,19 +145,19 @@ impl Dialog {
             p,
         ));
         if enabled {
-            let offer = self.resource("phone-offer");
-            let permission = self.draft["permission"].as_str().unwrap_or("readonly");
-            let perm = permission.to_owned();
+            let offer = self.resource("phone-offer").clone();
+            let permission = self.draft["permission"].as_str().unwrap_or("readonly").to_owned();
+            let perm = permission.clone();
             let active = offer["expiresAt"]
                 .as_str()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .is_some_and(|dt| dt > chrono::Utc::now());
-            c=c.child(row().when(!offer.is_null(),|r|r.child(labels(format!("{}  {}",tr(zh,"配对码","Pairing code"),string(offer,"code")),if active{local_time(&offer["expiresAt"],zh)}else{tr(zh,"已过期","Expired").into()},p)))
+            c=c.child(row().when(!offer.is_null(),|r|r.child(labels(format!("{}  {}",tr(zh,"配对码","Pairing code"),string(&offer,"code")),if active{local_time(&offer["expiresAt"],zh)}else{tr(zh,"已过期","Expired").into()},p)))
                 .child(button("phone-create",if offer.is_null(){tr(zh,"创建 5 分钟配对码","Create a 5-minute pairing code")}else{tr(zh,"续期","Renew")},p).on_click(cx.listener(move|s,_,_,cx|s.phone_offer(perm.clone(),cx))))
                 .when(active,|r|r.child(button("phone-expire",tr(zh,"立即使配对码过期","Expire pairing code"),p).on_click(cx.listener(|s,_,_,cx|{
                     s.run("device.pairing.cancel",json!({"pairingId":s.resource("phone-offer")["id"],"operationId":operation_id()}),"phone-offer",|s,_,_|{s.resources.remove("phone-offer");},cx)
                 })))));
-            if active && let Ok(qr) = qrcode::QrCode::new(string(offer, "qrPayload").as_bytes()) {
+            if active && let Ok(qr) = qrcode::QrCode::new(string(&offer, "qrPayload").as_bytes()) {
                 let data = qr.render::<qrcode::render::svg::Color>().build();
                 c = c.child(
                     img(std::sync::Arc::new(Image::from_bytes(
@@ -160,7 +170,7 @@ impl Dialog {
                     ("code", "复制配对码", "Copy code"),
                     ("qrPayload", "复制配对链接", "Copy pairing link"),
                 ] {
-                    let v = string(offer, id).to_owned();
+                    let v = string(&offer, id).to_owned();
                     c = c.child(
                         button(format!("phone-copy-{id}"), tr(zh, cn, en), p).on_click(
                             move |_, _, cx| {
@@ -183,7 +193,7 @@ impl Dialog {
                                     tr(zh, "完全控制", "Full control").into(),
                                 ),
                             ],
-                            permission,
+                            &permission,
                             |s, v, _, cx| {
                                 s.draft["permission"] = json!(v);
                                 if !s.resource("phone-offer").is_null() {

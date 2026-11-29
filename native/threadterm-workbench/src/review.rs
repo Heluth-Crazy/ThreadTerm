@@ -268,6 +268,10 @@ impl ReviewView {
         self.select_scope(ReviewScope::WorkingTree, cx);
     }
 
+    pub fn select_this_session(&mut self, cx: &mut Context<Self>) {
+        self.select_scope(ReviewScope::ThisSession, cx);
+    }
+
     /// Selects the turn-specific review link. It is safe to call while the
     /// checkpoint list is still loading: `apply_review_ranges` retains this
     /// selection when a labelled turn arrives, or falls back to 本会话 when it

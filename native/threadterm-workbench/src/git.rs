@@ -246,6 +246,8 @@ impl Workbench {
         args["operationId"] = json!(uuid::Uuid::new_v4().to_string());
         self.busy = true;
         self.issue = None;
+        self.issue_detail = None;
+        self.show_issue_detail = false;
         self.request(
             "mutation",
             self.client
@@ -625,6 +627,7 @@ impl Workbench {
         let Some(session) = self.session.clone() else {
             return;
         };
+        self.show_issue_detail = false;
         self.request(
             "review",
             self.client

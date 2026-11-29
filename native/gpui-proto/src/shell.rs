@@ -90,6 +90,7 @@ const SESSION_TAB_BAR_HEIGHT: f32 = 43.;
 
 #[derive(Default)]
 pub struct Options {
+    pub start_in_tray: bool, // ux-w4
     pub fixture: bool,
     pub detached: bool,
     pub theme: Option<bool>,
@@ -220,7 +221,6 @@ pub struct Shell {
     previous_focus: Option<WeakFocusHandle>,
     overlay_visible: bool,
     chosen_folders: HashMap<String, WbScope>,
-    unscoped_panel: Option<WbView>,
     header_git: Option<HeaderGit>,
     header_branch: Option<header_branch::HeaderBranchMenu>,
     choosing_folder: bool,
@@ -228,9 +228,6 @@ pub struct Shell {
     parked_browsers: HashMap<scope::BrowserScope, (Entity<Browser>, Subscription)>,
     service_browsers: HashMap<(scope::BrowserScope, url::Origin), (Entity<Browser>, Subscription)>,
     catalogue_scope: Option<WbScope>,
-    /// The right-hand workbench (files, search, Source Control, agent changes), made on first use, with the language
-    /// it was made in (a language change makes it again).
-    workbench: Option<(Entity<Workbench>, bool, Subscription)>,
     /// 浏览器 (`browser.rs`): made on first use, and whether the panel shows it.
     browser: Option<(Entity<Browser>, Subscription)>,
     browser_open: bool,
@@ -259,13 +256,6 @@ impl Shell {
                     match event {
                         StoreEvent::Changed | StoreEvent::Ready => {
                             if matches!(event, StoreEvent::Ready)
-                                && let (Some(workbench), Some(client)) =
-                                    (this.wb(), this.store.read(cx).client())
-                            {
-                                workbench
-                                    .update(cx, |workbench, cx| workbench.set_client(client, cx));
-                            }
-                            if matches!(event, StoreEvent::Ready)
                                 && let Some(client) = this.store.read(cx).client()
                             {
                                 for editor in this.content.editors() {
@@ -293,7 +283,7 @@ impl Shell {
                         StoreEvent::Lease(_) => this.sync(cx),
                         StoreEvent::Runtime(event) => {
                             this.notify(event, window, cx);
-                            this.sidebar_views.runtime_event(event, cx);
+                            this.sidebar_views.runtime_event(event, &this.sessions, cx);
                             if event.event == "state.changed" && event.data["kind"] == "git" {
                                 this.invalidate_header_git(
                                     event.data["projectId"].as_str(),
@@ -303,11 +293,6 @@ impl Shell {
                             }
                             for editor in this.content.editors() {
                                 editor.update(cx, |wb, cx| wb.on_runtime_event(event, cx));
-                            }
-                            if let Some(workbench) = this.wb() {
-                                workbench.update(cx, |workbench, cx| {
-                                    workbench.on_runtime_event(event, cx)
-                                });
                             }
                         }
                     }
@@ -447,7 +432,6 @@ impl Shell {
             previous_focus: None,
             overlay_visible: false,
             chosen_folders: HashMap::new(),
-            unscoped_panel: None,
             header_git: None,
             header_branch: None,
             choosing_folder: false,
@@ -455,7 +439,6 @@ impl Shell {
             parked_browsers: HashMap::new(),
             service_browsers: HashMap::new(),
             catalogue_scope: None,
-            workbench: None,
             browser: None,
             browser_open: false,
             recent_sessions,
@@ -492,9 +475,24 @@ impl Shell {
         {
             self.desktop = desktop::Desktop::start(events_tx);
         }
-        // Closing the main window keeps ThreadTerm in the tray; 退出 in the tray menu quits.
+        // ux-w4: a background launch needs a working tray icon to reopen the window.
+        #[cfg(windows)]
+        let tray_available = self.desktop.as_ref().is_some_and(|d| d.tray_available);
+        #[cfg(not(windows))]
+        let tray_available = false;
+        self.window_hidden = self.options.start_in_tray && tray_available;
+        #[cfg(windows)]
+        if self.options.start_in_tray && !tray_available {
+            desktop::show_window(window);
+        }
         let shell = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
+            // ux-w4: preserve the tray by default. A user who disabled it can
+            // quit directly by closing the main window.
+            if !tray_available || !crate::desktop_preferences::Preferences::load(crate::browser::native_root().as_deref()).close_to_tray {
+                cx.quit();
+                return true;
+            }
             #[cfg(windows)]
             desktop::hide_window(window);
             // A hidden window may not draw, so the browser hears it here (its page is released after a while).
@@ -792,11 +790,6 @@ impl Shell {
         for editor in self.content.editors() {
             editor.update(cx, |wb, cx| wb.set_theme(Self::panel_theme(&p), cx));
         }
-        if let Some(workbench) = self.wb() {
-            workbench.update(cx, |workbench, cx| {
-                workbench.set_theme(Self::panel_theme(&p), cx)
-            });
-        }
         if let Some((browser, _)) = &self.browser {
             browser.update(cx, |browser, cx| browser.set_theme(p, cx));
         }
@@ -886,7 +879,7 @@ impl Shell {
                 }
             }
             Page::Inbox if self.inbox_page.is_none() => self.inbox_page = Some(cx.new(|cx| InboxPage::new(store, shell, p, window, cx))), // parity-p4
-            Page::Terminals => self.terminals_page = Some(cx.new(|cx| TerminalsPage::new(store, shell, p, window, cx))), // parity-p4
+            Page::Terminals if self.terminals_page.is_none() => self.terminals_page = Some(cx.new(|cx| TerminalsPage::new(store, shell, p, window, cx))), // parity-p4
             _ => {}
         }
         self.visible_room(None, cx);
@@ -934,9 +927,6 @@ impl Shell {
         let focus_session = self.active.as_ref() != Some(&id) || self.should_focus_session(window, cx); // ux-w3
         let old_run = self.run_scope();
         self.header_branch = None;
-        if let Some(wb) = self.wb() {
-            wb.update(cx, |wb, cx| wb.show_session(cx));
-        }
         self.picker = None;
         self.session_picker = None;
         self.remember_session(&id, cx);
@@ -987,12 +977,30 @@ impl Shell {
         if self.details_open && !id.starts_with("group:") {
             self.load_documents(&id, cx);
         }
-        self.sync_panel(cx);
         self.sync_browser_scope(window, cx);
         if focus_session {
             self.focus_session(window, cx);
         }
         cx.notify();
+    }
+
+    // ux-w4: catalogue text matches identify a concrete chat item. Open the
+    // owning session once, then let its paged transcript locate that item.
+    // Later paging stays in the view and never opens a different session.
+    pub(crate) fn open_session_message(
+        &mut self,
+        session_id: String,
+        item_id: String,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_session(session_id.clone(), window, cx);
+        if let Some(view) = self.views.get(&session_id).cloned() {
+            view.update(cx, |view, cx| {
+                view.jump_to_item(&item_id, &query, cx);
+            });
+        }
     }
 
     fn ensure_session_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1046,8 +1054,14 @@ impl Shell {
                 // Opens the panel on the view; already open there, it stays open.
                 view.on_panel = Some(std::rc::Rc::new(move |target: WbView, window: &mut Window, cx: &mut App| {
                     let _ = panel_shell.update(cx, |shell, cx| {
-                        if shell.panel_view(cx) != Some(target) {
-                            shell.toggle_panel(target, window, cx);
+                        let view = match target {
+                            WbView::Files => SidebarView::Files,
+                            WbView::Search => SidebarView::Search,
+                            WbView::SourceControl | WbView::AgentChanges => SidebarView::Git,
+                        };
+                        shell.show_sidebar_view(view, window, cx);
+                        if target == WbView::AgentChanges && let Some(review) = &shell.sidebar_views.review {
+                            review.update(cx, |review, cx| review.select_this_session(cx));
                         }
                     });
                 }));
@@ -1084,85 +1098,6 @@ impl Shell {
             ui_font: crate::UI_FONT.into(),
             mono_font: crate::MONO_FONT.into(),
         }
-    }
-
-    /// Tells the panel its scope and the sessions in it (their turns refresh it; the open one is its 智能体改动).
-    fn sync_panel(&mut self, cx: &mut Context<Self>) {
-        let Some(workbench) = self.wb() else { return };
-        let Some(scope) = self.panel_scope(cx) else {
-            if let Some(view) = workbench.read(cx).open_view() {
-                self.unscoped_panel = Some(view);
-                workbench.update(cx, |panel, cx| panel.hide(cx));
-            }
-            return;
-        };
-        let same = |a: &Option<String>, b: &Option<String>| a.as_deref().map(crate::sidebar::canonical) == b.as_deref().map(crate::sidebar::canonical);
-        let members: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|s| s.project_id.as_deref() == Some(scope.project_id.as_str()) && same(&s.worktree_path, &scope.worktree_path))
-            .map(|s| s.id.clone())
-            .collect();
-        let project_root = self.projects.iter().find(|p| p.id == scope.project_id).map(|p| p.path.clone().into()); // parity-p3
-        let active = self.active.clone();
-        workbench.update(cx, |workbench, cx| {
-            workbench.set_scope(scope, cx);
-            workbench.set_project_root(project_root); // parity-p3
-            workbench.set_host_sessions(&self.sessions, &members, active.clone(), &self.store.read(cx).providers.clone(), cx); // parity-p3
-            workbench.set_sessions(members, active, cx);
-        });
-    }
-
-    /// A header tool button: opens the panel on that view, or closes it when that view is already open.
-    pub fn toggle_panel(&mut self, view: WbView, window: &mut Window, cx: &mut Context<Self>) {
-        self.choosing_folder = false;
-        if self.panel_scope(cx).is_none() {
-            self.unscoped_panel = (self.unscoped_panel != Some(view)).then_some(view);
-            if let Some(panel) = self.wb() {
-                panel.update(cx, |p, cx| p.hide(cx));
-            }
-            cx.notify();
-            return;
-        }
-        self.unscoped_panel = None;
-        if self
-            .workbench
-            .as_ref()
-            .is_some_and(|(_, zh, _)| *zh != self.zh)
-        {
-            self.workbench = None;
-        }
-        if let Some(workbench) = self.wb() {
-            if workbench.read(cx).open_view() == Some(view) {
-                workbench.update(cx, |workbench, cx| workbench.hide(cx));
-            } else {
-                self.sync_panel(cx);
-                workbench.update(cx, |workbench, cx| {
-                    workbench.select_view(view, cx);
-                    if view == WbView::Search {
-                        workbench.focus_search(window, cx);
-                    }
-                });
-            }
-            cx.notify();
-            return;
-        }
-        let Some(scope) = self.panel_scope(cx) else {
-            return;
-        };
-        let Some((workbench, subscription)) = self.create_workbench(scope, window, cx) else {
-            return;
-        };
-        workbench.update(cx, |wb, cx| {
-            wb.set_navigation_host();
-            wb.select_view(view, cx);
-            if view == WbView::Search {
-                wb.focus_search(window, cx);
-            }
-        });
-        self.workbench = Some((workbench, self.zh, subscription));
-        self.sync_panel(cx);
-        cx.notify();
     }
 
     fn create_workbench(
@@ -1382,14 +1317,6 @@ impl Shell {
             || self.project_form.is_some()
     }
 
-    fn wb(&self) -> Option<Entity<Workbench>> {
-        self.workbench.as_ref().map(|(workbench, _, _)| workbench.clone())
-    }
-
-    fn panel_view(&self, cx: &App) -> Option<WbView> {
-        self.unscoped_panel.or_else(|| self.workbench.as_ref().and_then(|(workbench, _, _)| workbench.read(cx).open_view()))
-    }
-
     /// A terminal session's view: output from the runtime's output pipe, input and resizes sent with the lease the
     /// shell holds for it while the tab is open.
     fn bind_terminal(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1461,8 +1388,6 @@ impl Shell {
                 self.runs.scope_changed();
                 self.details_open=false;
                 self.browser_open=false;
-                self.unscoped_panel=None;
-                if let Some(panel)=self.wb() {panel.update(cx,|p,cx|p.hide(cx));}
                 self.go_home(window, cx);
                 self.focus.focus(window,cx);
             }
@@ -1531,7 +1456,6 @@ impl Render for Shell {
         if let Some(id) = self.pending_open.take() {
             self.open_session(id, window, cx);
         }
-        self.sync_panel_if_needed(window, cx);
         self.prepare_sidebar_view(window, cx); // ux-w1
         self.sync_header_git(cx);
         self.sync_default_run(cx);
@@ -1711,6 +1635,7 @@ impl Render for Shell {
                 )
             });
         self.track_content_drag(div(), extent, stacked, cx)
+            .key_context("ThreadTerm")
             .relative()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.remember_focus(window, cx);
@@ -1788,13 +1713,10 @@ impl Render for Shell {
             .font(crate::ui_font())
             .text_color(p.text)
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &OpenCommand, window, cx| {
-                if this.shortcut_belongs_to_control(window, cx) {
+            .on_action(cx.listener(|this, _: &OpenCommand, window, cx| { // ux-w4
+                if this.covered() || this.shortcut_belongs_to_control(window, cx) {
                     cx.propagate();
-                } else if this.settings_dialog.is_none()
-                    && this.picker.is_none()
-                    && this.session_picker.is_none()
-                {
+                } else {
                     this.open_command(window, cx);
                 }
             }))

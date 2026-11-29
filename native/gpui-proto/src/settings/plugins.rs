@@ -1,9 +1,9 @@
 use super::*;
 impl Dialog {
-    pub(super) fn plugins(&self, zh: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn plugins(&mut self, zh: bool, cx: &mut Context<Self>) -> Div {
         let p = self.p;
-        let data = self.resource("plugin.list");
-        let directory = string(data, "directory").to_owned();
+        let data = self.resource("plugin.list").clone();
+        let directory = string(&data, "directory").to_owned();
         let can_open = !directory.is_empty() && !self.store.read(cx).is_peer();
         let actions = row()
             .w_auto()
@@ -31,7 +31,8 @@ impl Dialog {
                     },
                 )),
             );
-        let mut body=column().child(card(p).child(row().child(labels(tr(zh,"插件","Plugins"),tr(zh,"从此目录安装用户插件。启用插件前会显示它可能运行的命令。","Install user plugins in this directory. ThreadTerm shows commands a plugin may run before you enable it."),p)).child(actions)).child(hint(string(data,"directory").to_owned(),p)));
+        let header = card(p).child(row().child(labels(tr(zh,"插件","Plugins"),tr(zh,"从此目录安装用户插件。启用插件前会显示它可能运行的命令。","Install user plugins in this directory. ThreadTerm shows commands a plugin may run before you enable it."),p)).child(actions)).child(hint(string(&data,"directory").to_owned(),p));
+        let mut body=column().child(self.indexed_card("plugin-list", header));
         for plugin in items(&data["plugins"]) {
             let id = string(plugin, "id").to_owned();
             let on = plugin["enabled"] == true;

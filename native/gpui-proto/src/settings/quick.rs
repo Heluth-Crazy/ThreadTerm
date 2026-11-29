@@ -42,7 +42,7 @@ impl Dialog {
                 "The composer's + menu and right-click menu insert these snippets at the caret.",
             ),
             p,
-        ));
+            ));
         for (i, m) in list.iter().enumerate() {
             let mut r = row().child(labels(m.title.clone(), m.text.clone(), p));
             for (action, cn, en) in [
@@ -121,7 +121,7 @@ impl Dialog {
                 ),
             );
         }
-        c
+        self.indexed_card("quick-add", c)
     }
     fn edit_message(&mut self, m: &Message, w: &mut Window, cx: &mut Context<Self>) {
         self.draft["message"] = json!(m.id);

@@ -164,7 +164,7 @@ impl Shell {
             .any(|child| sidebar::activity_state(child) == "running");
         div()
             .id(SharedString::from(row_id.clone()))
-            .accessibility_id(row_id)
+            .accessibility_id(row_id.clone())
             .role(Role::Button)
             .aria_label(session.title.clone())
             // ux-w2 · the inspector belongs to the row that has keyboard focus.

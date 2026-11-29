@@ -265,35 +265,6 @@ pub fn ordered_groups<'a>(groups: &'a [GroupSummary], project: &str) -> Vec<&'a 
     result
 }
 
-pub fn catalog_label(group: &GroupSummary, sessions: &[threadterm_client::protocol::Session], zh: bool) -> String {
-    let mut working = 0;
-    let mut failed = 0;
-    for m in &group.members {
-        let session = sessions.iter().find(|s| s.id == m.session_id);
-        let activity = session.and_then(|s| s.activity.as_ref()).map(|a| a.state.as_str());
-        let state = match activity {
-            Some("awaiting_approval") => "needs_user",
-            Some("awaiting_input") if session.is_some_and(|s| s.status == "waiting") => "needs_user",
-            Some("awaiting_input") if m.state == "needs_user" => "idle",
-            Some("running" | "awaiting_parent") => "working",
-            _ => m.state.as_str(),
-        };
-        match state {
-            "needs_user" => return state_label(state, zh).into(),
-            "working" | "queued" => working += 1,
-            "failed" => failed += 1,
-            _ => {}
-        }
-    }
-    if working > 0 {
-        format!("{working} {}", tr(zh, "working", "个进行中"))
-    } else if failed > 0 {
-        format!("{failed} {}", tr(zh, "failed", "个失败"))
-    } else {
-        state_label("idle", zh).into()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

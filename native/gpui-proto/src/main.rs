@@ -11,6 +11,7 @@ mod assets;
 mod browser;
 mod chat;
 mod desktop;
+mod desktop_preferences; // ux-w4
 mod island;
 mod machines;
 mod new_session;
@@ -77,6 +78,16 @@ pub fn tooltip(text: impl Into<SharedString>, _window: &mut Window, cx: &mut App
 }
 
 // ── Small building blocks ────────────────────────────────────────────────────────────────────────
+
+// ux-w4: opening overlays remain interactive throughout the fade.
+pub(crate) fn fade_overlay<E: IntoElement + Styled + 'static>(
+    id: &'static str,
+    overlay: E,
+) -> impl IntoElement {
+    overlay.with_animation(id, Animation::new(std::time::Duration::from_millis(120)), |element, progress| {
+        element.opacity(progress)
+    })
+}
 
 pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
     svg()
@@ -172,7 +183,11 @@ fn main() {
     let flag = |name: &str| args.iter().any(|a| a == name);
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let theme = if flag("--light") { Some(false) } else if flag("--dark") { Some(true) } else { None };
+    // ux-w4: a manual launch always opens the main window.
+    let start_in_tray = cfg!(windows) && !flag("--fixture") && flag("--login-start")
+        && desktop_preferences::Preferences::load(browser::native_root().as_deref()).start_in_tray;
     let options = Options {
+        start_in_tray,
         fixture: flag("--fixture"),
         detached: false,
         theme,
@@ -196,14 +211,16 @@ fn main() {
             .chars()
             .filter(char::is_ascii_alphanumeric)
             .collect();
-        if !desktop::first_instance(&key) {
-            eprintln!("ThreadTerm is already running; brought it forward");
+        if !desktop::first_instance(&key, !flag("--login-start")) {
+            eprintln!("ThreadTerm is already running");
             return;
         }
     }
 
     gpui_kit::application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
+        // Leave text editing and terminal control sequences with their focused control.
+        cx.bind_keys([KeyBinding::new("ctrl-k", shell::OpenCommand, Some("!Input && !Terminal"))]); // ux-w4
         apply_theme(&palette, cx);
         if island {
             island::open(island_demo, cx);
@@ -222,8 +239,8 @@ fn main() {
             return;
         }
         let window_options = WindowOptions {
-            // PrintWindow probes can exercise the window without taking the owner's focus.
-            focus: !qa_no_activate,
+            show: !start_in_tray,
+            focus: !start_in_tray && !qa_no_activate,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1420.), px(880.)), cx))),
             titlebar: Some(TitlebarOptions { title: Some("ThreadTerm".into()), appears_transparent: true, traffic_light_position: None }),
             window_background: WindowBackgroundAppearance::Opaque,

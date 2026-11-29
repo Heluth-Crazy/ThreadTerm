@@ -1,4 +1,4 @@
-//! ux-stub: route transcript actions through the shell that owns the session.
+//! Route transcript actions through the shell that owns the session.
 use super::{content::Content, sidebar_views::SidebarView, *};
 use threadterm_client::protocol::ChatTurnReview;
 

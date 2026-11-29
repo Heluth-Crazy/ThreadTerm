@@ -603,4 +603,32 @@ mod tests {
             serde_json::json!({"mode": "terminal", "status": "running"})
         )));
     }
+
+    #[test]
+    fn a_session_settles_with_its_delegates_and_never_while_working() {
+        let sessions = vec![
+            session("root", serde_json::json!({})),
+            session(
+                "child",
+                serde_json::json!({"delegation": {"id": "d1", "parentSessionId": "root", "state": "completed"}}),
+            ),
+            session(
+                "grandchild",
+                serde_json::json!({"delegation": {"id": "d2", "parentSessionId": "child", "state": "running"}}),
+            ),
+            session("other", serde_json::json!({})),
+        ];
+        let ids: Vec<String> = group("root", &sessions).into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, ["root", "child", "grandchild"]);
+        assert!(!working(&sessions[0]));
+        assert!(working(&sessions[2]));
+        assert!(working(&session(
+            "x",
+            serde_json::json!({"status": "running"})
+        )));
+        assert!(!working(&session(
+            "x",
+            serde_json::json!({"mode": "terminal", "status": "running"})
+        )));
+    }
 }

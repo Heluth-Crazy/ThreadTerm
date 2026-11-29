@@ -45,6 +45,9 @@ pub struct DetailState {
     documents: HashMap<String, Vec<SessionDocument>>,
     loading_documents: HashSet<String>,
     document_issues: HashMap<String, String>,
+    intent_menu_open: bool,
+    intent_focus: Option<FocusHandle>,
+    intent_index: usize,
 }
 
 fn active(session: &Session) -> bool {
@@ -211,10 +214,13 @@ impl Shell {
     }
 
     pub(super) fn render_details(
-        &self,
+        &mut self,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        self.detail_state
+            .intent_focus
+            .get_or_insert_with(|| cx.focus_handle());
         let session = self.active_session()?;
         let p = self.p;
         let zh = self.zh;
@@ -499,6 +505,20 @@ impl Shell {
                 .child(icon(glyph, 14., if on { p.primary } else { p.text }))
                 .child(label)
         };
+        let choices = [
+            ("none", t("No tags", "无标签")),
+            ("review", t("Review", "评审")),
+            ("fix", t("Fix", "修复")),
+            ("research", t("Research", "调研")),
+            ("test", t("Test", "测试")),
+            ("docs", t("Documentation", "文档")),
+        ];
+        let selected = session.intent.as_deref().unwrap_or("none");
+        let index = choices
+            .iter()
+            .position(|(v, _)| *v == selected)
+            .unwrap_or(0);
+        let open = self.detail_state.intent_menu_open;
         let organize = block()
             .child(heading(t("Organize", "整理")))
             .child(
@@ -557,6 +577,119 @@ impl Shell {
                         }),
                     ),
             )
+            // ux-w4: the runtime stores one legacy intent value. Display it as
+            // an editable tag alongside the other organization controls.
+            .child(div().mt(px(10.)).flex().items_center().child(
+                div()
+                    .id("details-intent")
+                    .accessibility_id("details-intent")
+                    .role(Role::ComboBox)
+                    .aria_label(format!("{} · {}", t("Tags", "标签"), choices[index].1))
+                    .aria_expanded(open)
+                    .tab_index(0)
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(12.))
+                    .gap(px(5.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(if index == 0 { p.soft } else { p.primary.opacity(0.12) })
+                    .text_color(if index == 0 { p.muted } else { p.primary })
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.primary.opacity(0.18)))
+                    .active(move |s| s.bg(p.primary.opacity(0.24)))
+                    .focus_visible(move |s| s.border_2().border_color(p.primary))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.detail_state.intent_menu_open = !open;
+                        s.detail_state.intent_index = index;
+                        if let Some(handle) = &s.detail_state.intent_focus {
+                            handle.focus(w, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .when_some(self.detail_state.intent_focus.as_ref(), |b, h| {
+                        b.track_focus(h)
+                    })
+                    .on_key_down(cx.listener(move |s, e: &KeyDownEvent, _, cx| {
+                        match e.keystroke.key.as_str() {
+                            "down" | "up" => {
+                                if !s.detail_state.intent_menu_open {
+                                    s.detail_state.intent_index = index;
+                                }
+                                let step = if e.keystroke.key == "down" {
+                                    1
+                                } else {
+                                    choices.len() - 1
+                                };
+                                s.detail_state.intent_index =
+                                    (s.detail_state.intent_index + step) % choices.len();
+                                s.detail_state.intent_menu_open = true;
+                            }
+                            "enter" | "space" => {
+                                if s.detail_state.intent_menu_open {
+                                    s.organize_active(
+                                        json!({"intent":choices[s.detail_state.intent_index].0}),
+                                        cx,
+                                    );
+                                } else {
+                                    s.detail_state.intent_index = index;
+                                }
+                                s.detail_state.intent_menu_open = !s.detail_state.intent_menu_open;
+                            }
+                            "escape" if s.detail_state.intent_menu_open => {
+                                s.detail_state.intent_menu_open = false
+                            }
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(icon(if index == 0 { "plus" } else { "tag" }, 12., if index == 0 { p.muted } else { p.primary }))
+                    .child(if index == 0 { t("Add tag", "添加标签") } else { choices[index].1 })
+                    .child(icon("chevron-down", 10., p.muted)),
+            ))
+            .when(open, |el| {
+                el.child(
+                    div()
+                        .id("details-intent-menu")
+                        .accessibility_id("details-intent-menu")
+                        .role(Role::ListBox)
+                        .rounded(px(6.))
+                        .bg(p.raised)
+                        .border_1()
+                        .border_color(p.border)
+                        .p(px(4.))
+                        .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                            s.detail_state.intent_menu_open = false;
+                            cx.notify();
+                        }))
+                        .children(choices.into_iter().enumerate().map(|(i, (value, label))| {
+                            div()
+                                .id(format!("details-intent-{value}"))
+                                .accessibility_id(format!("details-tag-{value}"))
+                                .role(Role::ListBoxOption)
+                                .aria_selected(i == index)
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.))
+                                .when(i == self.detail_state.intent_index, |r| {
+                                    r.bg(p.fill_selected)
+                                })
+                                .cursor_pointer()
+                                .hover(move |r| r.bg(p.fill_hover))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.detail_state.intent_menu_open = false;
+                                    s.organize_active(json!({"intent":value}), cx);
+                                }))
+                                .child(label)
+                        })),
+                )
+            })
             .when(session.mode == "chat", |el| {
                 el.child(
                     button(

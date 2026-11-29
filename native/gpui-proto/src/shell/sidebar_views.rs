@@ -3,7 +3,7 @@
 use super::content::Content;
 use super::*;
 use crate::new_session::DraftScope;
-use threadterm_client::protocol::{ChatTurnReview, RuntimeEvent};
+use threadterm_client::protocol::{ChatTurnReview, RuntimeEvent, Session};
 use threadterm_workbench::{
     review::{ReviewEvent, ReviewView},
     sidebar::{FileSelection, RevealInFiles},
@@ -36,6 +36,7 @@ struct ListScope {
     session: Option<String>,
     epoch: String,
     principal: String,
+    connection_generation: u64,
     chinese: bool,
 }
 
@@ -45,11 +46,12 @@ pub(super) struct SidebarViews {
     owner: Option<ListScope>,
     files: Option<Entity<Workbench>>,
     search: Option<Entity<Workbench>>,
-    review: Option<Entity<ReviewView>>,
+    pub(super) review: Option<Entity<ReviewView>>,
+    git_aux: Option<(String, Entity<Workbench>)>,
 }
 
 impl SidebarViews {
-    pub(super) fn runtime_event(&self, event: &RuntimeEvent, cx: &mut App) {
+    pub(super) fn runtime_event(&self, event: &RuntimeEvent, sessions: &[Session], cx: &mut App) {
         for list in [&self.files, &self.search].into_iter().flatten() {
             list.update(cx, |list, cx| list.on_runtime_event(event, cx));
         }
@@ -63,7 +65,16 @@ impl SidebarViews {
                         // refresh verification for this scoped review.
                         event.data["projectId"].as_str() == Some(&owner.folder.project_id)
                             || (event.data["sessionId"].is_string()
-                                && event.data["sessionId"].as_str() == owner.session.as_deref())
+                                && (event.data["sessionId"].as_str() == owner.session.as_deref()
+                                    || (event.event == "session.status"
+                                        && sessions.iter().any(|session| {
+                                            Some(session.id.as_str())
+                                                == event.data["sessionId"].as_str()
+                                                && session.project_id.as_deref()
+                                                    == Some(owner.folder.project_id.as_str())
+                                                && session.worktree_path
+                                                    == owner.folder.worktree_path
+                                        }))))
                     })))
         {
             review.update(cx, |review, cx| review.refresh(cx));
@@ -88,7 +99,11 @@ impl SidebarViews {
             SidebarView::Sessions => None,
             SidebarView::Files => self.files.clone().map(IntoElement::into_any_element),
             SidebarView::Search => self.search.clone().map(IntoElement::into_any_element),
-            SidebarView::Git => self.review.clone().map(IntoElement::into_any_element),
+            SidebarView::Git => self
+                .git_aux
+                .as_ref()
+                .map(|(_, view)| view.clone().into_any_element())
+                .or_else(|| self.review.clone().map(IntoElement::into_any_element)),
         }
     }
 }
@@ -119,6 +134,7 @@ impl Shell {
                 }
             }
             SidebarView::Git => {
+                self.sidebar_views.git_aux = None;
                 if let Some(review) = &self.sidebar_views.review {
                     review.update(cx, |review, cx| {
                         // The Git entry and header review shortcut always begin
@@ -209,7 +225,9 @@ impl Shell {
         if view == SidebarView::Sessions {
             return;
         }
-        let client = self.store.read(cx).client();
+        let store = self.store.read(cx);
+        let client = store.client();
+        let connection_generation = store.connection_generation();
         let owner = self
             .panel_scope(cx)
             .zip(client.as_ref())
@@ -218,6 +236,7 @@ impl Shell {
                 session: self.active.clone(),
                 epoch: client.epoch.clone(),
                 principal: client.principal.clone(),
+                connection_generation,
                 chinese: self.zh,
             });
         if owner != self.sidebar_views.owner {
@@ -273,18 +292,11 @@ impl Shell {
                                     shell.rerun_review(entry_id, cx);
                                 }
                                 ReviewEvent::ShowHistory | ReviewEvent::Sync => {
-                                    if shell.panel_view(cx) != Some(WbView::SourceControl) {
-                                        shell.toggle_panel(WbView::SourceControl, window, cx);
-                                    }
-                                    if let Some(panel) = shell.workspace_workbench(cx) {
-                                        panel.update(cx, |panel, cx| match event {
-                                            ReviewEvent::ShowHistory => {
-                                                panel.open_review_history(cx)
-                                            }
-                                            ReviewEvent::Sync => panel.open_review_sync(cx),
-                                            _ => unreachable!(),
-                                        });
-                                    }
+                                    shell.open_sidebar_scm(
+                                        matches!(event, ReviewEvent::ShowHistory),
+                                        window,
+                                        cx,
+                                    );
                                 }
                             }
                         }
@@ -368,6 +380,73 @@ impl Shell {
         *slot = Some(list);
     }
 
+    /// History and sync deliberately stay in the sidebar. They use the same
+    /// scoped workbench surface as the review list and are only created after
+    /// the corresponding Review action, so revisiting a content tab cannot
+    /// start a second network mutation.
+    fn open_sidebar_scm(&mut self, history: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scope) = self.panel_scope(cx) else {
+            return;
+        };
+        let Some(client) = self.store.read(cx).client() else {
+            return;
+        };
+        let language = if self.zh {
+            WbLanguage::Chinese
+        } else {
+            WbLanguage::English
+        };
+        let title = if history {
+            if self.zh {
+                "提交历史"
+            } else {
+                "Commit history"
+            }
+        } else if self.zh {
+            "同步"
+        } else {
+            "Sync"
+        }
+        .to_owned();
+        let root = self
+            .projects
+            .iter()
+            .find(|project| project.id == scope.project_id)
+            .map(|project| project.path.clone().into());
+        let members = self
+            .sessions
+            .iter()
+            .filter(|session| {
+                session.project_id.as_deref() == Some(scope.project_id.as_str())
+                    && session.worktree_path == scope.worktree_path
+            })
+            .map(|session| session.id.clone())
+            .collect::<Vec<_>>();
+        let active = self.active.clone();
+        let theme = Self::panel_theme(&self.p);
+        let view = cx.new(|cx| {
+            let mut view = Workbench::new_sidebar(
+                client,
+                scope,
+                WbView::SourceControl,
+                language,
+                theme,
+                window,
+                cx,
+            );
+            view.set_project_root(root);
+            view.set_sessions(members, active, cx);
+            if history {
+                view.open_review_history(cx);
+            } else {
+                view.open_review_sync(cx);
+            }
+            view
+        });
+        self.sidebar_views.git_aux = Some((title, view));
+        cx.notify();
+    }
+
     /// Retain the immutable checkpoint pair attached to a chat turn after the
     /// generic Git entry has selected its usual working-tree scope.
     pub(super) fn show_sidebar_turn_range(
@@ -401,7 +480,9 @@ impl Shell {
             o.session == self.active
                 && Some(o.folder.clone()) == self.panel_scope(cx)
                 && self.store.read(cx).client().is_some_and(|client| {
-                    client.epoch == o.epoch && client.principal == o.principal
+                    client.epoch == o.epoch
+                        && client.principal == o.principal
+                        && self.store.read(cx).connection_generation() == o.connection_generation
                 })
         })
     }
@@ -560,6 +641,43 @@ impl Shell {
                     .child(icon("chevron-right", 11., p.muted))
                     .child(icon("git-branch", 12., p.muted))
                     .child(div().min_w_0().truncate().child(self.branch_name(&scope))),
+            )
+            .when_some(
+                self.sidebar_views
+                    .git_aux
+                    .as_ref()
+                    .map(|(title, _)| title.clone()),
+                |column, title| {
+                    column.child(
+                        div()
+                            .id("sidebar-git-back")
+                            .accessibility_id("sidebar-git-back")
+                            .role(Role::Button)
+                            .focusable()
+                            .tab_stop(true)
+                            .h(px(28.))
+                            .mx(px(10.))
+                            .px(px(6.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .cursor_pointer()
+                            .hover(move |row| row.bg(p.fill_hover))
+                            .active(move |row| row.bg(p.fill_selected))
+                            .focus_visible(move |row| row.border_2().border_color(p.primary))
+                            .on_click(cx.listener(|shell, _, window, cx| {
+                                shell.sidebar_views.git_aux = None;
+                                if let Some(review) = &shell.sidebar_views.review {
+                                    review
+                                        .update(cx, |review, cx| review.focus_sidebar(window, cx));
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon("chevron-left", 13., p.muted))
+                            .child(div().text_size(px(12.)).child(title)),
+                    )
+                },
             )
             .child(
                 div()

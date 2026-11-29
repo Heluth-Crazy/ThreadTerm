@@ -275,60 +275,6 @@ impl Shell {
         }
     }
 
-    pub(super) fn sync_panel_if_needed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let scope = self.panel_scope(cx);
-        if let Some(view) = self
-            .unscoped_panel
-            .filter(|_| scope.is_some() && self.store.read(cx).client().is_some())
-        {
-            self.unscoped_panel = None;
-            self.toggle_panel(view, w, cx);
-        } else if self.wb().is_some_and(|p| {
-            p.read(cx).open_view().is_some() && Some(p.read(cx).scope()) != scope.as_ref()
-        }) {
-            self.sync_panel(cx);
-        }
-    }
-
-    pub(super) fn scoped_workbench(&self, panel: Entity<Workbench>, cx: &App) -> AnyElement {
-        let scope = panel.read(cx).scope();
-        let project = self.projects.iter().find(|p| p.id == scope.project_id);
-        let project_name = project.map(|p| p.name.clone()).unwrap_or_default();
-        let branch = self.branch_name(scope);
-        let scope_label = if branch.is_empty() {
-            project_name.clone()
-        } else {
-            format!("{project_name} · {branch}")
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .id("workbench-scope")
-                    .accessibility_id("workbench-scope")
-                    .role(Role::Region)
-                    .aria_label(scope_label)
-                    .flex_none()
-                    .h(px(28.))
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .border_b_1()
-                    .border_color(self.p.border)
-                    .bg(self.p.soft)
-                    .text_size(px(11.))
-                    .text_color(self.p.muted)
-                    .child(div().min_w_0().truncate().child(project_name))
-                    .child(icon("git-branch", 11., self.p.muted))
-                    .child(div().min_w_0().truncate().child(branch)),
-            )
-            .child(div().flex_1().min_h_0().child(panel))
-            .into_any_element()
-    }
-
     pub(super) fn folder_prompt(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let zh = self.zh;

@@ -1,6 +1,6 @@
 use super::*;
 impl Dialog {
-    pub(super) fn controls(&mut self, zh: bool, _w: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn controls(&mut self, zh: bool, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = self.p;
         let settings = self.store.read(cx).settings.clone();
         let note = settings.notifications.unwrap_or_else(|| json!({}));
@@ -31,6 +31,8 @@ impl Dialog {
             let keys = keys.clone();
             let value = string(&keys, key).replace("CommandOrControl", "Ctrl");
             let capture = self.popup.as_deref() == Some(key);
+            let anchor = self.scroll_anchor(key);
+            let highlighted = self.target_is(key);
             let field = button(
                 key,
                 if capture {
@@ -40,6 +42,10 @@ impl Dialog {
                 },
                 p,
             )
+            .anchor_scroll(Some(anchor))
+            .when(highlighted, |button| {
+                button.border_2().border_color(p.primary)
+            })
             .w(px(190.))
             .min_h(px(32.))
             .justify_start()
@@ -59,7 +65,7 @@ impl Dialog {
             let _ = other;
         }
         let native = note["native"] == true;
-        let switch =
+        let mut switch =
             |id: &str, cn: &str, en: &str, default: bool, enabled: bool, cx: &mut Context<Self>| {
                 let on = note[id].as_bool().unwrap_or(default);
                 let mut next = note.clone();
@@ -100,7 +106,52 @@ impl Dialog {
         );
         let bundled = settings.extra.get("conptyHost").and_then(Value::as_str) != Some("system");
         let host = tr(zh, "使用随附的 OpenConsole", "Use the bundled OpenConsole");
-        column().child(shortcuts).child(notifications).child(island).child(card(p).child(row().child(title)
+        let native_root = self.store.read(cx).browser_profile_root();
+        let desktop = crate::desktop_preferences::Preferences::load(native_root.as_deref());
+        let login_start = crate::desktop_preferences::login_start_enabled().unwrap_or(false);
+        let login_anchor = self.scroll_anchor("login-start");
+        let login_highlighted = self.target_is("login-start");
+        let login_toggle = toggle("login-start", tr(zh,"登录时启动","Start at sign-in"), login_start, p)
+            .anchor_scroll(Some(login_anchor))
+            .when(login_highlighted, |d| d.bg(p.primary.opacity(0.28)).border_2().border_color(p.primary))
+            .on_click(cx.listener(move |s,_,_,cx| {
+                match crate::desktop_preferences::set_login_start(!login_start) {
+                    Ok(()) => s.issue = None,
+                    Err(error) => s.issue = Some(error.to_string()),
+                }
+                cx.notify();
+            }));
+        let start_anchor = self.scroll_anchor("start-in-tray");
+        let start_highlighted = self.target_is("start-in-tray");
+        let start_root = native_root.clone();
+        let start_toggle = toggle("start-in-tray", tr(zh,"启动到托盘","Start in tray"), desktop.start_in_tray, p)
+            .anchor_scroll(Some(start_anchor))
+            .when(start_highlighted, |d| d.bg(p.primary.opacity(0.28)).border_2().border_color(p.primary))
+            .when_some(start_root, |d, root| d.on_click(cx.listener(move |s,_,_,cx| {
+                match crate::desktop_preferences::Preferences::update(&root, crate::desktop_preferences::Preference::StartInTray, !desktop.start_in_tray) {
+                    Ok(_) => s.issue = None,
+                    Err(error) => s.issue = Some(error.to_string()),
+                }
+                cx.notify();
+            })));
+        let close_anchor = self.scroll_anchor("close-to-tray");
+        let close_highlighted = self.target_is("close-to-tray");
+        let close_toggle = toggle("close-to-tray", tr(zh,"关闭到托盘","Close to tray"), desktop.close_to_tray, p)
+            .anchor_scroll(Some(close_anchor))
+            .when(close_highlighted, |d| d.bg(p.primary.opacity(0.28)).border_2().border_color(p.primary))
+            .when_some(native_root, |d, root| d.on_click(cx.listener(move |s,_,_,cx| {
+                match crate::desktop_preferences::Preferences::update(&root, crate::desktop_preferences::Preference::CloseToTray, !desktop.close_to_tray) {
+                    Ok(_) => s.issue = None,
+                    Err(error) => s.issue = Some(error.to_string()),
+                }
+                cx.notify();
+            })));
+        let startup = card(p)
+            .child(labels(tr(zh,"启动与托盘","Startup & tray"),tr(zh,"这些选项只保存在这台电脑上。启动到托盘只在登录启动时生效。","These choices are saved only on this computer. Start in tray applies to sign-in launches."),p))
+            .child(row().child(tr(zh,"登录时启动","Start at sign-in")).child(login_toggle))
+            .child(row().child(tr(zh,"启动到托盘","Start in tray")).child(start_toggle))
+            .child(row().child(tr(zh,"关闭主窗口后继续在托盘运行","Keep running in the tray after closing the main window")).child(close_toggle));
+        let background = column().child(notifications).child(island).child(card(p).child(row().child(title)
             .child(self.settings_toggle("lightweight",title,light,json!({"lightweightMode":!light}),true,cx)))
             .child(hint(format!("{} {}",tr(zh,"浮窗热键","Floating window hotkey"),string(&keys,"floatLastSession").replace("CommandOrControl","Ctrl")),p)))
             .child(card(p).child(labels(tr(zh,"AI 补全兼容性","AI completion compatibility"),"",p))
@@ -108,7 +159,15 @@ impl Dialog {
                 .child(hint(tr(zh,"控制终端补全的输入兼容策略，不启用监督或后台检查。","Controls terminal completion input compatibility without enabling supervision or background checks."),p)))
             .when(cfg!(windows),|d|d.child(card(p).child(labels(tr(zh,"终端控制台主机","Terminal console host"),"",p))
                 .child(row().child(host).child(self.settings_toggle("conpty-host",host,bundled,json!({"conptyHost":if bundled{"system"}else{"bundled"}}),true,cx)))
-                .child(hint(tr(zh,"重新启动 ThreadTerm（包括后台运行时）后生效。","Takes effect after ThreadTerm, including its background runtime, restarts."),p)))).child(self.quick_messages(zh,_w,cx))
+                .child(hint(tr(zh,"重新启动 ThreadTerm（包括后台运行时）后生效。","Takes effect after ThreadTerm, including its background runtime, restarts."),p))))
+            .child(startup);
+        if self.tab == "background" {
+            background
+        } else {
+            column()
+                .child(shortcuts)
+                .child(self.quick_messages(zh, w, cx))
+        }
     }
     pub(super) fn capture_shortcut(&mut self, key: &str, k: &Keystroke, cx: &mut Context<Self>) {
         let mut parts = Vec::new();

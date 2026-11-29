@@ -670,10 +670,6 @@ impl Shell {
             .or_else(|| RunScope::current(self));
         let Some(scope) = scope else { return };
         self.runs.dismiss();
-        self.unscoped_panel = None;
-        if let Some(panel) = self.wb() {
-            panel.update(cx, |p, cx| p.hide(cx));
-        }
         self.runs.panel_scope = Some(scope.clone());
         self.load_recent_runs(scope, cx);
         cx.notify();
@@ -972,6 +968,18 @@ impl Shell {
         .detach();
     }
 
+    // ux-w4: rerun exactly the verification entry displayed in this folder.
+    pub(super) fn rerun_review(&mut self, entry_id: &str, cx: &mut Context<Self>) {
+        let Some(scope) = RunScope::current(self) else { return };
+        let entry = RunEntry {
+            command_id: entry_id.to_owned(),
+            name: if self.zh { "重跑验证" } else { "Rerun verification" }.to_owned(),
+            command: String::new(),
+            group: String::new(),
+        };
+        self.run(scope, entry, cx);
+    }
+
     fn run_recent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scope) = RunScope::current(self) else {
             return;
@@ -987,28 +995,6 @@ impl Shell {
             Some(entry) => self.run(scope, entry, cx),
             None => self.open_run_menu(window, cx),
         }
-    }
-
-    /// Re-run exactly the verification entry selected by the Git review sidebar.
-    pub(super) fn rerun_review(&mut self, entry_id: &str, cx: &mut Context<Self>) {
-        let Some(scope) = RunScope::current(self) else {
-            return;
-        };
-        self.run(
-            scope,
-            RunEntry {
-                command_id: entry_id.to_owned(),
-                name: if self.zh {
-                    "重跑验证"
-                } else {
-                    "Rerun verification"
-                }
-                .to_owned(),
-                command: String::new(),
-                group: String::new(),
-            },
-            cx,
-        );
     }
 
     /// The split button's main target deliberately never restarts a live

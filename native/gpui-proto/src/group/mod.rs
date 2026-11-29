@@ -71,6 +71,18 @@ fn panel(p: Palette) -> Div {
         .text_size(px(13.))
 }
 
+fn text_reveal_fraction(text: &str, query: &str) -> f32 {
+    let lower = text.to_lowercase();
+    let query = query.trim().to_lowercase();
+    if query.is_empty() || lower.is_empty() {
+        return 0.;
+    }
+    lower
+        .find(&query)
+        .map(|at| (at as f32 / lower.len() as f32).clamp(0., 0.98))
+        .unwrap_or(0.)
+}
+
 pub struct Room {
     id: String,
     pub title: String,
@@ -89,6 +101,10 @@ pub struct Room {
     completion_hidden: bool,
     completion_index: usize,
     finding: Option<String>,
+    /// Exact catalogue result to reveal. The target survives initial loading
+    /// and older-page reads until the runtime message id is present.
+    jump_target: Option<(String, String)>,
+    jump_reveal: Option<(usize, f32)>,
     overflowing: HashSet<String>,
     manual: Option<(Vec<String>, Vec<String>)>,
     extra: Vec<Value>,
@@ -182,6 +198,8 @@ impl Room {
             completion_hidden: false,
             completion_index: 0,
             finding: None,
+            jump_target: None,
+            jump_reveal: None,
             overflowing: HashSet::new(),
             manual: None,
             extra: vec![],
@@ -213,6 +231,57 @@ impl Room {
         }
     }
 
+    pub(crate) fn jump_to_message(
+        &mut self,
+        message_id: &str,
+        query: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.jump_target = Some((message_id.to_owned(), query.to_owned()));
+        self.jump_reveal = None;
+        self.issue = None;
+        self.jump_to_loaded_message(cx)
+    }
+
+    fn jump_to_loaded_message(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((message_id, query)) = self.jump_target.clone() else {
+            return false;
+        };
+        if let Some((index, fraction)) = self
+            .group
+            .as_ref()
+            .and_then(|group| {
+                group
+                    .messages
+                    .iter()
+                    .position(|message| message.id == message_id)
+                    .map(|index| {
+                        let body = &group.messages[index].body;
+                        (index, text_reveal_fraction(body, &query))
+                    })
+            })
+        {
+            self.list.set_follow_mode(FollowMode::Normal);
+            self.list.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.),
+            });
+            self.jump_target = None;
+            self.jump_reveal = Some((index, fraction));
+            cx.notify();
+            return true;
+        }
+        if self
+            .group
+            .as_ref()
+            .is_some_and(|group| group.has_more)
+            && !self.reading
+        {
+            self.refresh(true, cx);
+        }
+        false
+    }
+
     fn apply(&mut self, page: Group, older: bool, cx: &mut Context<Self>) {
         let old_len = self.group.as_ref().map_or(0, |g| g.messages.len());
         let first = self.group.as_ref().and_then(|g| g.messages.first()).map(|m| m.id.clone());
@@ -232,6 +301,7 @@ impl Room {
         }
         self.list.remeasure();
         self.sync_clock(cx);
+        self.jump_to_loaded_message(cx);
         cx.notify();
     }
 
@@ -483,6 +553,21 @@ impl Room {
 
 impl Render for Room {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((message, fraction)) = self.jump_reveal.take() {
+            cx.on_next_frame(w, move |this, _, cx| {
+                if let Some(bounds) = this.list.bounds_for_item(message) {
+                    let offset =
+                        px((f32::from(bounds.size.height) * fraction - 48.).max(0.));
+                    this.list.scroll_to(ListOffset {
+                        item_ix: message,
+                        offset_in_item: offset,
+                    });
+                } else {
+                    this.jump_reveal = Some((message, fraction));
+                }
+                cx.notify();
+            });
+        }
         let zh = self.store.read(cx).zh();
         if self.composer_zh != zh {
             self.composer_zh = zh;
@@ -574,5 +659,16 @@ impl Render for Room {
                     .child(self.compose(g, cx)),
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod catalogue_jump_tests {
+    use super::text_reveal_fraction;
+
+    #[test]
+    fn long_room_message_reveals_a_late_match() {
+        let body = format!("{}needle", "earlier ".repeat(800));
+        assert!(text_reveal_fraction(&body, "needle") > 0.95);
     }
 }

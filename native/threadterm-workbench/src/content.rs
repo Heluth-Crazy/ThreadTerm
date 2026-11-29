@@ -109,7 +109,14 @@ impl Workbench {
         } else if let Some((from, to)) =
             checkpoint_pair(scope).filter(|(from, to)| !from.is_empty() && !to.is_empty())
         {
-            self.open_turn_review_diff(path, from.to_owned(), to.to_owned(), cx);
+            self.open_diff(
+                Target::Review {
+                    path,
+                    from: from.to_owned(),
+                    to: Some(to.to_owned()),
+                },
+                cx,
+            );
         } else {
             let checkpoint = scope.strip_prefix("checkpoint:").unwrap_or(scope);
             self.open_diff(

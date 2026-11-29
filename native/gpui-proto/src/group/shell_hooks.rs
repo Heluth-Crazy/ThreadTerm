@@ -61,6 +61,26 @@ impl Shell {
         self.open_session(key, w, cx);
     }
 
+    /// Opens a room and reveals an exact message returned by `group.read`.
+    /// The room owns older-page continuation so this shell hook performs no
+    /// duplicate reads and cannot navigate away while the target is loading.
+    pub(crate) fn open_group_message(
+        &mut self,
+        group_id: String,
+        message_id: String,
+        query: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_group(&group_id, w, cx);
+        let key = group::tab_key(&group_id);
+        if let Some(room) = self.rooms.get(&key).cloned() {
+            room.update(cx, |room, cx| {
+                room.jump_to_message(&message_id, &query, cx);
+            });
+        }
+    }
+
     pub(super) fn visible_room(&self, key: Option<&str>, cx: &mut App) {
         for (id, room) in &self.rooms {
             if room.read(cx).is_visible() != (Some(id.as_str()) == key) {

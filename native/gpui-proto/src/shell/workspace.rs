@@ -1,28 +1,5 @@
 use super::*;
 
-fn pending_status_word(kinds: impl IntoIterator<Item = String>, acceptance_pending: bool) -> Option<crate::widgets_status::StatusWord> {
-    let mut chosen = acceptance_pending.then_some(crate::widgets_status::StatusWord::Accept);
-    for kind in kinds {
-        let next = match kind.as_str() {
-            "approval" => crate::widgets_status::StatusWord::Approve,
-            "waiting" | "input" | "question" => crate::widgets_status::StatusWord::Answer,
-            "error" | "failed" | "interrupted" => crate::widgets_status::StatusWord::Error,
-            "completed" | "accept" => crate::widgets_status::StatusWord::Accept,
-            _ => continue,
-        };
-        let priority = |word| match word {
-            crate::widgets_status::StatusWord::Approve => 4,
-            crate::widgets_status::StatusWord::Answer => 3,
-            crate::widgets_status::StatusWord::Error => 2,
-            crate::widgets_status::StatusWord::Accept => 1,
-        };
-        if chosen.map_or(true, |current| priority(next) > priority(current)) {
-            chosen = Some(next);
-        }
-    }
-    chosen
-}
-
 /// Per-window workspace pane controls. Pane content remains owned by the shell,
 /// so this lightweight state never renders one chat or terminal entity twice.
 #[derive(Default)]
@@ -44,8 +21,8 @@ pub(super) struct Panes {
 
 #[cfg(test)]
 mod tests {
-    use super::{PaneFocus, Panes, Split, pending_status_word};
-    use crate::widgets_status::StatusWord;
+    use super::{PaneFocus, Panes, Split};
+    use crate::widgets_status::{StatusWord, pending_status_word};
 
     #[test]
     fn inbox_status_words_prioritize_actionable_decisions() {
@@ -363,19 +340,10 @@ impl Shell {
                 } else {
                     session.provider.clone()
                 };
-                let store = self.store.read(cx);
-                let inbox_status = pending_status_word(
-                    store.inbox_items.iter().filter(|item| {
-                        item.session_id == session.id && store.needs_attention(item)
-                    }).map(|item| item.kind.clone()),
-                    store.has_pending_acceptance_for(&session.id),
+                let status_word = crate::widgets_status::StatusWord::for_session(
+                    session,
+                    &self.store.read(cx),
                 );
-                let status_word = inbox_status.or_else(|| match crate::sidebar::activity_state(session) {
-                    "awaiting_approval" => Some(crate::widgets_status::StatusWord::Approve),
-                    "awaiting_input" | "awaiting_user" => Some(crate::widgets_status::StatusWord::Answer),
-                    _ if matches!(session.status.as_str(), "failed" | "error") => Some(crate::widgets_status::StatusWord::Error),
-                    _ => None,
-                });
                 let running = status_word.is_none() && crate::sidebar::attention(session) == "running";
                 Some((id, session.title.clone(), Some(provider), status_word, running))
             })

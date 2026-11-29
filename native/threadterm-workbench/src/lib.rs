@@ -6,7 +6,7 @@ mod files;
 mod git;
 mod model;
 pub mod panel_size;
-pub mod review; // ux-stub (W4)
+pub mod review;
 mod scm_actions;
 mod scm_compare;
 mod scm_rows;
@@ -220,6 +220,8 @@ pub struct Workbench {
     confirm: Option<Confirmation>,
     confirm_reload: bool,
     issue: Option<String>,
+    issue_detail: Option<String>,
+    show_issue_detail: bool,
     busy: bool,
     sequence: u64,
     tickets: HashMap<String, u64>,
@@ -339,6 +341,8 @@ impl Workbench {
             confirm: None,
             confirm_reload: false,
             issue: None,
+            issue_detail: None,
+            show_issue_detail: false,
             busy: false,
             sequence: 0,
             tickets: HashMap::new(),
@@ -484,6 +488,41 @@ impl Workbench {
         self.session_names = names;
     }
 
+    /// Opens the real commit history surface requested by Review's More menu.
+    pub fn open_review_history(&mut self, cx: &mut Context<Self>) {
+        self.view = View::SourceControl;
+        self.visible = true;
+        self.show_scm_history(cx);
+    }
+
+    /// Performs the branch's current sync action. Pull wins when the upstream
+    /// is ahead, push is previewed when only the local branch is ahead, and an
+    /// otherwise up-to-date branch fetches remote state.
+    pub fn open_review_sync(&mut self, cx: &mut Context<Self>) {
+        self.view = View::SourceControl;
+        self.visible = true;
+        self.scm.surface = scm_ui::ScmSurface::Changes;
+        self.scm.branch_mode = false;
+        self.request(
+            "review-sync-status",
+            self.client.call("git.status", self.scope.params(json!({}))),
+            |this, status: Status, cx| {
+                let behind = status.behind;
+                let ahead = status.ahead;
+                let has_upstream = status.upstream.is_some();
+                this.status = Some(status);
+                if behind > 0 && has_upstream {
+                    this.mutation("git.pull", json!({}), cx);
+                } else if ahead > 0 && has_upstream {
+                    this.prepare_push(cx);
+                } else {
+                    this.mutation("git.fetch", json!({}), cx);
+                }
+            },
+            cx,
+        );
+    }
+
     /// Chat-capable recipients are owned by Shell; the Files workspace only
     /// chooses one and never treats a terminal as a message destination.
     pub fn set_compose_recipients(
@@ -576,6 +615,8 @@ impl Workbench {
         }
         self.search_menu = None;
         self.issue = None;
+        self.issue_detail = None;
+        self.show_issue_detail = false;
         self.view = view;
         self.visible = true;
         self.confirm = None;
@@ -608,11 +649,16 @@ impl Workbench {
                     Ok(value) => apply(this, value, cx),
                     Err(err) => {
                         let error = err.to_string();
+                        this.issue_detail = None;
+                        this.show_issue_detail = false;
                         let message = if error.contains("file_conflict") || error.contains("index_conflict") {
                             this.t("The file or index changed on disk. Review the current version before trying again.",
                                 "文件或索引已更改，请检查当前版本后重试。").to_owned()
                         } else if error.contains("binary_file") {
                             this.t("This file is not supported UTF-8 text.", "此文件不是受支持的 UTF-8 文本。").into()
+                        } else if let Some(compact) = review::compact_git_error(&error) {
+                            this.issue_detail = Some(error);
+                            compact
                         } else {
                             error
                         };
