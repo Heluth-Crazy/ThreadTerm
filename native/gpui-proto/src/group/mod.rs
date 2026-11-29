@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use threadterm_client::protocol::group::*;
 
+use crate::chat::chat_icon;
 use crate::palette::Palette;
 use crate::shell::Shell;
 use crate::store::{Store, StoreEvent, operation_id};
@@ -498,8 +499,11 @@ impl Room {
                     .accessibility_id("group-name")
                     .role(Role::Button)
                     .aria_label(tr(zh, "Rename group", "重命名群聊"))
+                    .focusable()
+                    .tab_stop(true)
                     .cursor_pointer()
-                    .child(icon("users", 14., p.muted))
+                    // ux2-icons
+                    .child(chat_icon("users", 14., p.muted))
                     .child(
                         div()
                             .truncate()

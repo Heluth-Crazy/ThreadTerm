@@ -219,6 +219,7 @@ fn main() {
 
     gpui_kit::application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
+        chat::bind_menu_keys(cx); // ux2-c: the composer popovers own their navigation keys.
         // Leave text editing and terminal control sequences with their focused control.
         cx.bind_keys([KeyBinding::new("ctrl-k", shell::OpenCommand, Some("!Input && !Terminal"))]); // ux-w4
         apply_theme(&palette, cx);

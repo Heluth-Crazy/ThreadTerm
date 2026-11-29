@@ -73,6 +73,9 @@ pub struct Approval {
     pub choices: Vec<Choice>,
     /// `pending`, `resolved`, `answered`, `dismissed`, `expired`, ….
     pub status: String,
+    /// The persisted answer for a resolved question. The renderer keeps the
+    /// title and the user's choice together in history.
+    pub answer_summary: Option<String>,
     /// A form this client does not render yet (free-form fields, an external URL).
     pub unsupported: bool,
     /// `permission`, `question`, `plan`, `userInput`, `elicitation` or empty.
@@ -81,6 +84,54 @@ pub struct Approval {
     pub questions: Vec<Question>,
     /// The plan text of a plan approval (`PlanApprovalCard.tsx`).
     pub plan: Option<String>,
+}
+
+/// A file in the immutable checkpoint range for one completed turn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub added: Option<u64>,
+    pub removed: Option<u64>,
+}
+
+/// The bounded `review.changes` result used by a turn's transcript card.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TurnChanges {
+    pub files: Vec<ChangedFile>,
+    pub added: Option<u64>,
+    pub removed: Option<u64>,
+}
+
+impl TurnChanges {
+    pub fn from_review(value: &serde_json::Value) -> Option<Self> {
+        let files = value.get("files")?.as_array()?;
+        let mut paths = HashSet::new();
+        let files: Vec<_> = files
+            .iter()
+            .filter_map(|file| {
+                let path = file.get("path")?.as_str()?;
+                if path.is_empty() || !paths.insert(path) {
+                    return None;
+                }
+                Some(ChangedFile {
+                    path: path.to_owned(),
+                    added: file.get("added").and_then(|v| v.as_u64()),
+                    removed: file.get("removed").and_then(|v| v.as_u64()),
+                })
+            })
+            .collect();
+        let added = files
+            .iter()
+            .try_fold(0_u64, |total, file| file.added.map(|count| total + count));
+        let removed = files
+            .iter()
+            .try_fold(0_u64, |total, file| file.removed.map(|count| total + count));
+        Some(Self {
+            files,
+            added,
+            removed,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -263,6 +314,21 @@ fn approval(item: &ChatItem, part: &ChatPart, zh: bool) -> Option<Approval> {
         interaction,
         choices,
         status: part.status.clone().unwrap_or_else(|| "pending".into()),
+        answer_summary: data.get("answerSummary").and_then(|summary| {
+            summary
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    summary.as_object().map(|values| {
+                        values
+                            .values()
+                            .filter_map(|value| value.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    })
+                })
+                .filter(|summary| !summary.is_empty())
+        }),
     })
 }
 
@@ -332,39 +398,103 @@ fn tool_step(part: &ChatPart, item_id: &str, part_index: usize, zh: bool) -> Ste
         if line.chars().count() > 120 { format!("{}…", line.chars().take(120).collect::<String>()) } else { line }
     };
     let delegation = data
-        .and_then(|d| (d.get("server").and_then(|v| v.as_str()) == Some("threadterm")).then(|| d.get("tool").and_then(|v| v.as_str()).map(str::to_owned)).flatten())
-        .or_else(|| lower.strip_prefix("mcp__").unwrap_or(&lower).strip_prefix("threadterm__").map(str::to_owned));
-    let (kind, title, detail) = if let Some(tool) = delegation.filter(|t| t.starts_with("delegate_")) {
-        let title = match tool.as_str() {
-            "delegate_start" => say("Start delegate", "启动委派"),
-            "delegate_status" => say("Check delegates", "查看委派状态"),
-            "delegate_wait" => say("Wait for delegates", "等待委派"),
-            "delegate_result" => say("Read delegate result", "读取委派结果"),
-            "delegate_respond" => say("Answer delegate", "答复委派"),
-            "delegate_cancel" => say("Stop delegate", "停止委派"),
-            _ => tool.clone(),
-        };
-        ("delegate", title, find(&["title", "task", "prompt"]).map(short))
-    } else if lower.contains("command") || lower.contains("bash") || lower.contains("shell") || lower == "exec" {
-        ("command", say("Run", "运行"), find(&["command", "cmd"]).map(short))
-    } else if lower == "mcptoolcall" || data.is_some_and(|d| d.get("server").is_some()) {
-        let server = find(&["server"]).unwrap_or_default();
-        let tool = find(&["tool"]).unwrap_or(name.clone());
-        ("mcp", if server.is_empty() { tool } else { format!("{server}: {tool}") }, None)
-    } else if lower.contains("patch") || lower.contains("edit") || lower.contains("write") || lower == "filechange" {
-        let files = data.and_then(|d| d.get("changes").or_else(|| d.get("files"))).and_then(|v| v.as_array()).map(|a| {
-            a.iter().filter_map(|f| f.get("path").and_then(|p| p.as_str()).map(str::to_owned)).collect::<Vec<_>>()
+        .and_then(|d| {
+            (d.get("server").and_then(|v| v.as_str()) == Some("threadterm"))
+                .then(|| d.get("tool").and_then(|v| v.as_str()).map(str::to_owned))
+                .flatten()
+        })
+        .or_else(|| {
+            lower
+                .strip_prefix("mcp__")
+                .unwrap_or(&lower)
+                .strip_prefix("threadterm__")
+                .map(str::to_owned)
         });
-        let detail = find(&["file_path", "filePath", "path"]).or_else(|| files.filter(|f| !f.is_empty()).map(|f| f.join(", ")));
-        ("edit", say("Edit", "编辑"), detail.map(short))
-    } else if lower.contains("grep") || lower.contains("glob") || lower.contains("search") || lower.starts_with("web") {
-        ("search", say("Search", "搜索"), find(&["pattern", "query", "glob", "url"]).map(short))
-    } else if lower.contains("read") || lower == "view" || lower == "open" {
-        ("read", say("Read", "读取"), find(&["file_path", "filePath", "path"]).map(short))
-    } else {
-        ("tool", name.clone(), find(&["title", "description"]).map(short))
-    };
-    Step { kind, title, detail, status, tool_name: Some(name), tool_source: Some((item_id.to_owned(), part_index)) }
+    let (kind, title, detail) =
+        if let Some(tool) = delegation.filter(|t| t.starts_with("delegate_")) {
+            let title = match tool.as_str() {
+                "delegate_start" => say("Start delegate", "启动委派"),
+                "delegate_status" => say("Check delegates", "查看委派状态"),
+                "delegate_wait" => say("Wait for delegates", "等待委派"),
+                "delegate_result" => say("Read delegate result", "读取委派结果"),
+                "delegate_respond" => say("Answer delegate", "答复委派"),
+                "delegate_cancel" => say("Stop delegate", "停止委派"),
+                _ => tool.clone(),
+            };
+            (
+                "delegate",
+                title,
+                find(&["title", "task", "prompt"]).map(short),
+            )
+        } else if lower.contains("command")
+            || lower.contains("bash")
+            || lower.contains("shell")
+            || lower == "exec"
+        {
+            (
+                "command",
+                say("Run", "运行"),
+                find(&["command", "cmd"]).map(short),
+            )
+        } else if lower == "mcptoolcall" || data.is_some_and(|d| d.get("server").is_some()) {
+            let server = find(&["server"]).unwrap_or_default();
+            let tool = find(&["tool"]).unwrap_or(name.clone());
+            (
+                "mcp",
+                if server.is_empty() {
+                    tool
+                } else {
+                    format!("{server}: {tool}")
+                },
+                None,
+            )
+        } else if lower.contains("patch")
+            || lower.contains("edit")
+            || lower.contains("write")
+            || lower == "filechange"
+        {
+            let files = data
+                .and_then(|d| d.get("changes").or_else(|| d.get("files")))
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|f| f.get("path").and_then(|p| p.as_str()).map(str::to_owned))
+                        .collect::<Vec<_>>()
+                });
+            let detail = find(&["file_path", "filePath", "path"])
+                .or_else(|| files.filter(|f| !f.is_empty()).map(|f| f.join(", ")));
+            ("edit", say("Edit", "编辑"), detail.map(short))
+        } else if lower.contains("grep")
+            || lower.contains("glob")
+            || lower.contains("search")
+            || lower.starts_with("web")
+        {
+            (
+                "search",
+                say("Search", "搜索"),
+                find(&["pattern", "query", "glob", "url"]).map(short),
+            )
+        } else if lower.contains("read") || lower == "view" || lower == "open" {
+            (
+                "read",
+                say("Read", "读取"),
+                find(&["file_path", "filePath", "target_file", "targetFile", "path"]).map(short),
+            )
+        } else {
+            (
+                "tool",
+                name.clone(),
+                find(&["title", "description"]).map(short),
+            )
+        };
+    Step {
+        kind,
+        title,
+        detail,
+        status,
+        tool_name: Some(name),
+        tool_source: Some((item_id.to_owned(), part_index)),
+    }
 }
 
 /// `chatPresentation.ts::formatChatDuration`: `用时 31s`, `用时 1m 10s`.
@@ -825,6 +955,38 @@ mod tests {
         assert_eq!((steps[0].title.as_str(), steps[0].detail.as_deref()), ("读取", Some("README.md")));
         assert_eq!((steps[1].title.as_str(), steps[1].detail.as_deref()), ("运行", Some("npm test")));
         assert_eq!((steps[2].title.as_str(), steps[2].detail.as_deref()), ("编辑", Some("auth.ts")));
+    }
+
+    #[test]
+    fn grok_read_target_and_resolved_question_answer_are_preserved() {
+        let saved = item(json!({"id":"a","role":"assistant","parts":[
+            {"type":"tool","toolName":"Read","data":{"arguments":{"target_file":"README.md"}}},
+            {"type":"approval","approvalId":"q","status":"answered","data":{"approvalId":"q","interaction":"question","answerSummary":{"q0":"浏览器 mock"},"form":{"kind":"questions","questions":[{"id":"q0","question":"选择模式","options":[{"label":"浏览器 mock"}]}]}}}
+        ]}));
+        let turn = &segment(&[saved], true)[0];
+        assert_eq!(
+            turn.fold.as_ref().unwrap().steps[0].detail.as_deref(),
+            Some("README.md")
+        );
+        assert_eq!(
+            turn.approvals[0].answer_summary.as_deref(),
+            Some("浏览器 mock")
+        );
+    }
+
+    #[test]
+    fn turn_changes_preserve_unknown_line_totals() {
+        let value = json!({"files":[
+            {"path":"src/main.rs","added":4,"removed":1},
+            {"path":"image.png","binary":true},
+            {"path":"src/main.rs","added":4,"removed":1},
+            {"path":"unknown.txt"}
+        ]});
+        let changes = TurnChanges::from_review(&value).unwrap();
+        assert_eq!(changes.files.len(), 3);
+        assert_eq!(changes.files[1].added, None);
+        assert_eq!(changes.added, None);
+        assert_eq!(changes.removed, None);
     }
 
     #[test]

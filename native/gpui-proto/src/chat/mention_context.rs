@@ -8,6 +8,12 @@ pub(super) struct Entry {
     pub item: Value,
 }
 
+impl Entry {
+    pub(super) fn applies_to(&self, text: &str) -> bool {
+        self.item["kind"] == "conversation" || active(text, &self.token)
+    }
+}
+
 const V2: &str = "[ThreadTerm draft v2]\n";
 const COPY: &str = "[ThreadTerm copied conversation v1]\n";
 
@@ -90,7 +96,7 @@ pub(super) fn decode_draft(raw: &str) -> (String, Vec<Entry>) {
 
 pub(super) fn serialize_submission(text: &str, entries: &[Entry]) -> String {
     let active: Vec<_> =
-        entries.iter().filter(|entry| entry.item["kind"] == "conversation" || active(text, &entry.token)).collect();
+        entries.iter().filter(|entry| entry.applies_to(text)).collect();
     if active.is_empty() {
         return text.trim().to_owned();
     }
