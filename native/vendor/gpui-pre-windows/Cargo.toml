@@ -36,6 +36,7 @@ zed-rev = "f126950f9d3b62666f97437ae5d4ccac2272c4db"
 
 [features]
 default = ["gpui/default"]
+runtime-shader-compilation = []
 screen-capture = [
     "gpui/screen-capture",
     "scap",
