@@ -6,6 +6,7 @@ mod files;
 mod git;
 pub mod icons;
 mod model;
+mod office;
 pub mod panel_size;
 pub mod review;
 mod scm_actions;
@@ -159,6 +160,7 @@ enum Detail {
     Loading,
     Text(Buffer),
     Image(Arc<Image>),
+    Office(Entity<office::Preview>),
     Page(Page, Entity<EditorState>),
     Diff(Vec<DiffRow>),
     Notice(String),
@@ -615,6 +617,10 @@ impl Workbench {
         self.tickets.clear();
         self.busy = false;
         self.confirm = None;
+        if matches!(self.detail, Detail::Office(_)) {
+            self.detail = Detail::Loading;
+            self.open_office_preview(cx);
+        }
         self.refresh(cx)
     }
     /// Supply the IDs in the current worktree and its selected review session from the shell store.
