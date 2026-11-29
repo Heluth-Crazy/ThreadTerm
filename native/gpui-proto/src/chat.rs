@@ -18,9 +18,9 @@ mod mention_context;
 mod mentions;
 mod menus;
 pub(crate) use menus::bind_menu_keys;
-mod model_menu;
+pub(crate) mod model_menu;
 mod navigation;
-mod options;
+pub(crate) mod options;
 pub(crate) mod overview;
 mod page_comments;
 mod queue;
@@ -75,28 +75,60 @@ use crate::MONO_FONT;
 const CHAT_COLUMN: f32 = 760.;
 const CHAT_GUTTER: f32 = 12.;
 
-// At 12 px, Segoe UI model labels with a descender sit half a pixel lower
-// beside the same glyph than the mixed CJK/Latin labels.
-fn model_icon_offset(label: &str) -> Pixels {
+// Segoe UI descenders lower the ink centre. The 28 px trigger and 30 px
+// model rows place their text at different baselines.
+fn model_icon_offset(label: &str, descender_offset: f32) -> Pixels {
     let latin = label.chars().all(|c| c.is_ascii() || c == '·');
-    px(if latin && label.contains(['g', 'j', 'p', 'q', 'y']) { 0.5 } else { 0. })
+    px(if latin && label.contains(['g', 'j', 'p', 'q', 'y']) { descender_offset } else { 0. })
 }
 
 /// `ChatSessionOption`: a model, mode or thinking choice the agent offers.
-#[derive(Clone, Debug)]
-struct UiOption {
-    id: String,
-    name: String,
-    value: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UiOption {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) value: String,
     /// `mode`, `model`, `thinking` or `other` from the runtime; empty on old rows (guessed from the id and name).
-    category: String,
+    pub(crate) category: String,
     /// `boolean` or `select`; empty on old rows.
-    kind: String,
-    choices: Vec<(String, String)>,
+    pub(crate) kind: String,
+    pub(crate) choices: Vec<(String, String)>,
     /// Runtime model catalogue grouping. Preserved separately so legacy choice
     /// tuples remain available to the rest of the composer.
-    choice_groups: HashMap<String, String>,
-    recommended: Option<String>,
+    pub(crate) choice_groups: HashMap<String, String>,
+    pub(crate) recommended: Option<String>,
+}
+
+impl UiOption {
+    pub(crate) fn parse_rows(payload: &Value) -> Vec<Self> {
+        let text = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_owned();
+        payload["options"].as_array().into_iter().flatten().filter_map(|row| {
+            let id = row["id"].as_str()?.trim();
+            let mut choices = Vec::new();
+            let mut choice_groups = HashMap::new();
+            let mut recommended = row["recommended"].as_str().map(str::to_owned);
+            for choice in row["choices"].as_array()? {
+                let Some(value) = choice["value"].as_str() else { continue };
+                choices.push((value.to_owned(), choice["name"].as_str().unwrap_or(value).to_owned()));
+                if let Some(group) = choice["group"].as_str().filter(|g| !g.is_empty()) {
+                    choice_groups.insert(value.to_owned(), group.to_owned());
+                }
+                if recommended.is_none() && choice["recommended"] == true {
+                    recommended = Some(value.to_owned());
+                }
+            }
+            (!id.is_empty() && !choices.is_empty()).then(|| Self {
+                id: id.to_owned(),
+                name: row["name"].as_str().unwrap_or(id).to_owned(),
+                value: text(row, "value"),
+                category: text(row, "category"),
+                kind: text(row, "kind"),
+                choices,
+                choice_groups,
+                recommended,
+            })
+        }).collect()
+    }
 }
 
 /// The composer's agent UI (`ChatUiState`): options and slash commands. A `chat.ui` event replaces it whole.
@@ -111,50 +143,7 @@ struct Ui {
 impl Ui {
     fn parse(value: &Value) -> Self {
         let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
-        let options = value
-            .get("options")
-            .and_then(Value::as_array)
-            .map(|options| {
-                options
-                    .iter()
-                    .map(|o| UiOption {
-                        id: text(o, "id"),
-                        name: text(o, "name"),
-                        value: text(o, "value"),
-                        category: text(o, "category"),
-                        kind: text(o, "kind"),
-                        recommended: o["recommended"]
-                            .as_str()
-                            .or_else(|| o["choices"].as_array()?.iter().find(|v| v["recommended"] == true)?["value"].as_str())
-                            .map(str::to_owned),
-                        choices: o
-                            .get("choices")
-                            .and_then(Value::as_array)
-                            .map(|c| {
-                                c.iter()
-                                    .map(|c| (text(c, "value"), text(c, "name")))
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                        choice_groups: o
-                            .get("choices")
-                            .and_then(Value::as_array)
-                            .map(|choices| {
-                                choices
-                                    .iter()
-                                    .filter_map(|choice| {
-                                        Some((text(choice, "value"), text(choice, "group"))).filter(
-                                            |(value, group)| !value.is_empty() && !group.is_empty(),
-                                        )
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                    })
-                    .filter(|o| !o.id.is_empty() && !o.choices.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let options = UiOption::parse_rows(value);
         let commands: Vec<(String, String)> = value
             .get("commands")
             .and_then(Value::as_array)
@@ -335,7 +324,6 @@ pub struct ChatView {
     menu_dismissed: Option<String>,
     slash: mentions::SlashMenuState,
     model_menu: model_menu::State,
-    model_chip_focus: FocusHandle,
     /// Messages waiting to be sent after the running turn (`chat.queue`): id and text.
     queue: queue::Queue,
     queue_controls: queue::Controls,
@@ -472,7 +460,6 @@ impl ChatView {
             menu_dismissed: None,
             slash: Default::default(),
             model_menu: Default::default(),
-            model_chip_focus: cx.focus_handle().tab_stop(true),
             queue: queue::Queue::default(),
             queue_controls: queue::Controls::default(),
             _subscriptions: subscriptions,
@@ -2815,19 +2802,6 @@ impl ChatView {
             (mentions::SubmitIntent::Send, true) => ("发送", "arrow-up"),
             (mentions::SubmitIntent::Send, false) => ("Send", "arrow-up"),
         };
-        let groups = options::partition(&self.ui.options);
-        let model_chip = groups
-            .model
-            .map(|at| options::chip_text(&self.ui.options[at], zh));
-        let thinking = groups
-            .thinking
-            .map(|at| options::thinking_text(&self.ui.options[at], zh));
-        let provider = self
-            .store
-            .read(cx)
-            .session(&self.session_id)
-            .map(|session| session.provider.clone())
-            .unwrap_or_default();
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
         let chooser_keys = if writable && self.choosing.is_none() && focused
             && !self.composer_is_composing(window, cx)
@@ -3009,7 +2983,7 @@ impl ChatView {
                     .text_size(px(13.5))
                     .line_height(px(20.25))
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if this.model_menu_key(event, window, cx)
+                        if model_menu::key(this, event, window, cx)
                             || (this.composer.read(cx).focus_handle(cx).is_focused(window) && this.menu_key(event, window, cx))
                         {
                             window.prevent_default();
@@ -3064,108 +3038,10 @@ impl ChatView {
                             .child(icon("plus", 15., p.muted)),
                     )
                     .child(div().flex_1())
-                    .child({
-                        let open = self.choosing.as_deref() == Some(MODEL_MENU);
-                        let available = !self.ui.options.is_empty();
-                        let label = match (&model_chip, &thinking) {
-                            (Some(model), Some(effort)) => format!("{model} · {effort}"),
-                            (Some(model), None) => model.clone(),
-                            (None, Some(effort)) => {
-                                format!(
-                                    "{} · {effort}",
-                                    if zh {
-                                        "会话选项"
-                                    } else {
-                                        "Session options"
-                                    }
-                                )
-                            }
-                            (None, None) => {
-                                if zh {
-                                    "会话选项".into()
-                                } else {
-                                    "Session options".into()
-                                }
-                            }
-                        };
-                        let icon_offset = model_icon_offset(&label);
-                        let unavailable = if !available {
-                            if zh { "此智能体当前没有提供模型或强度选项。" } else { "This agent does not expose model or effort options now." }.to_owned()
-                        } else {
-                            option_reason.clone()
-                        };
-                        let permission_repair = self.connection != "ready" && self.repair_permissions();
-                        let tooltip_label = if permission_repair {
-                            if zh { "修复权限" } else { "Repair permissions" }.to_owned()
-                        } else { label.clone() };
-                        div()
-                            .id("option-model")
-                            .when(open, |el| el.key_context("ChatModelKeys"))
-                            .track_focus(&self.model_chip_focus)
-                            .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
-                                if s.model_menu_key(event, w, cx) {
-                                    w.prevent_default();
-                                    cx.stop_propagation();
-                                }
-                            }))
-                            .focus_visible(move |s| s.border_2().border_color(p.primary))
-                            .accessibility_id("option-model")
-                            .role(Role::Button)
-                            .aria_label(format!(
-                                "{} · {label}",
-                                if permission_repair {
-                                    if zh { "修复权限" } else { "Repair permissions" }
-                                } else if zh {
-                                    "会话选项"
-                                } else {
-                                    "Session options"
-                                }
-                            ))
-                            .aria_expanded(open)
-                            .h(px(28.))
-                            .px(px(8.))
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .min_w_0()
-                            .max_w(px(260.))
-                            .gap(px(6.))
-                            .text_size(px(12.))
-                            .text_color(p.muted)
-                            .when(open, |this| this.bg(p.fill_selected))
-                            .when(!options_enabled || !available, |this| this.opacity(0.55))
-                            .when(!open, |chip| chip.tooltip(move |window, cx| {
-                                crate::tooltip(
-                                    SharedString::from(if unavailable.is_empty() {
-                                        tooltip_label.clone()
-                                    } else {
-                                        unavailable.clone()
-                                    }),
-                                    window,
-                                    cx,
-                                )
-                            }))
-                            .when(options_enabled && available, |this| {
-                                this.cursor_pointer()
-                                    .hover(move |s| s.bg(p.fill_hover))
-                                    .active(move |s| s.bg(p.fill_selected))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_model_menu(window, cx)
-                                    }))
-                            })
-                            .when(!provider.is_empty() && (self.overview.width.get() == 0. || self.overview.width.get() >= 540.), |this| {
-                                this.child(div().size(px(14.)).relative().top(icon_offset).child(crate::tile(&provider, 14., &p)))
-                            })
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text)
-                                    .child(label),
-                            )
-                            .child(icon("chevron-down", 10., p.faint).relative().top(icon_offset))
-                    })
+                    .child(model_menu::trigger(
+                        self, options_enabled, &option_reason,
+                        model_menu::compact(self.overview.width.get()), cx,
+                    ))
                     .child(self.connection_chip(cx))
                     .when(running, |this| {
                         this.child(
@@ -3372,7 +3248,7 @@ fn upsert(items: &mut Vec<ChatItem>, item: ChatItem) {
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.finish_activation(window, cx);
-        self.sync_model_search(window, cx);
+        model_menu::sync_search(self, window, cx);
         let p = self.p;
         if let Some((turn, fraction)) = self.jump_reveal.take() {
             cx.on_next_frame(window, move |this, _, cx| {

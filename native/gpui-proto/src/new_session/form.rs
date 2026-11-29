@@ -1,4 +1,5 @@
 use super::*;
+use crate::chat::model_menu;
 use gpui_kit::component::input::InputEvent;
 use std::collections::HashMap;
 
@@ -8,8 +9,6 @@ enum Menu {
     Project,
     Branch,
     Agent,
-    Model,
-    Permission,
 }
 
 impl Menu {
@@ -19,8 +18,6 @@ impl Menu {
             Self::Project => "draft-project",
             Self::Branch => "draft-branch",
             Self::Agent => "draft-agent",
-            Self::Model => "draft-model",
-            Self::Permission => "draft-permission",
         }
     }
 }
@@ -36,6 +33,9 @@ pub(super) struct FormState {
     menu_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
     seeded: Option<String>,
+    model_menu: model_menu::State,
+    model_open: bool,
+    compact_model: bool,
     editor_events: Option<Subscription>,
 }
 
@@ -45,7 +45,6 @@ struct Choice {
     label: String,
     selected: bool,
     suffix: Option<String>,
-    option_id: Option<String>,
 }
 
 impl Choice {
@@ -55,7 +54,6 @@ impl Choice {
             label: label.to_owned(),
             selected,
             suffix: None,
-            option_id: None,
         }
     }
 }
@@ -234,28 +232,6 @@ impl NewSession {
                 ));
                 rows
             }
-            Menu::Model | Menu::Permission => {
-                let options = self.draft_options();
-                let rows = if menu == Menu::Model {
-                    [options.model(), None]
-                } else {
-                    [options.permission(), None]
-                };
-                rows.into_iter()
-                    .flatten()
-                    .flat_map(|row| {
-                        row.choices.iter().map(move |choice| {
-                            let mut r = Choice::new(
-                                &choice.value,
-                                &choice.localized_label(self.zh),
-                                choice.value == row.value,
-                            );
-                            r.option_id = Some(row.id.clone());
-                            r
-                        })
-                    })
-                    .collect()
-            }
         }
     }
 
@@ -270,13 +246,6 @@ impl NewSession {
 
     fn pick(&mut self, menu: Menu, choice: Choice, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.pending_created.is_some() {
-            return;
-        }
-        if let Some(id) = &choice.option_id {
-            self.select_draft_option(id, &choice.value, cx);
-            if menu == Menu::Permission {
-                self.close_menu(true, w, cx);
-            }
             return;
         }
         self.close_menu(true, w, cx);
@@ -339,7 +308,7 @@ impl NewSession {
 
     fn menu_list(&self, menu: Menu, rows: &[Choice], cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
-        let mut list = div()
+        let list = div()
             .id("draft-choice-list")
             .accessibility_id("draft-choice-list")
             .role(Role::ListBox)
@@ -360,17 +329,6 @@ impl NewSession {
                 let n = choices.len();
                 match event.keystroke.key.as_str() {
                     "escape" => s.close_menu(true, w, cx),
-                    "left" | "right" if menu == Menu::Model => {
-                        if let Some(row) = s.draft_options().thinking() {
-                            let id = row.id.clone();
-                            let choices = row.choices.clone();
-                            if !choices.is_empty() {
-                                let at = choices.iter().position(|choice| choice.value == row.value).unwrap_or(0);
-                                let next = if event.keystroke.key == "left" { (at + choices.len() - 1) % choices.len() } else { (at + 1) % choices.len() };
-                                s.select_draft_option(&id, &choices[next].value, cx);
-                            }
-                        }
-                    }
                     "up" if n > 0 => s.form.active = (s.form.active + n - 1) % n,
                     "down" if n > 0 => s.form.active = (s.form.active + 1) % n,
                     "home" => s.form.active = 0,
@@ -388,34 +346,11 @@ impl NewSession {
                 cx.stop_propagation();
                 cx.notify();
             }));
-        if menu == Menu::Model {
-            if let Some(effort) = self.draft_options().thinking() {
-                let option_id = effort.id.clone();
-                let selected = effort.value.clone();
-                let mut segmented = div()
-                    .px(px(7.))
-                    .pt(px(6.))
-                    .pb(px(4.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(div().text_size(px(11.)).text_color(p.muted).child(effort.localized_name(self.zh)));
-                let choices = effort.choices.clone();
-                segmented = segmented.child(div().flex().gap(px(3.)).children(choices.into_iter().map(|choice| {
-                    let option_id = option_id.clone();
-                    let value = choice.value.clone();
-                    let label = choice.localized_label(self.zh);
-                    let active = value == selected;
-                    div().id(SharedString::from(format!("draft-effort-{value}"))).accessibility_id(format!("draft-effort-{value}"))
-                        .role(Role::Button).aria_label(label.clone()).focusable().tab_stop(true).focus_visible(move |s| s.border_2().border_color(p.primary)).h(px(26.)).px(px(7.)).rounded(px(6.))
-                        .text_size(px(11.5)).cursor_pointer().bg(if active { p.fill_selected } else { p.soft })
-                        .hover(move |el| el.bg(p.fill_hover)).active(move |el| el.bg(p.fill_selected))
-                        .child(label).on_click(cx.listener(move |s, _, _, cx| s.select_draft_option(&option_id, &value, cx)))
-                })));
-                list = list.child(segmented).child(div().h(px(1.)).mx(px(7.)).bg(p.border));
-            }
-        }
-        let mut choices_list = div().id("draft-menu-options").max_h(px(236.)).overflow_y_scroll().track_scroll(&self.form.scroll);
+        let mut choices_list = div()
+            .id("draft-menu-options")
+            .max_h(px(236.))
+            .overflow_y_scroll()
+            .track_scroll(&self.form.scroll);
         for (i, choice) in rows.iter().cloned().enumerate() {
             let id = format!("{}-item-{i}", menu.id());
             let selected = choice.selected;
@@ -474,20 +409,16 @@ impl NewSession {
     ) -> AnyElement {
         let p = self.p;
         let rows = self.choices(menu, cx);
-        let mut labels = rows
+        let label = rows
             .iter()
             .filter(|r| r.selected)
-            .map(|r| r.label.clone())
-            .collect::<Vec<_>>();
-        let effort = (menu == Menu::Model).then(|| self.options.thinking()).flatten();
-        if let Some(row) = effort && let Some(choice) = row.choices.iter().find(|choice| choice.value == row.value) {
-            labels.push(choice.localized_label(self.zh));
-        }
-        let label = labels.join(" · ");
+            .map(|r| r.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
         let missing = label.is_empty();
         let unavailable_branch = menu == Menu::Branch && self.selected_branch_is_missing(cx);
         let label = if missing { placeholder } else { label.as_str() };
-        let enabled = !self.busy && self.pending_created.is_none() && (!rows.is_empty() || effort.is_some_and(|row| !row.choices.is_empty()));
+        let enabled = !self.busy && self.pending_created.is_none() && !rows.is_empty();
         let focus = self
             .form
             .triggers
@@ -495,26 +426,14 @@ impl NewSession {
             .or_insert_with(|| cx.focus_handle().tab_stop(true))
             .clone();
         let open = self.form.menu == Some(menu);
-        let unavailable = (!enabled && matches!(menu, Menu::Model | Menu::Permission)).then(|| {
-            self.options.unavailable_reason(self.zh).unwrap_or_else(|| {
-                self.t(
-                    "智能体当前未提供此选项",
-                    "The agent has no choices available",
-                )
-                .into()
-            })
-        });
         let control = button(menu.id(), label, p, enabled)
             .track_focus(&focus)
             .bg(p.soft)
-            .max_w(px(if menu == Menu::Model { 200. } else { 170. }))
+            .max_w(px(170.))
             .when(
                 (missing && matches!(menu, Menu::Project | Menu::Agent)) || unavailable_branch,
                 |el| el.border_1().border_color(p.warning),
             )
-            .when_some(unavailable, |el, text| {
-                el.tooltip(move |w, cx| crate::tooltip(text.clone(), w, cx))
-            })
             .child(
                 if menu == Menu::Agent
                     && !missing
@@ -545,6 +464,7 @@ impl NewSession {
                         .unwrap_or(0);
                     s.form.scroll = ScrollHandle::new();
                     s.form.scroll.scroll_to_item(s.form.active);
+                    s.form.model_open = false;
                     s.form.menu = Some(menu);
                     s.form
                         .menu_focus
@@ -571,7 +491,7 @@ impl NewSession {
     }
 
     fn submit(&mut self, send: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.form.menu.is_some() {
+        if self.busy || self.form.menu.is_some() || self.form.model_open {
             return;
         }
         let Some(agent) = self.preferred_provider.clone() else {
@@ -635,6 +555,41 @@ impl NewSession {
         self.store.read(cx).trees.get(project).is_some_and(|trees| {
             trees.iter().any(|tree| tree.missing && crate::sidebar::canonical(&tree.path) == crate::sidebar::canonical(cwd))
         })
+    }
+}
+
+impl model_menu::Host for NewSession {
+    const TRIGGER_ID: &'static str = "draft-model";
+
+    fn source<'a>(&'a self, cx: &'a App) -> model_menu::Source<'a> {
+        model_menu::Source::new(
+            self.options.rows(),
+            self.preferred_provider.as_deref().unwrap_or(""),
+            self.store.read(cx),
+            self.p,
+            self.zh,
+        )
+    }
+
+    fn menu(&self) -> &model_menu::State {
+        &self.form.model_menu
+    }
+    fn menu_mut(&mut self) -> &mut model_menu::State {
+        &mut self.form.model_menu
+    }
+    fn is_open(&self) -> bool {
+        self.form.model_open
+    }
+    fn set_open(&mut self, open: bool) {
+        self.form.model_open = open;
+        if open {
+            self.form.menu = None;
+        }
+    }
+    fn choose(&mut self, id: String, value: String, cx: &mut Context<Self>) {
+        if !self.busy && self.pending_created.is_none() {
+            self.select_draft_option(&id, &value, cx);
+        }
     }
 }
 
@@ -720,7 +675,8 @@ impl Render for NewSession {
                 .providers
                 .iter()
                 .any(|c| c.id == provider && availability(c, zh).1 == "ready");
-        let enabled = self.project.is_some() && !self.selected_branch_is_missing(cx) && ready && !self.busy;
+        let enabled = self.project.is_some() && !self.selected_branch_is_missing(cx)
+            && ready && !self.busy && !(chat && self.options.reconciling_choices());
         // An unknown receipt may already represent an admitted turn. Preserve the
         // draft and direct the user through the blank chat instead of submitting it
         // again under a fresh identity.
@@ -754,21 +710,48 @@ impl Render for NewSession {
             ));
         location =
             location.child(self.chip(Menu::Agent, "bot", self.t("选择智能体", "Choose agent"), cx));
-        let mut actions = div().flex().flex_wrap().items_center().gap(px(6.));
+        let mut actions = div()
+            .relative()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.));
         if chat {
+            model_menu::sync_search(self, window, cx);
+            let reason = self.options.unavailable_reason(zh).unwrap_or_default();
+            let editable = !self.busy && self.pending_created.is_none();
+            let entity = cx.entity().downgrade();
+            let compact = self.form.compact_model;
             actions = actions
-                .child(self.chip(
-                    Menu::Model,
-                    "sliders-horizontal",
-                    self.t("模型 · 强度", "Model · effort"),
-                    cx,
-                ))
-                .child(self.chip(
-                    Menu::Permission,
-                    "shield",
-                    self.t("权限", "Permissions"),
-                    cx,
+                .child(
+                    canvas(
+                        move |bounds, _, cx| {
+                            let measured = model_menu::compact(f32::from(bounds.size.width));
+                            if measured != compact {
+                                cx.defer(move |cx| {
+                                    let _ = entity.update(cx, |s, cx| {
+                                        s.form.compact_model = measured;
+                                        cx.notify();
+                                    });
+                                });
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(model_menu::trigger(self, editable, &reason, compact, cx));
+            if self.form.model_open {
+                actions = actions.child(deferred(
+                    anchored()
+                        .anchor(Anchor::TopLeft)
+                        .attach(self.form.model_menu.bounds(), Anchor::BottomLeft)
+                        .offset(point(px(0.), px(4.)))
+                        .snap_to_window_with_margin(px(8.))
+                        .child(model_menu::render(self, window, cx)),
                 ));
+            }
         }
         let blank = if group {
             self.t("开始群聊", "Start group chat")

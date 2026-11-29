@@ -151,6 +151,7 @@ pub struct NewSession {
     initial_send_uncertain: bool,
     form: form::FormState,
     options: DraftOptions,
+    option_generation: u64,
 }
 
 /// A retry may use a new operation identity only when the runtime explicitly
@@ -215,6 +216,7 @@ impl NewSession {
             initial_send_uncertain: false,
             form: form::FormState::default(),
             options: DraftOptions::default(),
+            option_generation: 0,
         }
     }
 
@@ -259,18 +261,31 @@ impl NewSession {
 
     pub(crate) fn select_provider(&mut self, provider: String, cx: &mut Context<Self>) {
         self.preferred_provider = Some(provider.clone());
-        self.options = DraftOptions::default();
+        self.option_generation = self.option_generation.wrapping_add(1);
+        let generation = self.option_generation;
+        self.options.begin_refresh();
         let store = self.store.clone();
         cx.spawn(async move |this, cx| {
             let options = DraftOptions::seed_from_provider(&store, &provider, cx).await;
             let _ = this.update(cx, |this, cx| {
-                if this.preferred_provider.as_deref() == Some(provider.as_str()) {
+                if this.option_generation == generation {
+                    let mut options = options.retaining_compatible(&this.options);
+                    if !options.has_explicit_model()
+                        && let Some(model) = store
+                            .read_with(cx, |store, _| {
+                                crate::settings::default_model(
+                                    store.browser_profile_root(),
+                                    &provider,
+                                )
+                            })
+                    {
+                        options.show_preferred_model(&model);
+                    }
                     this.options = options;
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }).detach();
         cx.notify();
     }
 
@@ -283,10 +298,6 @@ impl NewSession {
         if self.options.select(option_id, value) {
             cx.notify();
         }
-    }
-
-    pub(crate) fn draft_options(&self) -> &DraftOptions {
-        &self.options
     }
 
     pub(crate) fn refresh_providers(&self, cx: &mut Context<Self>) {
@@ -350,6 +361,15 @@ impl NewSession {
         cx: &mut Context<Self>,
     ) {
         if self.busy {
+            return;
+        }
+        if mode == "chat" && command.is_none() && self.options.reconciling_choices() {
+            self.error = Some(if self.zh {
+                "正在读取此智能体的可用选项".into()
+            } else {
+                "Reading this agent's available options".into()
+            });
+            cx.notify();
             return;
         }
         if let Some(input) = &self.draft_input {
@@ -744,14 +764,18 @@ async fn initialize_chat(
         if must_connect {
             store.read_with(cx, |store, _| store.request("chat.connect", json!({"sessionId": id, "leaseEpoch": epoch, "operationId": operation_id(), "resume": false})))
                 .await.map_err(|error| InitialChatFailure::Retryable(initial_failure(DraftError::Connect, &error.message, zh)))?;
-            if !options.selections().is_empty() {
-                options.apply_after_connect(store, &id, epoch, cx).await
-                    .map_err(|detail| InitialChatFailure::Retryable(initial_failure(DraftError::Options, &detail, zh)))?;
-            }
             if let Some(model) = default_model {
                 apply_default_model(&client, &id, epoch, model, zh, cx)
                     .await
                     .map_err(InitialChatFailure::Retryable)?;
+            }
+            // A saved default model may replace the effort catalogue. Apply it
+            // before the draft's explicit effort and permission selections.
+            if !options.selections().is_empty() {
+                options.apply_after_connect(&id, epoch, |method, params| {
+                    store.read_with(cx, |s, _| s.request(method, params))
+                }).await
+                    .map_err(|detail| InitialChatFailure::Retryable(initial_failure(DraftError::Options, &detail, zh)))?;
             }
         }
         match (draft.filter(|text| !text.is_empty()), send_receipt) {
@@ -876,8 +900,6 @@ async fn apply_default_model(
     zh: bool,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
-    client.request("chat.connect", json!({"sessionId":session,"leaseEpoch":epoch,"resume":false,"operationId":operation_id()}))
-        .await.map_err(|error| localize_create_error(&error.message, zh))?;
     for _ in 0..20 {
         let state = client.request("chat.options", json!({"sessionId":session})).await
             .map_err(|error| localize_create_error(&error.message, zh))?;

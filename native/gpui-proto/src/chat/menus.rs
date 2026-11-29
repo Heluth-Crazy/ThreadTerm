@@ -1090,7 +1090,7 @@ impl ChatView {
 
         let choosing = self.choosing.clone()?;
         if choosing == MODEL_MENU {
-            return self.render_model_menu(window, cx);
+            return Some(super::model_menu::render(self, window, cx));
         }
         let shown: Vec<&UiOption> = self
             .ui

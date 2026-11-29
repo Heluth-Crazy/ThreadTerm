@@ -86,6 +86,13 @@ pub fn is_permission(option: &UiOption) -> bool {
             .any(|key| id.contains(key)))
 }
 
+pub(crate) fn relaxed_permission(option: &UiOption) -> bool {
+    is_permission(option) && matches!(
+        normalize(&option.value).as_str(),
+        "dangerfullaccess" | "bypasspermissions" | "yolo" | "dontask" | "never" | "acceptedits"
+    )
+}
+
 /// Fast mode is deliberately kept in the model menu footer. Providers use a
 /// few spellings, so match both the stable id and the displayed title.
 pub fn is_fast(option: &UiOption) -> bool {
