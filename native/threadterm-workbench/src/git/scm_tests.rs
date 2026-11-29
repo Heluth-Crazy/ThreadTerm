@@ -1,6 +1,6 @@
 use super::{
-    all_staged_commit_payload, commit_diff_params, compare_diff_params, compare_files_params,
-    selected_commit_payload, status_selection_paths,
+    commit_diff_params, compare_diff_params, compare_files_params, selected_commit_payload,
+    status_selection_paths,
 };
 use crate::{
     model::{Pair, Status},
@@ -24,6 +24,22 @@ fn status(changes: serde_json::Value) -> Status {
 }
 
 #[test]
+fn stale_index_and_branch_rejections_require_a_new_snapshot() {
+    use crate::Language;
+    for code in [
+        "git_selected_commit_stale",
+        "git_selected_commit_ref_conflict",
+    ] {
+        let error = format!("{code}: {code}");
+        assert!(super::stale_commit_notice(&error, Language::English).is_some());
+        assert!(super::stale_commit_notice(&error, Language::Chinese).is_some());
+    }
+    assert!(
+        super::stale_commit_notice("git_failed: other diagnostic", Language::English).is_none()
+    );
+}
+
+#[test]
 fn selected_commit_payload_includes_only_selected_staged_paths_and_renames() {
     let status = status(json!([
         {"path":"old.rs","originalPath":"older.rs","indexStatus":"R","worktreeStatus":" ","untracked":false},
@@ -31,7 +47,7 @@ fn selected_commit_payload_includes_only_selected_staged_paths_and_renames() {
         {"path":"both.rs","indexStatus":"M","worktreeStatus":"M","untracked":false}
     ]));
     let selected = HashSet::from(["old.rs".into(), "work.rs".into(), "missing.rs".into()]);
-    let payload = selected_commit_payload(&status, &selected, "rename").unwrap();
+    let payload = selected_commit_payload(&status, Some(&selected), "rename").unwrap();
     assert_eq!(payload["message"], "rename");
     assert_eq!(
         payload["selected"],
@@ -45,9 +61,15 @@ fn selected_commit_payload_requires_a_supported_snapshot_and_staged_selection() 
     let mut status = status(
         json!([{"path":"working.rs","indexStatus":" ","worktreeStatus":"M","untracked":false}]),
     );
-    assert!(selected_commit_payload(&status, &HashSet::from(["working.rs".into()]), "x").is_none());
+    assert!(
+        selected_commit_payload(&status, Some(&HashSet::from(["working.rs".into()])), "x")
+            .is_none()
+    );
     status.selected_commit.as_mut().unwrap()["supported"] = json!(false);
-    assert!(selected_commit_payload(&status, &HashSet::from(["working.rs".into()]), "x").is_none());
+    assert!(
+        selected_commit_payload(&status, Some(&HashSet::from(["working.rs".into()])), "x")
+            .is_none()
+    );
 }
 
 #[test]
@@ -57,7 +79,7 @@ fn selected_commit_payload_deduplicates_duplicate_status_paths() {
         {"path":"same.rs","indexStatus":"M","worktreeStatus":"M","untracked":false}
     ]));
     let payload =
-        selected_commit_payload(&status, &HashSet::from(["same.rs".into()]), "same").unwrap();
+        selected_commit_payload(&status, Some(&HashSet::from(["same.rs".into()])), "same").unwrap();
     assert_eq!(payload["selected"].as_array().unwrap().len(), 1);
 }
 
@@ -68,7 +90,7 @@ fn all_staged_payload_uses_the_same_verified_snapshot() {
         {"path":"both.rs","indexStatus":"M","worktreeStatus":"M","untracked":false},
         {"path":"working.rs","indexStatus":" ","worktreeStatus":"M","untracked":false}
     ]));
-    let payload = all_staged_commit_payload(&status, "all").unwrap();
+    let payload = selected_commit_payload(&status, None, "all").unwrap();
     assert_eq!(payload["message"], "all");
     assert_eq!(payload["expectedIndexFingerprint"], "b".repeat(64));
     assert_eq!(payload["selected"].as_array().unwrap().len(), 2);

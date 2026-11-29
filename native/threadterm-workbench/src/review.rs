@@ -3,7 +3,7 @@ mod verification;
 
 use crate::{
     Language, Scope, WorkbenchTheme,
-    git::branch_pair,
+    git::{branch_pair, commit_snapshot, selected_commit_payload, staged_changes},
     icons::file_type_icon,
     model::{Change, Group, Pair, Review, ReviewFiles, Status},
 };
@@ -231,10 +231,6 @@ impl ReviewView {
         self.session_files = None;
         self.turn_files_failed = false;
         self.session_files_failed = false;
-        self.branch_summaries.clear();
-        self.branch_summary_queue.clear();
-        self.branch_summary_pending.clear();
-        self.branch_summary_worker = None;
         self.verification = Verification::default();
         self.run_entry_id = None;
         self.busy = false;
@@ -435,7 +431,18 @@ impl ReviewView {
                 this.busy = false;
                 match result {
                     Ok(value) => apply(this, value, cx),
-                    Err(error) => this.set_error(error.to_string()),
+                    Err(error) => {
+                        let detail = error.to_string();
+                        if let Some(summary) = crate::git::stale_commit_notice(&detail, this.lang) {
+                            this.refresh(cx);
+                            this.error = Some(GitError {
+                                summary: summary.into(),
+                                detail: error.message,
+                            });
+                        } else {
+                            this.set_error(detail);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -478,10 +485,7 @@ impl ReviewView {
         self.show_details = false;
         self.status_fresh = false;
         self.status_refresh_failed = false;
-        self.tickets.remove("branch-diffs");
-        self.branch_summary_queue.clear();
-        self.branch_summary_pending.clear();
-        self.branch_summary_worker = None;
+        self.invalidate_branch_summaries();
         self.checkpoint_error = None;
         self.show_checkpoint_details = false;
         self.turn_files_failed = false;
@@ -491,8 +495,8 @@ impl ReviewView {
             "git.status",
             self.params(json!({})),
             |this, status: Status, cx| {
-                let changes = status.changes.clone();
-                let paths = changes
+                let paths = status
+                    .changes
                     .iter()
                     .flat_map(|change| {
                         std::iter::once(change.path.clone())
@@ -502,7 +506,6 @@ impl ReviewView {
                 this.status = Some(status);
                 this.status_fresh = true;
                 this.status_refresh_failed = false;
-                this.refresh_branch_summaries(changes, cx);
                 this.refresh_verification(paths, cx);
             },
             cx,
@@ -575,16 +578,30 @@ impl ReviewView {
         );
     }
 
-    fn refresh_branch_summaries(&mut self, changes: Vec<Change>, cx: &mut Context<Self>) {
-        self.tickets
-            .retain(|key, _| !key.starts_with("branch-diff:"));
+    fn invalidate_branch_summaries(&mut self) {
+        self.tickets.remove("branch-diffs");
         self.branch_summaries.clear();
         self.branch_summary_queue.clear();
         self.branch_summary_pending.clear();
-        let key = "branch-diffs".to_owned();
-        let ticket = self.next_ticket(&key);
         self.branch_summary_worker = None;
-        for change in changes.into_iter().take(BRANCH_SUMMARY_PREPAINT) {
+    }
+
+    fn prepaint_branch_summaries(&mut self, cx: &mut Context<Self>) {
+        if self.selected_scope != ReviewScope::WorkingTree
+            || !self.status_fresh
+            || self.tickets.contains_key("branch-diffs")
+        {
+            return;
+        }
+        let Some(status) = &self.status else { return };
+        let changes = status
+            .changes
+            .iter()
+            .take(BRANCH_SUMMARY_PREPAINT)
+            .cloned()
+            .collect::<Vec<_>>();
+        let ticket = self.next_ticket("branch-diffs");
+        for change in changes {
             self.queue_branch_summary(change, ticket, cx);
         }
     }
@@ -683,20 +700,9 @@ impl ReviewView {
     }
 
     fn select_scope(&mut self, scope: ReviewScope, cx: &mut Context<Self>) {
-        let previous = self.selected_scope;
         self.selected_scope = scope;
         if scope != ReviewScope::WorkingTree {
-            self.tickets.remove("branch-diffs");
-            self.branch_summary_queue.clear();
-            self.branch_summary_pending.clear();
-            self.branch_summary_worker = None;
-        } else if previous != ReviewScope::WorkingTree {
-            let changes = self
-                .status
-                .as_ref()
-                .map(|status| status.changes.clone())
-                .unwrap_or_default();
-            self.refresh_branch_summaries(changes, cx);
+            self.invalidate_branch_summaries();
         }
         self.active_row = 0;
         self.row_scroll.scroll_to_item(self.row_offset());
@@ -709,29 +715,19 @@ impl ReviewView {
         ) + usize::from(self.checkpoint_error.is_some())
     }
 
-    fn visible_rows(&self) -> Vec<(String, String)> {
+    fn visible_row_count(&self) -> usize {
         if self.selected_scope == ReviewScope::WorkingTree {
             return self
                 .status
                 .as_ref()
-                .into_iter()
-                .flat_map(|status| &status.changes)
-                .map(|change| (change.path.clone(), "working-tree".into()))
-                .collect();
+                .map_or(0, |status| status.changes.len());
         }
-        let Some(range) = self.range_for(self.selected_scope) else {
-            return Vec::new();
-        };
-        let scope = range.diff_scope();
         self.files_for(self.selected_scope)
-            .into_iter()
-            .flat_map(|files| &files.files)
-            .map(|file| (file.path.clone(), scope.clone()))
-            .collect()
+            .map_or(0, |files| files.files.len())
     }
 
     fn move_active(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = self.visible_rows().len();
+        let count = self.visible_row_count();
         if count == 0 {
             return;
         }
@@ -752,10 +748,23 @@ impl ReviewView {
     }
 
     fn open_active(&mut self, cx: &mut Context<Self>) {
-        let Some((path, scope)) = self.visible_rows().into_iter().nth(self.active_row) else {
-            return;
+        let selected = if self.selected_scope == ReviewScope::WorkingTree {
+            self.status
+                .as_ref()
+                .and_then(|status| status.changes.get(self.active_row))
+                .map(|change| (change.path.clone(), "working-tree".into()))
+        } else {
+            self.range_for(self.selected_scope).and_then(|range| {
+                let file = self
+                    .files_for(self.selected_scope)?
+                    .files
+                    .get(self.active_row)?;
+                Some((file.path.clone(), range.diff_scope()))
+            })
         };
-        cx.emit(ReviewEvent::OpenDiff { path, scope });
+        if let Some((path, scope)) = selected {
+            cx.emit(ReviewEvent::OpenDiff { path, scope });
+        }
     }
 
     fn stage(&mut self, path: String, currently_staged: bool, cx: &mut Context<Self>) {
@@ -1079,6 +1088,7 @@ impl ReviewView {
 
 impl Render for ReviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepaint_branch_summaries(cx);
         if let Some((submitted, revision)) = self.clear_message.take()
             && self.message_revision == revision
             && self.message.read(cx).value() == submitted
@@ -1088,7 +1098,7 @@ impl Render for ReviewView {
         }
         self.active_row = self
             .active_row
-            .min(self.visible_rows().len().saturating_sub(1));
+            .min(self.visible_row_count().saturating_sub(1));
 
         let mut body = div()
             .id("review-body")
@@ -1289,6 +1299,12 @@ impl Render for ReviewView {
                 div()
                     .id("review-checkpoint-error")
                     .accessibility_id("review-checkpoint-error")
+                    .role(Role::Group)
+                    .aria_label(format!(
+                        "{} · {}",
+                        self.t("Checkpoint failed", "检查点失败"),
+                        error.summary
+                    ))
                     .p(px(8.))
                     .flex()
                     .flex_col()
@@ -1323,6 +1339,8 @@ impl Render for ReviewView {
                                 div()
                                     .id("review-checkpoint-error-detail")
                                     .accessibility_id("review-checkpoint-error-detail")
+                                    .role(Role::Group)
+                                    .aria_label(detail.clone())
                                     .font_family(self.theme.mono_font.clone())
                                     .text_size(px(11.))
                                     .text_color(self.theme.muted)
@@ -1368,9 +1386,7 @@ impl Render for ReviewView {
                 );
             }
             let staged_names = staged_names(self.status.as_ref());
-            let guarded_commit = self.status.as_ref().is_some_and(|status| {
-                staged_names.is_empty() || commit_request(status, "check").is_some()
-            });
+            let guarded_commit = self.status.as_ref().and_then(commit_snapshot).is_some();
             let commit_label = if staged_names.is_empty() {
                 self.t("No staged files", "没有已暂存文件").to_owned()
             } else if !guarded_commit {
@@ -1459,6 +1475,10 @@ impl Render for ReviewView {
         {
             body = body.child(
                 div()
+                    .id("review-error-summary")
+                    .accessibility_id("review-error-summary")
+                    .role(Role::Group)
+                    .aria_label(error.summary.clone())
                     .text_color(self.theme.danger)
                     .when(self.checkpoint_error.is_some(), |error| {
                         error.child(
@@ -1488,6 +1508,8 @@ impl Render for ReviewView {
                         div()
                             .id("review-error-detail")
                             .accessibility_id("review-error-detail")
+                            .role(Role::Group)
+                            .aria_label(detail.clone())
                             .p(px(8.))
                             .rounded(px(6.))
                             .bg(self.theme.background)
@@ -1644,12 +1666,9 @@ fn branch_summary(pair: &Pair) -> BranchSummary {
 }
 
 fn staged_names(status: Option<&Status>) -> Vec<String> {
-    let mut seen = HashSet::new();
     status
         .into_iter()
-        .flat_map(|status| &status.changes)
-        .filter(|change| change.groups().contains(&Group::Staged))
-        .filter(|change| seen.insert(change.path.as_str()))
+        .flat_map(staged_changes)
         .map(|change| change.path.clone())
         .collect()
 }
@@ -1665,41 +1684,13 @@ fn commit_action_available(
         && status_fresh
         && !busy
         && !message.trim().is_empty()
-        && status.is_some_and(|status| commit_request(status, message).is_some())
+        && status.is_some_and(|status| {
+            commit_snapshot(status).is_some() && staged_changes(status).next().is_some()
+        })
 }
 
 fn commit_request(status: &Status, message: &str) -> Option<(&'static str, Value)> {
-    let mut seen = HashSet::new();
-    let selected = status
-        .changes
-        .iter()
-        .filter(|change| change.groups().contains(&Group::Staged))
-        .filter(|change| seen.insert(change.path.as_str()))
-        .map(|change| {
-            let mut entry = json!({"path": change.path, "indexStatus": change.index_status});
-            if let Some(original_path) = change.original_path.as_ref() {
-                entry["originalPath"] = json!(original_path);
-            }
-            entry
-        })
-        .collect::<Vec<_>>();
-    if selected.is_empty() {
-        return None;
-    }
-    let snapshot = status.selected_commit.as_ref().filter(|snapshot| {
-        snapshot["supported"].as_bool() == Some(true)
-            && snapshot["head"].is_object()
-            && snapshot["indexFingerprint"].as_str().is_some()
-    })?;
-    Some((
-        "git.commit.selected",
-        json!({
-            "message": message,
-            "selected": selected,
-            "expectedHead": snapshot["head"],
-            "expectedIndexFingerprint": snapshot["indexFingerprint"]
-        }),
-    ))
+    selected_commit_payload(status, None, message).map(|payload| ("git.commit.selected", payload))
 }
 
 /// Extracts one actionable Git line while callers retain the original string

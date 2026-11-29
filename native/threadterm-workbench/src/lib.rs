@@ -670,6 +670,10 @@ impl Workbench {
                                 "暂存清单未能刷新。",
                             )
                             .to_owned()
+                        } else if let Some(summary) = git::stale_commit_notice(&error, this.lang).filter(|_| key == "mutation") {
+                            this.load_status(cx);
+                            this.issue_detail = Some(error);
+                            summary.into()
                         } else if error.contains("file_conflict") || error.contains("index_conflict") {
                             this.t("The file or index changed on disk. Review the current version before trying again.",
                                 "文件或索引已更改，请检查当前版本后重试。").to_owned()

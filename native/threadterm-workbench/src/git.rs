@@ -35,25 +35,45 @@ pub(crate) async fn branch_pair(
     })
 }
 
-fn selected_commit_payload(
+pub(super) fn staged_changes(status: &Status) -> impl Iterator<Item = &Change> {
+    let mut seen = HashSet::new();
+    status.changes.iter().filter(move |change| {
+        change.groups().contains(&Group::Staged) && seen.insert(change.path.as_str())
+    })
+}
+
+pub(super) fn commit_snapshot(status: &Status) -> Option<&Value> {
+    status.selected_commit.as_ref().filter(|snapshot| {
+        snapshot["supported"] == true
+            && snapshot["head"].is_object()
+            && snapshot["indexFingerprint"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+    })
+}
+
+pub(super) fn stale_commit_notice(error: &str, lang: Language) -> Option<&'static str> {
+    let code = error.split(':').next()?.trim();
+    matches!(
+        code,
+        "git_selected_commit_stale" | "git_selected_commit_ref_conflict"
+    )
+    .then_some(match lang {
+        Language::Chinese => "暂存内容或分支已变更，请重新核对刷新后的清单。",
+        Language::English => {
+            "The staged contents or branch changed. Review the refreshed list before committing."
+        }
+    })
+}
+
+pub(super) fn selected_commit_payload(
     status: &Status,
-    selected_staged: &HashSet<String>,
+    selected_staged: Option<&HashSet<String>>,
     message: &str,
 ) -> Option<Value> {
-    let snapshot = status.selected_commit.as_ref()?;
-    let index_fingerprint = snapshot["indexFingerprint"].as_str()?;
-    if !snapshot["supported"].as_bool().unwrap_or(false) {
-        return None;
-    }
-    let mut seen = HashSet::new();
-    let selected = status
-        .changes
-        .iter()
-        .filter(|change| {
-            selected_staged.contains(&change.path)
-                && change.groups().contains(&Group::Staged)
-                && seen.insert(change.path.clone())
-        })
+    let snapshot = commit_snapshot(status)?;
+    let selected = staged_changes(status)
+        .filter(|change| selected_staged.is_none_or(|paths| paths.contains(&change.path)))
         .map(|change| {
             let mut entry = json!({"path": change.path, "indexStatus": change.index_status});
             if let Some(original_path) = change.original_path.as_ref() {
@@ -67,19 +87,9 @@ fn selected_commit_payload(
             "message": message,
             "selected": selected,
             "expectedHead": snapshot["head"],
-            "expectedIndexFingerprint": index_fingerprint,
+            "expectedIndexFingerprint": snapshot["indexFingerprint"],
         })
     })
-}
-
-fn all_staged_commit_payload(status: &Status, message: &str) -> Option<Value> {
-    let staged = status
-        .changes
-        .iter()
-        .filter(|change| change.groups().contains(&Group::Staged))
-        .map(|change| change.path.clone())
-        .collect::<HashSet<_>>();
-    selected_commit_payload(status, &staged, message)
 }
 
 fn compare_files_params(compare: &crate::scm_compare::CompareState) -> Value {
@@ -346,7 +356,7 @@ impl Workbench {
             return true;
         };
         let Some(mut payload) =
-            selected_commit_payload(status, &self.scm.selected_staged, &message)
+            selected_commit_payload(status, Some(&self.scm.selected_staged), &message)
         else {
             self.issue = Some(
                 self.t(
@@ -387,7 +397,7 @@ impl Workbench {
         let Some(status) = &self.status else {
             return;
         };
-        let Some(mut payload) = all_staged_commit_payload(status, &message) else {
+        let Some(mut payload) = selected_commit_payload(status, None, &message) else {
             self.issue = Some(
                 self.t(
                     "Verified commits are not available for this repository.",

@@ -651,17 +651,11 @@ impl Workbench {
         body.into_any_element()
     }
     fn scm_composer(&self, status: &Status, cx: &mut Context<Self>) -> AnyElement {
-        let staged: Vec<_> = status
-            .changes
-            .iter()
-            .filter(|change| change.groups().contains(&Group::Staged))
-            .collect();
+        let staged: Vec<_> = git::staged_changes(status).collect();
         let disabled = self.busy
             || !self.status_fresh
             || staged.is_empty()
-            || !status.selected_commit.as_ref().is_some_and(|snapshot| {
-                snapshot["supported"] == true && snapshot["indexFingerprint"].as_str().is_some()
-            });
+            || git::commit_snapshot(status).is_none();
         let commit = self
             .text_button(
                 "commit",
