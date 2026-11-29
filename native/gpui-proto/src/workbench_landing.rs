@@ -440,7 +440,7 @@ impl Shell {
         }
     }
 
-    pub(super) fn landing_header(&self, caption: Div, _: &mut Context<Self>) -> Div {
+    pub(super) fn landing_header(&self, _: &mut Context<Self>) -> Div {
         let p = self.p;
         div()
             .h(px(46.))
@@ -451,6 +451,7 @@ impl Shell {
             .bg(p.bg)
             .border_b_1()
             .border_color(p.border)
+            .pr(px(138.))
             .window_control_area(WindowControlArea::Drag)
             .child(
                 div()
@@ -459,7 +460,6 @@ impl Shell {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(if self.zh { "工作台" } else { "Workbench" }),
             )
-            .child(caption)
     }
 
     // parity-p4: creation defaults from the Workbench, with an unsent draft.

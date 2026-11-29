@@ -113,7 +113,7 @@ impl Shell {
                     .accessibility_id("brand-home")
                     .role(Role::Button)
                     .aria_label("ThreadTerm")
-                    .flex_1()
+                    .w(px(28.))
                     .h(px(18.))
                     .flex()
                     .items_center()
@@ -139,6 +139,7 @@ impl Shell {
                         img(mark.clone()).size(px(18.))
                     }),
             )
+            .child(div().flex_1())
             .child(
                 crate::tip(
                     sidebar_icon_button("toggle-sidebar", "panel-left-close", &p),
@@ -441,8 +442,18 @@ impl Shell {
             .flex()
             .flex_col()
             .items_center()
+            .relative()
             .pt(px(8.))
             .gap(px(6.))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(46.))
+                    .window_control_area(WindowControlArea::Drag),
+            )
             .child(
                 rail_button(
                     "expand-sidebar-rail".into(),

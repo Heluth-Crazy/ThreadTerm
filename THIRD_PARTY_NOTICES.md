@@ -48,6 +48,14 @@ as supplied by Pierre. The complete Pierre Apache-2.0 license and notice are car
 `native/gpui-proto/third_party/Pierre-LICENSE.md` and `native/gpui-proto/third_party/Pierre-NOTICE.md`. T3 Code's MIT
 license text appears below with the other MIT-licensed source attributions.
 
+## GPUI window hit testing
+
+The native workspace carries local copies of GPUI Kit's existing Apache-2.0 dependencies
+`gpui-pre` and `gpui-pre-windows`, both version 0.3.14. ThreadTerm modified the frame
+and Windows input paths to resolve the frontmost hitbox at the coordinates of each
+Windows hit-test message. Their licenses are in `native/vendor/gpui-pre/LICENSE-APACHE`
+and `native/vendor/gpui-pre-windows/LICENSE-APACHE`. [GPUI Kit](https://github.com/longbridge/gpui-kit)
+
 ## Licence text
 
 Tokyo Night's colour values are used under the Apache License, Version 2.0

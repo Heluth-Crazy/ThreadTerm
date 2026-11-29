@@ -1550,6 +1550,7 @@ impl Render for Dialog {
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .window_control_area(WindowControlArea::Drag)
                                     .child(header_title)
                                     .child(crate::tip(
                                         div()

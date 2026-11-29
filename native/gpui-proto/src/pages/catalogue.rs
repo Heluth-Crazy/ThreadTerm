@@ -2718,6 +2718,7 @@ impl Render for TerminalsPage {
                         .pr(px(152.))
                         .flex()
                         .items_center()
+                        .window_control_area(WindowControlArea::Drag)
                         .child(
                             div()
                                 .flex_1()

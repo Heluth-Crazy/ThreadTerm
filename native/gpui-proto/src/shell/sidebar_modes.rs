@@ -35,6 +35,18 @@ impl ModeCursor {
             .position(|row| row.as_deref() == Some(key))
     }
 
+    /// Align keyboard navigation with a visible selection. A hidden selection
+    /// is represented by its folded row's fill and leaves the cursor in place.
+    pub(super) fn select_conversation(&mut self, id: &str) {
+        let key = match id.strip_prefix("group:") {
+            Some(room) => format!("group-row-{room}"),
+            None => format!("session-{id}"),
+        };
+        if self.child_index(&key).is_some() {
+            self.selected_row = Some(key);
+        }
+    }
+
     fn neighbour<'a>(&self, old_index: usize, new: &'a [Option<String>]) -> Option<&'a str> {
         // Prefer the following row when an archived identity and its neighbour
         // were equally close. The key, not the former row's index, survives a sort.
@@ -105,83 +117,6 @@ impl Shell {
         }
         self.catalogue_state.scope_open = false;
         cx.notify();
-    }
-
-    pub(super) fn reveal_sidebar_conversation(&mut self, id: &str) {
-        let room = id.strip_prefix("group:");
-        let context = match room {
-            Some(id) => self
-                .groups
-                .iter()
-                .find(|g| g.id == id)
-                .map(|g| (&g.project_id, &g.worktree_path)),
-            None => self
-                .sessions
-                .iter()
-                .find(|s| s.id == id)
-                .map(|s| (&s.project_id, &s.worktree_path)),
-        };
-        let Some((project, folder)) = context else {
-            return;
-        };
-        if self
-            .catalogue_state
-            .scope_project
-            .as_ref()
-            .is_some_and(|scope| Some(scope) != project.as_ref())
-        {
-            return;
-        }
-        if self.catalogue_state.mode == SidebarMode::Worktree
-            && let Some(project) = project.as_ref()
-        {
-            if self.closed_projects.remove(project) {
-                self.persist_catalogue_fold(
-                    catalogue_preferences::FoldKind::Project,
-                    project,
-                    true,
-                );
-            }
-            let path = folder.as_deref().or_else(|| {
-                self.projects
-                    .iter()
-                    .find(|p| &p.id == project)
-                    .map(|p| p.path.as_str())
-            });
-            if let Some(key) = path.map(sidebar::canonical)
-                && self.closed_branches.remove(&key)
-            {
-                self.persist_catalogue_fold(catalogue_preferences::FoldKind::Branch, &key, true);
-            }
-            // A room has no direct session row to make an otherwise empty
-            // checkout visible in the old tree's "other branches" disclosure.
-            if room.is_some()
-                && let Some(path) = path
-                && self.trees.get(project).is_some_and(|trees| {
-                    trees
-                        .iter()
-                        .any(|t| sidebar::canonical(&t.path) == sidebar::canonical(path))
-                })
-                && !self.sessions.iter().any(|s| {
-                    s.project_id.as_ref() == Some(project)
-                        && s.worktree_path
-                            .as_deref()
-                            .is_some_and(|p| sidebar::canonical(p) == sidebar::canonical(path))
-                })
-            {
-                let key = format!("other:{project}");
-                if self.open_folds.insert(key.clone()) {
-                    self.persist_catalogue_fold(
-                        catalogue_preferences::FoldKind::Disclosure,
-                        &key,
-                        true,
-                    );
-                }
-            }
-        }
-        let key = room.map_or_else(|| format!("session-{id}"), |id| format!("group-row-{id}"));
-        self.catalogue_state.selected_row = Some(key.clone());
-        self.catalogue_state.scroll_target.set(Some(key));
     }
 
     /// Child bounds are supplied in prepaint. Reattach a scrolled list to its
@@ -286,6 +221,26 @@ mod tests {
         let after = [Some("c".to_owned()), None, Some("a".to_owned())];
         assert_eq!(cursor.neighbour(2, &after), Some("c"));
         assert_eq!(cursor.neighbour(1, &after), Some("a"));
+    }
+
+    #[test]
+    fn session_activation_keeps_scroll_and_a_visible_keyboard_cursor() {
+        let mut cursor = ModeCursor::default();
+        cursor.layout = ["project-p", "session-visible", "group-row-room"]
+            .map(|s| Some(s.to_owned()))
+            .to_vec();
+        cursor.tree_scroll.set_offset(point(px(0.), px(-82.)));
+
+        for (conversation, expected) in [
+            ("visible", "session-visible"),
+            ("hidden", "session-visible"),
+            ("group:room", "group-row-room"),
+        ] {
+            cursor.select_conversation(conversation);
+            assert_eq!(cursor.selected_row.as_deref(), Some(expected));
+            assert_eq!(cursor.tree_scroll.offset().y, px(-82.));
+            assert!(cursor.scroll_target.take().is_none());
+        }
     }
 
     #[test]

@@ -1,8 +1,14 @@
 [workspace]
 members = ["gpui-proto", "threadterm-client", "threadterm-mac", "threadterm-protocol", "threadterm-terminal", "threadterm-workbench"]
 # The Chrome native host builds on its own (its lockfile, its target folder, its registration scripts).
-exclude = ["chrome-host"]
+# The two vendored libraries follow the same test scope as their original registry packages.
+exclude = ["chrome-host", "vendor/gpui-pre", "vendor/gpui-pre-windows"]
 resolver = "3"
+
+[patch.crates-io]
+# GPUI Kit's default backend. Publish title hitboxes with each rendered frame.
+gpui-pre = { path = "vendor/gpui-pre" }
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 
 [profile.dev]
 debug = "line-tables-only"

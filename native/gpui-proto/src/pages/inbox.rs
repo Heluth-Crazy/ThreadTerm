@@ -1083,15 +1083,33 @@ impl Render for InboxPage {
         // workbench rows. They never enter `current_ids` or `pending_total`, so neither a
         // reminder nor a minute poll can move a decision under the pointer or inflate the badge.
 
+        let header = self.header(pending_total, new_count, zh, cx);
+        let page_column = |body: Div| {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(11.))
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .window_control_area(WindowControlArea::Drag)
+                        .child(header.w(px(800.)).max_w_full()),
+                )
+                .child(body)
+        };
         let mut content = div()
             .w(px(800.))
             .max_w_full()
-            .pt(px(11.))
             .pb(px(20.))
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .child(self.header(pending_total, new_count, zh, cx));
+            .gap(px(10.));
         if self.tab == InboxTab::Activity {
             let mut history = history;
             history.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -1160,7 +1178,10 @@ impl Render for InboxPage {
                 .track_scroll(&self.scroll)
                 .flex()
                 .justify_center()
-                .child(content)
+                .child(page_column(content))
+                .when(self.rules_open, |root| {
+                    root.child(self.rules_dialog(zh, cx))
+                })
                 .when_some(self.notice_detail.clone(), |root, item| {
                     root.child(self.notice_record_dialog(item, zh, cx))
                 });
@@ -1340,7 +1361,7 @@ impl Render for InboxPage {
             .track_scroll(&self.scroll)
             .flex()
             .justify_center()
-            .child(content)
+            .child(page_column(content))
             .when(self.rules_open, |root| {
                 root.child(self.rules_dialog(zh, cx))
             })
