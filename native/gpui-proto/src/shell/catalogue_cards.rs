@@ -211,6 +211,13 @@ impl CardOrder {
     }
 }
 
+const CARD_MARGIN_Y: f32 = 2.;
+
+fn card_height(has_lineage: bool) -> Pixels {
+    // The fourth line adds its 18px text box and 2px separation.
+    px(if has_lineage { 98. } else { 78. })
+}
+
 impl Shell {
     fn card_members(&self, cx: &App) -> Vec<CardIdentity<'_>> {
         let selected_scope = self.catalogue_state.scope_project.as_deref();
@@ -665,10 +672,10 @@ impl Shell {
                 })
             })
             .mx(px(8.))
-            .my(px(2.))
+            .my(px(CARD_MARGIN_Y))
             .px(px(10.))
             .py(px(8.))
-            .min_h(px(78.))
+            .min_h(card_height(lineage.is_some()))
             .flex_none()
             .rounded(px(6.))
             .relative()
@@ -834,10 +841,10 @@ impl Shell {
             .tab_stop(true)
             .focus_visible(move |card| card.border_2().border_color(p.primary))
             .mx(px(8.))
-            .my(px(2.))
+            .my(px(CARD_MARGIN_Y))
             .px(px(10.))
             .py(px(8.))
-            .min_h(px(78.))
+            .min_h(card_height(true))
             .flex_none()
             .rounded(px(6.))
             .relative()
@@ -1167,9 +1174,18 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::{
-        CardIdentity, CardOrder, parse_activity_time, project_initials, session_activity_timestamp,
+        CARD_MARGIN_Y, CardIdentity, CardOrder, card_height, parse_activity_time, project_initials,
+        px, session_activity_timestamp,
     };
     use threadterm_client::protocol::Session;
+
+    #[test]
+    fn session_and_lineage_cards_keep_their_surface_heights_and_list_pitch() {
+        for (lineage, surface, pitch) in [(false, 78., 82.), (true, 98., 102.)] {
+            assert_eq!(card_height(lineage), px(surface));
+            assert_eq!(card_height(lineage) + px(2. * CARD_MARGIN_Y), px(pitch));
+        }
+    }
 
     fn session(updated_at: &str, created_at: &str) -> Session {
         serde_json::from_value(serde_json::json!({
