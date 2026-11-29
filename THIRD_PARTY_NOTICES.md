@@ -21,6 +21,33 @@ and copyright (MIT, except Tokyo Night: Apache License 2.0).
 ThreadTerm Light and ThreadTerm Dark are ThreadTerm's own colours (`renderer/src/styles.css`, this repository's
 `LICENSE`).
 
+## GPUI file icons and T3-inspired interaction design
+
+The native GPUI shell includes a port of the filename-to-token priority and the
+light/dark colour values used by T3 Code for its Pierre file-icon presentation.
+It also includes Pierre's two-layer file-icon geometry. ThreadTerm does not
+include T3 Code marks, logos, Nightly artwork, or other brand materials.
+
+| Component | Upstream project | Copyright | Licence |
+| --- | --- | --- | --- |
+| File icon geometry and token rules | [@pierre/trees 1.0.0](https://www.npmjs.com/package/@pierre/trees) | Copyright 2025 Pierre Computer Company | Apache-2.0 |
+| File-icon colour values and interface behaviour | [T3 Code](https://github.com/t3tools/t3code) | Copyright (c) 2026 T3 Tools Inc. | MIT |
+
+Pierre's required notice follows.
+
+> This project includes some code derived from [@headless-tree/core](https://github.com/lukasbach/headless-tree).
+>
+> The initial version of this project used `headless-tree` as the underlying tree implementation. We have since
+> written our own core at `packages/path-store`, but many of the best ideas from `headless-tree` made their way to
+> `path-store` and `trees`. It's hard to identify exactly which code this is at this point, but definitely things like
+> the drag and drop implementation and the general list approach to rendering and I'm sure more. The work that
+> `@lukasbach` has contributed to this space is greatly appreciated. `<3`
+
+The included derivative does not use Pierre's `headless-tree` implementation. The upstream notice is reproduced above
+as supplied by Pierre. The complete Pierre Apache-2.0 license and notice are carried verbatim in
+`native/gpui-proto/third_party/Pierre-LICENSE.md` and `native/gpui-proto/third_party/Pierre-NOTICE.md`. T3 Code's MIT
+license text appears below with the other MIT-licensed source attributions.
+
 ## Licence text
 
 Tokyo Night's colour values are used under the Apache License, Version 2.0

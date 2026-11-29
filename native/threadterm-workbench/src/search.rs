@@ -508,7 +508,7 @@ impl Workbench {
                 .aria_label(format!("{path} ({count})"))
                 .aria_level(1)
                 .aria_expanded(!closed)
-                .gap(px(6.))
+                .gap(px(9.))
                 .pl(px(2.))
                 .pr(px(6.))
                 .child(glyph(if closed {
@@ -516,7 +516,7 @@ impl Workbench {
                 } else {
                     Glyph::ChevronDown
                 }))
-                .child(glyph(Glyph::File))
+                .child(crate::icons::file_type_icon(&path, 15., self.theme.dark))
                 .child(div().min_w_0().truncate().child(name.to_owned()))
                 .child(
                     div()

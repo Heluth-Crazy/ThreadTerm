@@ -3,7 +3,7 @@
 //! composer from falling back to an OS picker for actions the desktop exposes.
 
 use super::{ChatView, MODEL_MENU, PERMISSION_MENU, UiOption};
-use crate::icon;
+use crate::{icon, icons::file_type_icon};
 use crate::store::operation_id;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -762,7 +762,11 @@ impl ChatView {
                     choice(format!("mention-{ix}"), ix)
                         .aria_label(item.label.clone())
                         .on_click(cx.listener(move |this, _, window, cx| this.accept_mention(pick.clone(), window, cx)))
-                        .child(icon(glyph, 14., p.muted))
+                        .child(if item.group == "files" {
+                            file_type_icon(&item.label, 14., &p)
+                        } else {
+                            icon(glyph, 14., p.muted).into_any_element()
+                        })
                         .child(
                             div()
                                 .min_w_0()

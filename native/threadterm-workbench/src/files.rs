@@ -555,6 +555,7 @@ impl Workbench {
                                     entry.name.clone()
                                 })
                                 .aria_level(*depth + 1)
+                                .gap(px(9.))
                                 .when(dir, |row| {
                                     row.aria_expanded(this.tree.expanded.contains(&path))
                                 })
@@ -567,7 +568,11 @@ impl Workbench {
                                         .w(px(12.))
                                         .when(dir, |cell| cell.child(glyph(chevron))),
                                 )
-                                .child(glyph(icon))
+                                .child(if dir {
+                                    glyph(icon).into_any_element()
+                                } else {
+                                    crate::icons::file_type_icon(&path, 15., this.theme.dark)
+                                })
                                 .child(div().min_w_0().truncate().child(entry.name.clone()))
                                 .when(
                                     this.drafts

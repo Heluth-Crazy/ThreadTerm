@@ -1083,6 +1083,7 @@ impl Shell {
 
     pub(crate) fn panel_theme(p: &Palette) -> WorkbenchTheme {
         WorkbenchTheme {
+            dark: p.dark,
             background: p.editor,
             panel: if p.dark && p.bg == Palette::dark().bg { rgb(0x232325).into() } else if !p.dark && p.bg == Palette::light().bg { rgb(0xf6f6f8).into() } else { p.bg }, // parity-p3
             text: p.text,

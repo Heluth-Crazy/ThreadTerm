@@ -13,6 +13,7 @@ mod chat;
 mod desktop;
 mod desktop_preferences; // ux-w4
 mod island;
+mod icons;
 mod machines;
 mod new_session;
 mod pages;

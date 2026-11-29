@@ -4,6 +4,7 @@ mod file_comments;
 mod file_context;
 mod files;
 mod git;
+pub mod icons;
 mod model;
 pub mod panel_size;
 pub mod review;
@@ -40,6 +41,7 @@ pub enum Language {
 
 #[derive(Clone)]
 pub struct WorkbenchTheme {
+    pub dark: bool,
     pub background: Hsla,
     pub panel: Hsla,
     pub text: Hsla,
@@ -58,6 +60,7 @@ pub struct WorkbenchTheme {
 impl Default for WorkbenchTheme {
     fn default() -> Self {
         Self {
+            dark: true,
             background: rgb(0x1e1e1e).into(),
             panel: rgb(0x1e1e1e).into(),
             text: rgb(0xececec).into(),

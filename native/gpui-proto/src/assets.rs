@@ -37,7 +37,24 @@ impl AssetSource for Assets {
         if let Some((_, bytes)) = TILES.iter().find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        gpui_kit::assets::AllAssets.load(path)
+        let asset = gpui_kit::assets::AllAssets.load(path)?;
+        // Lucide's upstream catalogue uses a 2px default. The workbench's
+        // compact controls use the approved 1.75px optical stroke instead.
+        Ok(asset.map(|bytes| {
+            if path.starts_with("icons/")
+                && bytes
+                    .windows(b"stroke-width=\"2\"".len())
+                    .any(|window| window == b"stroke-width=\"2\"")
+            {
+                Cow::Owned(
+                    String::from_utf8_lossy(&bytes)
+                        .replace("stroke-width=\"2\"", "stroke-width=\"1.75\"")
+                        .into_bytes(),
+                )
+            } else {
+                bytes
+            }
+        }))
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
