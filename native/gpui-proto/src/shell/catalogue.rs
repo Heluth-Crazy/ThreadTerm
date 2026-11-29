@@ -149,7 +149,7 @@ impl Shell {
             .filter_map(|child| self.session_status_word(child, cx))
             .collect();
         let delegate_needs = delegate_statuses.len();
-        let delegate_summary = delegate_statuses
+        let delegate_labels = delegate_statuses
             .iter()
             .map(|status| status.label(self.zh))
             .fold(Vec::<&str>::new(), |mut labels, label| {
@@ -157,8 +157,7 @@ impl Shell {
                     labels.push(label);
                 }
                 labels
-            })
-            .join(if self.zh { "、" } else { ", " });
+            });
         let delegate_running = delegates
             .iter()
             .any(|child| sidebar::activity_state(child) == "running");
@@ -261,6 +260,21 @@ impl Shell {
             })
             .when(delegate_count > 0, |row| {
                 let key = delegate_key.clone();
+                let summary = delegate_labels.join(if self.zh { "、" } else { ", " });
+                let prefix = if self.zh { "子任务" } else { "Child" };
+                let label = match delegate_labels.as_slice() {
+                    [] => delegate_count.to_string(),
+                    [status] => format!("{prefix} · {delegate_needs} {status}"),
+                    _ => format!("{prefix} · {delegate_needs}"),
+                };
+                let mut description = if self.zh {
+                    format!("{delegate_count} 个子智能体")
+                } else {
+                    format!("{delegate_count} delegated agents")
+                };
+                if delegate_needs > 0 {
+                    description.push_str(&format!(" · {delegate_needs} {summary}"));
+                }
                 row.child(
                     div()
                         .id(SharedString::from(format!(
@@ -269,14 +283,12 @@ impl Shell {
                         )))
                         .accessibility_id(format!("delegate-toggle-{}", session.id))
                         .role(Role::Button)
-                        .aria_label(if self.zh {
-                            format!("{} 个子智能体", delegate_count)
-                        } else {
-                            format!("{} delegated agents", delegate_count)
-                        })
+                        .aria_label(description.clone())
+                        .tooltip(move |window, cx| crate::tooltip(description.clone(), window, cx))
                         .flex_none()
                         .h(px(20.))
                         .min_w(px(20.))
+                        .max_w(px(88.))
                         .px(px(5.))
                         .rounded(px(10.))
                         .flex()
@@ -315,15 +327,7 @@ impl Shell {
                             11.,
                             if delegate_running { p.running } else { p.faint },
                         ))
-                        .child(SharedString::from(if delegate_needs > 0 {
-                            if self.zh {
-                                format!("子任务 · {delegate_needs} {delegate_summary}")
-                            } else {
-                                format!("Child · {delegate_needs} {delegate_summary}")
-                            }
-                        } else {
-                            delegate_count.to_string()
-                        })),
+                        .child(div().min_w_0().truncate().child(label)),
                 )
             })
             // Selected and hovered rows retain both desktop actions.
