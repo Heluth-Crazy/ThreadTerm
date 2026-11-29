@@ -18,7 +18,9 @@
 //! let settings = mac::group(t).child(mac::group_row().child("Appearance"))
 //!     .child(mac::inset_separator(t)).child(mac::group_row().child("Theme"));
 //! ```
+mod chrome;
 mod tokens;
+pub use chrome::*;
 pub use tokens::*;
 
 use gpui_kit::{base::Button, prelude::FluentBuilder as _, *};
