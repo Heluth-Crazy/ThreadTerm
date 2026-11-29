@@ -117,6 +117,8 @@ struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
     comp_visual: IDCompositionVisual,
+    corner_clip: Option<IDCompositionRectangleClip>,
+    clip_geometry: Option<(u32, u32, f32)>,
 }
 
 impl DirectXRendererDevices {
@@ -351,6 +353,7 @@ impl DirectXRenderer {
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
+        corner_radius: f32,
     ) -> Result<()> {
         if self.skip_draws {
             // skip drawing this frame, we just recovered from a device lost event
@@ -358,6 +361,11 @@ impl DirectXRenderer {
             return Ok(());
         }
         self.render(scene, background_appearance)?;
+        if let Some(composition) = &mut self.direct_composition {
+            composition
+                .set_corner_clip(self.width, self.height, corner_radius)
+                .log_err();
+        }
         self.present()
     }
 
@@ -1040,6 +1048,8 @@ impl DirectComposition {
             comp_device,
             comp_target,
             comp_visual,
+            corner_clip: None,
+            clip_geometry: None,
         })
     }
 
@@ -1049,6 +1059,44 @@ impl DirectComposition {
             self.comp_target.SetRoot(&self.comp_visual)?;
             self.comp_device.Commit()?;
         }
+        Ok(())
+    }
+
+    fn set_corner_clip(&mut self, width: u32, height: u32, radius: f32) -> Result<()> {
+        let geometry = (radius > 0.).then_some((width, height, radius));
+        if self.clip_geometry == geometry {
+            return Ok(());
+        }
+
+        unsafe {
+            if let Some((width, height, radius)) = geometry {
+                if self.corner_clip.is_none() {
+                    self.comp_visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
+                    self.corner_clip = Some(self.comp_device.CreateRectangleClip()?);
+                }
+                let clip = self.corner_clip.as_ref().unwrap();
+                let radius = radius.min(width.min(height) as f32 / 2.);
+                clip.SetLeft2(0.)?;
+                clip.SetTop2(0.)?;
+                clip.SetRight2(width as f32)?;
+                clip.SetBottom2(height as f32)?;
+                clip.SetTopLeftRadiusX2(radius)?;
+                clip.SetTopLeftRadiusY2(radius)?;
+                clip.SetTopRightRadiusX2(radius)?;
+                clip.SetTopRightRadiusY2(radius)?;
+                clip.SetBottomLeftRadiusX2(radius)?;
+                clip.SetBottomLeftRadiusY2(radius)?;
+                clip.SetBottomRightRadiusX2(radius)?;
+                clip.SetBottomRightRadiusY2(radius)?;
+                if self.clip_geometry.is_none() {
+                    self.comp_visual.SetClip(clip)?;
+                }
+            } else {
+                self.comp_visual.SetClip(None::<&IDCompositionClip>)?;
+            }
+            self.comp_device.Commit()?;
+        }
+        self.clip_geometry = geometry;
         Ok(())
     }
 }

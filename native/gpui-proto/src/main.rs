@@ -167,10 +167,11 @@ pub fn apply_theme(p: &Palette, cx: &mut App) {
 
 /// Component inputs, selections and overlays share the native window's root.
 fn open_shell_window(
-    options: WindowOptions,
+    mut options: WindowOptions,
     cx: &mut App,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<Shell>,
 ) -> anyhow::Result<AnyWindowHandle> {
+    options.windows_corner_radius = Some(px(threadterm_mac::radius::WINDOW));
     let handle = cx.open_window(options, |window, cx| {
         let shell = build(window, cx);
         cx.new(|cx| gpui_kit::base::Root::new(shell, window, cx))

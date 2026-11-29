@@ -56,7 +56,10 @@ and Windows input paths to resolve the frontmost hitbox at the coordinates of ea
 Windows hit-test message. ThreadTerm also extended the Windows crate's existing `fxc.exe`
 build step to embed DirectX shader bytecode by default in every build profile. Shader
 developers can opt into reading and compiling the vendored HLSL at runtime with the
-`gpui-pre-windows/runtime-shader-compilation` Cargo feature. The licenses are in
+`gpui-pre-windows/runtime-shader-compilation` Cargo feature. The local window options
+also let the shell opt in to native DWM rounding on Windows 11 and an antialiased
+DirectComposition clip on Windows 10, leaving the Win32 input frame intact.
+The licenses are in
 `native/vendor/gpui-pre/LICENSE-APACHE` and `native/vendor/gpui-pre-windows/LICENSE-APACHE`.
 [GPUI Kit](https://github.com/longbridge/gpui-kit)
 

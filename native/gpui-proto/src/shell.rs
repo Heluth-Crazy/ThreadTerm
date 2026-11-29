@@ -1637,7 +1637,7 @@ impl Render for Shell {
         let sheet = viewport <= 980.;
         let expanded = (viewport - 244.).max(1.);
         self.update_sidebar_rail(expanded);
-        let frame_radius = frame::sync(window, cx);
+        let frame_radius = frame::paint_radius(window);
         let modal_panel = show_panel && sheet && !self.session_content().is_some_and(|s| s.maximized);
         let workspace_width = (viewport
             - if self.fullscreen {

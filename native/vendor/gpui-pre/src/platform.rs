@@ -1335,6 +1335,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn visibility(&self) -> WindowVisibility;
     fn is_hovered(&self) -> bool;
     fn background_appearance(&self) -> WindowBackgroundAppearance;
+
+    /// Radius of a compositor clip applied only to GPUI content.
+    fn client_corner_radius(&self) -> Pixels {
+        px(0.)
+    }
     fn set_title(&mut self, title: &str);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
     fn minimize(&self);
@@ -2761,6 +2766,10 @@ pub struct WindowOptions {
     /// The appearance of the window background.
     pub window_background: WindowBackgroundAppearance,
 
+    /// Opt in to rounded restored corners on Windows. DWM chooses the
+    /// Windows 11 radius. Earlier versions use this radius in logical pixels.
+    pub windows_corner_radius: Option<Pixels>,
+
     /// Application identifier of the window. Can by used by desktop environments to group applications together.
     pub app_id: Option<String>,
 
@@ -2842,6 +2851,9 @@ pub struct WindowParams {
 
     pub window_min_size: Option<Size<Pixels>>,
 
+    #[cfg(target_os = "windows")]
+    pub windows_corner_radius: Option<Pixels>,
+
     #[cfg(target_os = "macos")]
     pub tabbing_identifier: Option<String>,
 
@@ -2906,6 +2918,7 @@ impl Default for WindowOptions {
             is_minimizable: true,
             display_id: None,
             window_background: WindowBackgroundAppearance::default(),
+            windows_corner_radius: None,
             icon: None,
             app_id: None,
             window_min_size: None,

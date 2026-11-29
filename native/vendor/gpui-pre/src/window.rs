@@ -1662,6 +1662,8 @@ impl Window {
             is_minimizable,
             display_id,
             window_background,
+            #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+            windows_corner_radius,
             app_id,
             window_min_size,
             window_decorations,
@@ -1715,6 +1717,8 @@ impl Window {
                 window_min_size,
                 app_id: app_id.clone(),
                 icon,
+                #[cfg(target_os = "windows")]
+                windows_corner_radius,
                 #[cfg(target_os = "macos")]
                 tabbing_identifier,
                 #[cfg(target_os = "macos")]
@@ -3462,6 +3466,12 @@ impl Window {
     pub fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         self.platform_window
             .set_background_appearance(background_appearance);
+    }
+
+    /// Radius of the current GPUI client clip. Use it to keep independently
+    /// composited native child views clear of the clipped corners.
+    pub fn client_corner_radius(&self) -> Pixels {
+        self.platform_window.client_corner_radius()
     }
 
     /// Mark the window as dirty at the platform level.
