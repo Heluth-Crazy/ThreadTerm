@@ -132,6 +132,15 @@ pub struct TerminalView {
 }
 
 impl TerminalView {
+    // ux-w2 · share the existing terminal parser with scoped preview discovery.
+    /// Candidate parsed from this terminal's own output. The app verifies its
+    /// loopback listener before it can become a preview action.
+    pub fn dev_server_candidate(&self) -> Option<String> {
+        self.screen
+            .as_ref()
+            .and_then(|screen| screen.dev_offer.clone())
+    }
+
     pub fn new(
         session_id: impl Into<String>,
         client: Client,

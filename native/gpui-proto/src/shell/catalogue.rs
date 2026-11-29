@@ -164,6 +164,23 @@ impl Shell {
             .accessibility_id(format!("session-{}", session.id))
             .role(Role::Button)
             .aria_label(session.title.clone())
+            // ux-w2 · the inspector belongs to the row that has keyboard focus.
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.border_2().border_color(p.primary))
+            .on_key_down({
+                let session_id = session.id.clone();
+                cx.listener(move |s, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "enter" && event.keystroke.modifiers == Modifiers::alt() {
+                        let opener = window.focused(cx);
+                        if s.active.as_deref() != Some(&session_id) {
+                            s.open_session(session_id.clone(), window, cx);
+                        }
+                        s.open_session_details(opener, window, cx);
+                        cx.stop_propagation();
+                    }
+                })
+            })
             .group("session-row")
             .flex_none()
             .h(px(28.))

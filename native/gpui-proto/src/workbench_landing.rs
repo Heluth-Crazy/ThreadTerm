@@ -1051,10 +1051,24 @@ impl Shell {
         self.fullscreen
     }
 
+    // ux-w2 · carry the active folder into the tab-bar draft.
     pub(super) fn new_session_in_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let scope = self.catalogue_scope.clone().or_else(|| self.panel_scope(cx));
-        let (project, cwd) = scope.map(|s| (Some(s.project_id), s.worktree_path)).unwrap_or_default();
-        self.landing_new_session(project, cwd, None, String::new(), window, cx);
+        let scope = self
+            .catalogue_scope
+            .clone()
+            .or_else(|| self.panel_scope(cx));
+        let (project_id, worktree_path) = scope
+            .map(|scope| (Some(scope.project_id), scope.worktree_path))
+            .unwrap_or_default();
+        self.open_new_draft(
+            crate::new_session::DraftScope {
+                project_id,
+                worktree_path,
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
     }
 
     pub(super) fn remember_session(&mut self, id: &str, cx: &App) {
@@ -1093,7 +1107,7 @@ impl Shell {
     }
 
     // parity-p4: creation defaults from the Workbench, with an unsent draft.
-    pub(crate) fn landing_new_session( // ux-stub (W3)
+    pub(crate) fn landing_new_session(
         &mut self,
         project: Option<String>,
         cwd: Option<String>,

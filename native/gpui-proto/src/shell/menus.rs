@@ -17,7 +17,6 @@ use super::Shell;
 use crate::icon;
 use crate::new_session::DraftScope;
 use crate::palette::Palette;
-use crate::shell::content::Content;
 use crate::store::operation_id;
 
 /// What a right-click opened: a session, a project or a branch (worktree path), and where.
@@ -565,18 +564,6 @@ impl Shell {
         self.open_catalogue_menu(MenuTarget::Session(id.to_owned()), at, cx);
     }
 
-    /// Reuse the menu's session selection before opening its details. Title,
-    /// tree and tab keyboard entry points must all retain the same content
-    /// state as the menu action.
-    pub(super) fn open_session_details(
-        &mut self,
-        id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.apply_session_menu_action(id, SessionAction::Details, window, cx);
-    }
-
     fn apply_session_menu_action(
         &mut self,
         id: &str,
@@ -614,15 +601,16 @@ impl Shell {
             }
             Browser => {
                 self.open_session(s.id, window, cx);
-                self.open_content(Content::Browser, window, cx);
+                self.open_session_browser(window, cx);
             }
             Group => self.start_group(s.project_id, Some(s.id), window, cx),
             Device => {
                 self.dialog = Some(Dialog::DeviceAccess { title: s.title });
             }
             Details => {
+                let opener = self.previous_focus.as_ref().and_then(|handle| handle.upgrade());
                 self.open_session(s.id, window, cx);
-                self.open_content(Content::Details, window, cx);
+                self.open_session_details(opener, window, cx);
             }
             Archive if self.store.read(cx).page_visibility(&s) == "archived" => {
                 self.unsettle(id, cx)
@@ -838,6 +826,11 @@ impl Shell {
     }
 
     pub(super) fn show_issue(&mut self, text: String, cx: &mut Context<Self>) {
+        self.show_notice(text, false, cx);
+    }
+
+    pub(super) fn show_notice(&mut self, text: String, neutral: bool, cx: &mut Context<Self>) {
+        self.neutral_notice = neutral;
         self.menu_issue = Some(text);
         self.menu_issue_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -2323,8 +2316,10 @@ impl Shell {
     pub(super) fn render_issue(&self) -> Option<AnyElement> {
         let issue = self.menu_issue.clone()?;
         let p = self.p;
+        let neutral = self.neutral_notice;
         Some(
-            div()
+            div().id("shell-notice").accessibility_id("shell-notice")
+                .role(if neutral { Role::Status } else { Role::Alert }).aria_label(issue.clone())
                 .absolute()
                 .left(px(260.))
                 .bottom(px(16.))
@@ -2334,7 +2329,7 @@ impl Shell {
                 .rounded(px(8.))
                 .bg(p.raised)
                 .border_1()
-                .border_color(rgb(0xff453a))
+                .border_color(if neutral { p.border } else { rgb(0xff453a).into() })
                 .text_size(px(12.5))
                 .text_color(p.text)
                 .child(SharedString::from(issue))

@@ -6,7 +6,6 @@ impl Shell {
             self.visible_room(None, cx);
             self.page = Page::Session;
             self.menu = None;
-            self.more_menu = None;
             self.runs.scope_changed();
             self.catalogue_scope = Some(scope);
             cx.notify();

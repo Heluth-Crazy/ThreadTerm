@@ -1,23 +1,67 @@
 use super::*;
 
+fn pending_status_word(kinds: impl IntoIterator<Item = String>, acceptance_pending: bool) -> Option<crate::widgets_status::StatusWord> {
+    let mut chosen = acceptance_pending.then_some(crate::widgets_status::StatusWord::Accept);
+    for kind in kinds {
+        let next = match kind.as_str() {
+            "approval" => crate::widgets_status::StatusWord::Approve,
+            "waiting" | "input" | "question" => crate::widgets_status::StatusWord::Answer,
+            "error" | "failed" | "interrupted" => crate::widgets_status::StatusWord::Error,
+            "completed" | "accept" => crate::widgets_status::StatusWord::Accept,
+            _ => continue,
+        };
+        let priority = |word| match word {
+            crate::widgets_status::StatusWord::Approve => 4,
+            crate::widgets_status::StatusWord::Answer => 3,
+            crate::widgets_status::StatusWord::Error => 2,
+            crate::widgets_status::StatusWord::Accept => 1,
+        };
+        if chosen.map_or(true, |current| priority(next) > priority(current)) {
+            chosen = Some(next);
+        }
+    }
+    chosen
+}
+
 /// Per-window workspace pane controls. Pane content remains owned by the shell,
 /// so this lightweight state never renders one chat or terminal entity twice.
 #[derive(Default)]
 pub(super) struct Panes {
     pub(super) menu: Option<Point<Pixels>>,
-    pub(super) tab_menu: Option<(String, Point<Pixels>)>,
+    tab_scroll: ScrollHandle,
+    active_tab_focus: Option<FocusHandle>,
+    menu_focus: Option<FocusHandle>,
+    primary_menu_focus: Option<FocusHandle>,
+    secondary_menu_focus: Option<FocusHandle>,
+    menu_return: PaneFocus,
     pub(super) split: Option<Split>,
     pub(super) secondary: Option<String>,
     focus: PaneFocus,
     fullscreen: Option<PaneFocus>,
-    pub(super) stop_confirm: Option<String>,
     popouts: HashMap<String, usize>,
     popout_observers: Vec<Subscription>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PaneFocus, Panes, Split};
+    use super::{PaneFocus, Panes, Split, pending_status_word};
+    use crate::widgets_status::StatusWord;
+
+    #[test]
+    fn inbox_status_words_prioritize_actionable_decisions() {
+        assert_eq!(
+            pending_status_word(["completed".to_owned(), "failed".to_owned()], false),
+            Some(StatusWord::Error)
+        );
+        assert_eq!(
+            pending_status_word(["waiting".to_owned(), "approval".to_owned()], true),
+            Some(StatusWord::Approve)
+        );
+        assert_eq!(
+            pending_status_word(std::iter::empty(), true),
+            Some(StatusWord::Accept)
+        );
+    }
 
     #[test]
     fn activating_secondary_swaps_panes_without_collapsing_split() {
@@ -150,8 +194,21 @@ enum PaneFocus {
 }
 
 impl Panes {
+    pub(super) fn leave_fullscreen(&mut self) {
+        self.fullscreen = None;
+    }
+    pub(super) fn new(cx: &mut Context<Shell>) -> Self {
+        Self {
+            active_tab_focus: Some(cx.focus_handle()),
+            menu_focus: Some(cx.focus_handle()),
+            primary_menu_focus: Some(cx.focus_handle()),
+            secondary_menu_focus: Some(cx.focus_handle()),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn covered(&self) -> bool {
-        self.menu.is_some() || self.tab_menu.is_some()
+        self.menu.is_some()
     }
 
     fn activate(&mut self, previous: Option<&str>, next: &str) {
@@ -197,6 +254,9 @@ impl Shell {
     /// navigation route: the old primary simply trades places with it.
     pub(super) fn prepare_workspace_activation(&mut self, next: &str) {
         self.panes.activate(self.active.as_deref(), next);
+        if let Some(index) = self.tabs.iter().position(|tab| tab == next) {
+            self.panes.tab_scroll.scroll_to_item(index);
+        }
     }
 
     /// Both displayed panes remain visible lease holders.
@@ -207,6 +267,33 @@ impl Shell {
     /// Called by the central close path, including sidebar and context actions.
     pub(super) fn workspace_tab_closed(&mut self, id: &str) {
         self.panes.closed(id, self.active.as_deref());
+    }
+
+    /// A tab only hides a live session. Surface that consequence once per session.
+    pub(super) fn note_background_session_hint(&mut self, id: &str, cx: &mut Context<Self>) {
+        let still_running = self
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .is_some_and(|session| {
+                !session.read_only && !session.released && matches!(
+                    session.status.as_str(),
+                    "starting" | "running" | "waiting" | "idle"
+                )
+            });
+        if still_running && !self.tab_close_hint_seen {
+            self.tab_close_hint_seen = true;
+            self.show_notice(
+                if self.zh {
+                    "会话仍在后台运行"
+                } else {
+                    "Session is still running in the background"
+                }
+                .into(),
+                true,
+                cx,
+            );
+        }
     }
 
     fn focused_session_id(&self) -> Option<&str> {
@@ -258,8 +345,6 @@ impl Shell {
             .filter(|_| self.page == Page::Session)
             .and_then(|view| view.update(cx, |view, cx| view.header_overview(cx)));
         // The width each tab would get: the bar less its padding, ＋ and the overview chip.
-        let workbench = self.workspace_workbench(cx);
-        let file_active = !self.content_file && workbench.as_ref().is_some_and(|wb| wb.read(cx).file_is_active()); // ux-stub (W2)
         let count = self.tabs.len().max(1) as f32;
         let narrow = (room - 24. - 36. - if overview.is_some() { 120. } else { 0. }) / count < 110.;
         let tabs: Vec<AnyElement> = self
@@ -267,7 +352,7 @@ impl Shell {
             .iter()
             .filter_map(|id| {
                 if let Some(room) = self.rooms.get(id) {
-                    return Some((id, room.read(cx).title.clone(), None));
+                    return Some((id, room.read(cx).title.clone(), None, None, false));
                 }
                 let session = self.sessions.iter().find(|s| &s.id == id)?;
                 let provider = if session.mode == "terminal" {
@@ -278,10 +363,24 @@ impl Shell {
                 } else {
                     session.provider.clone()
                 };
-                Some((id, session.title.clone(), Some(provider)))
+                let store = self.store.read(cx);
+                let inbox_status = pending_status_word(
+                    store.inbox_items.iter().filter(|item| {
+                        item.session_id == session.id && store.needs_attention(item)
+                    }).map(|item| item.kind.clone()),
+                    store.has_pending_acceptance_for(&session.id),
+                );
+                let status_word = inbox_status.or_else(|| match crate::sidebar::activity_state(session) {
+                    "awaiting_approval" => Some(crate::widgets_status::StatusWord::Approve),
+                    "awaiting_input" | "awaiting_user" => Some(crate::widgets_status::StatusWord::Answer),
+                    _ if matches!(session.status.as_str(), "failed" | "error") => Some(crate::widgets_status::StatusWord::Error),
+                    _ => None,
+                });
+                let running = status_word.is_none() && crate::sidebar::attention(session) == "running";
+                Some((id, session.title.clone(), Some(provider), status_word, running))
             })
-            .map(|(id, title, provider)| {
-                let active = !file_active && self.active.as_deref() == Some(id.as_str());
+            .map(|(id, title, provider, status_word, running)| {
+                let active = self.active.as_deref() == Some(id.as_str());
                 let divider = !active
                     && self
                         .tabs
@@ -289,8 +388,8 @@ impl Shell {
                         .position(|tab| tab == id)
                         .and_then(|index| self.tabs.get(index + 1))
                         .is_some_and(|next| self.active.as_deref() != Some(next.as_str()));
-                let quiet_close = narrow && !active;
-                let (open, context, close, details) = (id.clone(), id.clone(), id.clone(), id.clone());
+                let (open, context, keyboard_context, keyboard_open, close) =
+                    (id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
                 div()
                     .id(SharedString::from(format!("tab-{}", id)))
                     .accessibility_id(format!("workspace-tab-{id}"))
@@ -298,23 +397,22 @@ impl Shell {
                     .aria_selected(active)
                     .aria_label(title.clone())
                     .focusable()
-                    .tab_stop(true)
+                    .tab_stop(active)
+                    .when_some(self.panes.active_tab_focus.as_ref().filter(|_| active), |tab, focus| tab.track_focus(focus))
+                    .focus_visible(move |s| s.border_2().border_color(p.primary))
                     .group("tab")
                     .h(px(if active { 33. } else { 32. }))
                     .when(!active, |tab| tab.mb(px(1.)))
-                    // The desktop's three-tab fixture resolves its content-sized
-                    // 240px flex bases to ~153px each (23.03). GPUI does not have
-                    // the browser's intrinsic flex-item sizing, so use that final
-                    // measured slot rather than leaving every tab at 240px.
-                    .w(px(153.))
+                    .w(px(if active { 200. } else if narrow { 106. } else { 153. }))
                     .flex_shrink(1.)
-                    .min_w(px(if active { 120. } else { 48. }))
+                    .min_w(px(if active { 120. } else if status_word.is_some() { 146. } else { 106. }))
                     .pl(px(9.))
                     .rounded_t(px(8.))
                     .relative()
                     .when(active, |this| this.bg(p.bg))
                     .when(!active, |this| this.hover(move |s| s.bg(p.fill_hover)))
-                    .focus_visible(move |tab| tab.border_2().border_color(p.primary))
+                    .active(move |s| s.bg(p.fill_selected))
+                    .focus_visible(move |s| s.border_2().border_color(p.primary))
                     .flex()
                     .items_center()
                     .gap(px(7.))
@@ -329,27 +427,31 @@ impl Shell {
                         this.open_session(open.clone(), window, cx)
                     }))
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                        let key = &event.keystroke;
-                        if key.key == "enter"
-                            && key.modifiers.alt
-                            && !key.modifiers.control
-                            && !key.modifiers.shift
-                            && this.sessions.iter().any(|session| session.id == details)
-                        {
-                            this.open_session_details(&details, window, cx);
+                        let next = match event.keystroke.key.as_str() {
+                            "enter" | "space" => Some(keyboard_open.clone()),
+                            "left" | "up" => this.tabs.iter().position(|tab| tab == &keyboard_open)
+                                .and_then(|index| index.checked_sub(1)).and_then(|index| this.tabs.get(index)).cloned(),
+                            "right" | "down" => this.tabs.iter().position(|tab| tab == &keyboard_open)
+                                .and_then(|index| this.tabs.get(index + 1)).cloned(),
+                            "home" => this.tabs.first().cloned(),
+                            "end" => this.tabs.last().cloned(),
+                            "f10" if event.keystroke.modifiers.shift => {
+                                this.open_session_menu(&keyboard_context, point(px(16.), px(64.)), cx);
+                                cx.stop_propagation();
+                                return;
+                            }
+                            _ => return,
+                        };
+                        if let Some(next) = next {
+                            this.open_session(next, window, cx);
+                            if let Some(handle) = &this.panes.active_tab_focus { handle.focus(window, cx); }
                             cx.stop_propagation();
                         }
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            if this.sessions.iter().any(|session| session.id == context) { // ux-w1
-                                this.open_session_menu(&context, event.position, cx);
-                            } else {
-                                this.panes.tab_menu = Some((context.clone(), event.position));
-                                cx.notify();
-                            }
-                            cx.stop_propagation();
+                            this.open_session_menu(&context, event.position, cx);
                         }),
                     )
                     .child(provider.map_or_else(
@@ -370,18 +472,34 @@ impl Shell {
                             .min_w_0()
                             .truncate()
                             .text_color(if active { p.text } else { p.muted })
-                            .child(SharedString::from(title)),
+                            .child(SharedString::from(if narrow && !active {
+                                title.chars().take(4).collect::<String>()
+                            } else {
+                                title
+                            })),
                     )
+                    .when_some(status_word, |tab, kind| {
+                        tab.child(crate::widgets_status::status_word(kind, self.zh, p))
+                    })
+                    .when(running, |tab| tab.child(crate::widgets_status::quiet_spinner(format!("tab-running-{id}"), p)))
                     .child(
-                        div()
-                            .id(SharedString::from(format!("close-{}", id)))
+                        gpui_kit::base::Button::new(SharedString::from(format!("close-{}", id)))
                             .accessibility_id(format!("workspace-tab-close-{id}"))
                             .role(Role::Button)
-                            .aria_label(if self.zh { "关闭标签" } else { "Close tab" })
-                            .flex_none()
-                            .when(quiet_close, |this| {
-                                this.invisible().group_hover("tab", |s| s.visible())
+                            .accessibility_label(if self.zh {
+                                "关闭标签（会话继续运行）"
+                            } else {
+                                "Close tab (session continues running)"
                             })
+                            .tooltip({
+                                let label = if self.zh {
+                                    "关闭标签（会话继续运行）"
+                                } else {
+                                    "Close tab (session continues running)"
+                                };
+                                move |window, cx| crate::tooltip(label, window, cx)
+                            })
+                            .flex_none()
                             .size(px(28.))
                             .mr(px(2.))
                             .rounded(px(5.))
@@ -389,6 +507,8 @@ impl Shell {
                             .items_center()
                             .justify_center()
                             .hover(move |s| s.bg(p.fill_selected))
+                            .active(move |s| s.bg(p.soft))
+                            .focus_visible(move |s| s.border_2().border_color(p.primary))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(&close, window, cx);
@@ -452,25 +572,45 @@ impl Shell {
             })
             .collect();
         div()
-            .h(px(43.))
+            .id("workspace-tabs")
+            .h(px(SESSION_TAB_BAR_HEIGHT))
             .flex_none()
-            .overflow_hidden()
             .bg(p.tabbar)
             .pl(px(20.))
             .pr(px(8.))
             .flex()
             .items_end()
             .gap(px(0.))
-            .children(tabs)
-            .children(workbench.and_then(|wb| wb.update(cx, |wb, cx| wb.workspace_tabs(cx))))
+            .child(
+                div()
+                    .id("workspace-tab-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.panes.tab_scroll)
+                    .flex()
+                    .items_end()
+                    .children(tabs),
+            )
             .child(
                 div()
                     .id("new-tab")
                     .accessibility_id("new-tab")
                     .role(Role::Button)
-                    .aria_label(if self.zh { "打开会话" } else { "Open session" })
+                    .focusable()
+                    .tab_stop(true)
+                    .aria_label(if self.zh {
+                        "新建会话"
+                    } else {
+                        "New session"
+                    })
                     .tooltip({
-                        let text = if self.zh { "打开会话" } else { "Open session" };
+                        let text = if self.zh {
+                            "新建会话"
+                        } else {
+                            "New session"
+                        };
                         move |window, cx| crate::tooltip(text, window, cx)
                     })
                     .flex_none()
@@ -482,7 +622,11 @@ impl Shell {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| this.pick_session(window, cx)))
+                    .active(move |s| s.bg(p.fill_selected))
+                    .focus_visible(move |s| s.border_2().border_color(p.primary))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.new_session_in_scope(window, cx)),
+                    )
                     .child(icon("plus", 15., p.muted)),
             )
             .child(div().flex_1())
@@ -497,22 +641,23 @@ impl Shell {
                         .child(overview),
                 )
             })
+            .when(self.selected_content().is_none(), |bar| bar.child(self.render_content_add_button(cx)))
             .child(
                 tip(
                     icon_button("workspace-actions", "ellipsis", &p),
                     if self.zh {
-                        "工作区操作"
+                        "窗格操作"
                     } else {
-                        "Workspace actions"
+                        "Pane actions"
                     },
                 )
                 .mb(px(3.))
                 .accessibility_id("workspace-actions")
                 .role(Role::Button)
                 .aria_label(if self.zh {
-                    "工作区操作"
+                    "窗格操作"
                 } else {
-                    "Workspace actions"
+                    "Pane actions"
                 })
                 .map(|button| self.workspace_menu_button(button, None, cx)),
             )
@@ -526,167 +671,38 @@ impl Shell {
     ) -> Stateful<Div> {
         let bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
         let measured = bounds.clone();
+        let pressed = self.p.fill_selected;
+        let button_focus = match focus {
+            Some(PaneFocus::Secondary) => self.panes.secondary_menu_focus.clone(),
+            _ => self.panes.primary_menu_focus.clone(),
+        };
         button
+            .tab_stop(true)
+            .active(move |button| button.bg(pressed))
+            .when_some(button_focus, |button, focus| button.track_focus(&focus))
             .relative()
             .child(
                 canvas(move |at, _, _| measured.set(Some(at)), |_, _, _, _| {})
                     .absolute()
                     .inset_0(),
             )
-            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if let Some(focus) = focus {
                     this.panes.focus = focus;
                 }
+                this.panes.menu_return = focus.unwrap_or(PaneFocus::Primary);
                 this.panes.menu = this
                     .panes
                     .menu
                     .is_none()
                     .then(|| bounds.get().map_or(event.position(), |at| at.origin));
+                if this.panes.menu.is_some() {
+                    if let Some(menu_focus) = &this.panes.menu_focus {
+                        menu_focus.focus(window, cx);
+                    }
+                }
                 cx.notify();
             }))
-    }
-
-    pub(super) fn render_tab_menu(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let (selected, at) = self.panes.tab_menu.clone()?;
-        let p = self.p;
-        let zh = self.zh;
-        let has_others = self.tabs.iter().any(|tab| tab != &selected);
-        let action = |id: &'static str, text: &'static str| {
-            div()
-                .id(id)
-                .accessibility_id(id)
-                .role(Role::MenuItem)
-                .aria_label(text)
-                .h(px(24.))
-                // AppContextMenu reserves the leading icon/check column even for
-                // these text-only close commands.
-                .pl(px(38.))
-                .pr(px(9.))
-                .rounded(px(4.))
-                .flex()
-                .items_center()
-                .text_size(px(12.))
-                .cursor_pointer()
-                .hover(move |row| row.bg(p.fill_hover))
-                .child(text)
-        };
-        Some(
-            div()
-                .id("tab-menu-scrim")
-                .absolute()
-                .inset_0()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.panes.tab_menu = None;
-                        cx.notify();
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, _, _, cx| {
-                        this.panes.tab_menu = None;
-                        cx.notify();
-                    }),
-                )
-                .child(deferred(
-                    anchored()
-                        .position(at)
-                        .anchor(
-                            if at.y + px(82.) > window.viewport_size().height - px(8.)
-                                && at.y > px(90.)
-                            {
-                                Anchor::BottomLeft
-                            } else {
-                                Anchor::TopLeft
-                            },
-                        )
-                        .snap_to_window_with_margin(px(8.))
-                        .child(
-                            div()
-                                .id("tab-context-menu")
-                                .accessibility_id("tab-context-menu")
-                                .role(Role::Menu)
-                                .aria_label(if zh { "标签操作" } else { "Tab actions" })
-                                .w(px(190.))
-                                .max_w(window.viewport_size().width - px(16.))
-                                .max_h(window.viewport_size().height - px(16.))
-                                .overflow_y_scroll()
-                                .p(px(4.))
-                                .rounded(px(7.))
-                                .bg(p.raised)
-                                .border_1()
-                                .border_color(p.border)
-                                .shadow(vec![BoxShadow {
-                                    color: hsla(0., 0., 0., 0.2),
-                                    offset: point(px(0.), px(5.)),
-                                    blur_radius: px(16.),
-                                    spread_radius: px(0.),
-                                    inset: false,
-                                }])
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                                .child({
-                                    let id = selected.clone();
-                                    action(
-                                        "tab-close-current",
-                                        if zh { "关闭当前" } else { "Close" },
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.panes.tab_menu = None;
-                                            this.close_tab(&id, window, cx);
-                                        },
-                                    ))
-                                })
-                                .child({
-                                    let id = selected.clone();
-                                    action(
-                                        "tab-close-others",
-                                        if zh { "关闭其他" } else { "Close others" },
-                                    )
-                                    .when(!has_others, |row| row.opacity(0.4))
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            let close: Vec<_> = this
-                                                .tabs
-                                                .iter()
-                                                .filter(|tab| *tab != &id)
-                                                .cloned()
-                                                .collect();
-                                            if close.is_empty() {
-                                                return;
-                                            }
-                                            this.panes.tab_menu = None;
-                                            for tab in close {
-                                                this.close_tab(&tab, window, cx);
-                                            }
-                                        },
-                                    ))
-                                })
-                                .child(
-                                    action(
-                                        "tab-close-all",
-                                        if zh { "关闭所有" } else { "Close all" },
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| {
-                                            let close = this.tabs.clone();
-                                            this.panes.tab_menu = None;
-                                            for tab in close {
-                                                this.close_tab(&tab, window, cx);
-                                            }
-                                        },
-                                    )),
-                                ),
-                        ),
-                ))
-                .into_any_element(),
-        )
     }
 
     pub(super) fn render_workspace_menu(
@@ -710,13 +726,6 @@ impl Shell {
                 && !session.read_only
                 && !matches!(session.status.as_str(), "starting" | "running" | "waiting")
         });
-        let focused_running = focused_session.is_some_and(|session| {
-            !session.read_only
-                && matches!(
-                    session.status.as_str(),
-                    "starting" | "running" | "idle" | "waiting"
-                )
-        });
         let item = |id: &'static str,
                     glyph: &'static str,
                     text: &'static str,
@@ -735,6 +744,10 @@ impl Shell {
                 .gap(px(8.))
                 .text_color(text_color)
                 .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .active(move |row| row.bg(p.fill_selected))
+                .focus_visible(move |row| row.border_2().border_color(p.primary))
                 .child(icon(glyph, 14., icon_color))
                 .child(text)
         };
@@ -761,10 +774,11 @@ impl Shell {
                                 .accessibility_id("workspace-menu")
                                 .role(Role::Menu)
                                 .aria_label(if zh {
-                                    "工作区操作"
+                                    "窗格操作"
                                 } else {
-                                    "Workspace actions"
+                                    "Pane actions"
                                 })
+                                .when_some(self.panes.menu_focus.clone(), |menu, focus| menu.track_focus(&focus))
                                 .w(px(280.))
                                 .max_w(window.viewport_size().width - px(16.))
                                 .max_h(window.viewport_size().height - px(16.))
@@ -785,6 +799,32 @@ impl Shell {
                                 .flex_col()
                                 .gap(px(2.))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                    match event.keystroke.key.as_str() {
+                                        "escape" => {
+                                            this.panes.menu = None;
+                                            let opener = match this.panes.menu_return {
+                                                PaneFocus::Primary => this.panes.primary_menu_focus.as_ref(),
+                                                PaneFocus::Secondary => this.panes.secondary_menu_focus.as_ref(),
+                                            };
+                                            if let Some(opener) = opener {
+                                                opener.focus(window, cx);
+                                            }
+                                        }
+                                        "down" => window.focus_next(cx),
+                                        "up" => window.focus_prev(cx),
+                                        "home" => {
+                                            if let Some(focus) = &this.panes.menu_focus {
+                                                focus.focus(window, cx);
+                                                window.focus_next(cx);
+                                            }
+                                        }
+                                        "end" => { window.focus_prev(cx); }
+                                        _ => return,
+                                    }
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }))
                                 .child(
                                     item(
                                         "workspace-fullscreen",
@@ -800,7 +840,7 @@ impl Shell {
                                     .bg(p.primary)
                                     .hover(move |row| row.bg(p.primary))
                                     .on_click(cx.listener(
-                                        |this, _, _, cx| {
+                                        |this, _, window, cx| {
                                             if this.fullscreen {
                                                 this.fullscreen = false;
                                                 this.panes.fullscreen = None;
@@ -809,6 +849,11 @@ impl Shell {
                                                 this.fullscreen = true;
                                             }
                                             this.panes.menu = None;
+                                            // The menu's opener disappears in fullscreen.
+                                            // Give Escape a live focus target in the new layout.
+                                            this.overlay_visible = false;
+                                            this.previous_focus = None;
+                                            this.focus.focus(window, cx);
                                             cx.notify();
                                         },
                                     )),
@@ -886,45 +931,6 @@ impl Shell {
                                         ),
                                     )
                                 })
-                                .when(focused_running, |menu| {
-                                    menu.child(
-                                        item(
-                                            "workspace-stop",
-                                            "square",
-                                            if self.panes.stop_confirm.as_deref()
-                                                == self.focused_session_id()
-                                            {
-                                                if zh {
-                                                    "确认结束会话进程"
-                                                } else {
-                                                    "Confirm end session process"
-                                                }
-                                            } else if zh {
-                                                "结束会话进程"
-                                            } else {
-                                                "End session process"
-                                            },
-                                            rgb(0xff3b30).into(),
-                                            rgb(0xff3b30).into(),
-                                        )
-                                        .hover(move |row| row.bg(p.fill_hover))
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                let target = this
-                                                    .focused_session_id()
-                                                    .map(ToOwned::to_owned);
-                                                if this.panes.stop_confirm == target
-                                                    && target.is_some()
-                                                {
-                                                    this.stop_active_session(cx);
-                                                } else {
-                                                    this.panes.stop_confirm = target;
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        ),
-                                    )
-                                })
                                 .child(
                                     item(
                                         "workspace-close-pane",
@@ -953,7 +959,6 @@ impl Shell {
                                             } else {
                                                 this.dismiss_secondary(cx);
                                             }
-                                            this.panes.stop_confirm = None;
                                             this.panes.menu = None;
                                             cx.notify();
                                         },
@@ -987,7 +992,13 @@ impl Shell {
                                                     .justify_center()
                                                     .text_size(px(12.))
                                                     .cursor_pointer()
+                                                    .focusable()
+                                                    .tab_stop(true)
                                                     .hover(move |row| row.bg(p.fill_hover))
+                                                    .active(move |row| row.bg(p.fill_selected))
+                                                    .focus_visible(move |row| {
+                                                        row.border_2().border_color(p.primary)
+                                                    })
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.fork_focused_session(cx)
                                                     }))
@@ -998,51 +1009,16 @@ impl Shell {
                                                     }),
                                             ),
                                     )
-                                }),
+                                })
+                                .with_animation(
+                                    "workspace-menu-fade",
+                                    Animation::new(std::time::Duration::from_millis(120)),
+                                    |menu, progress| menu.opacity(progress),
+                                ),
                         ),
                 ))
                 .into_any_element(),
         )
-    }
-
-    fn stop_active_session(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.focused_session_id().map(ToOwned::to_owned) else {
-            return;
-        };
-        self.panes.menu = None;
-        self.panes.stop_confirm = None;
-        let request = self.store.read(cx).request(
-            "session.stop",
-            serde_json::json!({
-                "sessionId": id,
-                "operationId": crate::store::operation_id(),
-            }),
-        );
-        let store = self.store.clone();
-        let zh = self.zh;
-        cx.spawn(async move |this, cx| {
-            let result = request.await;
-            store.update(cx, |store, cx| store.reload_soon(cx));
-            if let Err(error) = result {
-                let _ = this.update(cx, |this, cx| {
-                    this.show_issue(
-                        if error.message.is_empty() {
-                            if zh {
-                                "无法结束会话，当前视图已保留。"
-                            } else {
-                                "Unable to end the session; this view remains open."
-                            }
-                            .to_owned()
-                        } else {
-                            error.message
-                        },
-                        cx,
-                    );
-                });
-            }
-        })
-        .detach();
-        cx.notify();
     }
 
     fn pop_out_session(&mut self, cx: &mut Context<Self>) {
@@ -1050,7 +1026,6 @@ impl Shell {
             return;
         };
         self.panes.menu = None;
-        self.panes.stop_confirm = None;
         let options = Options {
             detached: true,
             session: Some(id.clone()),
@@ -1070,7 +1045,7 @@ impl Shell {
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
-                window_background: WindowBackgroundAppearance::Transparent,
+                window_background: WindowBackgroundAppearance::Opaque,
                 ..Default::default()
             },
             cx,
@@ -1343,9 +1318,9 @@ impl Shell {
                                 tip(
                                     icon_button("secondary-workspace-actions", "ellipsis", &p),
                                     if self.zh {
-                                        "工作区操作"
+                                        "窗格操作"
                                     } else {
-                                        "Workspace actions"
+                                        "Pane actions"
                                     },
                                 )
                                 .accessibility_id("secondary-workspace-actions")
