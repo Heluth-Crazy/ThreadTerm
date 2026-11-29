@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use gpui::{HighlightStyle, Hsla, Rems, StyleRefinement, rems};
+use gpui::{HighlightStyle, Hsla, Pixels, Rems, StyleRefinement, px, rems};
 
 use crate::ColorTokens;
 
@@ -18,6 +18,7 @@ pub struct TextViewStyle {
     selection: Hsla,
     code_background: Hsla,
     border: Hsla,
+    strikethrough_thickness: Pixels,
     paragraph_gap: Rems,
     heading: Arc<dyn Fn(u8) -> StyleRefinement + Send + Sync + 'static>,
     code_block: StyleRefinement,
@@ -50,6 +51,7 @@ impl PartialEq for TextViewStyle {
             && self.selection == other.selection
             && self.code_background == other.code_background
             && self.border == other.border
+            && self.strikethrough_thickness == other.strikethrough_thickness
             && (Arc::ptr_eq(&self.heading, &other.heading)
                 || (1..=6).all(|level| (self.heading)(level) == (other.heading)(level)))
             && self.code_block == other.code_block
@@ -94,6 +96,7 @@ impl TextViewStyle {
             selection: colors.selection,
             code_background: colors.accent,
             border: colors.border,
+            strikethrough_thickness: px(1.),
             paragraph_gap: rems(0.75),
             heading: Arc::new(|_| StyleRefinement::default()),
             code_block: StyleRefinement::default(),
@@ -149,6 +152,12 @@ impl TextViewStyle {
     /// Sets the color of borders and horizontal rules.
     pub fn with_border(mut self, color: Hsla) -> Self {
         self.border = color;
+        self
+    }
+
+    /// Sets the stroke thickness of inline strikethrough marks.
+    pub fn with_strikethrough_thickness(mut self, thickness: Pixels) -> Self {
+        self.strikethrough_thickness = thickness;
         self
     }
 
@@ -302,6 +311,10 @@ impl TextViewStyle {
     /// The color of borders and horizontal rules.
     pub fn border(&self) -> Hsla {
         self.border
+    }
+
+    pub(crate) fn strikethrough_thickness(&self) -> Pixels {
+        self.strikethrough_thickness
     }
 
     /// The gap between paragraphs.

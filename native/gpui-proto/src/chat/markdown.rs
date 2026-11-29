@@ -142,6 +142,7 @@ fn configure(
         .with_selection(p.primary.opacity(0.22))
         .with_code_background(p.raised)
         .with_border(p.border)
+        .with_strikethrough_thickness(px(1.6))
         .with_paragraph_gap(rems(0.55))
         .with_heading(|level| {
             let size = match level {

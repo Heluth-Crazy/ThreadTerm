@@ -139,11 +139,14 @@ mod tests {
 // Native chat uses these controls inside selectable Markdown blocks.
 pub fn markdown_scrollbar(handle: &ScrollHandle, t: Tokens) -> Div {
     use gpui_kit::base::{Scrollbar, ScrollbarMode};
-    div().absolute().inset_0().child(
+    const TRACK_HEIGHT: Pixels = px(16.);
+    div().relative().w_full().h(TRACK_HEIGHT).child(
         Scrollbar::horizontal(handle)
+            .viewport_from_layout()
             .mode(ScrollbarMode::Always)
             .styles(|s| {
-                s.thumb(|thumb| thumb.bg(t.muted.opacity(0.65)).width(px(6.)).radius(px(3.)))
+                s.track(|track| track.width(TRACK_HEIGHT))
+                    .thumb(|thumb| thumb.bg(t.muted.opacity(0.65)).width(px(6.)).radius(px(3.)))
                     .thumb_hover(|thumb| thumb.bg(t.muted).radius(px(3.)))
                     .thumb_active(|thumb| thumb.bg(t.text).radius(px(3.)))
             }),

@@ -3064,7 +3064,7 @@ fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -> InlineHig
     }
     if mark.strikethrough {
         highlight.strikethrough = Some(gpui::StrikethroughStyle {
-            thickness: gpui::px(1.),
+            thickness: node_cx.style.strikethrough_thickness(),
             ..Default::default()
         });
     }
@@ -4463,6 +4463,8 @@ impl BlockNode {
                 div()
                     .id(id)
                     .relative()
+                    .flex()
+                    .flex_col()
                     .w_full()
                     .child(viewport)
                     .child(scrollbar(&scroll_handle))

@@ -101,6 +101,133 @@ impl Anchored {
         self.fit_mode = AnchoredFitMode::SnapToWindowWithMargin(edges.into());
         self
     }
+
+    /// Resolves the placement of the measured children before rounding the
+    /// element offset for paint.
+    pub fn placement_bounds(
+        &self,
+        bounds: Bounds<Pixels>,
+        child_size: Size<Pixels>,
+        viewport_size: Size<Pixels>,
+        client_inset: Pixels,
+    ) -> Bounds<Pixels> {
+        let anchor_position = match self.placement {
+            Placement::InPlace => None,
+            Placement::At(position) => Some(position),
+            Placement::Attached { target, corner } => Some(target.corner(corner)),
+        };
+        let (origin, mut desired) = self.position_mode.get_position_and_bounds(
+            anchor_position,
+            self.anchor,
+            child_size,
+            bounds,
+            self.offset,
+        );
+
+        let limits = Bounds {
+            origin: Point::default(),
+            size: viewport_size,
+        };
+
+        if let Placement::Attached { target, mut corner } = self.placement {
+            // Compare against the window edges, not the snap margin, so an element that
+            // already fits doesn't move. The client inset doesn't count as room either,
+            // since on Linux it's the window's transparent shadow.
+            let visible = limits.inset(client_inset);
+            let overflow_along = |bounds: Bounds<Pixels>, axis: Axis| match axis {
+                Axis::Horizontal => {
+                    (visible.left() - bounds.left()).max(px(0.))
+                        + (bounds.right() - visible.right()).max(px(0.))
+                }
+                Axis::Vertical => {
+                    (visible.top() - bounds.top()).max(px(0.))
+                        + (bounds.bottom() - visible.bottom()).max(px(0.))
+                }
+            };
+            let mut anchor = self.anchor;
+            let mut offset = self.offset.unwrap_or_default();
+            for axis in [Axis::Horizontal, Axis::Vertical] {
+                let corner_side = side_along(corner, axis);
+                let is_outside_target = corner_side != Ordering::Equal
+                    && side_along(anchor, axis) == corner_side.reverse();
+                let overflow = overflow_along(desired, axis);
+                if !is_outside_target || overflow == px(0.) {
+                    continue;
+                }
+
+                let flipped_corner = corner.other_side_along(axis);
+                let flipped_anchor = anchor.other_side_along(axis);
+                let flipped_offset = match axis {
+                    Axis::Horizontal => point(-offset.x, offset.y),
+                    Axis::Vertical => point(offset.x, -offset.y),
+                };
+                let (_, flipped) = self.position_mode.get_position_and_bounds(
+                    Some(target.corner(flipped_corner)),
+                    flipped_anchor,
+                    child_size,
+                    bounds,
+                    Some(flipped_offset),
+                );
+                if overflow_along(flipped, axis) < overflow {
+                    corner = flipped_corner;
+                    anchor = flipped_anchor;
+                    offset = flipped_offset;
+                    desired = flipped;
+                }
+            }
+        } else if self.fit_mode == AnchoredFitMode::SwitchAnchor {
+            let mut anchor = self.anchor;
+
+            if desired.left() < limits.left() || desired.right() > limits.right() {
+                let switched = Bounds::from_anchor_and_size(
+                    anchor.other_side_along(Axis::Horizontal),
+                    origin,
+                    child_size,
+                );
+                if !(switched.left() < limits.left() || switched.right() > limits.right()) {
+                    anchor = anchor.other_side_along(Axis::Horizontal);
+                    desired = switched
+                }
+            }
+
+            if desired.top() < limits.top() || desired.bottom() > limits.bottom() {
+                let switched = Bounds::from_anchor_and_size(
+                    anchor.other_side_along(Axis::Vertical),
+                    origin,
+                    child_size,
+                );
+                if !(switched.top() < limits.top() || switched.bottom() > limits.bottom()) {
+                    desired = switched;
+                }
+            }
+        }
+
+        let edges = match self.fit_mode {
+            AnchoredFitMode::SnapToWindowWithMargin(edges) => edges,
+            _ => Edges::default(),
+        }
+        .map(|edge| *edge + client_inset);
+
+        // Snap the horizontal edges of the anchored element to the horizontal edges of the window if
+        // its horizontal bounds overflow, aligning to the left if it is wider than the limits.
+        if desired.right() > limits.right() {
+            desired.origin.x -= desired.right() - limits.right() + edges.right;
+        }
+        if desired.left() < limits.left() {
+            desired.origin.x = limits.origin.x + edges.left;
+        }
+
+        // Snap the vertical edges of the anchored element to the vertical edges of the window if
+        // its vertical bounds overflow, aligning to the top if it is taller than the limits.
+        if desired.bottom() > limits.bottom() {
+            desired.origin.y -= desired.bottom() - limits.bottom() + edges.bottom;
+        }
+        if desired.top() < limits.top() {
+            desired.origin.y = limits.origin.y + edges.top;
+        }
+
+        desired
+    }
 }
 
 impl ParentElement for Anchored {
@@ -165,122 +292,12 @@ impl Element for Anchored {
             .reduce(|acc, bounds| acc.union(&bounds))
             .unwrap();
 
-        let anchor_position = match self.placement {
-            Placement::InPlace => None,
-            Placement::At(position) => Some(position),
-            Placement::Attached { target, corner } => Some(target.corner(corner)),
-        };
-        let (origin, mut desired) = self.position_mode.get_position_and_bounds(
-            anchor_position,
-            self.anchor,
-            children_bounds.size,
+        let desired = self.placement_bounds(
             bounds,
-            self.offset,
+            children_bounds.size,
+            window.viewport_size(),
+            window.client_inset.unwrap_or(px(0.)),
         );
-
-        let limits = Bounds {
-            origin: Point::default(),
-            size: window.viewport_size(),
-        };
-
-        if let Placement::Attached { target, mut corner } = self.placement {
-            // Compare against the window edges, not the snap margin, so an element that
-            // already fits doesn't move. The client inset doesn't count as room either,
-            // since on Linux it's the window's transparent shadow.
-            let visible = limits.inset(window.client_inset.unwrap_or(px(0.)));
-            let overflow_along = |bounds: Bounds<Pixels>, axis: Axis| match axis {
-                Axis::Horizontal => {
-                    (visible.left() - bounds.left()).max(px(0.))
-                        + (bounds.right() - visible.right()).max(px(0.))
-                }
-                Axis::Vertical => {
-                    (visible.top() - bounds.top()).max(px(0.))
-                        + (bounds.bottom() - visible.bottom()).max(px(0.))
-                }
-            };
-            let mut anchor = self.anchor;
-            let mut offset = self.offset.unwrap_or_default();
-            for axis in [Axis::Horizontal, Axis::Vertical] {
-                let corner_side = side_along(corner, axis);
-                let is_outside_target = corner_side != Ordering::Equal
-                    && side_along(anchor, axis) == corner_side.reverse();
-                let overflow = overflow_along(desired, axis);
-                if !is_outside_target || overflow == px(0.) {
-                    continue;
-                }
-
-                let flipped_corner = corner.other_side_along(axis);
-                let flipped_anchor = anchor.other_side_along(axis);
-                let flipped_offset = match axis {
-                    Axis::Horizontal => point(-offset.x, offset.y),
-                    Axis::Vertical => point(offset.x, -offset.y),
-                };
-                let (_, flipped) = self.position_mode.get_position_and_bounds(
-                    Some(target.corner(flipped_corner)),
-                    flipped_anchor,
-                    children_bounds.size,
-                    bounds,
-                    Some(flipped_offset),
-                );
-                if overflow_along(flipped, axis) < overflow {
-                    corner = flipped_corner;
-                    anchor = flipped_anchor;
-                    offset = flipped_offset;
-                    desired = flipped;
-                }
-            }
-        } else if self.fit_mode == AnchoredFitMode::SwitchAnchor {
-            let mut anchor = self.anchor;
-
-            if desired.left() < limits.left() || desired.right() > limits.right() {
-                let switched = Bounds::from_anchor_and_size(
-                    anchor.other_side_along(Axis::Horizontal),
-                    origin,
-                    children_bounds.size,
-                );
-                if !(switched.left() < limits.left() || switched.right() > limits.right()) {
-                    anchor = anchor.other_side_along(Axis::Horizontal);
-                    desired = switched
-                }
-            }
-
-            if desired.top() < limits.top() || desired.bottom() > limits.bottom() {
-                let switched = Bounds::from_anchor_and_size(
-                    anchor.other_side_along(Axis::Vertical),
-                    origin,
-                    children_bounds.size,
-                );
-                if !(switched.top() < limits.top() || switched.bottom() > limits.bottom()) {
-                    desired = switched;
-                }
-            }
-        }
-
-        let client_inset = window.client_inset.unwrap_or(px(0.));
-        let edges = match self.fit_mode {
-            AnchoredFitMode::SnapToWindowWithMargin(edges) => edges,
-            _ => Edges::default(),
-        }
-        .map(|edge| *edge + client_inset);
-
-        // Snap the horizontal edges of the anchored element to the horizontal edges of the window if
-        // its horizontal bounds overflow, aligning to the left if it is wider than the limits.
-        if desired.right() > limits.right() {
-            desired.origin.x -= desired.right() - limits.right() + edges.right;
-        }
-        if desired.left() < limits.left() {
-            desired.origin.x = limits.origin.x + edges.left;
-        }
-
-        // Snap the vertical edges of the anchored element to the vertical edges of the window if
-        // its vertical bounds overflow, aligning to the top if it is taller than the limits.
-        if desired.bottom() > limits.bottom() {
-            desired.origin.y -= desired.bottom() - limits.bottom() + edges.bottom;
-        }
-        if desired.top() < limits.top() {
-            desired.origin.y = limits.origin.y + edges.top;
-        }
-
         let offset = desired.origin - bounds.origin;
         let offset = point(offset.x.round(), offset.y.round());
 

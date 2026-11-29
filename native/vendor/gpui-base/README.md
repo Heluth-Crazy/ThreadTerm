@@ -352,7 +352,8 @@ Apache-2.0. See [`LICENSE-APACHE`](LICENSE-APACHE).
 This library is the Apache-2.0 `gpui-base` 0.11.0 crates.io release, from
 `e97fe438129c5e4ccab504f2e6fafd9a4e396bba` (`crates/base`). ThreadTerm adds
 opt-in chat Markdown line breaks, image conversion, HTML disclosure grouping,
-text link marks, decimal list markers, table scrollbar rendering, code block action headers, and
-per-language highlighting overrides.
+text link marks, decimal list markers, a scrollbar slot below tables, configurable
+strikethrough thickness, code block action headers, and per-language highlighting
+overrides.
 These hooks preserve the parser's source positions, incremental append and
 selection, and let the application provide its own image policy and control styles.

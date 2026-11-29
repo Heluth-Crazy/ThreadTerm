@@ -323,7 +323,7 @@ impl MarkdownExtensions {
         self
     }
 
-    /// Render a scrollbar using the same handle that receives horizontal wheel input.
+    /// Render a scrollbar below the table using its horizontal scroll handle.
     pub fn table_scrollbar<E: IntoElement>(
         mut self,
         render: impl Fn(&ScrollHandle) -> E + Send + Sync + 'static,
