@@ -676,12 +676,36 @@ impl Shell {
                         )),
                         None => this.child({
                             let color = if selected { selection_fg } else { p.muted };
-                            match entry.glyph {
+                            let glyph = match entry.glyph {
                                 "globe" => duotone(Duotone::Globe, 16., color),
                                 "file-diff" => duotone(Duotone::Review, 16., color),
                                 "square-menu" => duotone(Duotone::Details, 16., color),
                                 "square-terminal" => duotone(Duotone::Terminal, 16., color),
                                 glyph => icon(glyph, 16., color).into_any_element(),
+                            };
+                            // In these 13 px Chinese tool labels, the ink centre sits
+                            // one pixel above the midpoint of the 34 px menu row.
+                            if zh
+                                && matches!(
+                                    &entry.action,
+                                    Action::Overview
+                                        | Action::RightPanel
+                                        | Action::TerminalDrawer
+                                        | Action::Surface(
+                                            Surface::Files
+                                                | Surface::Search
+                                                | Surface::Review { .. }
+                                        )
+                                )
+                            {
+                                div()
+                                    .flex_none()
+                                    .relative()
+                                    .top(px(-1.))
+                                    .child(glyph)
+                                    .into_any_element()
+                            } else {
+                                glyph
                             }
                         }),
                     })
