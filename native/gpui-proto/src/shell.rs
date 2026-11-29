@@ -1170,6 +1170,10 @@ impl Shell {
     }
 
     pub(super) fn open_session_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.active.clone() else { return };
+        if self.page != Page::Session || self.catalogue_scope.is_some() {
+            self.open_session(session, window, cx);
+        }
         self.open_content(Content::Browser, window, cx);
         if let Some((browser, _)) = &self.browser {
             browser.update(cx, |browser, cx| browser.focus_current(window, cx));
