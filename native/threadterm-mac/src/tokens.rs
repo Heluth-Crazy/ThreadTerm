@@ -27,6 +27,10 @@ pub const FIELD_HEIGHT: f32 = 28.;
 pub const BUTTON_HEIGHT: f32 = 26.;
 pub const SHEET_TOP: f32 = 46. + 8.;
 
+pub fn inspector(dark: bool) -> Hsla {
+    rgb(if dark { 0x232325 } else { 0xf6f6f8 }).into()
+}
+
 /// Copyable view of the active preset. With no backdrop blur, material fills must
 /// be opaque even when a custom theme supplies an alpha channel.
 #[derive(Clone, Copy, Debug)]
@@ -115,6 +119,21 @@ pub(crate) fn luminance(color: Hsla) -> f32 {
     };
     let rgb = color.to_rgb();
     0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+}
+
+/// Keep a semantic label's hue where possible on its actual, opaque backing.
+pub fn label_ink(ink: Hsla, background: Hsla) -> Hsla {
+    let bg = luminance(background);
+    let end = if bg > 0.179 { black() } else { white() };
+    let mut candidate = ink.alpha(1.);
+    for step in 1..=20 {
+        let fg = luminance(candidate);
+        if (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5 {
+            return candidate;
+        }
+        candidate = ink.alpha(1.).blend(end.opacity(step as f32 / 20.));
+    }
+    end
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

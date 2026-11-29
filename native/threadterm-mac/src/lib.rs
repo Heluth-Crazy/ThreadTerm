@@ -174,6 +174,10 @@ impl Render for Tip {
     }
 }
 
+pub fn tip(label: impl Into<SharedString>, tokens: Tokens, cx: &mut App) -> AnyView {
+    cx.new(|_| Tip { label: label.into(), tokens }).into()
+}
+
 pub fn icon_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -190,13 +194,7 @@ pub fn icon_button(
     .px_0()
     .child(glyph)
     .styles(|s| s.disabled(|s| s.opacity(0.45)))
-    .tooltip(move |_, cx| {
-        cx.new(|_| Tip {
-            label: label.clone(),
-            tokens: t,
-        })
-        .into()
-    })
+    .tooltip(move |_, cx| tip(label.clone(), t, cx))
 }
 
 pub fn close_button(
@@ -263,6 +261,25 @@ pub fn field(t: Tokens) -> Div {
         .border_1()
         .border_color(t.hairline())
         .focus_visible(move |s| focus_ring(s, t))
+}
+
+/// The browser address field follows the 32 px pill used in browser-chrome.css.
+pub fn omnibox(t: Tokens) -> Div {
+    field(t).h(px(32.)).rounded_full()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct MarkColors {
+    pub background: Hsla,
+    pub foreground: Hsla,
+}
+
+pub fn match_mark(colors: MarkColors) -> Div {
+    div()
+        .flex_none()
+        .rounded(px(2.))
+        .bg(colors.background)
+        .text_color(colors.foreground)
 }
 
 pub fn menu(t: Tokens) -> Div {
