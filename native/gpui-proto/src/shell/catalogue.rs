@@ -54,7 +54,7 @@ impl CatalogueState {
             scope_project: prefs.project,
             scope_open: false,
             scope_anchor: Default::default(),
-            tree_focus: cx.focus_handle(),
+            tree_focus: cx.focus_handle().tab_stop(true),
         }
     }
 }

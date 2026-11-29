@@ -578,7 +578,7 @@ impl Shell {
                         .role(Role::Tab)
                         .aria_label(label)
                         .aria_selected(selected)
-                        .track_focus(&self.catalogue_state.segment_focus[mode.index()])
+                        .track_focus(&self.catalogue_state.segment_focus[mode.index()].clone().tab_stop(selected))
                         .focusable()
                         .tab_stop(selected)
                         .flex_1()

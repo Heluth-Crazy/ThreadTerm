@@ -217,7 +217,7 @@ impl Shell {
                 div()
                     .id("machine-switcher")
                     .accessibility_id("machine-switcher")
-                    .track_focus(&self.machine_switcher_focus)
+                    .track_focus(&self.machine_switcher_focus.clone().tab_stop(true))
                     .tab_stop(true)
                     .role(Role::Button)
                     .aria_label(match (disconnected, zh) {
