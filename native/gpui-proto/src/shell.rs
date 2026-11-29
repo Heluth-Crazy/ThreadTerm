@@ -303,6 +303,12 @@ impl Shell {
                         }
                         StoreEvent::Lease(_) => this.sync(cx),
                         StoreEvent::Runtime(event) => {
+                            if event.event == "chat.item"
+                                && let Some(id) = event.data["sessionId"].as_str()
+                                && let Some(created_at) = event.data["item"]["createdAt"].as_str()
+                            {
+                                this.catalogue_state.activation_ranks.observe_item(id, created_at);
+                            }
                             this.consider_turn_review(event,window,cx);
                             this.notify(event, window, cx);
                             if event.event == "state.changed" && event.data["kind"] == "git" {
@@ -727,6 +733,7 @@ impl Shell {
         self.link = store.link.clone();
         self.projects = store.projects.clone();
         self.sessions = store.sessions.clone();
+        self.catalogue_state.activation_ranks.refresh(&self.sessions);
         // ux2-b: a group.list membership change can originate in another window.
         let new_rooms: HashSet<_> = store.groups.iter().map(|g| g.id.as_str()).collect();
         let removed_rooms: Vec<_> = self.groups.iter().filter(|g| !new_rooms.contains(g.id.as_str()))
@@ -993,7 +1000,7 @@ impl Shell {
         self.choosing_folder = false;
         self.visible_room(Some(&id), cx);
         self.page = Page::Session;
-        self.reveal_sidebar_conversation(&id); // ux2-b
+        self.catalogue_state.select_conversation(&id);
         if !self.tabs.contains(&id) {
             self.tabs.push(id.clone());
         }
@@ -1058,6 +1065,9 @@ impl Shell {
             self.bind_terminal(id, window, cx);
         }
         if chat_mode && !self.views.contains_key(id) {
+            if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
+                self.catalogue_state.activation_ranks.preserve(session);
+            }
             let items = if self.fixture && id == "chat-1" { self.fixture_items.clone() } else { Vec::new() };
             let (p, zh, store, session) = (self.p, self.zh, self.store.clone(), id.to_owned());
             let view = cx.new(|cx| ChatView::new(session, store, items, p, zh, window, cx));
@@ -1948,17 +1958,7 @@ impl Render for Shell {
                                 s.dismiss_overview_popover();s.focus_session(w,cx);cx.notify();cx.stop_propagation();
                             })))
                         .child(div().absolute().top(px(SESSION_HEADER_HEIGHT-8.))
-                            .right(px(200.)).w(px(304.)).bottom_0().child(card)))
-                    .when(catalog_page && !self.fullscreen, |root| {
-                        root.child(
-                            div()
-                                .absolute()
-                                .right_0()
-                                .top_0()
-                                .child(self.header(None, cx)),
-                        )
-                    })
-,
+                            .right(px(200.)).w(px(304.)).bottom_0().child(card))),
             )
             .when_some(menu, |this, menu| this.child(menu))
             .when_some(dialog, |this, dialog| this.child(dialog))
@@ -2017,6 +2017,16 @@ impl Render for Shell {
             })
             .when_some(self.settings_dialog.clone(), |root, dialog| {
                 root.child(dialog)
+            })
+            .when(!self.fullscreen, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .h(px(46.))
+                        .child(header::caption_controls(self.p, window)),
+                )
             })
             .when_some(self.created_notice(cx), |root, notice| root.child(notice)) // parity-p4
     }

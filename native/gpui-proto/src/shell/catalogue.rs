@@ -19,6 +19,7 @@ pub(super) struct CatalogueState {
     pub(super) scope_open: bool,
     pub(super) scope_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     pub(super) tree_focus: FocusHandle,
+    pub(super) activation_ranks: sidebar::ActivationRanks,
 }
 
 impl std::ops::Deref for CatalogueState {
@@ -56,6 +57,7 @@ impl CatalogueState {
             scope_open: false,
             scope_anchor: Default::default(),
             tree_focus: cx.focus_handle().tab_stop(true),
+            activation_ranks: Default::default(),
         }
     }
 }
@@ -271,6 +273,8 @@ impl Shell {
                 div()
                     .flex_none()
                     .size(px(20.))
+                    .relative()
+                    .top(px(-2.))
                     .rounded(px(6.))
                     .flex()
                     .items_center()
@@ -628,11 +632,13 @@ impl Shell {
             closed_branches: &self.closed_branches,
             open_folds: &self.open_folds,
             pending_requests: &pending_requests,
+            activation_ranks: &self.catalogue_state.activation_ranks,
             active: self.active.as_deref(),
             zh,
         };
+        let entries = tree.rows();
         let keyboard = self.catalogue_state.tree_focus.is_focused(window);
-        let row = move |id: SharedString, pad: f32| {
+        let row = move |id: SharedString, pad: f32, active: bool| {
             let selected = keyboard && self.catalogue_state.selected_row.as_deref() == Some(id.as_ref());
             div()
                 .id(id)
@@ -650,6 +656,7 @@ impl Shell {
                 .items_center()
                 .gap(px(8.))
                 .cursor_pointer()
+                .when(active, |row| row.bg(p.fill_selected))
                 .when(selected, |row| row.border_2().border_color(p.primary))
                 .hover(move |s| s.bg(p.fill_hover))
         };
@@ -657,7 +664,7 @@ impl Shell {
         // ux-w3: one delegate can also belong to a group. Both rows open the same
         // session but must have distinct element subtrees in the accessibility tree.
         let mut session_occurrences = HashMap::new();
-        for entry in tree.rows() {
+        for entry in entries {
             let row_id = match &entry {
                 Row::Project { id, .. } => format!("project-{id}"),
                 Row::Branch { key, .. } => format!("branch-{key}"),
@@ -679,9 +686,10 @@ impl Shell {
                     open,
                     count,
                     needs,
+                    contains_active,
                 } => {
                     let fold_id = id.clone();
-                    row(SharedString::from(format!("project-{id}")), 8.)
+                    row(SharedString::from(format!("project-{id}")), 8., contains_active)
                         .mt(px(0.))
                         .accessibility_id(format!("project-{id}"))
                         .role(Role::Button)
@@ -710,7 +718,7 @@ impl Shell {
                             if open { "folder-open" } else { "folder" },
                             15.,
                             p.primary,
-                        ))
+                        ).relative().top(px(1.5)))
                         .child(
                             div()
                                 .flex_1()
@@ -744,6 +752,7 @@ impl Shell {
                     path,
                     missing,
                     empty,
+                    contains_active,
                 } => {
                     let fold_key = key.clone();
                     let target = MenuTarget::Branch {
@@ -752,7 +761,7 @@ impl Shell {
                         name: name.clone(),
                     };
                     let right_click = target.clone();
-                    row(SharedString::from(format!("branch-{key}")), 22.)
+                    row(SharedString::from(format!("branch-{key}")), 22., contains_active)
                         .mt(px(0.))
                         .accessibility_id(format!("branch-{key}"))
                         .role(Role::Button)
@@ -788,7 +797,7 @@ impl Shell {
                                 .size(px(15.))
                                 .relative()
                                 .flex_none()
-                                .child(icon("git-branch", 14., p.muted))
+                                .child(icon("git-branch", 14., p.muted).relative().top(px(-1.)))
                                 .when(attention == "needs", |slot| {
                                     slot.child(
                                         div()
@@ -831,7 +840,8 @@ impl Shell {
                     count,
                     open,
                     needs,
-                } => row(SharedString::from(format!("other-{project_id}")), 45.)
+                    contains_active,
+                } => row(SharedString::from(format!("other-{project_id}")), 45., contains_active)
                     .mt(px(0.))
                     .accessibility_id(format!("other-{project_id}"))
                     .role(Role::Button)
@@ -881,7 +891,8 @@ impl Shell {
                     count,
                     open,
                     needs,
-                } => row(SharedString::from(format!("older-{key}")), 63.)
+                    contains_active,
+                } => row(SharedString::from(format!("older-{key}")), 63., contains_active)
                     .accessibility_id(format!("older-{key}"))
                     .role(Role::Button)
                     .aria_label(if open {
@@ -925,7 +936,8 @@ impl Shell {
                     count,
                     open,
                     needs,
-                } => row(SharedString::from(format!("delegate-{key}")), 52.)
+                    contains_active,
+                } => row(SharedString::from(format!("delegate-{key}")), 52., contains_active)
                     .accessibility_id(format!("delegate-{key}"))
                     .role(Role::Button)
                     .aria_label(if open {
@@ -982,16 +994,13 @@ impl Shell {
                     let id = g.id.clone();
                     let key = crate::group::tab_key(&id);
                     let menu_id = id.clone();
-                    row(SharedString::from(format!("group-row-{id}")), 34.)
+                    row(SharedString::from(format!("group-row-{id}")), 34., self.active.as_ref() == Some(&key))
                         .accessibility_id(format!("group-row-{id}"))
                         .role(Role::Button)
                         .aria_label(g.title.clone())
                         .on_mouse_down(MouseButton::Right, cx.listener(move |s, event: &MouseDownEvent, _, cx| {
                             s.open_group_menu(&menu_id, event.position, cx);
                         }))
-                        .when(self.active.as_ref() == Some(&key), |b| {
-                            b.bg(p.fill_selected)
-                        })
                         .on_click(cx.listener(move |s, _, w, cx| s.open_group(&id, w, cx)))
                         .child(icon("users", 16., p.muted))
                         .child(div().flex_1().truncate().child(g.title.clone()))

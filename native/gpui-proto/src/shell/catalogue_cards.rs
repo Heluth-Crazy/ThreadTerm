@@ -12,6 +12,7 @@ use threadterm_client::protocol::{Session, group::GroupSummary};
 
 use super::catalogue_checkout::resolve_checkout;
 use super::*;
+use crate::sidebar::ActivationRanks;
 use crate::tile;
 use crate::widgets_status::{StatusWord, quiet_spinner, status_word};
 
@@ -60,9 +61,9 @@ impl CardIdentity<'_> {
         }
     }
 
-    fn updated_at(&self) -> &str {
+    fn updated_at<'a>(&'a self, ranks: &'a ActivationRanks) -> &'a str {
         match self {
-            Self::Session(session) => &session.updated_at,
+            Self::Session(session) => ranks.updated_at(session),
             Self::Group(group) => &group.updated_at,
         }
     }
@@ -74,8 +75,8 @@ impl CardIdentity<'_> {
         }
     }
 
-    fn activity_time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        parse_activity_time(self.updated_at()).or_else(|| {
+    fn activity_time(&self, ranks: &ActivationRanks) -> Option<chrono::DateTime<chrono::Utc>> {
+        parse_activity_time(self.updated_at(ranks)).or_else(|| {
             self.created_at()
                 .filter(|created| !created.is_empty())
                 .and_then(parse_activity_time)
@@ -128,10 +129,11 @@ fn relative_time(value: &str, zh: bool) -> String {
     }
 }
 
-fn session_activity_timestamp(session: &Session) -> &str {
-    parse_activity_time(&session.updated_at)
+fn session_activity_timestamp<'a>(session: &'a Session, ranks: &'a ActivationRanks) -> &'a str {
+    let updated_at = ranks.updated_at(session);
+    parse_activity_time(updated_at)
         .is_some()
-        .then_some(session.updated_at.as_str())
+        .then_some(updated_at)
         .or_else(|| {
             (!session.created_at.is_empty() && parse_activity_time(&session.created_at).is_some())
                 .then_some(session.created_at.as_str())
@@ -183,7 +185,7 @@ struct CardOrder {
 }
 
 impl CardOrder {
-    fn arrange(&mut self, entries: &mut Vec<CardIdentity<'_>>, locked: bool) {
+    fn arrange(&mut self, entries: &mut Vec<CardIdentity<'_>>, locked: bool, ranks: &ActivationRanks) {
         if locked && !self.positions.is_empty() {
             entries.retain(|row| self.positions.contains_key(&row.key()));
             entries.sort_by_cached_key(|row| self.positions[&row.key()].0);
@@ -196,7 +198,7 @@ impl CardOrder {
             entries.sort_by_cached_key(|row| {
                 (
                     Reverse(row.is_pinned()),
-                    Reverse(row.activity_time()),
+                    Reverse(row.activity_time(ranks)),
                     row.key(),
                 )
             });
@@ -259,7 +261,7 @@ impl Shell {
             .cards
             .order
             .borrow_mut()
-            .arrange(&mut entries, freeze);
+            .arrange(&mut entries, freeze, &self.catalogue_state.activation_ranks);
         self.catalogue_state.cards.retain_focuses(&entries);
         let cursor_focused = self.catalogue_state.tree_focus.is_focused(window);
         let p = self.p;
@@ -606,7 +608,7 @@ impl Shell {
         let session_id = session.id.clone();
         let archive_id = session.id.clone();
         let title = session.title.clone();
-        let timestamp = session_activity_timestamp(session).to_owned();
+        let timestamp = session_activity_timestamp(session, &self.catalogue_state.activation_ranks).to_owned();
         let path = checkout.tooltip;
         let kind = match (session.mode.as_str(), self.zh) {
             ("terminal", true) => "终端",
@@ -711,7 +713,7 @@ impl Shell {
                 &project_key,
                 status,
                 is_running,
-                session_activity_timestamp(session),
+                session_activity_timestamp(session, &self.catalogue_state.activation_ranks),
                 session.pinned,
             ))
             .child(
@@ -1173,7 +1175,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::{
-        CARD_MARGIN_Y, CardIdentity, CardOrder, card_height, parse_activity_time, project_initials,
+        ActivationRanks, CARD_MARGIN_Y, CardIdentity, CardOrder, card_height, parse_activity_time, project_initials,
         px, session_activity_timestamp,
     };
     use threadterm_client::protocol::Session;
@@ -1201,15 +1203,15 @@ mod tests {
     fn activity_timestamp_prefers_valid_update_and_falls_back_to_creation() {
         let created = "2026-11-28T10:00:00Z";
         assert_eq!(
-            session_activity_timestamp(&session("not-a-date", created)),
+            session_activity_timestamp(&session("not-a-date", created), &Default::default()),
             created
         );
         let updated = "2026-11-28T11:00:00Z";
         assert_eq!(
-            session_activity_timestamp(&session(updated, created)),
+            session_activity_timestamp(&session(updated, created), &Default::default()),
             updated
         );
-        assert_eq!(session_activity_timestamp(&session("", "")), "");
+        assert_eq!(session_activity_timestamp(&session("", ""), &Default::default()), "");
     }
 
     #[test]
@@ -1249,12 +1251,36 @@ mod tests {
         let mut rows: Vec<_> = records.iter().map(CardIdentity::Session).collect();
         rows.push(CardIdentity::Group(&room));
         let mut order = CardOrder::default();
-        order.arrange(&mut rows, false);
+        order.arrange(&mut rows, false, &Default::default());
         assert_eq!(rows.len(), 18);
         assert_eq!(order.visible_pins, 1);
         let ids = rows.iter().map(CardIdentity::key).collect::<Vec<_>>();
         assert_eq!(&ids[..3], ["session-s16", "group-row-r", "session-s00"]);
         assert_eq!(ids.last().unwrap(), "session-s15");
+    }
+
+    #[test]
+    fn opening_a_chat_preserves_rank_until_new_conversation_activity() {
+        let newer = session("2026-11-28T12:00:00Z", "");
+        let mut opening = session("2026-11-28T10:00:00Z", "");
+        opening.id = "opening".into();
+        opening.status = "error".into();
+        let mut ranks = ActivationRanks::default();
+        ranks.preserve(&opening);
+        opening.updated_at = "2026-11-29T14:25:20Z".into();
+        opening.status = "idle".into();
+        ranks.refresh(std::slice::from_ref(&opening));
+
+        let keys = |chat: &Session, ranks: &ActivationRanks| {
+            let mut rows = vec![CardIdentity::Session(chat), CardIdentity::Session(&newer)];
+            CardOrder::default().arrange(&mut rows, false, ranks);
+            rows.iter().map(CardIdentity::key).collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&opening, &ranks), ["session-s", "session-opening"]);
+        assert_eq!(session_activity_timestamp(&opening, &ranks), "2026-11-28T10:00:00Z");
+        opening.status = "running".into();
+        ranks.refresh(std::slice::from_ref(&opening));
+        assert_eq!(keys(&opening, &ranks), ["session-opening", "session-s"]);
     }
 
     #[test]
@@ -1269,6 +1295,7 @@ mod tests {
         order.arrange(
             &mut vec![CardIdentity::Session(&a), CardIdentity::Session(&b)],
             false,
+            &Default::default(),
         );
         b.pinned = true;
         let mut locked = vec![
@@ -1276,7 +1303,7 @@ mod tests {
             CardIdentity::Session(&c),
             CardIdentity::Session(&a),
         ];
-        order.arrange(&mut locked, true);
+        order.arrange(&mut locked, true, &Default::default());
         assert_eq!(
             locked.iter().map(CardIdentity::key).collect::<Vec<_>>(),
             ["session-a", "session-b"]
@@ -1287,7 +1314,7 @@ mod tests {
             CardIdentity::Session(&b),
             CardIdentity::Session(&c),
         ];
-        order.arrange(&mut released, false);
+        order.arrange(&mut released, false, &Default::default());
         assert_eq!(
             released.iter().map(CardIdentity::key).collect::<Vec<_>>(),
             ["session-b", "session-c", "session-a"]

@@ -18,6 +18,18 @@ fn caption_mark(glyph: &'static str, ink: Hsla) -> AnyElement {
             if glyph == "min" {
                 path.move_to(at(0., 5.5));
                 path.line_to(at(10., 5.5));
+            } else if glyph == "restore" {
+                path.move_to(at(0.5, 2.5));
+                path.line_to(at(7.5, 2.5));
+                path.line_to(at(7.5, 9.5));
+                path.line_to(at(0.5, 9.5));
+                path.close();
+                path.move_to(at(2.5, 0.5));
+                path.line_to(at(9.5, 0.5));
+                path.line_to(at(9.5, 7.5));
+                path.line_to(at(7.5, 7.5));
+                path.move_to(at(2.5, 0.5));
+                path.line_to(at(2.5, 2.5));
             } else {
                 path.move_to(at(0.5, 0.5));
                 path.line_to(at(9.5, 9.5));
@@ -31,6 +43,39 @@ fn caption_mark(glyph: &'static str, ink: Hsla) -> AnyElement {
     )
     .size(px(10.))
     .into_any_element()
+}
+
+pub(super) fn caption_controls(p: Palette, window: &Window) -> Div {
+    let control = |id: &'static str, area: WindowControlArea, danger: bool, glyph: &'static str| {
+        div()
+            .id(id)
+            .w(px(46.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .window_control_area(area)
+            .hover(move |s| {
+                s.bg(if danger {
+                    rgb(0xe81123).into()
+                } else {
+                    p.fill_hover
+                })
+            })
+            .child(caption_mark(glyph, p.text))
+    };
+    div()
+        .flex_none()
+        .h_full()
+        .flex()
+        .child(control("min", WindowControlArea::Min, false, "min"))
+        .child(control(
+            "max",
+            WindowControlArea::Max,
+            false,
+            if window.is_maximized() { "restore" } else { "max" },
+        ))
+        .child(control("close", WindowControlArea::Close, true, "close"))
 }
 
 fn live_service_preview_url(session: &Session) -> Option<String> {
@@ -94,36 +139,8 @@ impl Shell {
         use gpui_kit::base::Button;
         let p = self.p;
         let zh = self.zh;
-        let control = |id: &'static str, area: WindowControlArea, danger: bool| {
-            div()
-                .id(id)
-                .w(px(46.))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .window_control_area(area)
-                .hover(move |s| {
-                    s.bg(if danger {
-                        rgb(0xe81123).into()
-                    } else {
-                        p.fill_hover
-                    })
-                })
-                .child(caption_mark(id, p.text))
-        };
-        let caption = div()
-            .flex_none()
-            .h_full()
-            .flex()
-            .child(control("min", WindowControlArea::Min, false))
-            .child(control("max", WindowControlArea::Max, false))
-            .child(control("close", WindowControlArea::Close, true));
-        if matches!(self.page, Page::Inbox | Page::Terminals) {
-            return div().h(px(46.)).flex().child(caption);
-        }
         if self.page == Page::Landing {
-            return self.landing_header(caption, cx);
+            return self.landing_header(cx);
         }
         let eligible =
             self.page == Page::Session && self.active.is_some() && self.catalogue_scope.is_none();
@@ -284,12 +301,12 @@ impl Shell {
             .bg(p.bg)
             .border_b_1()
             .border_color(p.border)
+            .pr(px(138.))
             .flex()
             .items_center()
             .window_control_area(WindowControlArea::Drag)
             .child(breadcrumb)
             .child(toggles)
-            .child(caption)
     }
 }
 
