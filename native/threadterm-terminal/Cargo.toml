@@ -6,6 +6,7 @@ publish = false
 description = "A GPUI terminal surface for ThreadTerm sessions."
 
 [dependencies]
+threadterm-mac = { path = "../threadterm-mac" }
 alacritty_terminal = "0.26"
 anyhow = "1"
 async-channel = "2"

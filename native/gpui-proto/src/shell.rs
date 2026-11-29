@@ -1133,11 +1133,14 @@ impl Shell {
         WorkbenchTheme {
             dark: p.dark,
             background: p.editor,
-            panel: if p.dark && p.bg == Palette::dark().bg { rgb(0x232325).into() } else if !p.dark && p.bg == Palette::light().bg { rgb(0xf6f6f8).into() } else { p.bg }, // parity-p3
+            panel: p.inspector,
+            control: p.control,
+            on_accent: p.on_accent,
             text: p.text,
             muted: p.muted,
             faint: p.faint,
             border: p.border,
+            search_marks: p.search_marks,
             hover: p.fill_hover,
             selected: p.fill_selected,
             accent: p.primary,
@@ -1633,7 +1636,7 @@ impl Render for Shell {
         };
         let inline_overview = self.layout_overview(chat_width, body_height - drawer_height - 24.);
         let mut side = if show_panel {
-            self.render_content(window, cx)
+            self.render_content(width, window, cx)
         } else {
             None
         };
@@ -1813,7 +1816,6 @@ impl Render for Shell {
                         .flex_none()
                         .h_full()
                         .w(px(width))
-                        .bg(p.editor)
                         .child(side)
                         .when(!maximized, |panel| {
                             panel.child(self.content_divider(viewport, workspace_width, cx))
@@ -1945,7 +1947,7 @@ impl Render for Shell {
                         .absolute().top(px(SESSION_HEADER_HEIGHT)).right_0().left_0().bottom_0()
                         .child(div().id("panel-backdrop").absolute().inset_0().bg(p.bg.opacity(0.6)).occlude()
                             .on_mouse_down(MouseButton::Left,cx.listener(|s,_,w,cx|{s.toggle_right_panel(w,cx);cx.stop_propagation();})))
-                        .child(div().absolute().right_0().top_0().bottom_0().w(px(width)).bg(p.raised).shadow_lg().occlude().child(side))))
+                        .child(div().absolute().right_0().top_0().bottom_0().w(px(width)).shadow_lg().occlude().child(side))))
                     .when_some(popover,|root,card|root
                         .child(div().id("overview-dismiss").absolute().top(px(SESSION_HEADER_HEIGHT)).right_0().left_0().bottom_0()
                             .occlude().on_mouse_down(MouseButton::Left,cx.listener(|s,_,w,cx|{

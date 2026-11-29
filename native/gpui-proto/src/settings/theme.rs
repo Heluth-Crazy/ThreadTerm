@@ -142,6 +142,9 @@ pub(crate) fn resolve(s: &Settings, dark: bool) -> Palette {
                             && c["base"].as_str().and_then(preset).is_some())
                 })
         });
+    let stock = (custom.is_none()
+        && matches!(base.id.as_str(), "threadterm-light" | "threadterm-dark"))
+        .then_some(p);
     let color = |role: &str, key: &str, alt: &str, default: Hsla| {
         custom
             .and_then(|c| c[key].as_str().or(c[alt].as_str()))
@@ -158,6 +161,29 @@ pub(crate) fn resolve(s: &Settings, dark: bool) -> Palette {
             .unwrap_or(default)
     };
     p.bg = color("panel", "surface", "surface", p.bg);
+    if stock.is_none() {
+        p.inspector = p.bg;
+    }
+    p.inspector_picture = custom.is_some_and(|theme| {
+        ["window", "panel"].iter().any(|region| {
+            theme["backgrounds"][*region]["image"]
+                .as_str()
+                .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+    });
+    p.search_marks = (|| {
+        let color = |role: &str| base.colors[role].as_str().and_then(surface_color);
+        Some([
+            threadterm_mac::MarkColors {
+                background: color("searchMatchBackground")?,
+                foreground: color("searchMatchForeground")?,
+            },
+            threadterm_mac::MarkColors {
+                background: color("searchMatchActiveBackground")?,
+                foreground: color("searchMatchActiveForeground")?,
+            },
+        ])
+    })();
     p.tabbar = color("frame", "background", "background", p.tabbar);
     p.sidebar = color("sidebar", "sidebar", "background", p.sidebar);
     p.text = color("text", "text", "text", p.text);
@@ -194,25 +220,7 @@ pub(crate) fn resolve(s: &Settings, dark: bool) -> Palette {
     } else {
         color("accentFg", "accentFg", "accentFg", white())
     };
-    p.terminal = threadterm_terminal::TerminalTheme::Custom {
-        background: packed(inherited("terminalBackground", p.editor)),
-        foreground: packed(inherited("terminalForeground", p.text)),
-        cursor: packed(inherited("terminalCursor", p.primary)),
-        ansi: std::array::from_fn(|i| hex(&base.ansi[i]).expect("bundled ANSI color")),
-    };
     p.syntax = Some(&base.syntax);
-    if custom.is_none() && matches!(base.id.as_str(), "threadterm-light" | "threadterm-dark") {
-        let stock = if p.dark {
-            Palette::dark()
-        } else {
-            Palette::light()
-        };
-        return Palette {
-            terminal: p.terminal,
-            syntax: p.syntax,
-            ..stock
-        };
-    }
     p.control = inherited("control", p.bg);
     p.raised = inherited("raised", p.bg);
     p.composer = inherited("composer", p.bg);
@@ -230,7 +238,26 @@ pub(crate) fn resolve(s: &Settings, dark: bool) -> Palette {
             p.bg.blend(black().opacity(0.07))
         },
     );
-    p
+    let terminal_cursor = inherited("terminalCursor", p.primary);
+    let terminal_selection = inherited("terminalSelection", terminal_cursor);
+    let chrome = stock.unwrap_or(p);
+    p.terminal = threadterm_terminal::TerminalTheme::Custom {
+        background: packed(inherited("terminalBackground", p.editor)),
+        foreground: packed(inherited("terminalForeground", p.text)),
+        cursor: packed(terminal_cursor),
+        ansi: std::array::from_fn(|i| hex(&base.ansi[i]).expect("bundled ANSI color")),
+        selection: packed(terminal_selection),
+        selection_opacity: base.colors["terminalSelectionOpacity"]
+            .as_u64()
+            .map(|opacity| opacity.clamp(0, 100) as u8)
+            .unwrap_or(if p.dark { 35 } else { 20 }),
+        chrome: threadterm_terminal::TerminalChrome::from(threadterm_mac::Tokens::from(chrome)),
+    };
+    Palette {
+        terminal: p.terminal,
+        syntax: p.syntax,
+        ..chrome
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -346,11 +373,22 @@ mod tests {
                     foreground,
                     cursor,
                     ansi,
+                    selection,
+                    selection_opacity,
+                    ..
                 } = p.terminal
                 else {
                     panic!("missing {id} terminal")
                 };
                 assert_eq!((background, foreground, cursor), terminal);
+                assert_eq!(
+                    (selection, selection_opacity),
+                    if dark {
+                        (u32::from_be_bytes([0, 180, 203, 255]), 25)
+                    } else {
+                        (u32::from_be_bytes([0, 37, 63, 99]), 20)
+                    },
+                );
                 let preset = super::preset(id).unwrap();
                 assert_eq!(
                     ansi,

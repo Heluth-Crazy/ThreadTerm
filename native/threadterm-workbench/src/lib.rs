@@ -44,10 +44,13 @@ pub struct WorkbenchTheme {
     pub dark: bool,
     pub background: Hsla,
     pub panel: Hsla,
+    pub control: Hsla,
+    pub on_accent: Hsla,
     pub text: Hsla,
     pub muted: Hsla,
     pub faint: Hsla,
     pub border: Hsla,
+    pub search_marks: Option<[threadterm_mac::MarkColors; 2]>,
     pub hover: Hsla,
     pub selected: Hsla,
     pub accent: Hsla,
@@ -60,10 +63,19 @@ pub struct WorkbenchTheme {
 impl From<&WorkbenchTheme> for threadterm_mac::Tokens {
     fn from(p: &WorkbenchTheme) -> Self {
         Self {
-            dark: p.dark, surface: p.background, raised: p.panel, control: p.panel,
-            text: p.text, muted: p.muted, faint: p.faint, border: p.border,
-            hover: p.hover, selected: p.selected, accent: p.accent, danger: p.danger,
-            ..Self::neutral(p.dark)
+            dark: p.dark,
+            surface: p.background,
+            raised: p.panel,
+            control: p.control,
+            text: p.text,
+            muted: p.muted,
+            faint: p.faint,
+            border: p.border,
+            hover: p.hover,
+            selected: p.selected,
+            accent: p.accent,
+            danger: p.danger,
+            on_accent: p.on_accent,
         }
     }
 }
@@ -73,10 +85,13 @@ impl Default for WorkbenchTheme {
             dark: true,
             background: rgb(0x1e1e1e).into(),
             panel: rgb(0x1e1e1e).into(),
+            control: threadterm_mac::Tokens::neutral(true).control,
+            on_accent: white(),
             text: rgb(0xececec).into(),
             muted: rgb(0x98989d).into(),
             faint: rgb(0x85858a).into(),
             border: rgba(0xffffff16).into(),
+            search_marks: None,
             hover: rgba(0xffffff0e).into(),
             selected: rgba(0x0a84ff25).into(),
             accent: rgb(0x0a84ff).into(),
@@ -226,6 +241,7 @@ pub struct Workbench {
     /// The native panel keeps its Files navigator on the right of a file
     /// preview. These are local layout choices for this retained workbench.
     panel_explorer_width: f32,
+    panel_explorer_available_width: f32,
     panel_explorer_collapsed: bool,
     panel_explorer_drag: Option<(f32, f32)>,
     client: Client,
@@ -354,6 +370,7 @@ impl Workbench {
             panel_host: false,
             panel_document_projection: false,
             panel_explorer_width: 256.,
+            panel_explorer_available_width: 0.,
             panel_explorer_collapsed: false,
             panel_explorer_drag: None,
             client,
@@ -754,7 +771,7 @@ impl Workbench {
         if !self.visible {
             return;
         }
-        if !self.strip
+        if (self.view == View::Files || !self.strip)
             && self.view != View::SourceControl
             && self.status.is_none()
             && !self.tickets.contains_key("status-badge")

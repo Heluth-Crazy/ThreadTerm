@@ -1,9 +1,10 @@
 //! Session-owned right panel tabs. Logical pixel preferences survive viewport changes.
 use super::*;
 use gpui_kit::base::Button;
+use threadterm_mac as mac;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::{cell::Cell, rc::Rc};
+use std::{cell::{Cell, RefCell}, rc::Rc};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Content {
@@ -15,6 +16,14 @@ pub enum Content {
     Browser { service: Option<u16> },
     Terminal { session_id: Option<String> },
     Details,
+}
+
+#[derive(PartialEq)]
+struct TabLayout {
+    width: Pixels,
+    overflow: bool,
+    current: Option<usize>,
+    labels: Vec<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -45,6 +54,9 @@ pub(super) struct SessionContent {
     pub(super) host: super::workbench_surfaces::SurfaceHost,
     #[serde(skip)]
     tabs_scroll: ScrollHandle,
+    // Layout changes can move a selected tab after the original selection event.
+    #[serde(skip)]
+    tab_layout: RefCell<Option<TabLayout>>,
     #[serde(skip)]
     pub(super) external_files: HashMap<String, String>,
 }
@@ -76,6 +88,21 @@ impl SessionContent {
             self.details_return_focus = focus;
         }
         self.select(Content::Details);
+    }
+
+    fn preview_file(&mut self, path: &str, pin: bool, previous_dirty: bool) {
+        let file = Content::File { path: path.to_owned() };
+        if !self.items.contains(&file) {
+            if let Some(previous) = self.preview.take() && !previous_dirty {
+                self.remove(&Content::File { path: previous });
+            }
+            if !pin {
+                self.preview = Some(path.to_owned());
+            }
+        } else if pin && self.preview.as_deref() == Some(path) {
+            self.preview = None;
+        }
+        self.select(file);
     }
 
     fn remove(&mut self, item: &Content) {
@@ -519,23 +546,11 @@ impl Shell {
         };
         let state = self.content.sessions.entry(id).or_default();
         let tab = Content::File { path: path.clone() };
-        if !state.items.contains(&tab) {
-            if let Some(previous) = state.preview.take()
-                && !state
-                    .editor
-                    .as_ref()
-                    .is_some_and(|(wb, _)| wb.read(cx).document_is_dirty(&previous, cx))
-            {
-                state.remove(&Content::File { path: previous });
-            }
-            state.preview = Some(path.clone());
-            state.remove(&Content::Files);
-        }
-        if pin && state.preview.as_ref() == Some(&path) {
-            state.preview = None;
-        }
-        state.document = Some(tab.clone());
-        state.select(tab);
+        let previous_dirty = state.preview.as_ref().is_some_and(|previous| {
+            state.editor.as_ref().is_some_and(|(wb, _)| wb.read(cx).document_is_dirty(previous, cx))
+        });
+        state.preview_file(&path, pin, previous_dirty);
+        state.document = Some(tab);
         state.open = true;
         self.browser_open = false;
         self.details_open = false;
@@ -857,13 +872,32 @@ impl Shell {
         }
     }
 
-    fn panel_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn panel_strip(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
         let state = self.session_content().unwrap();
         let owner = self.active.clone().unwrap();
         let tab_overflow = self.content.tab_overflow.clone();
         let tabs_scroll = state.tabs_scroll.clone();
+        let show_tab_scroll = tab_overflow.get();
+        let layout = TabLayout {
+            width: px(width),
+            overflow: show_tab_scroll,
+            current: state.current,
+            labels: state.items.iter().map(|tab| self.panel_tab_label(tab, cx)).collect(),
+        };
+        let mut previous_layout = state.tab_layout.borrow_mut();
+        if previous_layout.as_ref() != Some(&layout) && let Some(index) = state.current {
+            // Queue before the strip's layout. The handle scrolls with this
+            // frame's child bounds, including the first frame of sheet mode.
+            tabs_scroll.scroll_to_item(index);
+        }
+        let panel_fill = p.inspector;
+        let active_fill = match state.selected() {
+            Some(Content::Files | Content::Search | Content::Review | Content::Details) => panel_fill,
+            Some(Content::Browser { .. }) => p.bg,
+            _ => p.editor,
+        };
         let mut tabs = div()
             .id("content-tabs")
             .accessibility_id("content-tabs")
@@ -897,12 +931,13 @@ impl Shell {
                 s.content.active_tab.focus(w, cx);
                 cx.stop_propagation();
             }));
-        for (index, entry) in state.items.iter().enumerate() {
+        for (index, (entry, label)) in state.items.iter().zip(&layout.labels).enumerate() {
             let active = state.current == Some(index);
             let (select, close, middle, target) =
                 (entry.clone(), entry.clone(), entry.clone(), entry.clone());
             let menu_target = target.clone();
-            let label = self.panel_tab_label(entry, cx);
+            let label = label.clone();
+            let preview = matches!(entry, Content::File { path } if state.preview.as_ref() == Some(path));
             let tip = match entry {
                 Content::File { path } | Content::Diff { path, .. } => path.clone(),
                 Content::Browser { service } => self
@@ -944,7 +979,7 @@ impl Shell {
                 .gap(px(7.))
                 .items_center()
                 .cursor_pointer()
-                .focus_visible(move |b| b.border_2().border_color(p.primary))
+                .focus_visible(move |b| mac::focus_ring(b, p.into()))
                 .tooltip(move |w, cx| crate::tooltip(tip.clone(), w, cx))
                 .child(
                     div()
@@ -955,7 +990,7 @@ impl Shell {
                         .when(!active, |el| el.opacity(0.85))
                         .child(self.panel_tab_icon(entry, cx)),
                 )
-                .child(div().truncate().text_size(px(12.)).child(label))
+                .child(div().min_w_0().truncate().text_size(px(12.)).when(preview, |t| t.italic()).child(label))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |s, event: &MouseDownEvent, w, cx| {
@@ -965,6 +1000,7 @@ impl Shell {
             tabs = tabs.child(
                 div()
                     .id(("panel-tab", index))
+                    .group("panel-tab")
                     .relative()
                     .flex()
                     .items_center()
@@ -972,12 +1008,12 @@ impl Shell {
                     .min_w(px(if active { 104. } else { 76. }))
                     .max_w(px(190.))
                     .h(px(if active { 33. } else { 32. }))
-                    .rounded_t(px(8.))
+                    .rounded_t(px(mac::radius::TAB))
                     .when(active, |t| {
-                        t.bg(p.editor)
+                        t.bg(active_fill)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(tab_foot(true, p.editor))
-                            .child(tab_foot(false, p.editor))
+                            .child(tab_foot(true, active_fill))
+                            .child(tab_foot(false, active_fill))
                     })
                     .when(!active, |t| {
                         t.text_color(p.muted).hover(move |b| b.bg(p.soft))
@@ -1023,19 +1059,11 @@ impl Shell {
                     )
                     .child(select_button)
                     .child(
-                        Button::new(("close-content", index))
-                            .accessibility_label(close_label.clone())
-                            .tooltip(move |w, cx| crate::tooltip(close_label.clone(), w, cx))
+                        mac::icon_button(("close-content", index), close_label, p.into(), crate::icon("x", 12., p.muted))
                             .size(px(22.))
                             .mr(px(2.))
-                            .rounded(px(5.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |b| b.bg(p.fill_hover))
-                            .focus_visible(move |b| b.border_2().border_color(p.primary))
-                            .child(crate::icon("x", 12., p.muted))
+                            .tab_stop(active)
+                            .when(!active, |el| el.invisible().group_hover("panel-tab", |s| s.visible()))
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.close_panel_tab_items(vec![close.clone()], w, cx);
                                 cx.stop_propagation();
@@ -1052,27 +1080,13 @@ impl Shell {
             _ => "Maximize panel",
         };
         let action = |id: &'static str, label: &'static str, glyph: &'static str| {
-            Button::new(id)
+            mac::icon_button(id, label, p.into(), crate::icon(glyph, 14., p.muted))
                 .accessibility_id(id)
-                .accessibility_label(label)
-                .tooltip(move |w, cx| crate::tooltip(label, w, cx))
-                .size(px(26.))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |b| b.bg(p.fill_hover))
-                .focus_visible(move |b| b.border_2().border_color(p.primary))
-                .child(crate::icon(glyph, 14., p.muted))
         };
-        let show_tab_scroll = self.content.tab_overflow.get();
+        *previous_layout = Some(layout);
         let last_tab = state.items.len().saturating_sub(1);
         let count = state.items.len();
-        div()
-            .relative()
-            .child(
-                canvas(
+        let measure_tabs = canvas(
                     move |_, window, _| {
                         let Some(first) = tabs_scroll.bounds_for_item(0) else {
                             return;
@@ -1094,8 +1108,9 @@ impl Shell {
                     |_, _, _, _| {},
                 )
                 .absolute()
-                .size(px(0.)),
-            )
+                .size(px(0.));
+        div()
+            .relative()
             .h(px(39.))
             .pr(px(6.))
             .flex_none()
@@ -1140,6 +1155,7 @@ impl Shell {
                 )
             })
             .child(tabs)
+            .child(measure_tabs)
             .child(
                 action("content-add", plus, "plus")
                     .track_focus(&self.content.add_button)
@@ -1158,6 +1174,7 @@ impl Shell {
 
     pub(super) fn render_content(
         &mut self,
+        width: f32,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1173,7 +1190,7 @@ impl Shell {
                 Some(self.render_panel_terminal(session_id.as_deref(), w, cx))
             }
             Some(_) if self.panel_scope(cx).is_none() => Some(self.folder_prompt(cx)),
-            Some(item) => self.render_workbench_surface(item, w, cx),
+            Some(item) => self.render_workbench_surface(item, width, w, cx),
         }
         .unwrap_or_else(|| {
             div()
@@ -1203,7 +1220,9 @@ impl Shell {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .bg(self.p.editor)
+                // In picture mode the shell supplies the pre-blurred panel backing.
+                // Make only one layer responsible for the inspector material.
+                .when(!self.p.inspector_picture, |pane| pane.bg(self.p.inspector))
                 .border_l_1()
                 .border_color(self.p.border)
                 .child(
@@ -1214,7 +1233,7 @@ impl Shell {
                     .absolute()
                     .inset_0(),
                 )
-                .child(self.panel_strip(cx))
+                .child(self.panel_strip(width, cx))
                 .child(div().flex_1().min_h_0().overflow_hidden().child(body))
                 .when(self.content.menu_open, |el| {
                     el.child(self.tool_chooser(true, cx))
@@ -1231,6 +1250,22 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::{Content, SessionContent, right_panel};
+
+    #[test]
+    fn preview_replacement_keeps_files_pinned_and_dirty_tabs() {
+        let mut state = SessionContent::default();
+        state.select(Content::Files);
+        let file = |path: &str| Content::File { path: path.into() };
+        state.preview_file("readme", false, false);
+        state.preview_file("readme", true, false);
+        state.preview_file("notes", false, false);
+        state.preview_file("readme", false, false);
+        assert_eq!(state.preview.as_deref(), Some("notes"));
+        state.preview_file("next", false, true);
+        state.preview_file("last", false, false);
+        assert_eq!(state.items, [Content::Files, file("readme"), file("notes"), file("last")]);
+        assert_eq!(state.selected(), Some(&file("last")));
+    }
     #[test]
     fn split_width_keeps_chat_visible_and_remembers_unclamped_pixels() {
         let state = SessionContent {

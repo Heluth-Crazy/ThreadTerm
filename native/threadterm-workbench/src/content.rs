@@ -1,7 +1,13 @@
 //! File and diff projections for the session content pane. // ux-w2
 use super::*;
 use crate::git::checkpoint_pair;
-use gpui_kit::assets::IconName as Glyph;
+fn responsive_explorer_width(preferred: f32, available: f32) -> f32 {
+    let preferred = preferred.clamp(160., 560.);
+    if available <= 0. {
+        return preferred;
+    }
+    preferred.min((available * 0.40).max(160.))
+}
 
 impl Workbench {
     pub fn set_navigation_host(&mut self) {
@@ -23,6 +29,10 @@ impl Workbench {
     /// Search or Files tab may follow an already-open document.
     pub fn set_panel_document_projection(&mut self, document: bool) {
         self.panel_document_projection = document;
+    }
+
+    pub fn set_panel_available_width(&mut self, width: f32) {
+        self.panel_explorer_available_width = width;
     }
 
     pub fn content_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -49,8 +59,18 @@ impl Workbench {
         if !self.panel_host {
             return self.content_body(window, cx);
         }
-        if self.panel_document_projection && self.file_is_active() {
-            return self.panel_file_body(window, cx);
+        // A diff is a document projection too. Restricting this to editable
+        // file targets made a retained Search or Files navigator paint behind
+        // a selected diff after navigation or restoration.
+        if self.panel_document_projection {
+            if self.file_is_active() {
+                return self.panel_file_body(window, cx);
+            }
+            return gpui_kit::div()
+                .size_full()
+                .bg(self.theme.background)
+                .child(self.content_body(window, cx))
+                .into_any_element();
         }
         match self.view {
             View::Files => self.files_tree_ui(cx),
@@ -65,29 +85,15 @@ impl Workbench {
             .unwrap_or_else(|| self.detail_ui(cx));
         let p = self.theme.clone();
         let collapsed = self.panel_explorer_collapsed;
-        let width = self.panel_explorer_width.clamp(160., 560.);
+        // The flex document column yields on narrow panels while retaining a
+        // persistent, user-resizable explorer width on larger windows.
+        let width = responsive_explorer_width(
+            self.panel_explorer_width,
+            self.panel_explorer_available_width,
+        );
         let tree = self.files_tree_ui(cx);
         let entity = cx.entity();
-        let toggle = |collapsed: bool| {
-            self.icon(
-                "panel-files-collapse",
-                if collapsed {
-                    Glyph::ChevronLeft
-                } else {
-                    Glyph::ChevronRight
-                },
-                if collapsed {
-                    "Show file explorer"
-                } else {
-                    "Hide file explorer"
-                },
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.panel_explorer_collapsed = !this.panel_explorer_collapsed;
-                this.panel_explorer_drag = None;
-                cx.notify();
-            }))
-        };
+        let resize_explorer = self.t("Resize file explorer", "调整文件资源管理器宽度");
         let mut body = gpui_kit::div()
             .size_full()
             .relative()
@@ -97,7 +103,7 @@ impl Workbench {
                     && event.pressed_button == Some(MouseButton::Left)
                 {
                     this.panel_explorer_width =
-                        (start_width + origin - f32::from(event.position.x)).clamp(160., 560.);
+                        (start_width + f32::from(event.position.x) - origin).clamp(160., 560.);
                     cx.notify();
                 }
             }))
@@ -107,35 +113,36 @@ impl Workbench {
                     this.panel_explorer_drag = None;
                     cx.notify();
                 }),
-            )
-            .child(
-                gpui_kit::div()
-                    .flex_1()
-                    // The normal 540 px panel leaves the document at least
-                    // 256 px beside the 256 px explorer. A sheet may shrink
-                    // below that combined width, so keep the flex item able
-                    // to yield instead of forcing horizontal overflow.
-                    .min_w(px(0.))
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(document),
             );
         if collapsed {
-            body = body.child(
-                gpui_kit::div()
-                    .absolute()
-                    .right(px(6.))
-                    .top(px(6.))
-                    .child(toggle(true)),
-            );
+            body = body.child(document);
         } else {
             let divider_owner = entity.clone();
             body = body
+                // Keep the tree at the Files surface's left edge. A preview
+                // opens beside it, so the row that received the click never
+                // moves under the pointer.
+                .child(
+                    gpui_kit::div()
+                        .w(px(width))
+                        .flex_none()
+                        .min_w(px(160.))
+                        .min_h_0()
+                        .relative()
+                        .overflow_hidden()
+                        .border_r_1()
+                        .border_color(p.border)
+                        .child(tree),
+                )
                 .child(
                     gpui_kit::div()
                         .id("panel-files-divider")
+                        .absolute()
+                        .left(px(width - 4.))
+                        .top_0()
+                        .bottom_0()
                         .role(Role::Splitter)
-                        .aria_label("Resize file explorer")
+                        .aria_label(resize_explorer)
                         .aria_orientation(Orientation::Vertical)
                         .focusable()
                         .tab_stop(true)
@@ -149,51 +156,35 @@ impl Workbench {
                             let origin = f32::from(event.position.x);
                             divider_owner.update(cx, |this, cx| {
                                 this.panel_explorer_drag =
-                                    Some((origin, this.panel_explorer_width));
+                                    Some((origin, width));
                                 cx.notify();
                             });
                         })
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            let delta = match event.keystroke.key.as_str() {
-                                "left" => 16.,
-                                "right" => -16.,
-                                "home" => 256. - this.panel_explorer_width,
-                                "end" => 560. - this.panel_explorer_width,
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                            let next_width = match event.keystroke.key.as_str() {
+                                "left" => width - 16.,
+                                "right" => width + 16.,
+                                "home" => 160.,
+                                "end" => 560.,
                                 _ => return,
                             };
                             this.panel_explorer_width =
-                                (this.panel_explorer_width + delta).clamp(160., 560.);
+                                next_width.clamp(160., 560.);
                             cx.notify();
                             cx.stop_propagation();
                         })),
                 )
                 .child(
                     gpui_kit::div()
-                        .w(px(width))
-                        .min_w(px(160.))
+                        .flex_1()
+                        // The normal 540 px panel leaves the document at
+                        // least 320 px beside the compact explorer. A sheet
+                        // may shrink below that combined width, so keep the
+                        // flex item able to yield instead of forcing overflow.
+                        .min_w(px(0.))
                         .min_h_0()
                         .overflow_hidden()
-                        .border_l_1()
-                        .border_color(p.border)
-                        .flex()
-                        .flex_col()
-                        .child(
-                            gpui_kit::div()
-                                .h(px(30.))
-                                .px(px(6.))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .child(toggle(false)),
-                        )
-                        .child(
-                            gpui_kit::div()
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_hidden()
-                                .child(tree),
-                        ),
+                        .child(document),
                 );
         }
         body.into_any_element()
@@ -303,5 +294,17 @@ impl Workbench {
                 cx,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::responsive_explorer_width;
+
+    #[test]
+    fn explorer_keeps_sixty_percent_for_the_document() {
+        assert_eq!(responsive_explorer_width(256., 540.), 216.);
+        assert_eq!(responsive_explorer_width(560., 540.), 216.);
+        assert_eq!(responsive_explorer_width(560., 1440.), 560.);
     }
 }

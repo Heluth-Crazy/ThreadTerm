@@ -8,6 +8,8 @@ use alacritty_terminal::{
     },
     vte::ansi::{Color, CursorShape, NamedColor, Rgb},
 };
+use gpui_kit::Hsla;
+use threadterm_mac::Tokens;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum TerminalTheme {
@@ -19,7 +21,44 @@ pub enum TerminalTheme {
         foreground: u32,
         cursor: u32,
         ansi: [u32; 16],
+        selection: u32,
+        selection_opacity: u8,
+        chrome: TerminalChrome,
     },
+}
+
+/// Semantic colors for terminal-owned controls. ANSI colors remain isolated
+/// from this chrome so a saved terminal screen cannot affect its footer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalChrome {
+    pub dark: bool,
+    pub footer: u32,
+    pub footer_edge: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub control: u32,
+    pub control_edge: u32,
+    pub control_hover: u32,
+}
+
+impl From<Tokens> for TerminalChrome {
+    fn from(tokens: Tokens) -> Self {
+        let pack = |color: Hsla| {
+            let color = color.to_rgb();
+            let byte = |channel: f32| (channel * 255.).round() as u8;
+            u32::from_be_bytes([0, byte(color.r), byte(color.g), byte(color.b)])
+        };
+        Self {
+            dark: tokens.dark,
+            footer: pack(tokens.raised),
+            footer_edge: pack(tokens.raised.blend(tokens.border)),
+            text: pack(threadterm_mac::label_ink(tokens.text, tokens.raised)),
+            muted: pack(threadterm_mac::label_ink(tokens.muted, tokens.raised)),
+            control: pack(tokens.control),
+            control_edge: pack(tokens.control.blend(tokens.border)),
+            control_hover: pack(tokens.control.blend(tokens.hover)),
+        }
+    }
 }
 
 const DARK: [u32; 16] = [
@@ -51,6 +90,24 @@ impl TerminalTheme {
             Self::Dark => 0x0a84ff,
             Self::Light => 0x007aff,
             Self::Custom { cursor, .. } => cursor,
+        }
+    }
+    pub(crate) fn selection(self) -> (u32, u8) {
+        match self {
+            Self::Dark => (self.cursor(), 35),
+            Self::Light => (self.cursor(), 20),
+            Self::Custom {
+                selection,
+                selection_opacity,
+                ..
+            } => (selection, selection_opacity),
+        }
+    }
+    pub(crate) fn chrome(self) -> TerminalChrome {
+        match self {
+            Self::Dark => Tokens::neutral(true).into(),
+            Self::Light => Tokens::neutral(false).into(),
+            Self::Custom { chrome, .. } => chrome,
         }
     }
     fn indexed(self, index: usize) -> u32 {
@@ -375,6 +432,23 @@ mod tests {
         assert_ne!(ink[0].style.fg, LIGHT[0]); // ANSI black remains legible on the light surface.
         assert_ne!(ink[1].style.fg, ink[0].style.fg);
         assert_eq!(ink[2].style.fg, ink[2].style.bg);
+    }
+
+    #[test]
+    fn custom_theme_keeps_selection_and_footer_roles_independent() {
+        let chrome = Tokens::neutral(true).into();
+        let selection = u32::from_be_bytes([0, 180, 203, 255]);
+        let theme = TerminalTheme::Custom {
+            background: 0,
+            foreground: TerminalTheme::Light.foreground(),
+            cursor: TerminalTheme::Light.cursor(),
+            ansi: [0; 16],
+            selection,
+            selection_opacity: 25,
+            chrome,
+        };
+        assert_eq!(theme.selection(), (selection, 25));
+        assert_eq!(theme.chrome(), chrome);
     }
 
     #[test]

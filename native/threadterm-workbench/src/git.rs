@@ -1,6 +1,92 @@
 use super::*;
 use crate::scm_ui::ScmSurface;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StagedSnapshot {
+    Fingerprint(String),
+    Entries(Vec<(String, Option<String>, String)>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlainCommitDecision {
+    Commit,
+    Refresh,
+}
+
+pub(super) fn staged_snapshot(status: &Status) -> StagedSnapshot {
+    if let Some(fingerprint) = status
+        .selected_commit
+        .as_ref()
+        .and_then(|snapshot| snapshot["indexFingerprint"].as_str())
+        .filter(|value| !value.is_empty())
+    {
+        return StagedSnapshot::Fingerprint(fingerprint.to_owned());
+    }
+    let mut entries = staged_changes(status)
+        .map(|change| {
+            (
+                change.path.clone(),
+                change.original_path.clone(),
+                change.index_status.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    entries.sort();
+    entries.dedup();
+    StagedSnapshot::Entries(entries)
+}
+
+pub(super) fn plain_commit_decision(
+    displayed: &StagedSnapshot,
+    refreshed: &Status,
+) -> PlainCommitDecision {
+    if &staged_snapshot(refreshed) == displayed {
+        PlainCommitDecision::Commit
+    } else {
+        PlainCommitDecision::Refresh
+    }
+}
+
+pub(super) fn selected_commit_guidance(status: &Status, lang: Language) -> Option<&'static str> {
+    let snapshot = status.selected_commit.as_ref()?;
+    if snapshot["supported"] == true {
+        return None;
+    }
+    let reason = snapshot["unsupportedReason"].as_str();
+    Some(match (reason, lang) {
+        (Some("git_unavailable"), Language::Chinese) => {
+            "无法运行 Git。请从 git-scm.com 安装 Git 并确保它在 PATH 中，然后重启 ThreadTerm。"
+        }
+        (Some("git_unavailable"), Language::English) => {
+            "Git could not run. Install Git from git-scm.com and make sure it is on PATH, then restart ThreadTerm."
+        }
+        (Some("git_capability_probe_failed"), Language::Chinese) => {
+            "无法检查 Git 是否支持选择性提交。请检查 Git 是否能正常运行，并确认临时文件夹可写，然后重启 ThreadTerm。"
+        }
+        (Some("git_capability_probe_failed"), Language::English) => {
+            "Git support for selected commits could not be checked. Check that Git runs and the temporary folder is writable, then restart ThreadTerm."
+        }
+        (Some("git_hook_run_unavailable"), Language::Chinese) => {
+            "提交所选文件需要 Git 2.36 或更新版本（支持 git hook run）。请从 git-scm.com 更新 Git，然后重启 ThreadTerm。"
+        }
+        (Some("git_hook_run_unavailable"), Language::English) => {
+            "Committing selected files needs Git 2.36 or newer (git hook run support). Update Git from git-scm.com, then restart ThreadTerm."
+        }
+        (Some("git_ref_transaction_unavailable"), Language::Chinese) => {
+            "当前 Git 不支持选择性提交所需的引用事务。请从 git-scm.com 更新 Git，然后重启 ThreadTerm。"
+        }
+        (Some("git_ref_transaction_unavailable"), Language::English) => {
+            "This Git does not support the reference transactions needed for selected commits. Update Git from git-scm.com, then restart ThreadTerm."
+        }
+        (_, Language::Chinese) => {
+            "选择性提交不可用。请更新 Git 并重启 ThreadTerm；如果仍有问题，请在报告中附上提示中的诊断代码。"
+        }
+        (_, Language::English) => {
+            "Selected commits are unavailable. Update Git and restart ThreadTerm; if the problem persists, include the diagnostic code from the tooltip in your report."
+        }
+    })
+}
+
 /// Reconstructs the complete HEAD -> working-tree pair from the two views the
 /// runtime intentionally exposes: HEAD -> index and index -> working tree.
 /// This is also used by the review sidebar so its counts and opened diff share
@@ -397,25 +483,56 @@ impl Workbench {
         let Some(status) = &self.status else {
             return;
         };
-        let Some(mut payload) = selected_commit_payload(status, None, &message) else {
-            self.issue = Some(
-                self.t(
-                    "Verified commits are not available for this repository.",
-                    "此仓库无法进行已验证提交。",
-                )
-                .into(),
-            );
-            cx.notify();
+        if staged_changes(status).next().is_none() {
             return;
-        };
-        payload["operationId"] = json!(uuid::Uuid::new_v4().to_string());
+        }
+        let displayed = staged_snapshot(status);
+        let client = self.client.clone();
+        let scope = self.scope.clone();
+        let status_params = scope.params(json!({}));
+        let commit_params = scope.params(json!({
+            "message": message,
+            "operationId": uuid::Uuid::new_v4().to_string()
+        }));
         self.busy = true;
         self.issue = None;
         self.request(
             "mutation",
-            self.client
-                .request("git.commit.selected", self.scope.params(payload)),
-            move |this, _: Value, cx| {
+            async move {
+                let refreshed: Status = client.call("git.status", status_params).await?;
+                if plain_commit_decision(&displayed, &refreshed) == PlainCommitDecision::Refresh {
+                    return Ok::<_, anyhow::Error>((refreshed, None));
+                }
+                let committed = client
+                    .request("git.commit", commit_params)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                Ok::<_, anyhow::Error>((refreshed, Some(committed)))
+            },
+            move |this, refreshed, cx| {
+                let (refreshed, committed): (Status, Option<Value>) = refreshed;
+                if committed.is_none() {
+                    let (staged, changes, untracked) = status_selection_paths(&refreshed);
+                    this.scm
+                        .selected_staged
+                        .retain(|path| staged.contains(path));
+                    this.scm
+                        .selected_changes
+                        .retain(|path| changes.contains(path));
+                    this.scm
+                        .selected_untracked
+                        .retain(|path| untracked.contains(path));
+                    this.status = Some(refreshed);
+                    this.status_fresh = true;
+                    this.issue = Some(
+                        this.t(
+                            "The staged list changed. Review the refreshed files and retry.",
+                            "暂存清单已变更，请核对刷新后的文件并重试。",
+                        )
+                        .into(),
+                    );
+                    return;
+                }
                 this.scm.selected_staged.clear();
                 this.reset_message(cx);
                 this.branches = None;

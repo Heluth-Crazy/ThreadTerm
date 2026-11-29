@@ -21,6 +21,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
+use threadterm_mac as mac;
 
 use crate::palette::Palette;
 
@@ -82,7 +83,7 @@ const ISSUE_PICKER_SCRIPT: &str = r#"(() => {
     return parts.join(' > ');
   };
   const highlight = document.createElement('div');
-  highlight.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;border:2px solid #0a84ff;background:rgba(10,132,255,.13);display:none';
+  highlight.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;box-sizing:border-box;border:2px solid ACCENT_RGB;background:ACCENT_RGB21;display:none';
   document.documentElement.appendChild(highlight);
   let dragStart = null;
   const clear = () => { document.removeEventListener('mousemove', move, true); document.removeEventListener('click', pick, true); document.removeEventListener('mousedown', beginArea, true); document.removeEventListener('mouseup', finishArea, true); document.removeEventListener('keydown', cancel, true); highlight.remove(); delete window[key]; };
@@ -180,6 +181,8 @@ pub struct Browser {
     /// Text for the address field, applied while drawing (setting it needs the window); the placeholder after a
     /// language change, likewise.
     address_text: Option<String>,
+    address_hovered: bool,
+    address_hover_transition: usize,
     relabel: bool,
     #[cfg(windows)]
     page: Rc<RefCell<Option<wry::WebView>>>,
@@ -191,7 +194,7 @@ pub struct Browser {
     favicon: Option<Arc<Image>>,
     favicon_generation: u64,
     /// Shell-provided provenance for the page currently open in this session.
-    source: String,
+    source: (String, String),
     feedback_target: Option<IssueTarget>,
     feedback_screenshot: Option<String>,
     feedback_capture_error: Option<String>,
@@ -207,6 +210,7 @@ pub struct Browser {
     can_back: bool,
     can_forward: bool,
     error: Option<String>,
+    error_details: bool,
     recent: Vec<Recent>,
     servers: Vec<String>,
     /// The panel shows the browser; something of the shell's covers it.
@@ -261,6 +265,9 @@ impl Browser {
                 }
             },
         );
+        let address_focus = address.read(cx).focus_handle(cx);
+        cx.on_focus(&address_focus, window, |_, _, cx| cx.notify()).detach();
+        cx.on_blur(&address_focus, window, |_, _, cx| cx.notify()).detach();
         let (events, mut rx) = unbounded();
         let pump = cx.spawn(async move |this, cx| {
             while let Some(event) = rx.next().await {
@@ -274,6 +281,8 @@ impl Browser {
             feedback_input,
             issue_focus: cx.focus_handle(),
             address_text: None,
+            address_hovered: false,
+            address_hover_transition: 0,
             relabel: false,
             #[cfg(windows)]
             page: Rc::new(RefCell::new(None)),
@@ -283,7 +292,7 @@ impl Browser {
             title: String::new(),
             favicon: None,
             favicon_generation: 0,
-            source: String::new(),
+            source: Default::default(),
             feedback_target: None,
             feedback_screenshot: None,
             feedback_capture_error: None,
@@ -299,6 +308,7 @@ impl Browser {
             can_back: false,
             can_forward: false,
             error: None,
+            error_details: false,
             recent: load_recent(profile_root.as_deref()),
             profile_root,
             #[cfg(windows)]
@@ -341,7 +351,7 @@ impl Browser {
 
     /// Refreshes the compact provenance line after session, branch, or project
     /// metadata changes. The WebView itself is deliberately untouched.
-    pub fn set_source(&mut self, source: String, cx: &mut Context<Self>) {
+    pub fn set_source(&mut self, source: (String, String), cx: &mut Context<Self>) {
         if self.source != source {
             self.source = source;
             cx.notify();
@@ -487,6 +497,7 @@ impl Browser {
 
     pub fn navigate(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
+        self.error_details = false;
         self.url = Some(url.clone());
         self.address_text = Some(url.clone());
         self.loading = true;
@@ -895,7 +906,8 @@ impl Browser {
         self.issue_picker_armed = true;
         #[cfg(windows)]
         if let Some(page) = self.page.borrow().as_ref() {
-            let _ = page.evaluate_script(ISSUE_PICKER_SCRIPT);
+            let accent = format!("#{:06x}", crate::palette::packed(self.p.primary));
+            let _ = page.evaluate_script(&ISSUE_PICKER_SCRIPT.replace("ACCENT_RGB", &accent));
             if window.is_window_active() {
                 let _ = page.focus();
             }
@@ -997,28 +1009,17 @@ impl Browser {
         enabled: bool,
         cx: &mut Context<Self>,
     ) -> Button {
-        Button::new(id)
+        // A WebView2 child covers a floating tooltip. Use the shared button state
+        // and render the delayed tip in the reserved chrome row.
+        mac::style_button(Button::new(id), self.p.into(), mac::ButtonKind::Ghost)
             .w(px(28.))
-            .h(px(26.))
             .p_0()
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.hover_tool(label, *hovered, cx)))
             .accessibility_id(format!("browser-{id}"))
             .accessibility_label(label)
-            .flex().items_center().justify_center().rounded(px(6.))
             .disabled(!enabled)
-            .cursor_pointer()
-            .hover(move |s| s.bg(self.p.fill_hover))
-            .active(move |s| s.bg(self.p.fill_selected))
-            .focus_visible(move |s| s.border_2().border_color(self.p.primary))
-            .child(crate::icon(
-                name,
-                15.,
-                if enabled {
-                    self.p.muted
-                } else {
-                    self.p.faint.opacity(0.6)
-                },
-            ))
+            .styles(|s| s.disabled(|s| s.opacity(0.45)))
+            .child(crate::icon(name, 15., self.p.muted))
     }
 
     fn row(
@@ -1031,19 +1032,9 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.p;
-        div()
-            .id(id.clone())
+        mac::list_row(id.clone(), p.into(), false)
             .accessibility_id(format!("browser-{id}"))
-            .role(Role::Button)
-            .flex_none()
-            .h(px(30.))
-            .px(px(8.))
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .cursor_pointer()
-            .hover(move |s| s.bg(p.fill_hover))
+            .aria_label(format!("{title} {detail}"))
             .on_click(
                 cx.listener(move |this, _, window, cx| this.navigate(url.clone(), window, cx)),
             )
@@ -1076,7 +1067,7 @@ impl Browser {
                 .pb(px(4.))
                 .text_size(px(11.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.faint)
+                .text_color(p.muted)
                 .child(text)
         };
         let servers: Vec<AnyElement> = self
@@ -1218,14 +1209,85 @@ impl Render for Browser {
             .as_deref()
             .is_some_and(|u| u.starts_with("https://"));
         let has_page = self.url.is_some();
+        let tokens = p.into();
+        let address_fill = p.bg.alpha(1.).blend(p.sidebar.alpha(0.55));
+        let display_url = self.url.as_deref().filter(|url| {
+            !editing && self.address.read(cx).value().as_ref() == *url
+        });
+        let hover_fill = (!editing && self.address_hover_transition != 0).then(|| {
+            let hovered = self.address_hovered;
+            mac::omnibox(tokens)
+                .absolute()
+                .inset_0()
+                .border_0()
+                .with_animation(
+                    ("address-hover", self.address_hover_transition),
+                    Animation::new(Duration::from_millis(120)),
+                    move |field, progress| {
+                        let amount = if hovered { progress } else { 1. - progress };
+                        field.bg(p.fill_hover.opacity(amount))
+                    },
+                )
+        });
+        let address = mac::omnibox(tokens)
+            .id("browser-omnibox")
+            .relative()
+            .flex_1()
+            .bg(if editing { p.bg.alpha(1.) } else { address_fill })
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.address_hovered != *hovered {
+                    this.address_hovered = *hovered;
+                    this.address_hover_transition += 1;
+                    cx.notify();
+                }
+            }))
+            .when(editing && window.last_input_was_keyboard(), |field| {
+                mac::focus_ring(field, tokens)
+            })
+            .gap(px(6.))
+            .children(hover_fill)
+            .child(crate::icon(if secure { "lock" } else { "globe" }, 14., p.muted))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.))
+                    .child(
+                        div().when(display_url.is_some(), |input| input.opacity(0.)).child(
+                            Input::new(&self.address)
+                                .accessibility_id("browser-address")
+                                .appearance(false)
+                                .bordered(false)
+                                .focus_bordered(false)
+                                .px_0()
+                                .aria_label(if zh { "地址" } else { "Address" }),
+                        ),
+                    )
+                    .when_some(display_url, |el, url| {
+                        let runs = url::Url::parse(url)
+                            .ok()
+                            .filter(|parsed| parsed.as_str() == url)
+                            .map(|parsed| {
+                                let start = parsed[..url::Position::BeforeHost].len();
+                                let end = parsed[..url::Position::AfterPort].len();
+                                (start..end, HighlightStyle { color: Some(p.text), ..Default::default() })
+                            });
+                        el.child(
+                            div().absolute().inset_0().flex().items_center().overflow_hidden()
+                                .text_color(p.muted).child(div().truncate()
+                                    .child(StyledText::new(url.to_owned()).with_highlights(runs))),
+                        )
+                    }),
+            );
         let toolbar = div()
             .h(px(40.))
             .flex_none()
-            .pl(px(6.))
-            .pr(px(if self.standalone_toolbar { 62. } else { 6. }))
+            .pl(px(8.))
+            .pr(px(if self.standalone_toolbar { 62. } else { 8. }))
             .flex()
             .items_center()
-            .gap(px(2.))
+            .gap(px(4.))
             .border_b_1()
             .border_color(p.border)
             .when(has_page, |this| {
@@ -1268,49 +1330,22 @@ impl Render for Browser {
                     })),
                 )
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(26.))
-                    .mx(px(4.))
-                    .pl(px(4.))
-                    .pr(px(4.))
-                    .rounded(px(7.))
-                    .bg(p.soft)
-                    .when(editing, |field| {
-                        field.border_2().border_color(p.primary).bg(p.bg)
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(crate::icon(if secure { "lock" } else { "globe" }, 12., p.faint).relative().top(px(2.)))
-                    .child(
-                        div().flex_1().min_w_0().text_size(px(12.)).child(
-                            Input::new(&self.address).accessibility_id("browser-address")
-                                .appearance(false)
-                                .bordered(false)
-                                .focus_bordered(false)
-                                .px_0()
-                                .aria_label(if zh { "地址" } else { "Address" }),
-                        ),
-                    ),
-            )
+            .child(address)
             .when(has_page, |this| {
                 this.when(self.feedback_enabled, |this| {
+                    let armed = self.issue_picker_armed;
                     this.child(
-                        Button::new("browser-issue")
+                        mac::style_button(
+                            Button::new("browser-issue"),
+                            tokens,
+                            if armed { mac::ButtonKind::Primary } else { mac::ButtonKind::Ghost },
+                        )
                             .accessibility_id("browser-issue")
                             .track_focus(&self.issue_focus)
                             .flex().items_center().gap(px(6.)).text_size(px(12.))
                             .accessibility_label(if zh { "指出问题" } else { "Report issue" })
-                            .h(px(26.))
-                            .px(px(8.))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.fill_hover))
-                            .active(move |s| s.bg(p.fill_selected))
-                            .focus_visible(move |s| s.border_2().border_color(p.primary))
-                            .child(crate::icon("message-square", 14., p.muted).relative().top(px(0.5)))
+                            .aria_selected(armed)
+                            .child(crate::icon("message-square", 14., if armed { p.on_accent } else { p.muted }))
                             .child(if zh { "指出问题" } else { "Report issue" })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.start_issue_picker(window, cx)
@@ -1363,13 +1398,18 @@ impl Render for Browser {
             .when(self.loading && has_page, |this| {
                 this.bg(p.primary.opacity(0.7))
             });
-        let source = (!self.source.is_empty()).then(|| {
+        let context_label = if self.issue_picker_armed {
+            if zh { "选择页面元素，或拖动选择区域 · Esc 取消" } else { "Pick an element or drag to select an area · Esc to cancel" }
+        } else {
+            &self.source.0
+        };
+        let source = (!context_label.is_empty()).then(|| {
             div()
                 .id("browser-source")
                 .accessibility_id("browser-source")
                 .role(Role::Label)
-                .aria_label(self.source.clone())
-                .h(px(24.))
+                .aria_label(context_label.to_owned())
+                .h(px(20.))
                 .flex_none()
                 .px(px(12.))
                 .flex()
@@ -1380,7 +1420,7 @@ impl Render for Browser {
                 .text_size(px(11.))
                 .text_color(p.muted)
                 .truncate()
-                .child(self.source.clone())
+                .child(context_label.to_owned())
         });
         // The WebView2 page is a child HWND and would cover a normal GPUI tooltip. Reserving this
         // row keeps the delayed tip below the chrome and outside the page's canvas bounds.
@@ -1398,7 +1438,7 @@ impl Render for Browser {
                 .border_b_1()
                 .border_color(p.border)
                 .bg(p.bg)
-                .child(crate::tooltip(text, window, cx))
+                .child(mac::tooltip(tokens).child(text))
         });
         // Keep the full WebView visible until CapturePreview finishes. The card
         // occupies its own row below the child HWND and cannot obscure it.
@@ -1445,6 +1485,9 @@ impl Render for Browser {
                         cx.stop_propagation();
                     }))
                     .child(
+                        div().text_size(px(11.)).text_color(p.muted).child(self.source.1.clone()),
+                    )
+                    .child(
                         div()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -1488,38 +1531,15 @@ impl Render for Browser {
                             .justify_end()
                             .gap(px(8.))
                             .child(
-                                Button::new("browser-feedback-cancel")
+                                mac::button("browser-feedback-cancel", if zh { "取消" } else { "Cancel" }, tokens, mac::ButtonKind::Default)
                                     .accessibility_id("browser-feedback-cancel")
-                                    .accessibility_label(if zh { "取消" } else { "Cancel" })
-                                    .h(px(26.))
-                                    .px(px(8.))
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(p.fill_hover))
-                                    .active(move |s| s.bg(p.fill_selected))
-                                    .focus_visible(move |s| s.border_2().border_color(p.primary))
-                                    .child(if zh { "取消" } else { "Cancel" })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.cancel_feedback(window, cx)
                                     })),
                             )
                             .child(
-                                Button::new("browser-feedback-add")
+                                mac::button("browser-feedback-add", if zh { "加入草稿" } else { "Add to draft" }, tokens, mac::ButtonKind::Primary)
                                     .accessibility_id("browser-feedback-add")
-                                    .accessibility_label(if zh {
-                                        "加入草稿"
-                                    } else {
-                                        "Add to draft"
-                                    })
-                                    .h(px(26.))
-                                    .px(px(8.))
-                                    .rounded(px(6.))
-                                    .bg(p.primary)
-                                    .text_color(p.bg)
-                                    .cursor_pointer()
-                                    .active(move |s| s.bg(p.primary.opacity(0.8)))
-                                    .focus_visible(move |s| s.border_2().border_color(p.primary))
-                                    .child(if zh { "加入草稿" } else { "Add to draft" })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_feedback(window, cx)
                                     })),
@@ -1544,7 +1564,11 @@ impl Render for Browser {
                 } else {
                     "The page could not open"
                 })
-                .child(div().text_color(p.faint).child(error))
+                .child(if zh { "请检查网址并刷新页面。" } else { "Check the address and reload the page." })
+                .child(mac::button("browser-error-details", if zh { "详情" } else { "Details" }, tokens, mac::ButtonKind::Ghost)
+                    .aria_expanded(self.error_details)
+                    .on_click(cx.listener(|this, _, _, cx| { this.error_details = !this.error_details; cx.notify(); })))
+                .when(self.error_details, |el| el.child(div().text_color(p.muted).child(error)))
                 .into_any_element()
         } else if !has_page {
             self.start_view(cx)
@@ -1660,9 +1684,7 @@ pub fn normalize(text: &str) -> Option<String> {
 }
 
 fn placeholder(zh: bool) -> &'static str {
-    // The desktop omnibox is intentionally unlabeled in its empty state. Its accessible name is “地址”.
-    let _ = zh;
-    ""
+    if zh { "输入网址或搜索" } else { "Enter an address or search" }
 }
 
 fn host(url: &str) -> String {

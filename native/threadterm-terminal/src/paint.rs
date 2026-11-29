@@ -73,7 +73,8 @@ impl TerminalView {
                     w.paint_quad(fill(area, rgb(r.style.bg)))
                 }
                 if r.style.selected {
-                    w.paint_quad(fill(area, color.opacity(if focused { 0.35 } else { 0.20 })))
+                    let (selection, opacity) = self.theme.selection();
+                    w.paint_quad(fill(area, rgb(selection).opacity(opacity as f32 / 100.)))
                 }
                 for (enabled, y) in [
                     (r.style.flags.intersects(Flags::ALL_UNDERLINES), h - px(2.)),

@@ -3,7 +3,10 @@ mod verification;
 
 use crate::{
     Language, Scope, WorkbenchTheme,
-    git::{branch_pair, commit_snapshot, selected_commit_payload, staged_changes},
+    git::{
+        PlainCommitDecision, branch_pair, commit_snapshot, plain_commit_decision,
+        selected_commit_guidance, selected_commit_payload, staged_changes, staged_snapshot,
+    },
     icons::optical::file_row_icon,
     model::{Change, Group, Pair, Review, ReviewFiles, Status},
 };
@@ -12,7 +15,7 @@ use gpui_kit::{
     Styled,
     assets::IconName,
     component::{
-        Disableable, Icon, Selectable, Sizable,
+        Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
         input::{InputEvent, Textarea, TextareaState},
         menu::{DropdownMenu, PopupMenuItem},
@@ -23,7 +26,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
 use std::collections::{HashMap, HashSet, VecDeque};
-use threadterm_client::{Client, protocol::{RuntimeEvent, Session}};
+use threadterm_client::{
+    Client,
+    protocol::{RuntimeEvent, Session},
+};
+use threadterm_mac as mac;
 
 /// Covers the tallest supported review viewport plus a small scroll cushion.
 /// Later rows load when they receive pointer or keyboard focus.
@@ -102,6 +109,7 @@ pub struct ReviewView {
     verification: Verification,
     run_entry_id: Option<String>,
     status: Option<Status>,
+    selected_staged: HashSet<String>,
     status_fresh: bool,
     status_refresh_failed: bool,
     review: Option<Review>,
@@ -125,6 +133,7 @@ pub struct ReviewView {
     clear_message: Option<(String, u64)>,
     message_revision: u64,
     active_row: usize,
+    active_group: Group,
     row_scroll: ScrollHandle,
     focus: FocusHandle,
     busy: bool,
@@ -178,6 +187,7 @@ impl ReviewView {
             verification: Verification::default(),
             run_entry_id: None,
             status: None,
+            selected_staged: HashSet::new(),
             status_fresh: false,
             status_refresh_failed: false,
             review: None,
@@ -197,6 +207,7 @@ impl ReviewView {
             clear_message: None,
             message_revision: 0,
             active_row: 0,
+            active_group: Group::Changes,
             row_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             busy: false,
@@ -220,6 +231,7 @@ impl ReviewView {
         self.session_id = next;
         self.tickets.clear();
         self.status = None;
+        self.selected_staged.clear();
         self.status_fresh = false;
         self.status_refresh_failed = false;
         self.review = None;
@@ -256,6 +268,7 @@ impl ReviewView {
         self.busy = false;
         self.status_fresh = false;
         self.status_refresh_failed = false;
+        self.selected_staged.clear();
         self.refresh(cx);
     }
 
@@ -283,8 +296,11 @@ impl ReviewView {
         // the worktree and can be on screen in a different conversation.
         let verification_update = run.is_some_and(|(session, project_root)| {
             session.project_id.as_deref() == Some(&self.scope.project_id)
-                && verification::directory_key(session.worktree_path.as_deref().unwrap_or(project_root))
-                    == verification::directory_key(self.scope.worktree_path.as_deref().unwrap_or(project_root))
+                && verification::directory_key(
+                    session.worktree_path.as_deref().unwrap_or(project_root),
+                ) == verification::directory_key(
+                    self.scope.worktree_path.as_deref().unwrap_or(project_root),
+                )
         });
         if session_update || git_update || verification_update {
             self.refresh(cx);
@@ -374,13 +390,18 @@ impl ReviewView {
     }
 
     fn set_error(&mut self, detail: String) {
-        self.error = Some(match compact_git_error(&detail) {
-            Some(summary) => GitError { summary, detail },
-            None => GitError {
-                summary: detail,
-                detail: String::new(),
-            },
-        });
+        let summary = if detail.contains("file_too_large") {
+            self.t(
+                "This file is too large to compare here. Open it in the editor to inspect it.",
+                "文件过大，无法在此比较。请在编辑器中打开文件查看。",
+            )
+            .to_owned()
+        } else if self.lang == Language::Chinese {
+            "Git 操作失败。请查看详情并重试。".to_owned()
+        } else {
+            compact_git_error(&detail).unwrap_or_else(|| "Git operation failed. See Details and retry.".to_owned())
+        };
+        self.error = Some(GitError { summary, detail });
         self.show_details = false;
     }
 
@@ -402,6 +423,9 @@ impl ReviewView {
                     return;
                 }
                 this.tickets.remove(&key);
+                if key == "commit-all" {
+                    this.busy = false;
+                }
                 match result {
                     Ok(value) => apply(this, value, cx),
                     Err(error) => match key.as_str() {
@@ -428,6 +452,18 @@ impl ReviewView {
                             this.session_files = Some(ReviewFiles { files: Vec::new() });
                             this.session_files_failed = true;
                             this.set_error(error.to_string());
+                        }
+                        "commit-all" => {
+                            this.error = Some(GitError {
+                                summary: this
+                                    .t(
+                                        "The staged list could not be refreshed. Retry before committing.",
+                                        "暂存清单未能刷新；请重试后再提交。",
+                                    )
+                                    .into(),
+                                detail: error.to_string(),
+                            });
+                            this.show_details = false;
                         }
                         _ => this.set_error(error.to_string()),
                     },
@@ -535,6 +571,11 @@ impl ReviewView {
                             .chain(change.original_path.iter().cloned())
                     })
                     .collect();
+                let staged = staged_changes(&status)
+                    .map(|change| change.path.as_str())
+                    .collect::<HashSet<_>>();
+                this.selected_staged
+                    .retain(|path| staged.contains(path.as_str()));
                 this.status = Some(status);
                 this.status_fresh = true;
                 this.status_refresh_failed = false;
@@ -784,7 +825,16 @@ impl ReviewView {
             self.status
                 .as_ref()
                 .and_then(|status| status.changes.get(self.active_row))
-                .map(|change| (change.path.clone(), "working-tree".into()))
+                .map(|change| {
+                    (
+                        change.path.clone(),
+                        if self.active_group == Group::Staged {
+                            "staged".into()
+                        } else {
+                            "unstaged".into()
+                        },
+                    )
+                })
         } else {
             self.range_for(self.selected_scope).and_then(|range| {
                 let file = self
@@ -862,19 +912,30 @@ impl ReviewView {
         let Some(status) = self.status.as_ref() else {
             return;
         };
-        let Some((method, mut payload)) = commit_request(status, &message) else {
-            if !staged_names(Some(status)).is_empty() {
-                self.error = Some(GitError {
-                    summary: self
-                        .t(
-                            "The staged contents cannot be verified. Refresh with the current runtime before committing.",
-                            "无法核验已暂存内容；请使用当前运行时刷新后再提交。",
+        if self.selected_staged.is_empty() {
+            self.commit_all_staged(draft, message, cx);
+            return;
+        }
+        let Some((method, mut payload)) =
+            commit_request(status, Some(&self.selected_staged), &message)
+        else {
+            self.error = Some(GitError {
+                summary: selected_commit_guidance(status, self.lang)
+                    .unwrap_or_else(|| {
+                        self.t(
+                            "Selected commits are unavailable for this repository.",
+                            "此仓库无法提交所选文件。",
                         )
-                        .into(),
-                    detail: String::new(),
-                });
-                cx.notify();
-            }
+                    })
+                    .into(),
+                detail: status
+                    .selected_commit
+                    .as_ref()
+                    .and_then(|snapshot| snapshot["unsupportedReason"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+            });
+            cx.notify();
             return;
         };
         let submitted_revision = self.message_revision;
@@ -884,8 +945,65 @@ impl ReviewView {
             method,
             self.params(payload),
             move |this, _, cx| {
+                this.selected_staged.clear();
                 this.clear_message = Some((submitted, submitted_revision));
                 this.refresh(cx);
+            },
+            cx,
+        );
+    }
+
+    fn commit_all_staged(&mut self, draft: String, message: String, cx: &mut Context<Self>) {
+        let Some(status) = self.status.as_ref() else {
+            return;
+        };
+        if staged_changes(status).next().is_none() {
+            return;
+        }
+        let displayed = staged_snapshot(status);
+        let status_params = self.params(json!({}));
+        let commit_params = self.params(json!({
+            "message": message,
+            "operationId": uuid::Uuid::new_v4().to_string()
+        }));
+        let submitted_revision = self.message_revision;
+        self.busy = true;
+        self.error = None;
+        self.request(
+            "commit-all",
+            "git.status",
+            status_params,
+            move |this, refreshed: Status, cx| {
+                if plain_commit_decision(&displayed, &refreshed) == PlainCommitDecision::Refresh {
+                    let staged = staged_changes(&refreshed)
+                        .map(|change| change.path.as_str())
+                        .collect::<HashSet<_>>();
+                    this.selected_staged
+                        .retain(|path| staged.contains(path.as_str()));
+                    this.status = Some(refreshed);
+                    this.status_fresh = true;
+                    this.error = Some(GitError {
+                        summary: this
+                            .t(
+                                "The staged list changed. Review the refreshed files and retry.",
+                                "暂存清单已变更，请核对刷新后的文件并重试。",
+                            )
+                            .into(),
+                        detail: String::new(),
+                    });
+                    return;
+                }
+                let submitted = draft;
+                this.mutation(
+                    "git.commit",
+                    commit_params,
+                    move |this, _, cx| {
+                        this.selected_staged.clear();
+                        this.clear_message = Some((submitted, submitted_revision));
+                        this.refresh(cx);
+                    },
+                    cx,
+                );
             },
             cx,
         );
@@ -928,20 +1046,12 @@ impl ReviewView {
         cx.notify();
     }
 
-    fn row(&self, id: String, active: bool) -> Button {
-        let selected = self.theme.selected;
+    fn row(&self, id: String, active: bool) -> Stateful<Div> {
         let id = SharedString::from(id);
-        Button::new(id.clone())
+        mac::list_row(id.clone(), (&self.theme).into(), active)
             .accessibility_id(id)
-            .ghost()
-            .small()
             .w_full()
-            .min_h(px(28.))
-            .px(px(6.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .selected(active)
-            .when(active, move |row| row.bg(selected))
+            .h(px(26.))
     }
 
     fn file_label(&self, path: &str, window: &Window) -> Div {
@@ -967,7 +1077,7 @@ impl ReviewView {
         partial: bool,
         enabled: bool,
         cx: &mut Context<Self>,
-    ) -> Button {
+    ) -> gpui_kit::base::Button {
         let id = SharedString::from(format!("review-stage/{path}"));
         let action = if !enabled {
             format!("{} {path}", self.t("Resolve conflict", "解决冲突"))
@@ -976,25 +1086,64 @@ impl ReviewView {
         } else {
             format!("{} {path}", self.t("Stage", "暂存"))
         };
-        Button::new(id.clone())
-            .accessibility_id(id)
-            .accessibility_label(action)
-            .ghost()
-            .small()
-            .label(if !enabled {
-                self.t("Conflict", "冲突")
-            } else if partial {
-                self.t("Partially staged", "部分暂存")
-            } else if staged {
-                self.t("Staged", "已暂存")
-            } else {
-                self.t("Stage", "暂存")
-            })
-            .disabled(self.busy || !self.status_fresh || !enabled)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.stage(path.clone(), staged, cx);
-            }))
+        let icon = if !enabled {
+            IconName::X
+        } else if staged {
+            IconName::Minus
+        } else {
+            IconName::Plus
+        };
+        let tooltip = if partial {
+            format!("{} · {action}", self.t("Partially staged", "部分暂存"))
+        } else {
+            action.clone()
+        };
+        mac::icon_button(
+            id.clone(),
+            tooltip,
+            (&self.theme).into(),
+            Icon::new(icon).with_size(px(14.)),
+        )
+        .accessibility_id(id)
+        .accessibility_label(action)
+        .disabled(self.busy || !self.status_fresh || !enabled)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.stage(path.clone(), staged, cx);
+        }))
+    }
+
+    fn staged_selection_button(
+        &self,
+        path: String,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::base::Button {
+        let id = SharedString::from(format!("review-select/{path}"));
+        let label = format!("{} {path}", self.t("Select for commit", "选择用于提交"));
+        mac::button(
+            id.clone(),
+            if selected { "☑" } else { "☐" },
+            (&self.theme).into(),
+            mac::ButtonKind::Ghost,
+        )
+        .accessibility_id(id)
+        .accessibility_label(label)
+        .role(Role::CheckBox)
+        .aria_toggled(if selected {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .w(px(26.))
+        .px_0()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if !this.selected_staged.remove(&path) {
+                this.selected_staged.insert(path.clone());
+            }
+            cx.stop_propagation();
+            cx.notify();
+        }))
     }
 
     fn counts(&self, added: Option<usize>, removed: Option<usize>, binary: bool) -> Div {
@@ -1053,7 +1202,7 @@ impl ReviewView {
                 let jump_path = path.clone();
                 let row = self
                     .row(format!("review-file/{path}"), index == self.active_row)
-                    .accessibility_label(format!("{} {path}", self.t("Open diff", "打开差异")))
+                    .aria_label(format!("{} {path}", self.t("Open diff", "打开差异")))
                     .child(self.file_label(&path, window))
                     .child(self.counts(file.added, file.removed, file.binary == Some(true)))
                     .child(
@@ -1093,18 +1242,76 @@ impl ReviewView {
             return body
                 .child(self.note(self.t("No changes in the working tree.", "工作区没有改动。")));
         }
-        for (index, change) in status.changes.iter().enumerate() {
-            let path = change.path.clone();
-            let open_path = path.clone();
-            let hover_path = path.clone();
-            let groups = change.groups();
-            let staged = groups.contains(&Group::Staged);
-            let partial = staged && groups.contains(&Group::Changes);
-            let stage_enabled = !groups.contains(&Group::Conflicts);
-            let summary = self.branch_summaries.get(&path);
-            body = body.child(
-                self.row(format!("review-branch/{path}"), index == self.active_row)
-                    .accessibility_label(format!("{} {path}", self.t("Open diff", "打开差异")))
+        for group in [
+            Group::Conflicts,
+            Group::Staged,
+            Group::Changes,
+            Group::Untracked,
+        ] {
+            let members = status
+                .changes
+                .iter()
+                .enumerate()
+                .filter(|(_, change)| change.groups().contains(&group))
+                .collect::<Vec<_>>();
+            if members.is_empty() {
+                continue;
+            }
+            let label = match group {
+                Group::Conflicts => self.t("Merge conflicts", "合并冲突"),
+                Group::Staged => self.t("Staged changes", "已暂存的更改"),
+                Group::Changes => self.t("Changes", "更改"),
+                Group::Untracked => self.t("Untracked", "未跟踪"),
+            };
+            let mut section = div()
+                .id(SharedString::from(format!("review-group/{group:?}")))
+                .role(Role::Group)
+                .aria_label(label)
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(28.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .px(px(6.))
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(div().flex_1().child(label))
+                        .child(
+                            div()
+                                .text_color(self.theme.faint)
+                                .child(members.len().to_string()),
+                        ),
+                );
+            for (index, change) in members {
+                let path = change.path.clone();
+                let open_path = path.clone();
+                let hover_path = path.clone();
+                let groups = change.groups();
+                let staged = group == Group::Staged;
+                let partial = staged && groups.contains(&Group::Changes);
+                let stage_enabled = group != Group::Conflicts;
+                let summary = self.branch_summaries.get(&path);
+                let tone = match change.letter(group) {
+                    "A" | "U" => self.theme.success,
+                    "D" | "!" => self.theme.danger,
+                    _ => self.theme.warning,
+                };
+                let selected = staged && self.selected_staged.contains(&path);
+                let mut row = self
+                    .row(
+                        format!("review-branch/{group:?}/{path}"),
+                        index == self.active_row,
+                    )
+                    .aria_label(format!("{} {path}", self.t("Open diff", "打开差异")));
+                if staged {
+                    row = row.child(self.staged_selection_button(path.clone(), selected, cx));
+                }
+                row = row
                     .child(self.file_label(&path, window))
                     .child(match summary {
                         Some(summary) => {
@@ -1112,7 +1319,14 @@ impl ReviewView {
                         }
                         None => self.counts(None, None, false),
                     })
-                    .child(self.stage_button(path, staged, partial, stage_enabled, cx))
+                    .child(self.stage_button(path.clone(), staged, partial, stage_enabled, cx))
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .text_center()
+                            .text_color(tone)
+                            .child(change.letter(group).to_owned()),
+                    )
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
                             this.queue_branch_path(&hover_path, cx);
@@ -1120,12 +1334,19 @@ impl ReviewView {
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_row = index;
+                        this.active_group = group;
                         cx.emit(ReviewEvent::OpenDiff {
                             path: open_path.clone(),
-                            scope: "working-tree".into(),
+                            scope: if group == Group::Staged {
+                                "staged".into()
+                            } else {
+                                "unstaged".into()
+                            },
                         });
-                    })),
-            );
+                    }));
+                section = section.child(row);
+            }
+            body = body.child(section);
         }
         body
     }
@@ -1165,7 +1386,6 @@ impl Render for ReviewView {
             .overflow_y_scroll()
             .p(px(10.))
             .gap(px(8.))
-            .bg(self.theme.panel)
             .text_color(self.theme.text)
             .font_family(self.theme.ui_font.clone())
             .text_size(px(13.));
@@ -1236,15 +1456,13 @@ impl Render for ReviewView {
                 ),
         );
 
-        let mut tabs = div()
+        let tokens: mac::Tokens = (&self.theme).into();
+        let mut tabs = mac::segment_track(tokens)
             .id("review-scopes")
             .accessibility_id("review-scopes")
             .w_full()
-            .flex()
             .gap(px(2.))
-            .p(px(2.))
-            .rounded(px(7.))
-            .bg(self.theme.hover);
+            .role(Role::TabList);
         for scope in [
             ReviewScope::ThisTurn,
             ReviewScope::ThisSession,
@@ -1278,72 +1496,77 @@ impl Render for ReviewView {
                 count.map_or_else(|| "…".into(), |n| n.to_string())
             };
             let selected = scope == self.selected_scope;
-            let active_background = self.theme.background;
-            let active_text = self.theme.accent;
+            let range_unavailable: SharedString =
+                self.t("Range unavailable", "此范围不可用").into();
             tabs = tabs.child(
-                Button::new(("review-scope", scope_index(scope)))
-                    .accessibility_id(format!("review-scope-{}", scope_name(scope)))
-                    .ghost()
-                    .small()
-                    .flex_1()
-                    .px_0()
-                    .label(format!("{label} {count_label}"))
-                    .when(failed, |button| {
-                        button.tooltip(self.t("Range unavailable", "此范围不可用"))
-                    })
-                    .selected(selected)
-                    .when(selected, move |button| {
-                        button.bg(active_background).text_color(active_text)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_scope(scope, cx))),
+                mac::segment(
+                    ("review-scope", scope_index(scope)),
+                    format!("{label} {count_label}"),
+                    tokens,
+                    selected,
+                )
+                .accessibility_id(format!("review-scope-{}", scope_name(scope)))
+                .role(Role::Tab)
+                .flex_1()
+                .px_0()
+                .when(failed, move |button| {
+                    button.tooltip(move |_, cx| mac::tip(range_unavailable.clone(), tokens, cx))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.select_scope(scope, cx))),
             );
         }
         body = body.child(tabs);
 
-        let verification = match (
-            &self.verification.command,
-            &self.verification.result,
-            &self.verification.time,
-        ) {
-            (Some(command), Some(result), Some(time)) => format!("{command} · {result} · {time}"),
-            _ => self
-                .t("Verification has not been run.", "尚未运行验证。")
-                .into(),
-        };
-        body = body.child(
-            self.note(verification)
-                .id("review-verification")
-                .accessibility_id("review-verification"),
-        );
-        if self.verification.changed_after_run > 0 || self.verification.freshness_unknown {
-            let entry_id = self.run_entry_id.clone();
-            let label = if self.verification.freshness_unknown {
-                self.t(
-                    "Could not confirm changes after verification · Rerun",
-                    "无法确认验证后是否有改动 · 重跑",
-                )
-                .to_owned()
-            } else {
-                format!(
-                    "{} {} {}",
-                    self.t("Changed after run:", "之后又改了"),
-                    self.verification.changed_after_run,
-                    self.t("files · Rerun", "个文件 · 重跑")
-                )
+        let scope_unavailable =
+            checkpoint_scope_unavailable(self.selected_scope, self.review.as_ref());
+        if !scope_unavailable {
+            let verification = match (
+                &self.verification.command,
+                &self.verification.result,
+                &self.verification.time,
+            ) {
+                (Some(command), Some(result), Some(time)) => {
+                    format!("{command} · {result} · {time}")
+                }
+                _ => self
+                    .t("Verification has not been run.", "尚未运行验证。")
+                    .into(),
             };
             body = body.child(
-                Button::new("review-rerun")
-                    .accessibility_id("review-rerun")
-                    .ghost()
-                    .small()
-                    .label(label)
-                    .disabled(entry_id.is_none())
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        if let Some(entry_id) = entry_id.clone() {
-                            cx.emit(ReviewEvent::Rerun { entry_id });
-                        }
-                    })),
+                self.note(verification)
+                    .id("review-verification")
+                    .accessibility_id("review-verification"),
             );
+            if self.verification.changed_after_run > 0 || self.verification.freshness_unknown {
+                let entry_id = self.run_entry_id.clone();
+                let label = if self.verification.freshness_unknown {
+                    self.t(
+                        "Could not confirm changes after verification · Rerun",
+                        "无法确认验证后是否有改动 · 重跑",
+                    )
+                    .to_owned()
+                } else {
+                    format!(
+                        "{} {} {}",
+                        self.t("Changed after run:", "之后又改了"),
+                        self.verification.changed_after_run,
+                        self.t("files · Rerun", "个文件 · 重跑")
+                    )
+                };
+                body = body.child(
+                    Button::new("review-rerun")
+                        .accessibility_id("review-rerun")
+                        .ghost()
+                        .small()
+                        .label(label)
+                        .disabled(entry_id.is_none())
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if let Some(entry_id) = entry_id.clone() {
+                                cx.emit(ReviewEvent::Rerun { entry_id });
+                            }
+                        })),
+                );
+            }
         }
 
         if let Some(error) = self.checkpoint_error.as_ref() {
@@ -1406,7 +1629,7 @@ impl Render for ReviewView {
             );
         }
 
-        if checkpoint_scope_unavailable(self.selected_scope, self.review.as_ref()) {
+        if scope_unavailable {
             body = body.child(self.note(self.t(
                 "Review is unavailable for this session.",
                 "此会话无法审查改动。",
@@ -1439,12 +1662,25 @@ impl Render for ReviewView {
                 );
             }
             let staged_names = staged_names(self.status.as_ref());
+            let selected_commit = !self.selected_staged.is_empty();
+            let included_names = staged_names
+                .iter()
+                .filter(|path| !selected_commit || self.selected_staged.contains(*path))
+                .cloned()
+                .collect::<Vec<_>>();
             let guarded_commit = self.status.as_ref().and_then(commit_snapshot).is_some();
             let commit_label = if staged_names.is_empty() {
                 self.t("No staged files", "没有已暂存文件").to_owned()
-            } else if !guarded_commit {
-                self.t("Cannot verify staged files", "无法核验暂存清单")
+            } else if selected_commit && !guarded_commit {
+                self.t("Selected commit unavailable", "无法提交所选文件")
                     .to_owned()
+            } else if selected_commit {
+                format!(
+                    "{} {} {}",
+                    self.t("Commit", "提交所选的"),
+                    included_names.len(),
+                    self.t("selected files", "个文件")
+                )
             } else {
                 format!(
                     "{} {} {}",
@@ -1454,38 +1690,61 @@ impl Render for ReviewView {
                 )
             };
             let names = if self.lang == Language::Chinese {
-                staged_names.join("、")
+                included_names.join("、")
             } else {
-                staged_names.join(", ")
+                included_names.join(", ")
             };
             let commit_disabled = !commit_action_available(
                 self.selected_scope,
                 self.status_fresh,
                 self.busy,
                 self.status.as_ref(),
+                &self.selected_staged,
                 &self.message.read(cx).value(),
             );
-            let commit_background = self.theme.accent;
-            let disabled_background = self.theme.hover;
-            let disabled_text = self.theme.muted;
+            let selected_guidance = self.status.as_ref().and_then(|status| {
+                selected_commit
+                    .then(|| selected_commit_guidance(status, self.lang))
+                    .flatten()
+            });
+            let selected_tooltip = selected_guidance.map(|guidance| {
+                let diagnostic = self
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.selected_commit.as_ref())
+                    .and_then(|snapshot| snapshot["unsupportedReason"].as_str())
+                    .unwrap_or_default();
+                if diagnostic.is_empty() {
+                    guidance.to_owned()
+                } else {
+                    format!("{guidance} ({diagnostic})")
+                }
+            });
+            let summary: SharedString = if names.is_empty() {
+                self.t("Stage files to commit them.", "暂存文件后即可提交。").into()
+            } else {
+                format!("{} {names}", self.t("Will commit:", "将提交：")).into()
+            };
+            let summary_tooltip = summary.clone();
+            let action = mac::button(
+                "review-commit",
+                commit_label,
+                tokens,
+                mac::ButtonKind::Primary,
+            )
+            .accessibility_id("review-commit")
+            .disabled(commit_disabled)
+            .when_some(selected_tooltip, |button, tooltip| {
+                button.tooltip(move |_, cx| mac::tip(tooltip.clone(), tokens, cx))
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.commit(cx)));
             body = body.child(
-                div()
+                mac::group(tokens)
                     .id("review-commit-box")
                     .accessibility_id("review-commit-box")
                     .mt(px(6.))
                     .p(px(8.))
-                    .flex()
-                    .flex_col()
                     .gap(px(6.))
-                    .rounded(px(9.))
-                    .border_1()
-                    .border_color(self.theme.border)
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(self.theme.muted)
-                            .child(self.t("Commit message", "提交说明")),
-                    )
                     .child(
                         Textarea::new(&self.message)
                             .appearance(false)
@@ -1494,29 +1753,32 @@ impl Render for ReviewView {
                             .aria_label(self.t("Commit message", "提交说明")),
                     )
                     .child(
-                        self.note(if names.is_empty() {
-                            self.t("Stage files to commit them.", "暂存文件后即可提交。")
-                                .to_owned()
-                        } else {
-                            format!("{} {names}", self.t("Will commit:", "将提交："))
-                        })
-                        .id("review-commit-files")
-                        .accessibility_id("review-commit-files"),
+                        div().flex().items_center().gap(px(8.))
+                            .child(
+                                div()
+                                    .id("review-commit-files")
+                                    .accessibility_id("review-commit-files")
+                                    .role(Role::Label)
+                                    .aria_label(summary.clone())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(self.theme.muted)
+                                    .tooltip(move |_, cx| mac::tip(summary_tooltip.clone(), tokens, cx))
+                                    .child(summary),
+                            )
+                            .child(action),
                     )
-                    .child(
-                        Button::new("review-commit")
-                            .accessibility_id("review-commit")
-                            .primary()
-                            .label(commit_label)
-                            .disabled(commit_disabled)
-                            .when(!commit_disabled, move |button| {
-                                button.bg(commit_background).text_color(rgb(0xffffff))
-                            })
-                            .when(commit_disabled, move |button| {
-                                button.bg(disabled_background).text_color(disabled_text)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.commit(cx))),
-                    ),
+                    .when_some(selected_guidance, |group, guidance| {
+                        group.child(
+                            self.note(guidance)
+                                .id("review-selected-commit-guidance")
+                                .accessibility_id("review-selected-commit-guidance")
+                                .role(Role::Label)
+                                .aria_label(guidance),
+                        )
+                    }),
             );
         }
 
@@ -1731,6 +1993,7 @@ fn commit_action_available(
     status_fresh: bool,
     busy: bool,
     status: Option<&Status>,
+    selected_staged: &HashSet<String>,
     message: &str,
 ) -> bool {
     scope == ReviewScope::WorkingTree
@@ -1738,12 +2001,28 @@ fn commit_action_available(
         && !busy
         && !message.trim().is_empty()
         && status.is_some_and(|status| {
-            commit_snapshot(status).is_some() && staged_changes(status).next().is_some()
+            let has_staged = staged_changes(status).next().is_some();
+            has_staged
+                && (selected_staged.is_empty()
+                    || (commit_snapshot(status).is_some()
+                        && staged_changes(status)
+                            .any(|change| selected_staged.contains(&change.path))))
         })
 }
 
-fn commit_request(status: &Status, message: &str) -> Option<(&'static str, Value)> {
-    selected_commit_payload(status, None, message).map(|payload| ("git.commit.selected", payload))
+fn commit_request(
+    status: &Status,
+    selected_staged: Option<&HashSet<String>>,
+    message: &str,
+) -> Option<(&'static str, Value)> {
+    match selected_staged.filter(|selected| !selected.is_empty()) {
+        Some(selected) => selected_commit_payload(status, Some(selected), message)
+            .map(|payload| ("git.commit.selected", payload)),
+        None if staged_changes(status).next().is_some() => {
+            Some(("git.commit", json!({"message": message})))
+        }
+        None => None,
+    }
 }
 
 /// Extracts one actionable Git line while callers retain the original string
@@ -1804,6 +2083,7 @@ mod tests {
     };
     use crate::model::{Pair, Review, Status};
     use serde_json::{Value, json};
+    use std::collections::HashSet;
 
     fn review(checkpoints: Value) -> Review {
         serde_json::from_value(json!({
@@ -1873,7 +2153,8 @@ mod tests {
                 {"path":"working.txt","originalPath":null,"indexStatus":" ","worktreeStatus":"M","untracked":false}
             ]
         })).unwrap();
-        let (method, payload) = commit_request(&status, "message").unwrap();
+        let selected = HashSet::from(["staged.txt".into(), "partial.txt".into()]);
+        let (method, payload) = commit_request(&status, Some(&selected), "message").unwrap();
         assert_eq!(method, "git.commit.selected");
         assert_eq!(payload["selected"].as_array().unwrap().len(), 2);
         assert_eq!(payload["selected"][0]["path"], "staged.txt");
@@ -1892,6 +2173,7 @@ mod tests {
             true,
             false,
             Some(&status),
+            &selected,
             "message"
         ));
         assert!(!commit_action_available(
@@ -1899,6 +2181,7 @@ mod tests {
             false,
             false,
             Some(&status),
+            &selected,
             "message"
         ));
         assert!(!commit_action_available(
@@ -1906,6 +2189,7 @@ mod tests {
             true,
             false,
             Some(&status),
+            &selected,
             "message"
         ));
     }
@@ -1919,7 +2203,8 @@ mod tests {
                 {"path":"staged.txt","originalPath":null,"indexStatus":"A","worktreeStatus":" ","untracked":false}
             ]
         })).unwrap();
-        assert!(commit_request(&status, "message").is_none());
+        let selected = HashSet::from(["staged.txt".into()]);
+        assert!(commit_request(&status, Some(&selected), "message").is_none());
     }
     #[test]
     fn unsupported_selected_commit_falls_back_to_all_staged_commit() {
@@ -1929,8 +2214,18 @@ mod tests {
             "selectedCommit":{"supported":false,"head":{"kind":"unborn","target":"refs/heads/main"}},
             "changes":[{"path":"staged.txt","indexStatus":"A","worktreeStatus":" ","untracked":false}]
         })).unwrap();
-        assert!(commit_request(&status, "message").is_none());
-        assert!(!commit_action_available(ReviewScope::WorkingTree, true, false, Some(&status), "message"));
+        assert_eq!(
+            commit_request(&status, None, "message").unwrap().0,
+            "git.commit"
+        );
+        assert!(commit_action_available(
+            ReviewScope::WorkingTree,
+            true,
+            false,
+            Some(&status),
+            &HashSet::new(),
+            "message"
+        ));
     }
 
     #[test]
@@ -2094,7 +2389,8 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(staged_names(Some(&status)), ["same.txt"]);
-        let (_, payload) = commit_request(&status, "message").unwrap();
+        let selected = HashSet::from(["same.txt".into()]);
+        let (_, payload) = commit_request(&status, Some(&selected), "message").unwrap();
         assert_eq!(payload["selected"].as_array().unwrap().len(), 1);
         assert_eq!(payload["selected"][0]["originalPath"], "old.txt");
     }
@@ -2103,9 +2399,20 @@ mod tests {
         let status: Status = serde_json::from_value(json!({
             "branch":"main", "ahead":0, "behind":0, "selectedCommit":null,
             "changes":[{"path":"a.txt","indexStatus":"M","worktreeStatus":" ","untracked":false}]
-        })).unwrap();
-        assert!(commit_request(&status, "message").is_none());
-        assert!(!commit_action_available(ReviewScope::WorkingTree, true, false, Some(&status), "message"));
+        }))
+        .unwrap();
+        assert_eq!(
+            commit_request(&status, None, "message").unwrap().0,
+            "git.commit"
+        );
+        assert!(commit_action_available(
+            ReviewScope::WorkingTree,
+            true,
+            false,
+            Some(&status),
+            &HashSet::new(),
+            "message"
+        ));
     }
 }
 

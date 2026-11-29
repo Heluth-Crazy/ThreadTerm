@@ -298,8 +298,15 @@ mod tests {
         fs::create_dir(&sibling).unwrap();
         fs::write(worktree.join("changed.txt"), "edited").unwrap();
         fs::write(sibling.join("outside.txt"), "outside").unwrap();
-        let names = ["changed.txt".into(), "../sibling/outside.txt".into(), "missing.txt".into()];
-        assert_eq!(changed_since(&worktree, &names, SystemTime::UNIX_EPOCH), (2, true));
+        let names = [
+            "changed.txt".into(),
+            "../sibling/outside.txt".into(),
+            "missing.txt".into(),
+        ];
+        assert_eq!(
+            changed_since(&worktree, &names, SystemTime::UNIX_EPOCH),
+            (2, true)
+        );
         fs::remove_file(sibling.join("outside.txt")).unwrap();
         fs::remove_file(worktree.join("changed.txt")).unwrap();
         fs::remove_dir(&sibling).unwrap();
