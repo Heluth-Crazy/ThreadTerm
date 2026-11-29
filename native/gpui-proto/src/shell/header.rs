@@ -1,4 +1,5 @@
 use super::*;
+use threadterm_mac as mac;
 
 /// Caption icons use the desktop's 10px coordinate space.
 fn caption_mark(glyph: &'static str, ink: Hsla) -> AnyElement {
@@ -45,37 +46,70 @@ fn caption_mark(glyph: &'static str, ink: Hsla) -> AnyElement {
     .into_any_element()
 }
 
-pub(super) fn caption_controls(p: Palette, window: &Window) -> Div {
-    let control = |id: &'static str, area: WindowControlArea, danger: bool, glyph: &'static str| {
-        div()
-            .id(id)
-            .w(px(46.))
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .window_control_area(area)
-            .hover(move |s| {
-                s.bg(if danger {
-                    rgb(0xe81123).into()
-                } else {
-                    p.fill_hover
-                })
+pub(super) fn caption_controls(p: Palette, zh: bool, radius: f32, window: &Window) -> Div {
+    let t = p.into();
+    let maximized = window.is_maximized();
+    let (minimize, maximize, restore, close) = if zh {
+        ("最小化", "最大化", "还原", "关闭窗口")
+    } else {
+        ("Minimize", "Maximize", "Restore", "Close window")
+    };
+    let control = |id, label, area, glyph: AnyElement| {
+        mac::caption_button(id, label, t, area, radius, glyph)
+            .on_click(move |event, window, _| {
+                if !event.is_keyboard() {
+                    return;
+                }
+                match area {
+                    WindowControlArea::Min => window.minimize_window(),
+                    WindowControlArea::Max => window.zoom_window(),
+                    WindowControlArea::Close => super::frame::close_window(window),
+                    _ => {}
+                }
             })
-            .child(caption_mark(glyph, p.text))
     };
     div()
         .flex_none()
         .h_full()
         .flex()
-        .child(control("min", WindowControlArea::Min, false, "min"))
+        .child(control("min", minimize, WindowControlArea::Min, caption_mark("min", p.text)))
         .child(control(
             "max",
+            if maximized { restore } else { maximize },
             WindowControlArea::Max,
-            false,
-            if window.is_maximized() { "restore" } else { "max" },
+            caption_mark(if maximized { "restore" } else { "max" }, p.text),
         ))
-        .child(control("close", WindowControlArea::Close, true, "close"))
+        .child(control("close", close, WindowControlArea::Close, mac::caption_close_glyph(t).into_any_element()))
+}
+
+struct HeaderTip {
+    shell: WeakEntity<Shell>,
+    title: SharedString,
+    toggle: Option<(usize, &'static str)>,
+    tokens: mac::Tokens,
+}
+
+impl Render for HeaderTip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = self.toggle.and_then(|(index, shortcut)| {
+            let shell = self.shell.upgrade()?;
+            let shell = shell.read(cx);
+            let pressed = match index {
+                0 => shell.overview_visible(),
+                1 => shell.drawer_visible(),
+                _ => shell.panel_open(),
+            };
+            let verb = match (shell.zh, pressed) {
+                (true, true) => "隐藏",
+                (true, false) => "显示",
+                (false, true) => "Hide ",
+                (false, false) => "Show ",
+            };
+            Some(SharedString::from(format!("{verb}{} · {shortcut}", self.title)))
+        }).unwrap_or_else(|| self.title.clone());
+        let below_titlebar = (px(SESSION_HEADER_HEIGHT + 5.) - window.mouse_position().y).max(px(0.));
+        div().pt(below_titlebar).child(mac::tooltip(self.tokens).font(crate::ui_font()).child(text))
+    }
 }
 
 fn live_service_preview_url(session: &Session) -> Option<String> {
@@ -134,11 +168,15 @@ impl Shell {
     pub(super) fn header(
         &self,
         session: Option<&Session>,
+        window: &mut Window,
         cx: &mut Context<Self>,
+        picture: bool,
     ) -> impl IntoElement {
         use gpui_kit::base::Button;
         let p = self.p;
         let zh = self.zh;
+        let t: mac::Tokens = p.into();
+        let shell = cx.weak_entity();
         if self.page == Page::Landing {
             return self.landing_header(cx);
         }
@@ -155,21 +193,29 @@ impl Shell {
                 .map(|room| room.read(cx).title.clone())
         });
         let crumb_button = |id: &'static str, name: String| {
-            Button::new(id)
-                .accessibility_id(id)
-                .accessibility_label(name)
-                .h(px(28.))
+            let weak = shell.clone();
+            let tip = SharedString::from(name.clone());
+            mac::style_button(Button::new(id).accessibility_id(id).accessibility_label(name), t, mac::ButtonKind::Ghost)
+                .h(px(mac::FIELD_HEIGHT))
+                .flex_shrink(1.)
                 .min_w_0()
                 .max_w(px(270.))
                 .px(px(4.))
-                .rounded(px(5.))
-                .flex()
-                .items_center()
+                .justify_start()
                 .gap(px(5.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.fill_hover))
-                .focus_visible(move |s| s.border_2().border_color(p.primary))
+                .text_size(px(14.))
+                .line_height(px(21.))
+                .font_weight(FontWeight::MEDIUM)
+                .tooltip(move |_, cx| cx.new(|_| HeaderTip {
+                    shell: weak.clone(),
+                    title: tip.clone(),
+                    toggle: None,
+                    tokens: t,
+                }).into())
         };
+        let title_bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
+        let crumb_focus = window.use_keyed_state("shell-session-crumb", cx, |_, cx| cx.focus_handle()).read(cx).clone();
+        let crumb_focused = crumb_focus.is_focused(window) && window.last_input_was_keyboard();
         let breadcrumb = div()
             .flex_1()
             .min_w_0()
@@ -187,7 +233,7 @@ impl Shell {
                 row.child(
                     crumb_button("project-crumb", project.name.clone())
                         .text_color(p.muted)
-                        .child(div().truncate().child(project.name.clone()))
+                        .child(div().min_w_0().truncate().line_height(px(21.)).child(project.name.clone()))
                         .on_click(
                             cx.listener(move |s, _, _, cx| s.open_catalogue(target.clone(), cx)),
                         ),
@@ -197,14 +243,27 @@ impl Shell {
             .when_some(title, |row, title| {
                 row.child(
                     crumb_button("session-title", title.clone())
-                        .child(div().truncate().child(title))
-                        .child(crate::icon("chevron-down", 12., p.muted).relative().top(px(1.5)))
-                        .on_click(cx.listener(|s, event: &ClickEvent, _, cx| {
+                        .relative()
+                        .group("shell-session-crumb")
+                        .track_focus(&crumb_focus)
+                        .child(div().min_w_0().truncate().line_height(px(21.)).child(title))
+                        .child(crate::icon("chevron-down", 14., p.muted)
+                            .text_color(if crumb_focused { p.muted } else { transparent_black() })
+                            .group_hover("shell-session-crumb", move |style| style.text_color(p.muted)))
+                        .child({
+                            let measured = title_bounds.clone();
+                            canvas(move |bounds, _, _| measured.set(Some(bounds)), |_, _, _, _| {})
+                                .absolute().inset_0()
+                        })
+                        .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
                             if let Some(id) = s.active.clone() {
                                 if let Some(room) = s.rooms.get(&id) {
                                     room.update(cx, |r, cx| r.toggle_actions(cx));
                                 } else {
-                                    s.open_session_menu(&id, event.position(), cx);
+                                    let at = title_bounds.get().map_or(event.position(), |b| {
+                                        point(b.left(), b.bottom() + px(4.))
+                                    });
+                                    s.open_session_menu(&id, at, cx);
                                 }
                             }
                         }))
@@ -253,58 +312,43 @@ impl Shell {
                 self.panel_open(),
             ),
         ] {
-            let verb = match (zh, pressed) {
-                (true, true) => "隐藏",
-                (true, false) => "显示",
-                (false, true) => "Hide ",
-                (false, false) => "Show ",
-            };
-            let tip = format!("{verb}{label} · {chord}");
+            let weak = shell.clone();
             toggles = toggles.child(
-                Button::new(id)
+                mac::style_button(Button::new(id).accessibility_label(label), t, mac::ButtonKind::Ghost)
                     .accessibility_id(id)
-                    .accessibility_label(label)
-                    .aria_toggled(if pressed {
-                        Toggled::True
-                    } else {
-                        Toggled::False
-                    })
+                    .aria_toggled(if pressed { Toggled::True } else { Toggled::False })
                     .aria_keyshortcuts(chord)
                     .size(px(28.))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(pressed, |b| b.bg(p.fill_selected))
-                    .when(!eligible, |b| b.opacity(0.64))
-                    .tooltip(move |w, cx| crate::tooltip(tip.clone(), w, cx))
-                    .hover(move |b| b.bg(p.fill_hover))
-                    .focus_visible(move |b| b.border_2().border_color(p.primary))
-                    .child(crate::icon(
-                        glyph,
-                        16.,
-                        if pressed { p.text } else { p.muted },
-                    ))
-                    .when(eligible, |b| {
-                        b.cursor_pointer()
-                            .on_click(cx.listener(move |s, _, w, cx| match index {
-                                0 => s.toggle_overview(w, cx),
-                                1 => s.toggle_terminal_drawer(w, cx),
-                                _ => s.toggle_right_panel(w, cx),
-                            }))
-                    }),
+                    .px_0()
+                    .disabled(!eligible)
+                    .styles(|styles| styles.disabled(|button| button.opacity(0.45)))
+                    .when(pressed, |b| b.bg(t.selected))
+                    .hover(move |b| b.bg(if pressed { t.selected } else { t.hover }))
+                    .tooltip(move |_, cx| cx.new(|cx| {
+                        if let Some(shell) = weak.upgrade() {
+                            cx.observe(&shell, |_, _, cx| cx.notify()).detach();
+                        }
+                        HeaderTip { shell: weak.clone(), title: label.into(), toggle: Some((index, chord)), tokens: t }
+                    }).into())
+                    .child(crate::icon(glyph, 16., if pressed { p.text } else { p.muted }))
+                    .on_click(cx.listener(move |s, _, w, cx| match index {
+                        0 => s.toggle_overview(w, cx),
+                        1 => s.toggle_terminal_drawer(w, cx),
+                        _ => s.toggle_right_panel(w, cx),
+                    })),
             );
         }
         div()
             .flex_none()
             .h(px(SESSION_HEADER_HEIGHT))
-            .bg(p.bg)
+            .relative()
+            .when(!picture, |header| header.bg(p.bg))
             .border_b_1()
             .border_color(p.border)
             .pr(px(138.))
             .flex()
             .items_center()
-            .window_control_area(WindowControlArea::Drag)
+            .child(div().absolute().inset_0().window_control_area(WindowControlArea::Drag))
             .child(breadcrumb)
             .child(toggles)
     }

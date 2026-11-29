@@ -1,4 +1,5 @@
 use super::*;
+use threadterm_mac as mac;
 
 /// Per-window workspace pane controls. Pane content remains owned by the shell,
 /// so this lightweight state never renders one chat or terminal entity twice.
@@ -326,9 +327,18 @@ impl Shell {
 
     pub(super) fn tab_bar(&self, room: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
-        // ux2-a: session overview now belongs to the header toggle and chat canvas.
+        let t: mac::Tokens = p.into();
         let count = self.tabs.len().max(1) as f32;
-        let narrow = (room - 24. - 36.) / count < 110.;
+        let available = (room - 84.).max(0.);
+        let tab_width = ((available - 2. * mac::TAB_FOOT) / count).clamp(128., 200.);
+        let scroll_width = (count * tab_width + 2. * mac::TAB_FOOT).min(available);
+        let compact = tab_width < 176.;
+        let close_label = if self.zh {
+            "关闭标签（会话继续运行）"
+        } else {
+            "Close tab (session continues running)"
+        };
+        let scroll = self.panes.tab_scroll.clone();
         let tabs: Vec<AnyElement> = self
             .tabs
             .iter()
@@ -372,24 +382,32 @@ impl Shell {
                     .focusable()
                     .tab_stop(active)
                     .when_some(self.panes.active_tab_focus.as_ref().filter(|_| active), |tab, focus| tab.track_focus(focus))
-                    .focus_visible(move |s| s.border_2().border_color(p.primary))
+                    .focus_visible(move |s| mac::focus_ring(s, t))
+                    .tooltip({
+                        let full_title = title.clone();
+                        let status = status_word.map(|word| word.label(self.zh));
+                        move |window, cx| {
+                            let tip = status.map_or_else(|| full_title.clone(), |status| format!("{full_title} · {status}"));
+                            crate::tooltip(tip, window, cx)
+                        }
+                    })
                     .group("tab")
                     .h(px(if active { 33. } else { 32. }))
                     .when(!active, |tab| tab.mb(px(1.)))
-                    .w(px(if active { 200. } else if narrow { 106. } else { 153. }))
-                    .flex_shrink(1.)
-                    .min_w(px(if active { 120. } else if status_word.is_some() { 146. } else { 106. }))
-                    .pl(px(9.))
-                    .rounded_t(px(8.))
+                    .w(px(tab_width))
+                    .flex_none()
+                    .pl(px(8.))
+                    .pr(px(3.))
+                    .map(|tab| mac::edge_fill(tab, mac::radius::TAB, 0., mac::Edge::Top))
                     .relative()
                     .when(active, |this| this.bg(p.bg))
                     .when(!active, |this| this.hover(move |s| s.bg(p.fill_hover)))
                     .active(move |s| s.bg(p.fill_selected))
-                    .focus_visible(move |s| s.border_2().border_color(p.primary))
                     .flex()
                     .items_center()
-                    .gap(px(7.))
+                    .gap(px(5.))
                     .text_size(px(12.))
+                    .line_height(px(18.))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -452,90 +470,34 @@ impl Shell {
                             .min_w_0()
                             .truncate()
                             .text_color(if active { p.text } else { p.muted })
-                            .child(SharedString::from(if narrow && !active {
-                                title.chars().take(4).collect::<String>()
-                            } else {
-                                title
-                            })),
+                            .child(SharedString::from(title)),
                     )
-                    .when_some(status_word, |tab, kind| {
+                    .when_some(status_word.filter(|_| !compact), |tab, kind| {
                         tab.child(crate::widgets_status::status_word(kind, self.zh, p))
+                    })
+                    .when(status_word.is_some() && compact, |tab| {
+                        tab.child(div().flex_none().size(px(5.)).rounded_full().bg(p.primary))
                     })
                     .when(running, |tab| tab.child(crate::widgets_status::quiet_spinner(format!("tab-running-{id}"), p)))
                     .child(
-                        gpui_kit::base::Button::new(SharedString::from(format!("close-{}", id)))
-                            .accessibility_id(format!("workspace-tab-close-{id}"))
-                            .role(Role::Button)
-                            .accessibility_label(if self.zh {
-                                "关闭标签（会话继续运行）"
-                            } else {
-                                "Close tab (session continues running)"
-                            })
-                            .tooltip({
-                                let label = if self.zh {
-                                    "关闭标签（会话继续运行）"
-                                } else {
-                                    "Close tab (session continues running)"
-                                };
-                                move |window, cx| crate::tooltip(label, window, cx)
-                            })
-                            .flex_none()
-                            .size(px(28.))
-                            .mr(px(2.))
-                            .rounded(px(5.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(move |s| s.bg(p.fill_selected))
-                            .active(move |s| s.bg(p.soft))
-                            .focus_visible(move |s| s.border_2().border_color(p.primary))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.close_tab(&close, window, cx);
-                            }))
-                            .child(icon("x", 12., p.muted)),
+                        mac::icon_button(
+                            SharedString::from(format!("close-{id}")),
+                            close_label,
+                            t,
+                            icon("x", 12., p.muted),
+                        )
+                        .accessibility_id(format!("workspace-tab-close-{id}"))
+                        .size(px(22.))
+                        .tab_stop(active)
+                        .when(!active, |button| button.invisible().group_hover("tab", |s| s.visible()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(&close, window, cx);
+                        })),
                     )
-                    // GPUI has no CSS masks. A pane-coloured square with a tabbar-coloured circle
-                    // cut into its upper corner gives the same concave shoulder silhouette.
                     .when(active, |tab| {
-                        tab.child(
-                            div()
-                                .absolute()
-                                .left(px(-8.))
-                                .bottom(px(0.))
-                                .w(px(8.))
-                                .h(px(9.))
-                                .bg(p.bg)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px(-8.))
-                                        .top(px(-8.))
-                                        .size(px(16.))
-                                        .rounded_full()
-                                        .bg(p.tabbar),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .right(px(-8.))
-                                .bottom(px(0.))
-                                .w(px(8.))
-                                .h(px(9.))
-                                .bg(p.bg)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .right(px(-8.))
-                                        .top(px(-8.))
-                                        .size(px(16.))
-                                        .rounded_full()
-                                        .bg(p.tabbar),
-                                ),
-                        )
+                        tab.child(mac::tab_foot(true, p.bg))
+                            .child(mac::tab_foot(false, p.bg))
                     })
                     .when(divider, |tab| {
                         tab.child(
@@ -563,51 +525,55 @@ impl Shell {
             .gap(px(0.))
             .child(
                 div()
-                    .id("workspace-tab-scroll")
-                    .flex_1()
+                    .relative()
+                    .flex_none()
+                    .w(px(scroll_width))
                     .min_w_0()
                     .h_full()
-                    .overflow_x_scroll()
-                    .track_scroll(&self.panes.tab_scroll)
-                    .flex()
-                    .items_end()
-                    .children(tabs),
+                    .child(div()
+                        .id("workspace-tab-scroll")
+                        .accessibility_id("workspace-tab-scroll")
+                        .role(Role::TabList)
+                        .size_full()
+                        .px(px(mac::TAB_FOOT))
+                        .overflow_x_scroll()
+                        .track_scroll(&self.panes.tab_scroll)
+                        .flex()
+                        .items_end()
+                        .children(tabs))
+                    .when(count * tab_width + 2. * mac::TAB_FOOT > available, |strip| {
+                        strip.child(canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let offset = scroll.offset().x;
+                                let width = px(24.).min(bounds.size.width * 0.5);
+                                let mask = |left: Pixels, angle: f32| {
+                                    fill(
+                                        Bounds::new(point(left, bounds.top()), size(width, bounds.size.height)),
+                                        linear_gradient(
+                                            angle,
+                                            linear_color_stop(p.tabbar, 0.),
+                                            linear_color_stop(p.tabbar.alpha(0.), 1.),
+                                        ),
+                                    )
+                                };
+                                if offset < -px(0.5) {
+                                    window.paint_quad(mask(bounds.left(), 90.));
+                                }
+                                if offset > -scroll.max_offset().x + px(0.5) {
+                                    window.paint_quad(mask(bounds.right() - width, 270.));
+                                }
+                            },
+                        ).absolute().inset_0())
+                    }),
             )
             .child(
-                div()
-                    .id("new-tab")
+                mac::icon_button("new-tab", if self.zh { "新建会话" } else { "New session" }, t, icon("plus", 15., p.muted))
                     .accessibility_id("new-tab")
-                    .role(Role::Button)
-                    .focusable()
-                    .tab_stop(true)
-                    .aria_label(if self.zh {
-                        "新建会话"
-                    } else {
-                        "New session"
-                    })
-                    .tooltip({
-                        let text = if self.zh {
-                            "新建会话"
-                        } else {
-                            "New session"
-                        };
-                        move |window, cx| crate::tooltip(text, window, cx)
-                    })
-                    .flex_none()
                     .size(px(28.))
-                    .ml(px(15.))
+                    .ml(px(6.))
                     .mb(px(3.))
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .active(move |s| s.bg(p.fill_selected))
-                    .focus_visible(move |s| s.border_2().border_color(p.primary))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.new_session_in_scope(window, cx)),
-                    )
-                    .child(icon("plus", 15., p.muted)),
+                    .on_click(cx.listener(|this, _, window, cx| this.new_session_in_scope(window, cx))),
             )
             .child(div().flex_1())
             // ux2-a: the tool chooser lives in the right panel.
@@ -700,25 +666,12 @@ impl Shell {
                     text: &'static str,
                     icon_color: Hsla,
                     text_color: Hsla| {
-            div()
-                .id(id)
+            let active = false;
+            let t = p.into();
+            mac::menu_item(id, text, t, active, false)
                 .accessibility_id(id)
-                .role(Role::MenuItem)
-                .aria_label(text)
-                .h(px(30.))
-                .px(px(9.))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .text_color(text_color)
-                .cursor_pointer()
-                .focusable()
-                .tab_stop(true)
-                .active(move |row| row.bg(p.fill_selected))
-                .focus_visible(move |row| row.border_2().border_color(p.primary))
-                .child(icon(glyph, 14., icon_color))
-                .child(text)
+                .child(mac::menu_ink(icon(glyph, 14., icon_color), icon_color, active))
+                .child(mac::menu_ink(div(), text_color, active).child(text))
         };
         Some(
             div()
@@ -738,7 +691,7 @@ impl Shell {
                         .anchor(Anchor::TopRight)
                         .snap_to_window_with_margin(px(8.))
                         .child(
-                            div()
+                            mac::menu(p.into())
                                 .id("workspace-menu")
                                 .accessibility_id("workspace-menu")
                                 .role(Role::Menu)
@@ -752,21 +705,6 @@ impl Shell {
                                 .max_w(window.viewport_size().width - px(16.))
                                 .max_h(window.viewport_size().height - px(16.))
                                 .overflow_y_scroll()
-                                .p(px(4.))
-                                .rounded(px(10.))
-                                .bg(p.raised)
-                                .border_1()
-                                .border_color(p.border)
-                                .shadow(vec![BoxShadow {
-                                    color: hsla(0., 0., 0., 0.25),
-                                    offset: point(px(0.), px(8.)),
-                                    blur_radius: px(24.),
-                                    spread_radius: px(0.),
-                                    inset: false,
-                                }])
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                                     match event.keystroke.key.as_str() {

@@ -1,5 +1,6 @@
 //! Sidebar navigation, mode controls and shortcuts to the session tool panel.
 use super::*;
+use threadterm_mac as mac;
 use crate::new_session::DraftScope;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SidebarView {
@@ -94,12 +95,13 @@ impl Shell {
 
     pub(super) fn sidebar_jump(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
+        let t = p.into();
         let label = if self.zh {
             "搜索会话和命令"
         } else {
             "Search sessions and commands"
         };
-        div()
+        mac::field(t)
             .id("sidebar-jump")
             .accessibility_id("command-search")
             .role(Role::Button)
@@ -112,17 +114,14 @@ impl Shell {
             .mt(px(6.))
             .mb(px(8.))
             .px(px(8.))
-            .rounded(px(7.))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.control)
+            .border_0()
+            .bg(p.sidebar.blend(p.fill_selected))
             .flex()
             .items_center()
             .gap(px(7.))
             .cursor_pointer()
             .hover(move |s| s.bg(p.fill_hover))
             .active(move |s| s.bg(p.fill_selected))
-            .focus_visible(move |s| s.border_2().border_color(p.primary))
             .on_click(cx.listener(|shell, _, window, cx| shell.open_command(window, cx)))
             .child(crate::icon("search", 14., p.muted))
             .child(
@@ -134,7 +133,7 @@ impl Shell {
                     .text_color(p.text)
                     .child(label),
             )
-            .child(div().text_size(px(11.)).text_color(p.faint).child("Ctrl K"))
+            .child(div().text_size(px(11.)).text_color(p.muted).child("Ctrl K"))
     }
 
     /// The two equal 24 px segments replace the legacy left-side surface

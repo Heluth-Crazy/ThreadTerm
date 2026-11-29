@@ -19,12 +19,33 @@ impl SidebarMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LocatorEdge {
+    Above,
+    Below,
+}
+
+pub(super) fn locator_edge(
+    viewport: Bounds<Pixels>,
+    row: Bounds<Pixels>,
+    scroll_offset: Pixels,
+) -> Option<LocatorEdge> {
+    if row.bottom() + scroll_offset <= viewport.top() {
+        Some(LocatorEdge::Above)
+    } else if row.top() + scroll_offset >= viewport.bottom() {
+        Some(LocatorEdge::Below)
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ModeCursor {
     pub(super) selected_row: Option<String>,
     pub(super) tree_scroll: ScrollHandle,
     // One entry per direct child of the scroll container, including headings.
     pub(super) layout: Vec<Option<String>>,
+    pub(super) locator: Option<LocatorEdge>,
     pub(super) scroll_target: std::cell::Cell<Option<String>>,
 }
 
@@ -209,8 +230,8 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModeCursor, SidebarMode};
-    use gpui_kit::{point, px};
+    use super::{LocatorEdge, ModeCursor, SidebarMode, locator_edge};
+    use gpui_kit::{Bounds, point, px, size};
 
     #[test]
     fn lost_anchor_follows_closest_surviving_identity_in_new_order() {
@@ -241,6 +262,16 @@ mod tests {
             assert_eq!(cursor.tree_scroll.offset().y, px(-82.));
             assert!(cursor.scroll_target.take().is_none());
         }
+    }
+
+    #[test]
+    fn locator_only_appears_when_the_selected_row_is_outside_the_viewport() {
+        let viewport = Bounds::new(point(px(0.), px(180.)), size(px(224.), px(300.)));
+        let row = Bounds::new(point(px(0.), px(510.)), size(px(224.), px(28.)));
+        assert_eq!(locator_edge(viewport, row, px(0.)), Some(LocatorEdge::Below));
+        assert_eq!(locator_edge(viewport, row, px(-31.)), None);
+        assert_eq!(locator_edge(viewport, row, px(-357.)), None);
+        assert_eq!(locator_edge(viewport, row, px(-358.)), Some(LocatorEdge::Above));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use threadterm_mac as mac;
 use threadterm_client::protocol::{ChatItem, Session, Worktree};
 
 use crate::browser::{Browser, BrowserEvent};
@@ -19,6 +20,7 @@ pub(crate) use session_picker::corner_notice;
 #[path = "workbench_landing.rs"]
 mod workbench_landing;
 
+mod background;
 mod browser_feedback;
 mod catalogue;
 mod catalogue_room_menu; // ux2-b
@@ -43,6 +45,7 @@ pub use right_panel::{ReviewScope, Surface};
 
 mod chat_links;
 mod header;
+mod frame;
 mod header_branch;
 mod handoff;
 mod navigation;
@@ -254,6 +257,7 @@ pub struct Shell {
     area_history: [Option<WeakFocusHandle>; 4],
     /// The window was closed to the tray (the browser's page counts as closed meanwhile).
     window_hidden: bool,
+    background: background::State,
     /// Where 运行 was last drawn (window coordinates): its menu opens under it.
     preview_servers: preview_servers::PreviewServers,
     run_list_focus: FocusHandle,
@@ -491,6 +495,7 @@ impl Shell {
             drawer_area: cx.focus_handle(),
             area_history: Default::default(),
             window_hidden: false,
+            background: background::State::default(),
             preview_servers: Default::default(),
             run_list_focus: cx.focus_handle(),
             run_anchor: Default::default(),
@@ -1614,13 +1619,14 @@ impl Render for Shell {
         if on_session && !self.fullscreen {self.prepare_terminal_drawer(window,cx);}
         let viewport = f32::from(window.viewport_size().width);
         let height = f32::from(window.viewport_size().height);
+        let settings = self.store.read(cx).settings.clone();
+        let picture = self.background.resolve(&settings, p, window.viewport_size(), cx);
         let show_panel = on_session && !self.fullscreen && self.panel_open();
         let sheet = viewport <= 980.;
         let expanded = (viewport - 244.).max(1.);
-        self.update_sidebar_rail(
-            show_panel && !sheet,
-            expanded - self.panel_width(viewport, expanded),
-        );
+        self.update_sidebar_rail(expanded);
+        let frame_radius = frame::sync(window, cx);
+        let modal_panel = show_panel && sheet && !self.session_content().is_some_and(|s| s.maximized);
         let workspace_width = (viewport
             - if self.fullscreen {
                 0.
@@ -1643,7 +1649,7 @@ impl Render for Shell {
         };
         let inline_overview = self.layout_overview(chat_width, body_height - drawer_height - 24.);
         let mut side = if show_panel {
-            self.render_content(window, cx)
+            self.render_content(window, cx, picture.as_ref(), modal_panel)
         } else {
             None
         };
@@ -1668,7 +1674,7 @@ impl Render for Shell {
                 browser.show(open, covered, cx);
             });
         }
-        let tab_room = workspace_width;
+        let tab_room = chat_width;
         let body: AnyElement = if let Some(page) = page {page}
         else if !self.fullscreen && self.active.as_deref().is_some_and(|id| self.terminal_hosted_in_tool(id)) && terminal.is_some() {
             let title=if self.zh {"在会话中显示终端"}else{"Show terminal in session"};
@@ -1769,7 +1775,10 @@ impl Render for Shell {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(
+            .when(!self.fullscreen && on_session && !modal_panel, |column| {
+                column.child(self.tab_bar(tab_room, cx))
+            })
+            .when(!modal_panel, |column| column.child(
                 div()
                     .id("workspace-chat-area")
                     .track_focus(&self.chat_area)
@@ -1787,9 +1796,9 @@ impl Render for Shell {
                             .child(primary),
                     )
                     .when_some(card, |body, card| body.child(card)),
-            )
+            ))
             .when_some(
-                if on_session && !self.fullscreen {
+                if on_session && !self.fullscreen && !modal_panel {
                     self.render_terminal_drawer(body_height, cx)
                 } else {
                     None
@@ -1823,7 +1832,7 @@ impl Render for Shell {
                         .flex_none()
                         .h_full()
                         .w(px(width))
-                        .bg(p.editor)
+                        .when(picture.is_none(), |panel| panel.bg(p.editor))
                         .child(side)
                         .when(!maximized, |panel| {
                             panel.child(self.content_divider(viewport, workspace_width, cx))
@@ -1926,14 +1935,23 @@ impl Render for Shell {
                 }
             }))
             .child(
-                div()
+                mac::edge_fill(div(), frame_radius, 0., mac::Edge::All)
                     .relative()
                     .size_full()
                     .flex()
                     .bg(p.bg)
+                    .when_some(picture.as_ref(), |root, picture| root.child(picture.window()))
                     .when(!self.fullscreen, |root| {
-                        let sidebar=if self.sidebar_is_rail() {self.render_sidebar_rail(cx).into_any_element()}
-                            else {self.sidebar(window,cx).into_any_element()};
+                        let sidebar = if modal_panel {
+                            div().w(px(self.catalog_sidebar_width())).h_full().bg(p.sidebar)
+                                .when(!self.sidebar_is_rail(), |column| {
+                                    column.child(self.render_sidebar_top(cx))
+                                }).into_any_element()
+                        } else if self.sidebar_is_rail() {
+                            self.render_sidebar_rail(cx, picture.as_ref()).into_any_element()
+                        } else {
+                            self.sidebar(window, cx, picture.as_ref())
+                        };
                         root.child(div().id("workspace-sidebar-area").track_focus(&self.sidebar_area).flex_none().h_full().child(sidebar))
                     })
                     .child(
@@ -1944,18 +1962,40 @@ impl Render for Shell {
                             .flex()
                             .flex_col()
                             .when(!self.fullscreen && !catalog_page, |el| {
-                                el.child(self.header(session.as_ref(), cx))
-                            })
-                            .when(!self.fullscreen && on_session, |el| {
-                                el.child(self.tab_bar(tab_room, cx))
+                                el.child(self.header(session.as_ref(), window, cx, picture.is_some()))
                             })
                             .child(body),
                     )
-                    .when_some(sheet_content,|root,side|root.child(div()
-                        .absolute().top(px(SESSION_HEADER_HEIGHT)).right_0().left_0().bottom_0()
-                        .child(div().id("panel-backdrop").absolute().inset_0().bg(p.bg.opacity(0.6)).occlude()
-                            .on_mouse_down(MouseButton::Left,cx.listener(|s,_,w,cx|{s.toggle_right_panel(w,cx);cx.stop_propagation();})))
-                        .child(div().absolute().right_0().top_0().bottom_0().w(px(width)).bg(p.raised).shadow_lg().occlude().child(side))))
+                    .when_some(sheet_content, |root, side| {
+                        let t = p.into();
+                        let title = if self.zh { "右侧面板" } else { "Workspace panel" };
+                        root.child(
+                            div().absolute().top(px(SESSION_HEADER_HEIGHT)).right_0().left_0().bottom_0()
+                                .child(mac::scrim().id("panel-backdrop").bg(p.bg.blend(black().opacity(0.12))).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|s, _, w, cx| {
+                                        s.toggle_right_panel(w, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(mac::SHEET_TOP - SESSION_HEADER_HEIGHT))
+                                        .right(px(8.))
+                                        .bottom(px(8.))
+                                        .w(px(width))
+                                        .child(mac::sheet_slide(
+                                            "right-panel-slide",
+                                            mac::dialog("right-panel-sheet", title, t)
+                                                .accessibility_id("right-panel-sheet")
+                                                .size_full()
+                                                .overflow_hidden()
+                                                .child(side),
+                                        )),
+                                ),
+                        )
+                    })
                     .when_some(popover,|root,card|root
                         .child(div().id("overview-dismiss").absolute().top(px(SESSION_HEADER_HEIGHT)).right_0().left_0().bottom_0()
                             .occlude().on_mouse_down(MouseButton::Left,cx.listener(|s,_,w,cx|{
@@ -2024,16 +2064,16 @@ impl Render for Shell {
             })
             .when_some(self.computers.clone().filter(|_| self.machine.is_none())
                 .and_then(|hub| crate::machines::handoff::render_notices(hub, self.p, cx)), |root, notices| root.child(notices))
+            .when_some(self.created_notice(cx), |root, notice| root.child(notice)) // parity-p4
             .when(!self.fullscreen, |root| {
                 root.child(
                     div()
                         .absolute()
                         .top_0()
                         .right_0()
-                        .h(px(46.))
-                        .child(header::caption_controls(self.p, window)),
+                        .h(px(mac::CAPTION_SIZE))
+                        .child(header::caption_controls(self.p, self.zh, frame_radius, window)),
                 )
             })
-            .when_some(self.created_notice(cx), |root, notice| root.child(notice)) // parity-p4
     }
 }

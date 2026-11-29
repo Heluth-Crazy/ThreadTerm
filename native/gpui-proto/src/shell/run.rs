@@ -337,6 +337,7 @@ impl Shell {
     pub(super) fn overview_run_control(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let scope = RunScope::current(self)?;
         let p = self.p;
+        let t: threadterm_mac::Tokens = p.into();
         let zh = self.zh;
         let entry = self
             .runs
@@ -439,66 +440,40 @@ impl Shell {
         } else {
             "Choose run command"
         };
+        let run_icon = crate::icons::tool_icon(glyph, 16., if failure.is_some() && !starting { p.danger } else { p.muted });
+        let separator = div().absolute().left_0().h(px(16.)).w(px(1.)).bg(t.hairline())
+            .invisible().group_hover("overview-run-menu", |style| style.visible());
         Some(
             div()
                 .id("overview-run")
                 .h(px(32.))
                 .w_full()
-                .px(px(10.))
                 .flex()
                 .items_center()
-                .gap(px(9.))
-                .rounded(px(8.))
-                .hover(move |style| style.bg(p.fill_hover))
-                .child(crate::icons::tool_icon(glyph, 16., if failure.is_some() && !starting { p.danger } else {p.muted}))
                 .child(
-                    div()
-                        .id("overview-run-main")
-                        .accessibility_id("overview-run-main")
-                        .role(Role::Button)
-                        .focusable()
-                        .tab_stop(true)
-                        .aria_label(action_tip.clone())
-                        .tooltip(move |window, cx| crate::tooltip(action_tip.clone(), window, cx))
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .focus_visible(move |style| style.border_2().border_color(p.primary))
-                        .active(move |style| style.bg(p.fill_selected))
-                        .on_click(cx.listener(move |shell, _, window, cx| {
-                            if RunScope::current(shell) != Some(expected_scope.clone()) {
-                                return;
-                            }
+                    threadterm_mac::style_button(
+                        gpui_kit::base::Button::new("overview-run-main")
+                            .accessibility_id("overview-run-main")
+                            .accessibility_label(action_tip.clone()),
+                        t, threadterm_mac::ButtonKind::Ghost,
+                    )
+                    .flex_1().min_w_0().h_full().px(px(10.)).justify_start().gap(px(9.))
+                    .tooltip(move |window, cx| crate::tooltip(action_tip.clone(), window, cx))
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        if RunScope::current(shell) == Some(expected_scope.clone()) {
                             shell.run_primary(window, cx);
-                        }))
-                        .child(div().truncate().child(label)),
+                        }
+                    }))
+                    .child(run_icon)
+                    .child(div().min_w_0().truncate().child(label)),
                 )
                 .child(
-                    div()
-                        .id("overview-run-menu")
+                    threadterm_mac::icon_button("overview-run-menu", menu_tip, t, crate::icon("chevron-down", 14., p.muted))
                         .accessibility_id("overview-run-menu")
-                        .role(Role::Button)
-                        .focusable()
-                        .tab_stop(true)
-                        .aria_label(menu_tip)
-                        .tooltip(move |window, cx| crate::tooltip(menu_tip, window, cx))
-                        .size(px(24.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(p.fill_hover))
-                        .active(move |style| style.bg(p.fill_selected))
-                        .focus_visible(move |style| style.border_2().border_color(p.primary))
-                        .on_click(cx.listener(|shell, _, window, cx| {
-                            shell.open_run_menu(window, cx);
-                        }))
-                        .child(crate::icon("chevron-down", 14., p.muted)),
+                        .group("overview-run-menu")
+                        .relative().size(px(32.))
+                        .child(separator)
+                        .on_click(cx.listener(|shell, _, window, cx| shell.open_run_menu(window, cx))),
                 )
                 .into_any_element(),
         )

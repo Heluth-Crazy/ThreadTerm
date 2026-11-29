@@ -6,6 +6,7 @@
 //! is not rendered by two parents at once.
 
 use super::*;
+use threadterm_mac as mac;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
@@ -18,6 +19,7 @@ pub(super) struct DrawerState {
     height: Option<f32>,
     drag: Option<(f32, f32)>,
     active: HashMap<String, String>,
+    split: HashMap<String, DrawerSplit>,
     panel_owned: HashSet<String>,
     visible_in_tools: HashSet<String>,
     pending_bind: Option<String>,
@@ -26,6 +28,11 @@ pub(super) struct DrawerState {
     creation_failed_for: HashSet<String>,
     create_requested_for: HashSet<String>,
     issue: Option<String>,
+}
+
+struct DrawerSplit {
+    axis: Axis,
+    terminal: String,
 }
 
 impl DrawerState {
@@ -117,18 +124,12 @@ impl Shell {
     /// asynchronous, whereas `TerminalView::new` needs this Window for focus and
     /// input registration.
     pub(crate) fn prepare_terminal_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = self
-            .drawer_visible()
-            .then(|| self.drawer_active_terminal_id().map(str::to_owned))
-            .flatten();
-        if let Some(id) = self.drawer.pending_bind.take().or(selected)
-            && !self.terminals.contains_key(&id)
-            && self
-                .sessions
-                .iter()
-                .any(|s| s.id == id && s.mode == "terminal")
-        {
-            self.bind_terminal(&id, window, cx);
+        let selected = self.drawer_visible().then(|| self.drawer_active_terminal_id().map(str::to_owned)).flatten();
+        let split = self.drawer_visible().then(|| self.drawer_split().map(|split| split.terminal.clone())).flatten();
+        for id in [self.drawer.pending_bind.take(), selected, split].into_iter().flatten() {
+            if !self.terminals.contains_key(&id) && self.sessions.iter().any(|s| s.id == id && s.mode == "terminal") {
+                self.bind_terminal(&id, window, cx);
+            }
         }
         if self.drawer_visible()
             && self.drawer_active_terminal_id().is_none()
@@ -145,6 +146,42 @@ impl Shell {
     pub(crate) fn drawer_active_terminal_id(&self) -> Option<&str> {
         let chat = self.active.as_deref()?;
         self.drawer.active_for(chat)
+    }
+
+    fn drawer_split(&self) -> Option<&DrawerSplit> {
+        self.drawer.split.get(self.active.as_deref()?)
+    }
+
+    fn split_terminal_drawer(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(owner) = self.active.clone() else { return };
+        if let Some(split) = self.drawer.split.get_mut(&owner) {
+            split.axis = axis;
+            cx.notify();
+            return;
+        }
+        let Some(id) = self.drawer_candidates().into_iter().find(|candidate| {
+            Some(candidate.id.as_str()) != self.drawer_active_terminal_id()
+                && !self.pane_keeps_visible(&candidate.id)
+        }).map(|candidate| candidate.id.clone()) else {
+            return;
+        };
+        if !self.terminals.contains_key(&id) {
+            self.bind_terminal(&id, window, cx);
+        }
+        self.drawer.split.insert(owner, DrawerSplit { axis, terminal: id });
+        cx.notify();
+    }
+
+    fn close_drawer_view(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(owner) = self.active.clone() else { return };
+        if let Some(split) = self.drawer.split.remove(&owner) {
+            if !secondary {
+                self.select_drawer_terminal(split.terminal, window, cx);
+            }
+            cx.notify();
+        } else if !secondary && self.drawer_visible() {
+            self.toggle_terminal_drawer(window, cx);
+        }
     }
 
     pub(crate) fn drawer_visible(&self) -> bool {
@@ -187,8 +224,13 @@ impl Shell {
         {
             visible.insert(id.clone());
         }
-        if drawer && let Some(id) = self.drawer_active_terminal_id() {
-            visible.insert(id.to_owned());
+        if drawer {
+            if let Some(id) = self.drawer_active_terminal_id() {
+                visible.insert(id.to_owned());
+            }
+            if let Some(split) = self.drawer_split() {
+                visible.insert(split.terminal.clone());
+            }
         }
         if visible == self.drawer.visible_in_tools {
             return;
@@ -231,6 +273,9 @@ impl Shell {
             .retain(|chat| chats.contains(chat.as_str()));
         self.drawer.active.retain(|chat, terminal| {
             chats.contains(chat.as_str()) && terminals.contains(terminal.as_str())
+        });
+        self.drawer.split.retain(|chat, split| {
+            chats.contains(chat.as_str()) && terminals.contains(split.terminal.as_str())
         });
         if self
             .drawer
@@ -318,6 +363,7 @@ impl Shell {
             .then(|| self.drawer_active_terminal_id())
             .flatten();
         terminal_hosted(panel, drawer, id)
+            || (self.drawer_visible() && self.drawer_split().is_some_and(|split| split.terminal == id))
     }
 
     fn select_panel_terminal(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -555,6 +601,13 @@ impl Shell {
                 .any(|session| session.id == id && session.mode == "terminal")
         {
             return;
+        }
+        if self.drawer.split.get(&chat).is_some_and(|split| split.terminal == id) {
+            if let Some(previous) = self.drawer.active.get(&chat).filter(|previous| *previous != &id).cloned() {
+                self.drawer.split.get_mut(&chat).expect("selected split").terminal = previous;
+            } else {
+                self.drawer.split.remove(&chat);
+            }
         }
         self.drawer.active.insert(chat, id.clone());
         if let Some(chat) = self.active.as_deref().map(str::to_owned) {
@@ -809,11 +862,13 @@ impl Shell {
             .filter(|_| !panel_owns)
             .and_then(|id| self.terminals.get(id))
             .map(|(view, _)| view.clone());
-        let candidates: Vec<(String, String)> = self
-            .drawer_candidates()
-            .into_iter()
-            .map(|s| (s.id.clone(), s.title.clone()))
-            .collect();
+        let candidates = self.drawer_candidates();
+        let split = self.drawer_split();
+        let split_view = split.and_then(|split| {
+            (!self.drawer.panel_owned.contains(&split.terminal) && !self.pane_keeps_visible(&split.terminal))
+                .then(|| self.panel_terminal(&split.terminal)).flatten()
+        });
+        let t: mac::Tokens = p.into();
 
         let grip = div()
             .id("terminal-drawer-resize")
@@ -851,7 +906,7 @@ impl Shell {
             .items_center()
             .justify_center()
             .cursor(CursorStyle::ResizeUpDown)
-            .child(div().w(px(28.)).h(px(2.)).rounded_full().bg(p.border))
+            .child(div().w(px(16.)).h(px(6.)).rounded_full().bg(p.border))
             .hover(move |el| el.bg(p.primary.opacity(0.25)))
             .on_mouse_down(
                 MouseButton::Left,
@@ -982,54 +1037,51 @@ impl Shell {
 
         let selected = terminal_id.clone();
         let sessions = if candidates.len() > 1 {
-            let rows: Vec<AnyElement> = candidates
-                .into_iter()
-                .map(|(id, title)| {
-                    let chosen = selected.as_deref() == Some(id.as_str());
-                    div()
-                        .id(SharedString::from(format!("drawer-terminal-{id}")))
-                        .accessibility_id(format!("drawer-terminal-{id}"))
-                        .role(Role::Button)
-                        .aria_label(if zh {
-                            format!("在终端抽屉中选择 {title}")
-                        } else {
-                            format!("Select {title} in terminal drawer")
-                        })
-                        .aria_selected(chosen)
-                        .h(px(24.))
-                        .px(px(7.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .truncate()
-                        .when(chosen, move |row| {
-                            row.bg(p.fill_selected).text_color(p.text)
-                        })
-                        .when(!chosen, move |row| {
-                            row.text_color(p.muted)
-                                .hover(move |row| row.bg(p.fill_hover))
-                        })
-                        .on_click(cx.listener(move |shell, _, window, cx| {
-                            shell.select_drawer_terminal(id.clone(), window, cx)
-                        }))
-                        .child(title)
-                        .into_any_element()
-                })
-                .collect();
-            Some(
-                div()
-                    .id("terminal-drawer-session-list")
-                    .w(px(144.))
-                    .flex_none()
-                    .m(px(8.))
-                    .ml(px(0.))
-                    .border_1()
-                    .border_color(p.border.opacity(0.7))
-                    .bg(p.soft.opacity(0.45))
-                    .rounded(px(6.))
-                    .overflow_y_scroll()
-                    .children(rows),
-            )
+            let choices = candidates.iter().map(|session| {
+                let id = session.id.clone();
+                let chosen = selected.as_deref() == Some(id.as_str())
+                    || split.is_some_and(|split| split.terminal == id);
+                let duplicate_title = candidates.iter().filter(|candidate| candidate.title == session.title).count() > 1;
+                let worktree = session.worktree_path.as_deref()
+                    .and_then(|path| std::path::Path::new(path).file_name())
+                    .and_then(std::ffi::OsStr::to_str)
+                    .or_else(|| session.project_id.as_deref().and_then(|id| {
+                        self.projects.iter().find(|project| project.id == id).map(|project| project.name.as_str())
+                    }))
+                    .unwrap_or(if zh { "工作树" } else { "Worktree" });
+                let status = run::run_outcome(session, zh);
+                let detail = format!("{worktree} · {status}");
+                let suffix = duplicate_title.then(|| {
+                    let number = candidates.iter().filter(|candidate| candidate.title == session.title && candidate.id <= id).count();
+                    format!("#{number}")
+                });
+                let label = format!("{}{} · {detail}", session.title, suffix.as_ref().map_or(String::new(), |suffix| format!(" {suffix}")));
+                let tool_tip = label.clone();
+                mac::list_row(SharedString::from(format!("drawer-terminal-{id}")), t, chosen)
+                    .accessibility_id(format!("drawer-terminal-{id}"))
+                    .aria_label(label)
+                    .h(px(36.))
+                    .gap(px(5.))
+                    .text_size(px(12.))
+                    .tooltip(move |w, cx| crate::tooltip(tool_tip.clone(), w, cx))
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.select_drawer_terminal(id.clone(), window, cx);
+                    }))
+                    .child(div().flex_1().min_w_0().flex().flex_col().justify_center()
+                        .child(div().truncate().line_height(px(16.)).child(session.title.clone()))
+                        .child(div().truncate().line_height(px(14.)).text_size(px(11.)).text_color(p.muted).child(detail)))
+                    .children(suffix.map(|suffix| div().flex_none().text_size(px(11.)).text_color(p.muted).child(suffix)))
+                    .into_any_element()
+            }).collect::<Vec<_>>();
+            Some(mac::group(t)
+                .id("terminal-drawer-session-list")
+                .w(px(184.))
+                .flex_none()
+                .m(px(8.))
+                .ml(px(0.))
+                .p(px(4.))
+                .overflow_y_scroll()
+                .children(choices))
         } else {
             None
         };
@@ -1055,19 +1107,25 @@ impl Shell {
             })
             .unwrap_or_default();
         let control = |id: &'static str, label: &'static str, icon: &'static str| {
-            gpui_kit::base::Button::new(id)
-                .accessibility_label(label)
-                .tooltip(move |w, cx| crate::tooltip(label, w, cx))
+            mac::icon_button(id, label, t, crate::icon(icon, 14., p.muted))
+                .accessibility_id(id)
                 .size(px(24.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover(move |b| b.bg(p.fill_hover))
-                .focus_visible(move |b| b.border_2().border_color(p.primary))
-                .child(crate::icon(icon, 14., p.muted))
         };
+        let can_split = terminal_id.is_some() && (split.is_some() || candidates.iter().any(|candidate| {
+            terminal_id.as_ref() != Some(&candidate.id) && !self.pane_keeps_visible(&candidate.id)
+        }));
+        let close_view = if zh { "关闭终端视图" } else { "Close terminal view" };
+        let views = div().flex_1().min_w_0().min_h_0().flex()
+            .when(split.is_some_and(|split| split.axis == Axis::Vertical), |views| views.flex_col())
+            .child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(content))
+            .when_some(split_view, |views, terminal| {
+                views.child(div().flex_1().min_h_0().min_w_0().relative().flex().flex_col()
+                    .border_1().border_color(t.hairline())
+                    .child(terminal)
+                    .child(control("drawer-close-secondary", close_view, "x").absolute().right(px(4.)).top(px(4.))
+                        .bg(t.menu_fill())
+                        .on_click(cx.listener(|shell, _, window, cx| shell.close_drawer_view(true, window, cx)))))
+            });
         let bar = div()
             .h(px(30.))
             .flex_none()
@@ -1097,6 +1155,15 @@ impl Shell {
                     .text_color(p.muted)
                     .child(detail),
             )
+            .child(control("drawer-split-horizontal", if zh { "水平并排" } else { "Split side by side" }, "columns-2")
+                .disabled(!can_split)
+                .on_click(cx.listener(|shell, _, window, cx| shell.split_terminal_drawer(Axis::Horizontal, window, cx))))
+            .child(control("drawer-split-vertical", if zh { "上下分割" } else { "Split above and below" }, "rows-2")
+                .disabled(!can_split)
+                .on_click(cx.listener(|shell, _, window, cx| shell.split_terminal_drawer(Axis::Vertical, window, cx))))
+            .child(control("drawer-close-view", close_view, "panel-bottom-close")
+                .disabled(terminal_id.is_none())
+                .on_click(cx.listener(|shell, _, window, cx| shell.close_drawer_view(false, window, cx))))
             .child(
                 control(
                     "drawer-new",
@@ -1136,7 +1203,7 @@ impl Shell {
                         .flex_1()
                         .min_h_0()
                         .flex()
-                        .child(content)
+                        .child(views)
                         .when_some(sessions, |row, sessions| row.child(sessions)),
                 )
                 .child(grip)

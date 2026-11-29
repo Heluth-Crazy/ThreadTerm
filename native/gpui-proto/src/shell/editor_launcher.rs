@@ -271,28 +271,25 @@ impl Shell {
                     .top(px(if zh { -1. } else { 0. })),
             )
             .child(
-                div()
-                    .id("overview-editor-primary")
-                    .role(Role::Button)
-                    .aria_label(label.clone())
-                    .focusable()
-                    .tab_stop(true)
+                threadterm_mac::style_button(
+                    gpui_kit::base::Button::new("overview-editor-primary")
+                        .accessibility_id("overview-editor-primary")
+                        .accessibility_label(label.clone()),
+                    p.into(),
+                    threadterm_mac::ButtonKind::Ghost,
+                )
+                    .disabled(unavailable.is_some())
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .cursor_pointer()
-                    .when(unavailable.is_none(), |button| {
-                        button
-                            .hover(move |style| style.bg(p.fill_hover))
-                            .active(move |style| style.bg(p.fill_selected))
-                            .focus_visible(move |style| style.border_2().border_color(p.primary))
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                if let Some(editor) = primary_editor.clone() {
-                                    shell.launch_editor(editor, primary_path.clone(), cx);
-                                }
-                            }))
-                    })
-                    .child(label),
+                    .h_full()
+                    .px_0()
+                    .justify_start()
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        if let Some(editor) = primary_editor.clone() {
+                            shell.launch_editor(editor, primary_path.clone(), cx);
+                        }
+                    }))
+                    .child(div().min_w_0().truncate().child(label)),
             );
         if let Some(reason) = unavailable {
             row = row.tooltip(move |window, cx| crate::tooltip(reason, window, cx));

@@ -5,20 +5,17 @@
 
 use super::sidebar_views::pending_badge_label;
 use super::*;
+use threadterm_mac as mac;
 
-fn sidebar_icon_button(id: impl Into<ElementId>, name: &str, p: &Palette) -> Stateful<Div> {
-    let hover = p.fill_hover;
-    div()
-        .id(id.into())
-        .flex_none()
+fn sidebar_icon_button(
+    id: &'static str,
+    label: &'static str,
+    icon: &'static str,
+    p: Palette,
+) -> gpui_kit::base::Button {
+    mac::icon_button(id, label, p.into(), crate::icon(icon, 15., p.muted))
+        .accessibility_id(id)
         .size(px(28.))
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(move |button| button.bg(hover))
-        .child(crate::icon(name, 15., p.muted))
 }
 
 #[derive(Default)]
@@ -28,14 +25,14 @@ pub(super) struct SidebarRailState {
 }
 
 impl SidebarRailState {
-    pub(super) fn update(&mut self, manually_hidden: bool, content_open: bool, session_width: f32) {
-        if !content_open {
+    pub(super) fn update(&mut self, manually_hidden: bool, expanded_width: f32) {
+        if expanded_width >= 420. {
             self.automatic = false;
             self.user_expanded = false;
         } else if manually_hidden || self.user_expanded {
             self.automatic = false;
         } else {
-            self.automatic = session_width < 420.;
+            self.automatic = true;
         }
     }
 
@@ -106,7 +103,8 @@ impl Shell {
             .flex_none()
             .flex()
             .items_center()
-            .window_control_area(WindowControlArea::Drag)
+            .relative()
+            .child(div().absolute().inset_0().window_control_area(WindowControlArea::Drag))
             .child(
                 div()
                     .id("brand-home")
@@ -141,20 +139,12 @@ impl Shell {
             )
             .child(div().flex_1())
             .child(
-                crate::tip(
-                    sidebar_icon_button("toggle-sidebar", "panel-left-close", &p),
-                    if zh {
-                        "收起侧栏 · Ctrl+B"
-                    } else {
-                        "Collapse sidebar · Ctrl+B"
-                    },
+                sidebar_icon_button(
+                    "toggle-sidebar",
+                    if zh { "收起侧栏 · Ctrl+B" } else { "Collapse sidebar · Ctrl+B" },
+                    "panel-left-close",
+                    p,
                 )
-                .accessibility_id("toggle-sidebar")
-                .role(Role::Button)
-                .focusable()
-                .tab_stop(true)
-                .active(move |button| button.bg(p.fill_selected))
-                .focus_visible(move |button| button.border_2().border_color(p.primary))
                 .on_click(cx.listener(|shell, _, _, cx| {
                     shell.hide_sidebar_by_user();
                     cx.notify();
@@ -162,20 +152,11 @@ impl Shell {
             )
             .child(div().w(px(4.)))
             .child(
-                crate::tip(
-                    sidebar_icon_button("new-chat", "square-pen", &p),
-                    if zh { "新建会话" } else { "New session" },
-                )
-                .accessibility_id("new-chat")
-                .role(Role::Button)
-                .focusable()
-                .tab_stop(true)
-                .active(move |button| button.bg(p.fill_selected))
-                .focus_visible(move |button| button.border_2().border_color(p.primary))
-                .on_click(cx.listener(|shell, _, window, cx| {
-                    let scope = shell.active_draft_scope(cx);
-                    shell.open_new_draft(scope, window, cx);
-                })),
+                sidebar_icon_button("new-chat", if zh { "新建会话" } else { "New session" }, "square-pen", p)
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        let scope = shell.active_draft_scope(cx);
+                        shell.open_new_draft(scope, window, cx);
+                    })),
             )
     }
 
@@ -284,21 +265,10 @@ impl Shell {
                     )),
             )
             .child(
-                crate::tip(
-                    sidebar_icon_button("open-settings", "settings", &p),
-                    if zh { "设置" } else { "Settings" },
-                )
-                .accessibility_id("open-settings")
-                .focusable()
-                .tab_stop(true)
-                .active(move |b| b.bg(p.fill_selected))
-                .focus_visible(move |b| b.border_2().border_color(p.primary))
-                .role(Role::Button)
-                .on_click(
-                    cx.listener(|shell, _, window, cx| {
+                sidebar_icon_button("open-settings", if zh { "设置" } else { "Settings" }, "settings", p)
+                    .on_click(cx.listener(|shell, _, window, cx| {
                         shell.open_settings("appearance", window, cx)
-                    }),
-                ),
+                    })),
             )
             .when(self.machine_switcher_open, |footer| {
                 footer.child(
@@ -369,17 +339,9 @@ impl Shell {
     }
 
     /// D16. The full sidebar is 244 px and either kind of collapse is a 52 px
-    /// rail. `content_open` is the workbench/browser pane.
-    pub(super) fn update_sidebar_rail(
-        &mut self,
-        content_open: bool,
-        prospective_session_width: f32,
-    ) {
-        self.sidebar_rail.update(
-            self.sidebar_collapsed,
-            content_open,
-            prospective_session_width,
-        );
+    /// rail. Only the viewport and a manual action determine the sidebar width.
+    pub(super) fn update_sidebar_rail(&mut self, expanded_width: f32) {
+        self.sidebar_rail.update(self.sidebar_collapsed, expanded_width);
     }
 
     pub(super) fn sidebar_is_rail(&self) -> bool {
@@ -405,30 +367,17 @@ impl Shell {
         }
     }
 
-    pub(super) fn render_sidebar_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_sidebar_rail(
+        &self, cx: &mut Context<Self>, picture: Option<&background::Picture>,
+    ) -> impl IntoElement {
         let p = self.p;
         let zh = self.zh;
         let pending = self.store.read(cx).pending_count();
 
-        let rail_button = |id: SharedString, label: SharedString, glyph: &'static str| {
-            div()
-                .id(id.clone())
+        let rail_button = |id: &'static str, label: SharedString, glyph: &'static str| {
+            mac::icon_button(id, label, p.into(), crate::icon(glyph, 18., p.muted))
                 .accessibility_id(id)
-                .role(Role::Button)
-                .aria_label(label.clone())
-                .focusable()
-                .tab_stop(true)
                 .size(px(32.))
-                .rounded(px(7.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |button| button.bg(p.fill_hover))
-                .active(move |button| button.bg(p.fill_selected))
-                .focus_visible(move |button| button.border_2().border_color(p.primary))
-                .tooltip(move |window, cx| crate::tooltip(label.clone(), window, cx))
-                .child(crate::icon(glyph, 18., p.muted))
         };
 
         div()
@@ -436,7 +385,8 @@ impl Shell {
             .w(px(52.))
             .h_full()
             .flex_none()
-            .bg(p.sidebar)
+            .when(picture.is_none(), |rail| rail.bg(p.sidebar))
+            .when_some(picture, |rail, picture| rail.child(picture.frost()))
             .border_r_1()
             .border_color(p.border)
             .flex()
@@ -456,7 +406,7 @@ impl Shell {
             )
             .child(
                 rail_button(
-                    "expand-sidebar-rail".into(),
+                    "expand-sidebar-rail",
                     if zh {
                         "展开侧栏 · Ctrl+B"
                     } else {
@@ -472,7 +422,7 @@ impl Shell {
             )
             .child(
                 rail_button(
-                    "rail-needs-action".into(),
+                    "rail-needs-action",
                     format!(
                         "{} {pending}",
                         if zh { "需要我" } else { "Needs attention" }
@@ -522,32 +472,32 @@ mod tests {
     use super::SidebarRailState;
 
     #[test]
-    fn automatic_rail_restores_when_content_closes() {
+    fn automatic_rail_restores_when_viewport_grows() {
         let mut rail = SidebarRailState::default();
-        rail.update(false, true, 419.);
+        rail.update(false, 419.);
         assert!(rail.collapsed_automatically());
-        rail.update(false, false, 419.);
+        rail.update(false, 540.);
         assert!(!rail.collapsed_automatically());
     }
 
     #[test]
-    fn user_expansion_wins_until_the_content_closes() {
+    fn user_expansion_wins_until_the_viewport_grows() {
         let mut rail = SidebarRailState::default();
-        rail.update(false, true, 300.);
+        rail.update(false, 300.);
         rail.expand_by_user();
-        rail.update(false, true, 300.);
+        rail.update(false, 300.);
         assert!(!rail.collapsed_automatically());
-        rail.update(false, false, 600.);
-        rail.update(false, true, 300.);
+        rail.update(false, 600.);
+        rail.update(false, 300.);
         assert!(rail.collapsed_automatically());
     }
 
     #[test]
-    fn manual_collapse_keeps_the_rail_when_the_content_closes() {
+    fn manual_collapse_does_not_depend_on_the_viewport() {
         let mut rail = SidebarRailState::default();
-        rail.update(true, true, 300.);
+        rail.update(true, 300.);
         assert!(!rail.collapsed_automatically());
-        rail.update(true, false, 700.);
+        rail.update(true, 700.);
         assert!(!rail.collapsed_automatically());
     }
 }

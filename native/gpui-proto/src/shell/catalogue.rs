@@ -220,7 +220,7 @@ impl Shell {
             .aria_label(session.title.clone())
             .focusable()
             .tab_stop(true)
-            .focus_visible(move |s| s.border_2().border_color(p.primary))
+            .focus_visible(move |s| mac::focus_ring(s, p.into()))
             .on_key_down({
                 let key = row_id.clone();
                 cx.listener(move |shell, e: &KeyDownEvent, window, cx| {
@@ -236,9 +236,9 @@ impl Shell {
             .h(px(28.))
             .when(session.group.is_none(), |row| row.mt(px(1.)))
             .ml(px(10.))
-            .mr(px(22.))
+            .mr(px(10.))
             .pl(px(36. + 16. * depth as f32))
-            .pr(px(10.))
+            .pr(px(50.))
             .rounded(px(6.))
             .relative()
             .flex()
@@ -304,7 +304,7 @@ impl Shell {
                     })),
             )
             .when_some(status, |row, status| {
-                row.child(status_word(status, self.zh, p))
+                row.child(div().flex_none().rounded_full().bg(p.sidebar.alpha(1.)).child(status_word(status, self.zh, p)))
             })
             .when(status.is_none() && attention == "running", |row| {
                 row.child(quiet_spinner(format!("running-{}", session.id), p))
@@ -393,7 +393,7 @@ impl Shell {
                 div()
                     .flex_none()
                     .absolute()
-                    .right(px(15.))
+                    .right(px(27.))
                     .size(px(22.))
                     .when(true, |this| {
                         this.child(
@@ -440,7 +440,7 @@ impl Shell {
                 div()
                     .flex_none()
                     .absolute()
-                    .right(px(-8.))
+                    .right(px(4.))
                     .id(SharedString::from(format!(
                         "session-actions-{}",
                         session.id
@@ -539,7 +539,7 @@ impl Shell {
         };
         div()
             .absolute()
-            .right(px(-8.))
+            .right(px(4.))
             .flex()
             .gap(px(1.))
             .when(!focused, |actions| {
@@ -575,7 +575,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn tree(&self, window: &Window, cx: &mut Context<Self>) -> Vec<(Option<String>, AnyElement)> {
+    fn tree(&self, window: &Window, cx: &mut Context<Self>) -> (Vec<(Option<String>, AnyElement)>, Option<String>) {
         let p = self.p;
         let zh = self.zh;
         let projects: Vec<_> = self
@@ -637,29 +637,25 @@ impl Shell {
             zh,
         };
         let entries = tree.rows();
-        let keyboard = self.catalogue_state.tree_focus.is_focused(window);
+        let t: mac::Tokens = p.into();
+        let keyboard = self.catalogue_state.tree_focus.is_focused(window) && window.last_input_was_keyboard();
         let row = move |id: SharedString, pad: f32, active: bool| {
             let selected = keyboard && self.catalogue_state.selected_row.as_deref() == Some(id.as_ref());
-            div()
-                .id(id)
-                .flex_none()
-                .h(px(28.))
+            mac::list_row(id, t, active)
                 .mt(px(1.))
-                .ml(px(10.))
-                .mr(px(22.))
+                .mx(px(10.))
                 .pl(px(pad))
-                .pr(px(10.))
-                .rounded(px(6.))
+                .pr(px(8.))
                 .relative()
                 .group("catalog-row")
-                .flex()
-                .items_center()
                 .gap(px(8.))
-                .cursor_pointer()
-                .when(active, |row| row.bg(p.fill_selected))
-                .when(selected, |row| row.border_2().border_color(p.primary))
-                .hover(move |s| s.bg(p.fill_hover))
+                .when(selected, |row| mac::focus_ring(row, t))
         };
+        let current_suffix = if zh { " · 含当前会话" } else { " · Contains current session" };
+        let fold_label = |label: String, contains_active: bool| {
+            if contains_active { format!("{label}{current_suffix}") } else { label }
+        };
+        let mut selected_fold = None;
         let mut out = Vec::new();
         // ux-w3: one delegate can also belong to a group. Both rows open the same
         // session but must have distinct element subtrees in the accessibility tree.
@@ -679,6 +675,17 @@ impl Shell {
                     else { format!("session-alias/{count}/{}", session.id) }
                 }
             };
+            let contains_active = match &entry {
+                Row::Project { contains_active, .. }
+                | Row::Branch { contains_active, .. }
+                | Row::OlderSessions { contains_active, .. }
+                | Row::OtherBranches { contains_active, .. }
+                | Row::DelegateFold { contains_active, .. } => *contains_active,
+                _ => false,
+            };
+            if contains_active && selected_fold.is_none() {
+                selected_fold = Some(row_id.clone());
+            }
             let element = match entry {
                 Row::Project {
                     id,
@@ -691,9 +698,11 @@ impl Shell {
                     let fold_id = id.clone();
                     row(SharedString::from(format!("project-{id}")), 8., contains_active)
                         .mt(px(0.))
+                        .pr(px(50.))
                         .accessibility_id(format!("project-{id}"))
                         .role(Role::Button)
-                        .aria_label(name.clone())
+                        .aria_label(fold_label(name.clone(), contains_active))
+                        .aria_expanded(open)
                         .on_mouse_down(MouseButton::Right, {
                             let id = id.clone();
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -726,7 +735,7 @@ impl Shell {
                                 .truncate()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text)
-                                .child(SharedString::from(name)),
+                                .child(fold_label(name, contains_active)),
                         )
                         .child(self.catalogue_row_actions(MenuTarget::Project(id.clone()), keyboard, cx))
                         .when(!open && count > 0, |this| {
@@ -763,9 +772,11 @@ impl Shell {
                     let right_click = target.clone();
                     row(SharedString::from(format!("branch-{key}")), 22., contains_active)
                         .mt(px(0.))
+                        .pr(px(50.))
                         .accessibility_id(format!("branch-{key}"))
                         .role(Role::Button)
-                        .aria_label(name.clone())
+                        .aria_label(fold_label(name.clone(), contains_active))
+                        .aria_expanded(!self.closed_branches.contains(&key))
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |s, event: &MouseDownEvent, _, cx| {
@@ -817,11 +828,11 @@ impl Shell {
                                 .truncate()
                                 .font_family(crate::MONO_FONT)
                                 .text_size(px(12.))
-                                .line_height(px(12.))
+                                .line_height(px(18.))
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(if missing { p.faint } else { p.text })
                                 .when(missing, |label| label.line_through())
-                                .child(SharedString::from(name)),
+                                .child(fold_label(name, contains_active)),
                         )
                         .when(missing, |row| {
                             row.child(
@@ -841,15 +852,17 @@ impl Shell {
                     open,
                     needs,
                     contains_active,
-                } => row(SharedString::from(format!("other-{project_id}")), 45., contains_active)
-                    .mt(px(0.))
-                    .accessibility_id(format!("other-{project_id}"))
-                    .role(Role::Button)
-                    .aria_label(if open {
-                        "Hide other branches"
-                    } else {
-                        "Show other branches"
-                    })
+                } => {
+                    let label = fold_label(match (open, zh) {
+                        (true, true) => "收起其他分支".to_owned(),
+                        (true, false) => "Hide other branches".to_owned(),
+                        (false, true) => format!("其他 {count} 个分支"),
+                        (false, false) => format!("{count} other branches"),
+                    }, contains_active);
+                    row(SharedString::from(format!("other-{project_id}")), 42., contains_active)
+                        .accessibility_id(format!("other-{project_id}"))
+                        .aria_label(label.clone())
+                        .aria_expanded(open)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let open = if this.open_folds.remove(&project_id) {
                             false
@@ -868,14 +881,8 @@ impl Shell {
                         this.persist_catalogue_fold(FoldKind::Disclosure, &project_id, open);
                         cx.notify();
                     }))
-                    .child(div().flex_1().text_size(px(12.)).text_color(p.muted).child(
-                        SharedString::from(match (open, zh) {
-                            (true, true) => "收起其他分支".to_owned(),
-                            (true, false) => "Hide other branches".to_owned(),
-                            (false, true) => format!("其他 {count} 个分支"),
-                            (false, false) => format!("{count} other branches"),
-                        }),
-                    ))
+                    .child(div().flex_1().min_w_0().truncate().line_height(px(18.))
+                        .text_size(px(12.)).text_color(if contains_active { p.text } else { p.muted }).child(label))
                     .when(needs > 0, |row| {
                         row.child(div().text_size(px(11.)).text_color(p.warning).child(
                             SharedString::from(if zh {
@@ -885,21 +892,25 @@ impl Shell {
                             }),
                         ))
                     })
-                    .into_any_element(),
+                    .into_any_element()
+                }
                 Row::OlderSessions {
                     key,
                     count,
                     open,
                     needs,
                     contains_active,
-                } => row(SharedString::from(format!("older-{key}")), 63., contains_active)
-                    .accessibility_id(format!("older-{key}"))
-                    .role(Role::Button)
-                    .aria_label(if open {
-                        "Hide older sessions"
-                    } else {
-                        "Show older sessions"
-                    })
+                } => {
+                    let label = fold_label(match (open, zh) {
+                        (true, true) => "收起较早的会话".to_owned(),
+                        (true, false) => "Hide older sessions".to_owned(),
+                        (false, true) => format!("更早的 {count} 个会话"),
+                        (false, false) => format!("{count} older sessions"),
+                    }, contains_active);
+                    row(SharedString::from(format!("older-{key}")), 47., contains_active)
+                        .accessibility_id(format!("older-{key}"))
+                        .aria_label(label.clone())
+                        .aria_expanded(open)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let open = if this.open_folds.remove(&key) {
                             false
@@ -913,14 +924,8 @@ impl Shell {
                             .set(Some(format!("older-{key}")));
                         cx.notify();
                     }))
-                    .child(div().flex_1().text_size(px(12.)).text_color(p.muted).child(
-                        SharedString::from(match (open, zh) {
-                            (true, true) => "收起较早的会话".to_owned(),
-                            (true, false) => "Hide older sessions".to_owned(),
-                            (false, true) => format!("更早的 {count} 个会话"),
-                            (false, false) => format!("{count} older sessions"),
-                        }),
-                    ))
+                    .child(div().flex_1().min_w_0().truncate().line_height(px(18.))
+                        .text_size(px(12.)).text_color(if contains_active { p.text } else { p.muted }).child(label))
                     .when(needs > 0, |row| {
                         row.child(div().text_size(px(11.)).text_color(p.warning).child(
                             SharedString::from(if zh {
@@ -930,7 +935,8 @@ impl Shell {
                             }),
                         ))
                     })
-                    .into_any_element(),
+                    .into_any_element()
+                }
                 Row::DelegateFold {
                     key,
                     count,
@@ -1010,10 +1016,12 @@ impl Shell {
             };
             out.push((Some(row_id), element));
         }
-        out
+        (out, selected_fold)
     }
 
-    pub(super) fn sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn sidebar(
+        &mut self, window: &mut Window, cx: &mut Context<Self>, picture: Option<&background::Picture>,
+    ) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
         let store = self.store.read(cx);
@@ -1083,9 +1091,10 @@ impl Shell {
         } else {
             self.catalogue_state.age_timer = None;
         }
-        let rows = match self.catalogue_state.mode {
+        let mode = self.catalogue_state.mode;
+        let (rows, selected_fold) = match mode {
             SidebarMode::Worktree => self.tree(window, cx),
-            SidebarMode::Sessions => self.session_cards(window, cx),
+            SidebarMode::Sessions => (self.session_cards(window, cx), None),
         };
         // The first section label must scroll off with its cards. Its direct
         // child slot also participates in scroll offsets, but not arrow navigation.
@@ -1094,11 +1103,58 @@ impl Shell {
                 .chain(rows)
                 .unzip();
         self.reconcile_sidebar_layout(layout, window, cx);
+        let active_row = self.active.as_ref().map(|id| match id.strip_prefix("group:") {
+            Some(group) => format!("group-row-{group}"),
+            None => format!("session-{id}"),
+        });
+        let state = &self.catalogue_state;
+        let locator_index = active_row.as_deref().and_then(|id| state.child_index(id))
+            .or_else(|| selected_fold.as_deref().and_then(|id| state.child_index(id)));
+        let locator = state.locator.filter(|_| locator_index.is_some());
+        let scroll = state.tree_scroll.clone();
+        let shell = cx.weak_entity();
+        let t = p.into();
+        let measure_locator = canvas(move |_, window, cx| {
+            let edge = locator_index.and_then(|index| scroll.bounds_for_item(index))
+                .and_then(|row| sidebar_modes::locator_edge(scroll.bounds(), row, scroll.offset().y));
+            if edge != locator {
+                let shell = shell.clone();
+                window.defer(cx, move |_, cx| {
+                    shell.update(cx, |shell, cx| {
+                        if shell.catalogue_state.mode == mode && shell.catalogue_state.locator != edge {
+                            shell.catalogue_state.locator = edge;
+                            cx.notify();
+                        }
+                    }).ok();
+                });
+            }
+        }, |_, _, _, _| {}).absolute().inset_0();
+        let locator_button = locator.zip(locator_index).map(|(edge, index)| {
+            use sidebar_modes::LocatorEdge::{Above, Below};
+            let label = match (edge, zh) {
+                (Above, true) => "↑ 当前会话",
+                (Below, true) => "↓ 当前会话",
+                (Above, false) => "↑ Current session",
+                (Below, false) => "↓ Current session",
+            };
+            div().absolute().left_0().right_0().flex().justify_center()
+                .when(edge == Above, |pill| pill.top(px(4.)))
+                .when(edge == Below, |pill| pill.bottom(px(4.)))
+                .child(mac::locator("sidebar-current-session", label, t)
+                    .accessibility_id("sidebar-current-session")
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.catalogue_state.tree_scroll.scroll_to_item(index);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })))
+        });
         div()
             .w(px(244.))
             .h_full()
             .flex_none()
-            .bg(p.sidebar)
+            .relative()
+            .when(picture.is_none(), |sidebar| sidebar.bg(p.sidebar))
+            .when_some(picture, |sidebar, picture| sidebar.child(picture.frost()))
             .border_r_1()
             .border_color(p.border)
             .flex()
@@ -1110,7 +1166,8 @@ impl Shell {
             .child(needs_me_row)
             .child(all_sessions_row)
             .child(
-                div()
+                div().relative().flex_1().min_h_0().flex().flex_col()
+                    .child(div()
                     .id("tree")
                     .on_hover(cx.listener(|this, over: &bool, _, cx| {
                         if this.catalogue_state.mode == SidebarMode::Sessions && this.catalogue_state.cards.pointer_over.replace(*over) != *over {
@@ -1136,7 +1193,9 @@ impl Shell {
                     .flex_col()
                     .pb(px(23.))
                     .children(elements)
-                    .child(self.render_settled(cx)),
+                    .child(self.render_settled(cx)))
+                    .child(measure_locator)
+                    .children(locator_button),
             )
             .child(self.render_sidebar_footer(cx))
             .into_any_element()

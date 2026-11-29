@@ -4,6 +4,7 @@
 //! preview discovery remain in their domain modules so a late response from a
 //! different worktree cannot repaint this card with stale actions.
 use super::*;
+use threadterm_mac as mac;
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
 
@@ -19,7 +20,8 @@ enum Density {
 }
 
 fn required_card_height(rows: usize) -> f32 {
-    18. + rows as f32 * 32.
+    // Include the two section insets, the divider, the bottom clearance and the border.
+    47. + rows as f32 * 32.
 }
 
 fn density_for_height(available_height: f32, compact_rows: usize, full_rows: usize) -> Density {
@@ -57,6 +59,7 @@ pub(super) struct OverviewState {
     density: Density,
     available_height: f32,
     customize_open: bool,
+    customize_focus: FocusHandle,
     customize_anchor: Option<Point<Pixels>>,
     git_menu_open: bool,
     pushing: std::collections::HashSet<WbScope>,
@@ -89,6 +92,7 @@ impl OverviewState {
             density: Density::Full,
             available_height: 0.,
             customize_open: false,
+            customize_focus: _cx.focus_handle(),
             customize_anchor: None,
             git_menu_open: false,
             pushing: Default::default(),
@@ -297,7 +301,7 @@ impl Shell {
 
     pub(super) fn render_overview_card(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.overview_visible() || self.page != Page::Session || self.catalogue_scope.is_some()
@@ -305,26 +309,23 @@ impl Shell {
             return None;
         }
         let p = self.p;
+        let t: mac::Tokens = p.into();
         let zh = self.zh;
         let density = self.overview.density;
         let overview_focus = self.overview.focus.clone();
         let row = |id: SharedString, glyph: &'static str, label: String| {
             let optical_offset = match glyph {
-                "upload" if zh => -0.5,
+                "upload" if zh => -1.5,
                 _ => 0.,
             };
-            div()
-                .id(id)
+            mac::list_row(id, t, false)
                 .aria_label(label.clone())
                 .h(px(32.))
                 .w_full()
                 .px(px(10.))
-                .rounded(px(8.))
-                .flex()
-                .items_center()
                 .gap(px(9.))
                 .text_size(px(13.))
-                .hover(move |style| style.bg(p.fill_hover))
+                .line_height(px(18.))
                 .child(
                     div().size(px(16.)).flex_none().relative().top(px(optical_offset))
                         .child(crate::icons::tool_icon(glyph, 16., p.muted)),
@@ -338,7 +339,7 @@ impl Shell {
                 .find(|project| project.id == scope.project_id)
                 .map(|project| (scope.clone(), project.clone()))
         });
-        let mut body = div().flex().flex_col();
+        let mut body = div().flex().flex_col().pb(px(10.));
         if scope.is_none() && self.active.is_some() {
             body = body.child(
                 row(
@@ -399,8 +400,6 @@ impl Shell {
                                 "Open project folder"
                             })
                             .cursor_pointer()
-                            .active(move |style| style.bg(p.fill_selected))
-                            .focus_visible(move |style| style.border_2().border_color(p.primary))
                             .on_click(cx.listener(move |shell, _, _, cx| {
                                 shell.reveal_local_folder(folder.clone(), cx);
                             }))
@@ -445,8 +444,6 @@ impl Shell {
                             format!("Open preview {url}")
                         })
                         .cursor_pointer()
-                        .active(move |style| style.bg(p.fill_selected))
-                        .focus_visible(move |style| style.border_2().border_color(p.primary))
                         .on_click(cx.listener(
                             move |shell, _, window, cx| {
                                 shell.preview_service(url.clone(), window, cx);
@@ -482,8 +479,6 @@ impl Shell {
                                 "Switch branch or create worktree"
                             })
                             .cursor_pointer()
-                            .active(move |style| style.bg(p.fill_selected))
-                            .focus_visible(move |style| style.border_2().border_color(p.primary))
                             .on_click(cx.listener(move |shell, event: &ClickEvent, window, cx| {
                                 shell.open_header_branch_menu(
                                     branch_scope.clone(),
@@ -528,8 +523,6 @@ impl Shell {
                         "Open commit and push"
                     })
                     .cursor_pointer()
-                    .active(move |style| style.bg(p.fill_selected))
-                    .focus_visible(move |style| style.border_2().border_color(p.primary))
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         shell.overview.git_menu_open = !shell.overview.git_menu_open;
                         cx.notify();
@@ -615,8 +608,6 @@ impl Shell {
                                 "Review workspace changes"
                             })
                             .cursor_pointer()
-                            .active(move |style| style.bg(p.fill_selected))
-                            .focus_visible(move |style| style.border_2().border_color(p.primary))
                             .on_click(cx.listener(move |shell, _, window, cx| {
                                 shell.open_surface(
                                     Surface::Review {
@@ -663,7 +654,7 @@ impl Shell {
                                 .text_color(p.muted)
                                 .child(if zh { "任务进展" } else { "Task progress" }),
                         );
-                    for child in children {
+                    for child in children.into_iter().take(4) {
                         let id = child.id.clone();
                         let keyboard_id = id.clone();
                         let provider = child.provider.clone();
@@ -775,17 +766,26 @@ impl Shell {
             }
         }
         if self.overview.customize_open {
-            let mut menu = div()
+            let menu_label = if zh { "显示的行" } else { "Visible rows" };
+            let mut menu = mac::menu(t)
                 .id("overview-customize")
+                .accessibility_id("overview-customize")
+                .role(Role::Menu)
+                .aria_label(menu_label)
+                .w(px(200.))
+                .max_h((window.viewport_size().height - px(16.)).max(px(70.)))
+                .overflow_y_scroll()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .mx(px(8.))
-                .mt(px(4.))
-                .p(px(6.))
-                .rounded(px(8.))
-                .bg(p.soft)
-                .text_size(px(12.))
-                .text_color(p.muted)
-                .child(if zh { "显示的行" } else { "Visible rows" });
+                .capture_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        shell.overview.customize_open = false;
+                        shell.overview.customize_anchor = None;
+                        shell.overview.focus.focus(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .child(mac::menu_header(menu_label, t));
             for (row_kind, label) in [
                 (OverviewRow::Workspace, if zh { "项目" } else { "Project" }),
                 (OverviewRow::Editor, if zh { "编辑器" } else { "Editor" }),
@@ -811,64 +811,42 @@ impl Shell {
                 ),
             ] {
                 let shown = self.overview.shows(row_kind);
+                let key = format!("overview-row-{row_kind:?}");
                 menu = menu.child(
-                    div()
-                        .id(SharedString::from(format!("overview-row-{label}")))
-                        .h(px(28.))
-                        .px(px(6.))
-                        .rounded(px(5.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(p.fill_hover))
+                    mac::menu_item(SharedString::from(key.clone()), label, t, false, false)
+                        .role(Role::MenuItemCheckBox)
+                        .accessibility_id(key)
+                        .aria_toggled(if shown { Toggled::True } else { Toggled::False })
+                        .when(row_kind == OverviewRow::Workspace, |item| item.track_focus(&self.overview.customize_focus))
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             if !shell.overview.hidden.insert(row_kind) {
                                 shell.overview.hidden.remove(&row_kind);
                             }
-                            shell
-                                .overview
-                                .save(shell.catalogue_preferences_root.as_deref());
+                            shell.overview.save(shell.catalogue_preferences_root.as_deref());
                             cx.notify();
                         }))
-                        .child(label)
-                        .child(crate::icon(
-                            if shown { "check" } else { "eye-off" },
-                            14.,
-                            p.muted,
-                        )),
+                        .child(mac::check(shown))
+                        .child(label),
                 );
             }
+            let restore = if zh { "恢复默认" } else { "Restore defaults" };
             menu = menu.child(
-                div()
-                    .id("overview-restore-defaults")
-                    .h(px(28.))
-                    .mt(px(4.))
-                    .px(px(6.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .text_color(p.primary)
-                    .hover(move |style| style.bg(p.fill_hover))
+                mac::menu_item("overview-restore-defaults", restore, t, false, false)
+                    .accessibility_id("overview-restore-defaults")
                     .on_click(cx.listener(|shell, _, _, cx| {
                         shell.overview.hidden.clear();
-                        shell
-                            .overview
-                            .save(shell.catalogue_preferences_root.as_deref());
+                        shell.overview.save(shell.catalogue_preferences_root.as_deref());
                         cx.notify();
                     }))
-                    .child(if zh {
-                        "恢复默认"
-                    } else {
-                        "Restore defaults"
-                    }),
+                    .child(restore),
             );
             customize_menu = Some(menu.into_any_element());
         }
-        let max_height = (self.overview.available_height - 24.).max(MIN_CARD_HEIGHT);
-        let card = div()
+        let max_height = self.overview.available_height.max(1.);
+        let card = mac::overview_card(t)
             .id("session-overview-card")
             .accessibility_id("session-overview-card")
-            .role(Role::Group)
+            .role(if self.overview.popover_open { Role::Dialog } else { Role::Group })
             .aria_label(if zh { "会话概览" } else { "Session overview" })
             .absolute()
             .top(px(12.))
@@ -876,18 +854,14 @@ impl Shell {
             .w(px(CARD_WIDTH))
             .max_h(px(max_height))
             .overflow_y_scroll()
-            .rounded(px(16.))
-            .bg(p.raised.opacity(0.94))
-            .border_1()
-            .border_color(p.border)
-            .shadow_md()
-            .text_color(p.text)
+            .occlude()
             .track_focus(&overview_focus)
             .tab_stop(true)
             .capture_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "f10" && event.keystroke.modifiers.shift {
                     shell.overview.customize_open = true;
-                    shell.overview.customize_anchor = Some(window.mouse_position());
+                    shell.overview.customize_anchor = Some(point(window.viewport_size().width - px(297.), px(124.)));
+                    shell.overview.customize_focus.focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 } else if event.keystroke.key == "escape" {
@@ -899,9 +873,10 @@ impl Shell {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|shell, event: &MouseDownEvent, _, cx| {
+                cx.listener(|shell, event: &MouseDownEvent, window, cx| {
                     shell.overview.customize_open = true;
                     shell.overview.customize_anchor = Some(event.position);
+                    shell.overview.customize_focus.focus(window, cx);
                     cx.notify();
                 }),
             )
@@ -926,6 +901,7 @@ impl Shell {
                 .child(deferred(
                     anchored()
                         .position(at)
+                        .anchor(Anchor::TopRight)
                         .snap_to_window_with_margin(px(8.))
                         .child(menu),
                 ));
@@ -940,9 +916,9 @@ mod tests {
 
     #[test]
     fn density_uses_the_fixed_row_height_without_vertical_icon_gap() {
-        assert_eq!(required_card_height(3), 114.);
-        assert_eq!(density_for_height(114., 5, 7), Density::Essential);
-        assert_eq!(density_for_height(178., 5, 7), Density::Compact);
-        assert_eq!(density_for_height(242., 5, 7), Density::Full);
+        assert_eq!(required_card_height(3), 143.);
+        assert_eq!(density_for_height(143., 5, 7), Density::Essential);
+        assert_eq!(density_for_height(207., 5, 7), Density::Compact);
+        assert_eq!(density_for_height(271., 5, 7), Density::Full);
     }
 }

@@ -739,36 +739,6 @@ impl Shell {
     }
 }
 
-/// Fill the part outside the eight-pixel corner. The strip remains visible through the curve.
-fn tab_foot(left: bool, color: Hsla) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let at = |x: f32, y: f32| {
-                point(
-                    bounds.left() + px(if left { x } else { 8. - x }),
-                    bounds.top() + px(y),
-                )
-            };
-            let mut path = PathBuilder::fill();
-            path.move_to(at(8., 0.));
-            path.cubic_bezier_to(at(0., 8.), at(8., 4.418), at(4.418, 8.));
-            path.line_to(at(0., 9.));
-            path.line_to(at(8., 9.));
-            path.close();
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .absolute()
-    .bottom_0()
-    .w(px(8.))
-    .h(px(9.))
-    .when(left, |f| f.left(px(-8.)))
-    .when(!left, |f| f.right(px(-8.)))
-}
-
 #[derive(Clone)]
 struct TabDrag {
     owner: String,
@@ -857,8 +827,9 @@ impl Shell {
         }
     }
 
-    fn panel_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn panel_strip(&self, cx: &mut Context<Self>, picture: bool, sheet: bool) -> AnyElement {
         let p = self.p;
+        let t: mac::Tokens = p.into();
         let zh = self.zh;
         let state = self.session_content().unwrap();
         let owner = self.active.clone().unwrap();
@@ -944,7 +915,7 @@ impl Shell {
                 .gap(px(7.))
                 .items_center()
                 .cursor_pointer()
-                .focus_visible(move |b| b.border_2().border_color(p.primary))
+                .focus_visible(move |b| mac::focus_ring(b, t))
                 .tooltip(move |w, cx| crate::tooltip(tip.clone(), w, cx))
                 .child(
                     div()
@@ -955,7 +926,7 @@ impl Shell {
                         .when(!active, |el| el.opacity(0.85))
                         .child(self.panel_tab_icon(entry, cx)),
                 )
-                .child(div().truncate().text_size(px(12.)).child(label))
+                .child(div().min_w_0().truncate().text_size(px(12.)).line_height(px(18.)).child(label))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |s, event: &MouseDownEvent, w, cx| {
@@ -966,18 +937,18 @@ impl Shell {
                 div()
                     .id(("panel-tab", index))
                     .relative()
+                    .group("panel-strip-tab")
                     .flex()
                     .items_center()
                     .flex_none()
-                    .min_w(px(if active { 104. } else { 76. }))
+                    .min_w(px(112.))
                     .max_w(px(190.))
                     .h(px(if active { 33. } else { 32. }))
-                    .rounded_t(px(8.))
+                    .map(|tab| mac::edge_fill(tab, mac::radius::TAB, 0., mac::Edge::Top))
                     .when(active, |t| {
                         t.bg(p.editor)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(tab_foot(true, p.editor))
-                            .child(tab_foot(false, p.editor))
+                            .child(mac::tab_foot(true, p.editor)).child(mac::tab_foot(false, p.editor))
                     })
                     .when(!active, |t| {
                         t.text_color(p.muted).hover(move |b| b.bg(p.soft))
@@ -1023,19 +994,15 @@ impl Shell {
                     )
                     .child(select_button)
                     .child(
-                        Button::new(("close-content", index))
-                            .accessibility_label(close_label.clone())
-                            .tooltip(move |w, cx| crate::tooltip(close_label.clone(), w, cx))
+                        mac::icon_button(
+                            ("close-content", index), close_label, t, crate::icon("x", 12., p.muted),
+                        )
                             .size(px(22.))
                             .mr(px(2.))
-                            .rounded(px(5.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |b| b.bg(p.fill_hover))
-                            .focus_visible(move |b| b.border_2().border_color(p.primary))
-                            .child(crate::icon("x", 12., p.muted))
+                            .tab_stop(active)
+                            .when(!active, |button| {
+                                button.invisible().group_hover("panel-strip-tab", |s| s.visible())
+                            })
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.close_panel_tab_items(vec![close.clone()], w, cx);
                                 cx.stop_propagation();
@@ -1052,19 +1019,9 @@ impl Shell {
             _ => "Maximize panel",
         };
         let action = |id: &'static str, label: &'static str, glyph: &'static str| {
-            Button::new(id)
+            mac::icon_button(id, label, t, crate::icon(glyph, 14., p.muted))
                 .accessibility_id(id)
-                .accessibility_label(label)
-                .tooltip(move |w, cx| crate::tooltip(label, w, cx))
                 .size(px(26.))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |b| b.bg(p.fill_hover))
-                .focus_visible(move |b| b.border_2().border_color(p.primary))
-                .child(crate::icon(glyph, 14., p.muted))
         };
         let show_tab_scroll = self.content.tab_overflow.get();
         let last_tab = state.items.len().saturating_sub(1);
@@ -1096,13 +1053,14 @@ impl Shell {
                 .absolute()
                 .size(px(0.)),
             )
-            .h(px(39.))
+            .h(px(SESSION_TAB_BAR_HEIGHT))
             .pr(px(6.))
             .flex_none()
             .flex()
             .items_center()
             .gap(px(2.))
-            .bg(p.tabbar)
+            .when(!picture, |strip| strip.bg(p.tabbar))
+            .when(sheet, |strip| mac::edge_fill(strip, mac::radius::SHEET, 1., mac::Edge::Top))
             .when(show_tab_scroll, |bar| {
                 bar.child(
                     action(
@@ -1160,6 +1118,8 @@ impl Shell {
         &mut self,
         w: &mut Window,
         cx: &mut Context<Self>,
+        picture: Option<&background::Picture>,
+        sheet: bool,
     ) -> Option<AnyElement> {
         if !self.panel_open() {
             return None;
@@ -1203,9 +1163,13 @@ impl Shell {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .bg(self.p.editor)
-                .border_l_1()
-                .border_color(self.p.border)
+                .when(picture.is_none(), |panel| panel.bg(self.p.editor))
+                .when_some(picture, |panel, picture| panel.child(picture.frost()))
+                .when(!sheet, |panel| panel.border_l_1().border_color(self.p.border))
+                .when(sheet, |panel| {
+                    mac::edge_fill(panel, mac::radius::SHEET, 1., mac::Edge::All)
+                        .pb(px(mac::radius::SHEET - 1.))
+                })
                 .child(
                     canvas(
                         move |bounds, _, _| panel_bounds.set(Some(bounds)),
@@ -1214,7 +1178,7 @@ impl Shell {
                     .absolute()
                     .inset_0(),
                 )
-                .child(self.panel_strip(cx))
+                .child(self.panel_strip(cx, picture.is_some(), sheet))
                 .child(div().flex_1().min_h_0().overflow_hidden().child(body))
                 .when(self.content.menu_open, |el| {
                     el.child(self.tool_chooser(true, cx))
