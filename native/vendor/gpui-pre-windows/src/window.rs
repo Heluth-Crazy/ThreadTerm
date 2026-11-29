@@ -50,6 +50,7 @@ pub struct WindowsWindowState {
     pub border_offset: WindowBorderOffset,
     pub appearance: Cell<WindowAppearance>,
     pub background_appearance: Cell<WindowBackgroundAppearance>,
+    compositor_corner_radius: Cell<Option<Pixels>>,
     pub scale_factor: Cell<f32>,
     pub restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
@@ -168,6 +169,7 @@ impl WindowsWindowState {
             border_offset,
             appearance: Cell::new(appearance),
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
+            compositor_corner_radius: Cell::new(None),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
             min_size,
@@ -577,6 +579,11 @@ impl WindowsWindow {
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, true);
         configure_dwm_dark_mode(hwnd, appearance);
+        if let Some(radius) = params.windows_corner_radius {
+            this.state
+                .compositor_corner_radius
+                .set(configure_window_corners(hwnd, radius, disable_direct_composition));
+        }
         this.state.border_offset.update(hwnd)?;
         let placement =
             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
@@ -1060,11 +1067,24 @@ impl PlatformWindow for WindowsWindow {
             .set(Some(callback));
     }
 
+    fn client_corner_radius(&self) -> Pixels {
+        self.state
+            .compositor_corner_radius
+            .get()
+            .filter(|_| {
+                !self.state.is_maximized()
+                    && !self.state.is_fullscreen()
+                    && !is_window_snapped(self.hwnd, self.state.scale_factor.get())
+            })
+            .unwrap_or_default()
+    }
+
     fn draw(&self, scene: &Scene) {
+        let corner_radius = self.client_corner_radius().as_f32() * self.state.scale_factor.get();
         self.state
             .renderer
             .borrow_mut()
-            .draw(scene, self.state.background_appearance.get())
+            .draw(scene, self.state.background_appearance.get(), corner_radius)
             .log_err();
     }
 
@@ -1626,6 +1646,83 @@ fn retrieve_window_placement(
     let bounds = bounds.to_device_pixels(display.scale_factor());
     placement.rcNormalPosition = calculate_window_rect(bounds, border_offset);
     Ok(placement)
+}
+
+fn configure_window_corners(
+    hwnd: HWND,
+    radius: Pixels,
+    disable_direct_composition: bool,
+) -> Option<Pixels> {
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
+    if status.is_ok() && version.dwBuildNumber >= 22000 {
+        // DWM handles both the restored arc and the square snapped/maximized states.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &DWMWCP_ROUND as *const _ as _,
+                std::mem::size_of_val(&DWMWCP_ROUND) as u32,
+            )
+        }
+        .log_err();
+        return None;
+    }
+
+    if disable_direct_composition {
+        return None;
+    }
+
+    // Extend glass through the top pixel so the old opaque DWM edge cannot
+    // show through the clipped corners. Keep the thick frame for shadow and input.
+    let margins = MARGINS {
+        cyTopHeight: 1,
+        ..Default::default()
+    };
+    unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) }.log_err();
+    Some(radius)
+}
+
+fn is_window_snapped(hwnd: HWND, scale_factor: f32) -> bool {
+    let mut window = WINDOWINFO {
+        cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+        ..Default::default()
+    };
+    let mut monitor = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if GetWindowInfo(hwnd, &mut window).is_err()
+            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor)
+                .as_bool()
+        {
+            return false;
+        }
+    }
+
+    // Win32 does not expose the snap state on Windows 10. Recognize tiled
+    // client bounds against the work area, allowing for the invisible frame.
+    let client = window.rcClient;
+    let work = monitor.rcWork;
+    let tolerance = (scale_factor * 10.).ceil() as u32;
+    let near = |a: i32, b: i32| a.abs_diff(b) <= tolerance;
+    let tile_span = |span, total| {
+        [total, total / 2, total / 3, total * 2 / 3]
+            .into_iter()
+            .any(|tile| near(span, tile))
+    };
+    let touches_side = near(client.left, work.left) || near(client.right, work.right);
+    let touches_end = near(client.top, work.top) || near(client.bottom, work.bottom);
+    touches_side
+        && touches_end
+        && tile_span(client.right - client.left, work.right - work.left)
+        && tile_span(client.bottom - client.top, work.bottom - work.top)
 }
 
 fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) {

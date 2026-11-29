@@ -1205,6 +1205,10 @@ impl Shell {
                     panel.child(picture.frost(px(corner_radius)))
                 })
                 .when(!sheet, |panel| panel.border_l_1().border_color(self.p.border))
+                // The Browser is a native child window outside the GPUI compositor clip.
+                .when(!sheet && matches!(item, Some(Content::Browser { .. })), |panel| {
+                    panel.pb(w.client_corner_radius())
+                })
                 .when(sheet, |panel| {
                     mac::edge_fill(panel, mac::radius::SHEET, 1., mac::Edge::All)
                         .pb(px(mac::radius::SHEET - 1.))
