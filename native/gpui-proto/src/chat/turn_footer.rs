@@ -156,8 +156,7 @@ impl ChatView {
                     .text_color(p.primary)
                     .gap(px(5.))
                     .text_size(px(12.))
-                    // ux2-icons: D replaces this with the shared FileDiff glyph.
-                    .child(icon("file-diff", 14., p.primary))
+                    .child(crate::icons::duotone(crate::icons::Duotone::Review, 14., p.primary))
                     .child(open_label)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(open) = &this.on_review_turn {
@@ -278,7 +277,6 @@ impl ChatView {
                         .h(px(32.))
                         .gap(px(9.))
                         .aria_expanded(folder_open)
-                        // ux2-icons: replace with Pierre's folder glyph.
                         .child(icon(
                             if folder_open {
                                 "chevron-down"
@@ -331,8 +329,7 @@ impl ChatView {
                         .h(px(32.))
                         .pl(px(24.))
                         .gap(px(9.))
-                        // ux2-icons: replace with a Pierre file icon once available.
-                        .child(icon("file", 14., p.faint))
+                        .child(crate::icons::file_type_icon(&file.path, 14., &p))
                         .child(
                             div()
                                 .flex_1()

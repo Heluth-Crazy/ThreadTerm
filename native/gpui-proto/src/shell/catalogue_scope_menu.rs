@@ -5,7 +5,7 @@
 //! anchor and owns Escape handling; this component owns its click-outside close.
 
 use super::*;
-use super::sidebar_modes::sidebar_icon as icon; // ux2-icons
+use crate::icon;
 use serde_json::json;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

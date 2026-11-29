@@ -2,11 +2,12 @@
 //! suggestions and option picker one anchored surface and prevents the native
 //! composer from falling back to an OS picker for actions the desktop exposes.
 
-use super::chat_icon as icon; // ux2-icons
+use crate::icon;
 use super::mentions::{
     SlashKeyIntent, slash_click_allowed, slash_hover_allowed, slash_key_intent,
 };
 use super::{ChatView, MODEL_MENU, UiOption};
+use crate::icons::file_type_icon;
 use crate::store::operation_id;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -942,7 +943,17 @@ impl ChatView {
                             }
                         }))
                         .on_click(cx.listener(move |this, _, window, cx| this.accept_mention(pick.clone(), window, cx)))
-                        .child(icon(glyph, 14., p.muted))
+                        .child(if item.group == "files" {
+                            // ux2-d: align the viewport to the filename in its actual menu font.
+                            let label_font = Font { weight: FontWeight::MEDIUM, ..crate::ui_font() };
+                            let offset = threadterm_workbench::icons::optical::file_label_icon_offset(
+                                &item.label, label_font, px(12.), window,
+                            );
+                            div().relative().top(offset - px(0.5)).flex_none()
+                                .child(file_type_icon(&item.label, 14., &p)).into_any_element()
+                        } else {
+                            icon(glyph, 14., p.muted).into_any_element()
+                        })
                         .child(
                             div()
                                 .min_w_0()

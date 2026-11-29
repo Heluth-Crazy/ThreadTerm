@@ -4,6 +4,7 @@ mod file_comments;
 mod file_context;
 mod files;
 mod git;
+pub mod icons;
 mod model;
 pub mod panel_size;
 pub mod review;
@@ -40,6 +41,7 @@ pub enum Language {
 
 #[derive(Clone)]
 pub struct WorkbenchTheme {
+    pub dark: bool,
     pub background: Hsla,
     pub panel: Hsla,
     pub text: Hsla,
@@ -58,6 +60,7 @@ pub struct WorkbenchTheme {
 impl Default for WorkbenchTheme {
     fn default() -> Self {
         Self {
+            dark: true,
             background: rgb(0x1e1e1e).into(),
             panel: rgb(0x1e1e1e).into(),
             text: rgb(0xececec).into(),
@@ -225,6 +228,8 @@ pub struct Workbench {
     session: Option<String>,
     tree: Tree,
     status: Option<Status>,
+    status_fresh: bool,
+    status_refresh_failed: bool,
     branches: Option<Branches>,
     closed_groups: HashSet<Group>,
     review: Option<Review>,
@@ -351,6 +356,8 @@ impl Workbench {
             session: None,
             tree: Tree::default(),
             status: None,
+            status_fresh: false,
+            status_refresh_failed: false,
             branches: None,
             closed_groups: HashSet::new(),
             review: None,
@@ -694,7 +701,23 @@ impl Workbench {
                         let error = err.to_string();
                         this.issue_detail = None;
                         this.show_issue_detail = false;
-                        let message = if error.contains("file_conflict") || error.contains("index_conflict") {
+                        let message = if key == "status" {
+                            this.status = None;
+                            this.status_fresh = false;
+                            this.status_refresh_failed = true;
+                            this.confirm = None;
+                            this.scm.actions.amend_subject = None;
+                            this.issue_detail = Some(error);
+                            this.t(
+                                "The staging list could not be refreshed.",
+                                "暂存清单未能刷新。",
+                            )
+                            .to_owned()
+                        } else if let Some(summary) = git::stale_commit_notice(&error, this.lang).filter(|_| key == "mutation") {
+                            this.load_status(cx);
+                            this.issue_detail = Some(error);
+                            summary.into()
+                        } else if error.contains("file_conflict") || error.contains("index_conflict") {
                             this.t("The file or index changed on disk. Review the current version before trying again.",
                                 "文件或索引已更改，请检查当前版本后重试。").to_owned()
                         } else if error.contains("binary_file") {

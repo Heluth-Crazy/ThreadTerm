@@ -1,6 +1,7 @@
 use super::catalogue_preferences::FoldKind;
 use super::*;
-use super::sidebar_modes::{ModeCursor, SidebarMode, sidebar_icon as icon}; // ux2-icons
+use crate::icon;
+use super::sidebar_modes::{ModeCursor, SidebarMode};
 use crate::new_session::DraftScope;
 use crate::widgets_status::{StatusWord, quiet_spinner, status_word};
 
@@ -1040,13 +1041,11 @@ impl Shell {
                 )
                 .child(icon(glyph, 15., p.muted))
                 .child(div().flex_1().text_color(p.text).child(label))
-                .child(if page == Page::Inbox {
-                    sidebar_views::pending_badge(count, p)
-                } else {
-                    div()
-                        .text_size(px(12.))
-                        .text_color(p.muted)
-                        .child(count.to_string())
+                .when(page == Page::Inbox && count > 0, |row| {
+                    row.child(sidebar_views::pending_badge(count, p))
+                })
+                .when(page != Page::Inbox, |row| {
+                    row.child(div().text_size(px(12.)).text_color(p.muted).child(count.to_string()))
                 })
         };
         let needs_me_row = nav_row(

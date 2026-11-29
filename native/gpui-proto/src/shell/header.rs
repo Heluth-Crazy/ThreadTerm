@@ -181,7 +181,7 @@ impl Shell {
                 row.child(
                     crumb_button("session-title", title.clone())
                         .child(div().truncate().child(title))
-                        .child(layout_icon("chevron-down", 12., p.muted).relative().top(px(1.5))) // ux2-icons
+                        .child(crate::icon("chevron-down", 12., p.muted).relative().top(px(1.5)))
                         .on_click(cx.listener(|s, event: &ClickEvent, _, cx| {
                             if let Some(id) = s.active.clone() {
                                 if let Some(room) = s.rooms.get(&id) {
@@ -263,11 +263,11 @@ impl Shell {
                     .tooltip(move |w, cx| crate::tooltip(tip.clone(), w, cx))
                     .hover(move |b| b.bg(p.fill_hover))
                     .focus_visible(move |b| b.border_2().border_color(p.primary))
-                    .child(layout_icon(
+                    .child(crate::icon(
                         glyph,
                         16.,
                         if pressed { p.text } else { p.muted },
-                    )) // ux2-icons
+                    ))
                     .when(eligible, |b| {
                         b.cursor_pointer()
                             .on_click(cx.listener(move |s, _, w, cx| match index {

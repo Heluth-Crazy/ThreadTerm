@@ -24,7 +24,7 @@ use threadterm_client::protocol::{ChatItem, ChatTurnReview, RuntimeEvent, Sessio
 use threadterm_workbench::View as WbView;
 
 use super::ChatView;
-use super::chat_icon as icon; // ux2-icons
+use crate::icon;
 use crate::island::parse_utc;
 use crate::palette::Palette;
 use crate::store::operation_id;

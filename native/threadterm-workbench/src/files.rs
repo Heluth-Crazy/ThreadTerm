@@ -526,7 +526,7 @@ impl Workbench {
             }))
             .child(
                 div().flex_1().min_h_0().child(
-                    uniform_list("explorer-tree", rows.len(), move |range, _, cx| {
+                    uniform_list("explorer-tree", rows.len(), move |range, window, cx| {
                     let this = entity.read(cx);
                     range
                         .map(|n| {
@@ -565,6 +565,7 @@ impl Workbench {
                                     entry.name.clone()
                                 })
                                 .aria_level(*depth + 1)
+                                .gap(px(9.))
                                 .when(dir, |row| {
                                     row.aria_expanded(this.tree.expanded.contains(&path))
                                 })
@@ -577,7 +578,17 @@ impl Workbench {
                                         .w(px(12.))
                                         .when(dir, |cell| cell.child(glyph(chevron))),
                                 )
-                                .child(glyph(icon))
+                                .child(if dir {
+                                    glyph(icon).into_any_element()
+                                } else {
+                                    crate::icons::optical::file_row_icon(
+                                        &path,
+                                        &entry.name,
+                                        &this.theme,
+                                        px(-1.),
+                                        window,
+                                    )
+                                })
                                 .child(div().min_w_0().truncate().child(entry.name.clone()))
                                 .when(
                                     this.drafts

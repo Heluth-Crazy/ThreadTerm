@@ -19,15 +19,6 @@ impl SidebarMode {
     }
 }
 
-// ux2-icons: D can replace this namespace with the shared Lucide asset loader.
-pub(super) fn sidebar_icon(name: &str, size: f32, color: Hsla) -> Svg {
-    svg()
-        .path(SharedString::from(format!("sidebar-lucide/{name}.svg")))
-        .size(px(size))
-        .flex_none()
-        .text_color(color)
-}
-
 #[derive(Default)]
 pub(super) struct ModeCursor {
     pub(super) selected_row: Option<String>,

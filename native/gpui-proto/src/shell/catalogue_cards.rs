@@ -3,7 +3,6 @@
 //! The tree projection deliberately keeps its branch hierarchy in
 //! `catalogue.rs`.  This module uses the same identities and actions while
 //! presenting one card for each direct session or group room.
-//! // ux2-icons: card glyphs use sidebar_modes::sidebar_icon.
 
 use std::cell::RefCell;
 
@@ -479,7 +478,7 @@ impl Shell {
                         .inset_0(),
                     )
                     .when(!tree, |button| {
-                        button.child(super::sidebar_modes::sidebar_icon("folder", 14., p.muted))
+                        button.child(crate::icon("folder", 14., p.muted))
                     })
                     .child(
                         div()
@@ -490,7 +489,7 @@ impl Shell {
                             .child(scope_label.to_owned()),
                     )
                     .when(!tree || project_name.is_some(), |button| {
-                        button.child(super::sidebar_modes::sidebar_icon(
+                        button.child(crate::icon(
                             "chevron-down",
                             12.,
                             p.faint,
@@ -520,7 +519,7 @@ impl Shell {
                         .hover(move |button| button.bg(p.fill_hover))
                         .active(move |button| button.bg(p.fill_selected))
                         .on_click(cx.listener(|shell, _, window, cx| shell.add_project(window, cx)))
-                        .child(super::sidebar_modes::sidebar_icon("plus", 14., p.muted)),
+                        .child(crate::icon("plus", 14., p.muted)),
                     label,
                 ))
             })
@@ -738,7 +737,7 @@ impl Shell {
                     .min_w_0()
                     .text_size(px(12.))
                     .text_color(p.muted)
-                    .child(super::sidebar_modes::sidebar_icon(
+                    .child(crate::icon(
                         checkout.icon,
                         14.,
                         p.muted,
@@ -916,7 +915,7 @@ impl Shell {
                     .min_w_0()
                     .text_size(px(12.))
                     .text_color(p.muted)
-                    .child(super::sidebar_modes::sidebar_icon(
+                    .child(crate::icon(
                         checkout.icon,
                         14.,
                         p.muted,
@@ -927,7 +926,7 @@ impl Shell {
                             &archive_id,
                             true,
                             (selected && cursor_focused) || directly_focused,
-                            super::sidebar_modes::sidebar_icon("users", 16., p.muted)
+                            crate::icon("users", 16., p.muted)
                                 .into_any_element(),
                             cx,
                         ),
@@ -965,7 +964,7 @@ impl Shell {
             .gap(px(9.))
             .min_w_0()
             .child(if project_key == "unassigned" {
-                super::sidebar_modes::sidebar_icon("folder", 16., p.muted).into_any_element()
+                crate::icon("folder", 16., p.muted).into_any_element()
             } else {
                 div()
                     .size(px(16.))
@@ -996,7 +995,7 @@ impl Shell {
                     .child(project_name.to_owned()),
             )
             .when(pinned, |line| {
-                line.child(super::sidebar_modes::sidebar_icon("pin", 12., p.muted))
+                line.child(crate::icon("pin", 12., p.muted))
             })
             .when_some(status, |line, status| {
                 line.child(status_word(status, self.zh, p))
@@ -1113,7 +1112,7 @@ impl Shell {
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.raised))
                 .focus_visible(move |s| s.border_2().border_color(p.primary))
-                .child(super::sidebar_modes::sidebar_icon(glyph, 14., p.muted))
+                .child(crate::icon(glyph, 14., p.muted))
         };
         let archive = id.to_owned();
         let more = id.to_owned();

@@ -30,7 +30,6 @@ mod catalogue_preferences;
 mod catalogue_rooms; // ux2-b · locally persisted archived room shelf entries
 mod catalogue_scope_menu;
 mod sidebar_chrome;
-pub use sidebar_views::SidebarView;
 mod catalogue_visibility;
 pub mod content;
 pub mod right_panel;
@@ -41,11 +40,6 @@ mod terminal_drawer;
 mod workbench_surfaces;
 pub use right_panel::{ReviewScope, Surface};
 
-// ux2-icons: asset loading rewrites Lucide strokes for the layout controls.
-pub(crate) fn layout_icon(name: &str, size: f32, color: Hsla) -> Svg {
-    svg().path(SharedString::from(format!("layout-icons/{name}.svg")))
-        .size(px(size)).flex_none().text_color(color)
-}
 mod chat_links;
 mod header;
 mod header_branch;
@@ -321,8 +315,16 @@ impl Shell {
                             for editor in this.content.editors() {
                                 editor.update(cx, |wb, cx| wb.on_runtime_event(event, cx));
                             }
+                            let run = event.data["sessionId"].as_str()
+                                .filter(|_| event.event == "session.status")
+                                .and_then(|id| this.sessions.iter().find(|s| s.id == id && s.run.is_some()))
+                                .and_then(|session| {
+                                    let id = session.project_id.as_ref()?;
+                                    let project = this.projects.iter().find(|project| &project.id == id)?;
+                                    Some((session, project.path.as_str()))
+                                });
                             for review in this.content.reviews() {
-                                review.update(cx, |review, cx| review.on_runtime_event(event, cx));
+                                review.update(cx, |review, cx| review.on_runtime_event(event, run, cx));
                             }
                         }
                     }
@@ -1127,6 +1129,7 @@ impl Shell {
 
     pub(crate) fn panel_theme(p: &Palette) -> WorkbenchTheme {
         WorkbenchTheme {
+            dark: p.dark,
             background: p.editor,
             panel: if p.dark && p.bg == Palette::dark().bg { rgb(0x232325).into() } else if !p.dark && p.bg == Palette::light().bg { rgb(0xf6f6f8).into() } else { p.bg }, // parity-p3
             text: p.text,

@@ -69,17 +69,8 @@ fn decode_data_url(url: &str) -> Option<Arc<Image>> {
     Some(Arc::new(Image::from_bytes(format, bytes)))
 }
 
-use self::chat_icon as icon;
+use crate::icon;
 use crate::MONO_FONT;
-
-// ux2-icons: share the chat stroke weight until the app-wide icon loader lands.
-pub(crate) fn chat_icon(name: &str, size: f32, color: Hsla) -> Svg {
-    svg()
-        .path(SharedString::from(format!("ux2-c/icons/{name}.svg")))
-        .size(px(size))
-        .flex_none()
-        .text_color(color)
-}
 
 const CHAT_COLUMN: f32 = 760.;
 const CHAT_GUTTER: f32 = 12.;
@@ -3163,7 +3154,6 @@ impl ChatView {
                                     }))
                             })
                             .when(!provider.is_empty() && (self.overview.width.get() == 0. || self.overview.width.get() >= 540.), |this| {
-                                // ux2-icons: provider tile is the model entry's visual anchor.
                                 this.child(div().size(px(14.)).relative().top(icon_offset).child(crate::tile(&provider, 14., &p)))
                             })
                             .child(

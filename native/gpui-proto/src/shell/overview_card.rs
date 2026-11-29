@@ -310,7 +310,6 @@ impl Shell {
         let overview_focus = self.overview.focus.clone();
         let row = |id: SharedString, glyph: &'static str, label: String| {
             let optical_offset = match glyph {
-                "git-branch" => 1.,
                 "upload" if zh => -0.5,
                 _ => 0.,
             };
@@ -326,11 +325,9 @@ impl Shell {
                 .gap(px(9.))
                 .text_size(px(13.))
                 .hover(move |style| style.bg(p.fill_hover))
-                // ux2-icons
                 .child(
-                    super::layout_icon(glyph, 16., p.muted)
-                        .relative()
-                        .top(px(optical_offset)),
+                    div().size(px(16.)).flex_none().relative().top(px(optical_offset))
+                        .child(crate::icons::tool_icon(glyph, 16., p.muted)),
                 )
                 .child(div().min_w_0().truncate().child(label))
         };
@@ -496,7 +493,7 @@ impl Shell {
                                 );
                             }))
                             .child(
-                                div().ml_auto().child(super::layout_icon(
+                                div().ml_auto().child(crate::icon(
                                     "chevron-down",
                                     14.,
                                     p.muted,
@@ -540,7 +537,7 @@ impl Shell {
                     .child(
                         div()
                             .ml_auto()
-                            .child(super::layout_icon("chevron-down", 14., p.muted)),
+                            .child(crate::icon("chevron-down", 14., p.muted)),
                     ),
                 ),
             );
@@ -822,7 +819,7 @@ impl Shell {
                             cx.notify();
                         }))
                         .child(label)
-                        .child(super::layout_icon(
+                        .child(crate::icon(
                             if shown { "check" } else { "eye-off" },
                             14.,
                             p.muted,

@@ -450,7 +450,7 @@ impl Shell {
                 .gap(px(9.))
                 .rounded(px(8.))
                 .hover(move |style| style.bg(p.fill_hover))
-                .child(super::layout_icon(glyph, 16., if failure.is_some() && !starting { p.danger } else {p.muted})) // ux2-icons
+                .child(crate::icons::tool_icon(glyph, 16., if failure.is_some() && !starting { p.danger } else {p.muted}))
                 .child(
                     div()
                         .id("overview-run-main")
@@ -498,7 +498,7 @@ impl Shell {
                         .on_click(cx.listener(|shell, _, window, cx| {
                             shell.open_run_menu(window, cx);
                         }))
-                        .child(super::layout_icon("chevron-down", 14., p.muted)),
+                        .child(crate::icon("chevron-down", 14., p.muted)),
                 )
                 .into_any_element(),
         )

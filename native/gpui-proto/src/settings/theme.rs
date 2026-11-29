@@ -8,6 +8,7 @@ pub(super) struct Preset {
     pub id: String,
     pub family: String,
     pub name: String,
+    pub description: Option<String>,
     pub mode: String,
     pub colors: Value,
     pub syntax: crate::palette::Syntax,
@@ -15,7 +16,7 @@ pub(super) struct Preset {
 }
 pub(super) static PRESETS: LazyLock<Vec<Preset>> =
     LazyLock::new(|| serde_json::from_str(include_str!("presets.json")).expect("bundled presets"));
-fn preset(id: &str) -> Option<&'static Preset> {
+pub(super) fn preset(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.id == id)
 }
 pub(super) fn selection(s: &Settings) -> &str {
@@ -99,6 +100,17 @@ pub(super) fn hex(s: &str) -> Option<u32> {
     }
     u32::from_str_radix(s, 16).ok()
 }
+/// Bundled surface tokens may include an alpha byte. The runtime's editable
+/// custom colour roles and the terminal's packed RGB values remain six-digit.
+pub(super) fn surface_color(s: &str) -> Option<Hsla> {
+    match s.strip_prefix('#')?.len() {
+        6 => hex(s).map(|n| rgb(n).into()),
+        8 => u32::from_str_radix(&s[1..], 16)
+            .ok()
+            .map(|n| rgba(n).into()),
+        _ => None,
+    }
+}
 fn luminance(v: u32) -> f32 {
     let ch = |n: u32| {
         let c = ((v >> n) & 255) as f32 / 255.;
@@ -123,21 +135,34 @@ pub(crate) fn resolve(s: &Settings, dark: bool) -> Palette {
         .filter(|c| {
             ["background", "surface", "text", "muted", "border", "accent"]
                 .iter()
-                .all(|k| c[k].as_str().and_then(hex).is_some())
+                .all(|k| {
+                    c[k].as_str().and_then(hex).is_some()
+                        || (*k == "border"
+                            && c[k].is_null()
+                            && c["base"].as_str().and_then(preset).is_some())
+                })
         });
     let color = |role: &str, key: &str, alt: &str, default: Hsla| {
         custom
             .and_then(|c| c[key].as_str().or(c[alt].as_str()))
             .or(base.colors[role].as_str())
-            .and_then(hex)
-            .map_or(default, |v| rgb(v).into())
+            .and_then(surface_color)
+            .unwrap_or(default)
+    };
+    // Roles without a custom editor field inherit their base preset. Old
+    // presets without these roles continue deriving them from the active UI.
+    let inherited = |role: &str, default: Hsla| {
+        base.colors[role]
+            .as_str()
+            .and_then(surface_color)
+            .unwrap_or(default)
     };
     p.bg = color("panel", "surface", "surface", p.bg);
     p.tabbar = color("frame", "background", "background", p.tabbar);
     p.sidebar = color("sidebar", "sidebar", "background", p.sidebar);
     p.text = color("text", "text", "text", p.text);
     p.muted = color("muted", "muted", "muted", p.muted);
-    p.faint = p.muted;
+    p.faint = inherited("faint", p.muted);
     p.border = color("border", "border", "border", p.border);
     p.primary = color("accent", "accent", "accent", p.primary);
     p.running = base.colors["ok"]
@@ -170,9 +195,9 @@ pub(crate) fn resolve(s: &Settings, dark: bool) -> Palette {
         color("accentFg", "accentFg", "accentFg", white())
     };
     p.terminal = threadterm_terminal::TerminalTheme::Custom {
-        background: packed(p.editor),
-        foreground: packed(p.text),
-        cursor: packed(p.primary),
+        background: packed(inherited("terminalBackground", p.editor)),
+        foreground: packed(inherited("terminalForeground", p.text)),
+        cursor: packed(inherited("terminalCursor", p.primary)),
         ansi: std::array::from_fn(|i| hex(&base.ansi[i]).expect("bundled ANSI color")),
     };
     p.syntax = Some(&base.syntax);
@@ -188,26 +213,153 @@ pub(crate) fn resolve(s: &Settings, dark: bool) -> Palette {
             ..stock
         };
     }
-    p.control = p.bg;
-    p.raised = p.bg;
-    p.composer = p.bg;
-    p.fill_hover = p.text.opacity(0.055);
-    p.fill_selected = p.text.opacity(0.10);
-    p.soft = p.fill_hover;
+    p.control = inherited("control", p.bg);
+    p.raised = inherited("raised", p.bg);
+    p.composer = inherited("composer", p.bg);
+    p.fill_hover = inherited("fillHover", p.text.opacity(0.055));
+    p.fill_selected = inherited("fillSelected", p.text.opacity(0.10));
+    p.soft = inherited("soft", p.fill_hover);
     // Desktop derives custom light bubbles from the surface with a neutral
     // black overlay. Using the text color here gives custom palettes a visibly
     // darker, chromatic bubble than their saved theme specifies.
-    p.bubble = if p.dark {
-        p.bg.blend(white().opacity(0.10))
-    } else {
-        p.bg.blend(black().opacity(0.07))
-    };
+    p.bubble = inherited(
+        "bubble",
+        if p.dark {
+            p.bg.blend(white().opacity(0.10))
+        } else {
+            p.bg.blend(black().opacity(0.07))
+        },
+    );
     p
 }
 #[cfg(test)]
 mod tests {
     use super::{Hsla, Settings, family_mode, json, resolve, rgb};
     use crate::palette::packed;
+    #[test]
+    fn code_blue_selects_each_variant_and_preserves_alpha_and_terminal_roles() {
+        let settings: Settings =
+            serde_json::from_value(json!({"themeSelection":"system:code-blue"})).unwrap();
+        assert_eq!(family_mode("code-blue", "system"), "system:code-blue");
+        for (dark, id, colors, terminal) in [
+            (
+                false,
+                "code-blue-light",
+                [
+                    "#FCFCFC",
+                    "#FAFAFA",
+                    "#FCFCFC",
+                    "#FFFFFF",
+                    "#18181B",
+                    "#71717B",
+                    "#71717B",
+                    "#E4E4E7",
+                    "#18181B17",
+                    "#18181B0F",
+                    "#FAFAFA",
+                    "#EBEBED",
+                    "#FFFFFF",
+                    "#FFFFFF",
+                    "#FFFFFF",
+                    "#1B4ED8",
+                    "#FFFFFF",
+                    "#007A55",
+                    "#BB4D00",
+                    "#C10007",
+                    "#E4E4E4",
+                    "#C0C0C0",
+                    "#6E6E73",
+                ],
+                (0xfcfcfc, 0x18181b, 0x26384e),
+            ),
+            (
+                true,
+                "code-blue-dark",
+                [
+                    "#000000",
+                    "#000000",
+                    "#000000",
+                    "#101010",
+                    "#F5F5F5",
+                    "#A1A1A1",
+                    "#8F8F8F",
+                    "#FFFFFF14",
+                    "#F5F5F517",
+                    "#F5F5F50F",
+                    "#FFFFFF08",
+                    "#1E1E1E",
+                    "#111111",
+                    "#111111",
+                    "#111111",
+                    "#346BF1",
+                    "#FFFFFF",
+                    "#00D492",
+                    "#FFB900",
+                    "#FF6467",
+                    "#373737",
+                    "#585858",
+                    "#98989D",
+                ],
+                (0x000000, 0xf5f5f5, 0xb4cbff),
+            ),
+        ] {
+            let fixed: Settings =
+                serde_json::from_value(json!({"themeSelection":format!("preset:{id}")})).unwrap();
+            for p in [resolve(&settings, dark), resolve(&fixed, !dark)] {
+                assert_eq!(p.dark, dark);
+                for (actual, expected) in [
+                    p.bg,
+                    p.sidebar,
+                    p.tabbar,
+                    p.editor,
+                    p.text,
+                    p.muted,
+                    p.faint,
+                    p.border,
+                    p.fill_hover,
+                    p.fill_selected,
+                    p.soft,
+                    p.bubble,
+                    p.raised,
+                    p.control,
+                    p.composer,
+                    p.primary,
+                    p.on_accent,
+                    p.running,
+                    p.warning,
+                    p.danger,
+                    p.shell_a,
+                    p.shell_b,
+                    p.shell_ink,
+                ]
+                .into_iter()
+                .zip(colors)
+                {
+                    assert_eq!(
+                        Some(actual),
+                        super::surface_color(expected),
+                        "{id} {expected}"
+                    );
+                }
+                let threadterm_terminal::TerminalTheme::Custom {
+                    background,
+                    foreground,
+                    cursor,
+                    ansi,
+                } = p.terminal
+                else {
+                    panic!("missing {id} terminal")
+                };
+                assert_eq!((background, foreground, cursor), terminal);
+                let preset = super::preset(id).unwrap();
+                assert_eq!(
+                    ansi,
+                    std::array::from_fn(|i| super::hex(&preset.ansi[i]).unwrap())
+                );
+                assert!(std::ptr::eq(p.syntax.unwrap(), &preset.syntax));
+            }
+        }
+    }
     #[test]
     fn system_family_and_custom_colors() {
         let s: Settings =

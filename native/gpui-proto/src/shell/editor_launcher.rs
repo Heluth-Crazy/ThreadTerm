@@ -266,10 +266,10 @@ impl Shell {
             .text_size(px(13.))
             .when(unavailable.is_some(), |row| row.opacity(0.64))
             .child(
-                super::layout_icon("square-pen", 16., p.muted)
+                crate::icon("square-pen", 16., p.muted)
                     .relative()
                     .top(px(if zh { -1. } else { 0. })),
-            ) // ux2-icons
+            )
             .child(
                 div()
                     .id("overview-editor-primary")
@@ -321,7 +321,7 @@ impl Shell {
                         shell.editor_launcher.menu_open = !shell.editor_launcher.menu_open;
                         cx.notify();
                     }))
-                    .child(super::layout_icon("chevron-down", 14., p.muted)),
+                    .child(crate::icon("chevron-down", 14., p.muted)),
             );
         }
         if self.editor_launcher.menu_open && unavailable.is_none() {

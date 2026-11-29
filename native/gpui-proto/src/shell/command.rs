@@ -7,7 +7,11 @@
 
 use std::collections::HashMap;
 
-use super::sidebar_views::SidebarView;
+use super::{
+    right_panel::{ReviewScope, Surface},
+    sidebar_modes::SidebarMode,
+};
+use crate::icons::tool_icon;
 use crate::new_session::DraftScope;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -29,9 +33,12 @@ enum Action {
     Terminals,
     Inbox,
     Settings,
-    Sidebar(SidebarView),
+    Sidebar(SidebarMode),
+    Surface(Surface),
+    Overview,
+    TerminalDrawer,
+    RightPanel,
     SearchMessages(String),
-    Browser,
     Project(String),
     Session(String),
 }
@@ -211,45 +218,96 @@ impl Shell {
                 action: Action::Settings,
             },
         ];
-        for (key, label, shortcut, glyph, view) in [
+        for (key, label, glyph, mode) in [
             (
-                "files",
-                t("Files", "文件"),
-                "Ctrl+Shift+E",
-                "folder",
-                SidebarView::Files,
+                "worktree",
+                t("Worktree view", "工作树视图"),
+                "git-branch",
+                SidebarMode::Worktree,
             ),
             (
-                "search",
-                t("Search files", "搜索文件"),
-                "Ctrl+Shift+F",
-                "search",
-                SidebarView::Search,
+                "sessions",
+                t("Sessions view", "会话视图"),
+                "messages-square",
+                SidebarMode::Sessions,
             ),
-            ("git", "Git", "Ctrl+Shift+G", "git-branch", SidebarView::Git),
         ] {
             out.push(Entry {
-                key: format!("workbench:{key}"),
+                key: format!("sidebar:{key}"),
                 group: t("Sidebar", "侧栏"),
                 label: label.into(),
-                detail: shortcut.into(),
+                detail: String::new(),
                 glyph,
                 provider: None,
                 tone: None,
-                action: Action::Sidebar(view),
+                action: Action::Sidebar(mode),
             });
         }
         if self.active.is_some() {
-            out.push(Entry {
-                key: "browser".into(),
-                group: t("Actions", "动作"),
-                label: t("Open browser…", "打开浏览器…").into(),
-                detail: "Ctrl+Alt+/".into(),
-                glyph: "globe",
-                provider: None,
-                tone: None,
-                action: Action::Browser,
-            });
+            for (key, label, shortcut, glyph, action) in [
+                (
+                    "browser",
+                    t("Open browser…", "打开浏览器…"),
+                    "Ctrl+Alt+/",
+                    "globe",
+                    Action::Surface(Surface::Browser { service: None }),
+                ),
+                (
+                    "workbench:files",
+                    t("Files", "文件"),
+                    "Ctrl+Shift+E",
+                    "folder",
+                    Action::Surface(Surface::Files),
+                ),
+                (
+                    "workbench:search",
+                    t("Search files", "搜索文件"),
+                    "Ctrl+Shift+F",
+                    "search",
+                    Action::Surface(Surface::Search),
+                ),
+                (
+                    "workbench:git",
+                    t("Review worktree", "审查工作区"),
+                    "Ctrl+Shift+G",
+                    "file-diff",
+                    Action::Surface(Surface::Review {
+                        scope: ReviewScope::WorkingTree,
+                    }),
+                ),
+                (
+                    "session-overview",
+                    t("Toggle session overview", "切换会话概览"),
+                    "Ctrl+Shift+B",
+                    "square-menu",
+                    Action::Overview,
+                ),
+                (
+                    "terminal-drawer",
+                    t("Toggle terminal drawer", "切换终端抽屉"),
+                    "Ctrl+J",
+                    "square-terminal",
+                    Action::TerminalDrawer,
+                ),
+                (
+                    "right-panel",
+                    t("Toggle right panel", "切换右侧面板"),
+                    "Ctrl+Alt+B",
+                    "panel-right",
+                    Action::RightPanel,
+                ),
+            ] {
+                out.push(Entry {
+                    key: key.into(),
+                    group: t("Session tools", "会话工具"),
+                    label: label.into(),
+                    detail: shortcut.into(),
+                    glyph,
+                    provider: None,
+                    tone: None,
+                    action,
+                });
+            }
         }
         for project in &self.projects {
             out.push(Entry {
@@ -353,9 +411,12 @@ impl Shell {
             | Action::Inbox
             | Action::Terminals
             | Action::NewGroup
-            | Action::Settings
-            | Action::Browser => (1, 0),
-            Action::Sidebar(_) => (2, 0),
+            | Action::Settings => (1, 0),
+            Action::Sidebar(_)
+            | Action::Surface(_)
+            | Action::Overview
+            | Action::TerminalDrawer
+            | Action::RightPanel => (2, 0),
             Action::Project(_) => (3, 0),
             Action::DesignMode | Action::SearchMessages(_) => (4, 0),
         });
@@ -450,14 +511,17 @@ impl Shell {
             Action::Terminals => self.show_page(Page::Terminals, window, cx),
             Action::Inbox => self.show_page(Page::Inbox, window, cx),
             Action::Settings => self.open_settings("appearance", window, cx),
-            Action::Sidebar(view) => self.show_sidebar_view(view, window, cx),
+            Action::Sidebar(mode) => self.set_sidebar_mode(mode, window, cx),
+            Action::Surface(surface) => self.open_surface(surface, window, cx),
+            Action::Overview => self.toggle_overview(window, cx),
+            Action::TerminalDrawer => self.toggle_terminal_drawer(window, cx),
+            Action::RightPanel => self.toggle_right_panel(window, cx),
             Action::SearchMessages(query) => {
                 self.show_page(Page::Terminals, window, cx);
                 if let Some(page) = &self.terminals_page {
                     page.update(cx, |page, cx| page.search_all_sessions(query, window, cx));
                 }
             }
-            Action::Browser => self.open_session_browser(window, cx),
             // A project: show it in the sidebar and open its most recent session.
             Action::Project(id) => {
                 self.closed_projects.remove(&id);
@@ -606,22 +670,38 @@ impl Shell {
                     .map(|this| match &entry.provider {
                         Some(provider) => this.child(crate::settings::terminal_icons::mark(
                             provider,
-                            18.,
+                            16.,
                             p,
                             &self.store.read(cx).settings,
                         )),
-                        None => this.child(
-                            div()
-                                .size(px(18.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon(
-                                    entry.glyph,
-                                    14.,
-                                    if selected { selection_fg } else { p.muted },
-                                )),
-                        ),
+                        None => this.child({
+                            let color = if selected { selection_fg } else { p.muted };
+                            let glyph = tool_icon(entry.glyph, 16., color);
+                            // In these 13 px Chinese tool labels, the ink centre sits
+                            // one pixel above the midpoint of the 34 px menu row.
+                            if zh
+                                && matches!(
+                                    &entry.action,
+                                    Action::Overview
+                                        | Action::RightPanel
+                                        | Action::TerminalDrawer
+                                        | Action::Surface(
+                                            Surface::Files
+                                                | Surface::Search
+                                                | Surface::Review { .. }
+                                        )
+                                )
+                            {
+                                div()
+                                    .flex_none()
+                                    .relative()
+                                    .top(px(-1.))
+                                    .child(glyph)
+                                    .into_any_element()
+                            } else {
+                                glyph
+                            }
+                        }),
                     })
                     .child(
                         div()

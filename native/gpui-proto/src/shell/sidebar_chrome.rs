@@ -6,7 +6,6 @@
 use super::sidebar_views::pending_badge_label;
 use super::*;
 
-/// ux2-icons. Controls in the sidebar use the shared 1.75-stroke loader.
 fn sidebar_icon_button(id: impl Into<ElementId>, name: &str, p: &Palette) -> Stateful<Div> {
     let hover = p.fill_hover;
     div()
@@ -19,7 +18,7 @@ fn sidebar_icon_button(id: impl Into<ElementId>, name: &str, p: &Palette) -> Sta
         .justify_center()
         .cursor_pointer()
         .hover(move |button| button.bg(hover))
-        .child(super::sidebar_modes::sidebar_icon(name, 15., p.muted))
+        .child(crate::icon(name, 15., p.muted))
 }
 
 #[derive(Default)]
@@ -253,14 +252,14 @@ impl Shell {
                         cx.notify();
                     }))
                     .child(if disconnected {
-                        super::sidebar_modes::sidebar_icon(
+                        crate::icon(
                             "circle-alert",
                             13.,
                             rgb(0xff6961).into(),
                         )
                         .into_any_element()
                     } else {
-                        super::sidebar_modes::sidebar_icon("monitor", 14., p.muted)
+                        crate::icon("monitor", 14., p.muted)
                             .into_any_element()
                     })
                     .child(div().flex_1().min_w_0().truncate().child(if disconnected {
@@ -273,7 +272,7 @@ impl Shell {
                     } else {
                         machine_name.clone()
                     }))
-                    .child(super::sidebar_modes::sidebar_icon(
+                    .child(crate::icon(
                         if disconnected {
                             "rotate-cw"
                         } else {
@@ -428,8 +427,7 @@ impl Shell {
                 .active(move |button| button.bg(p.fill_selected))
                 .focus_visible(move |button| button.border_2().border_color(p.primary))
                 .tooltip(move |window, cx| crate::tooltip(label.clone(), window, cx))
-                // ux2-icons: the shared helper loads Lucide at 1.75 stroke.
-                .child(super::sidebar_modes::sidebar_icon(glyph, 18., p.muted))
+                .child(crate::icon(glyph, 18., p.muted))
         };
 
         div()

@@ -841,24 +841,20 @@ impl Shell {
     }
 
     fn panel_tab_icon(&self, tab: &Content, cx: &App) -> AnyElement {
-        let glyph = match tab {
-            Content::Browser { service } => {
-                if let Some(image) = self
-                    .browser_for_service(*service, cx)
-                    .and_then(|b| b.read(cx).tab_favicon())
-                {
-                    return img(image).size(px(14.)).into_any_element();
-                }
-                "globe"
-            }
-            Content::Files => "files",
-            Content::File { .. } => "file-text",
-            Content::Diff { .. } | Content::Review => "file-diff",
-            Content::Search => "search",
-            Content::Details => "info",
-            Content::Terminal { .. } => "square-terminal",
-        };
-        layout_icon(glyph, 14., self.p.muted).into_any_element() // ux2-icons
+        use crate::icons::{Duotone, duotone, file_type_icon};
+        let color = self.p.muted;
+        match tab {
+            Content::Browser { service } => self.browser_for_service(*service, cx)
+                .and_then(|browser| browser.read(cx).tab_favicon())
+                .map(|favicon| img(favicon).size(px(14.)).into_any_element())
+                .unwrap_or_else(|| duotone(Duotone::Globe, 14., color)),
+            Content::File { path } | Content::Diff { path, .. } => file_type_icon(path, 14., &self.p),
+            Content::Details => duotone(Duotone::Details, 14., color),
+            Content::Review => duotone(Duotone::Review, 14., color),
+            Content::Terminal { .. } => duotone(Duotone::Terminal, 14., color),
+            Content::Files => crate::icon("files", 14., color).into_any_element(),
+            Content::Search => crate::icon("search", 14., color).into_any_element(),
+        }
     }
 
     fn panel_strip(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1039,7 +1035,7 @@ impl Shell {
                             .cursor_pointer()
                             .hover(move |b| b.bg(p.fill_hover))
                             .focus_visible(move |b| b.border_2().border_color(p.primary))
-                            .child(layout_icon("x", 12., p.muted)) // ux2-icons
+                            .child(crate::icon("x", 12., p.muted))
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.close_panel_tab_items(vec![close.clone()], w, cx);
                                 cx.stop_propagation();
@@ -1068,8 +1064,8 @@ impl Shell {
                 .cursor_pointer()
                 .hover(move |b| b.bg(p.fill_hover))
                 .focus_visible(move |b| b.border_2().border_color(p.primary))
-                .child(layout_icon(glyph, 14., p.muted))
-        }; // ux2-icons
+                .child(crate::icon(glyph, 14., p.muted))
+        };
         let show_tab_scroll = self.content.tab_overflow.get();
         let last_tab = state.items.len().saturating_sub(1);
         let count = state.items.len();
@@ -1251,6 +1247,12 @@ mod tests {
         );
     }
     #[test]
+    fn split_ratios_fit_both_sides_and_use_wide_displays() {
+        assert_eq!(right_panel::inline_width(1260., 2000., 1756.), 1260.);
+        assert_eq!(right_panel::inline_width(630., 740., 496.), 360.);
+        assert_eq!(right_panel::inline_width(500., 1000., 756.), 396.);
+    }
+    #[test]
     fn content_selection_and_saved_width_belong_to_the_session() {
         let file = Content::File {
             path: "src/main.rs".into(),
@@ -1272,6 +1274,26 @@ mod tests {
         assert_eq!(SessionContent::default().width, None);
     }
     #[test]
+    fn content_selection_and_saved_ratio_belong_to_the_session() {
+        let file = Content::File { path: "src/main.rs".into() };
+        let browser = Content::Browser { service: None };
+        let mut pane = SessionContent { width: Some(620.), ..Default::default() };
+        pane.select(file.clone());
+        pane.select(browser.clone());
+        pane.select(file.clone());
+        assert_eq!(pane.items.len(), 2);
+        pane.remove(&browser);
+        assert_eq!(pane.selected(), Some(&file));
+        pane.remove(&file);
+        assert_eq!(pane.selected(), None);
+        pane.select(browser.clone());
+        assert_eq!(pane.width, Some(620.));
+
+        let mut other = SessionContent::default();
+        other.select(browser);
+        assert_eq!(other.width, None);
+    }
+    #[test]
     fn details_are_unique_and_remember_previous_tab_after_reordering() {
         let mut panel = SessionContent::default();
         panel.select(Content::Files);
@@ -1282,5 +1304,17 @@ mod tests {
         assert_eq!(panel.before_details, Some(Content::Search));
         assert_eq!(panel.selected(), Some(&Content::Details));
         assert_eq!(panel.items.len(), 3);
+    }
+    #[test]
+    fn details_are_unique_and_restore_the_previous_content() {
+        let mut panel = SessionContent::default();
+        panel.select(Content::Files);
+        panel.select(Content::Search);
+        panel.select_details(None);
+        panel.select_details(None);
+        assert_eq!(panel.items.iter().filter(|item| *item == &Content::Details).count(), 1);
+        assert_eq!(panel.before_details, Some(Content::Search));
+        panel.remove(&Content::Details);
+        assert_eq!(panel.selected(), Some(&Content::Search));
     }
 }

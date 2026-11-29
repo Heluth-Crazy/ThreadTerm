@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use threadterm_client::protocol::group::*;
 
-use crate::chat::chat_icon;
+
 use crate::palette::Palette;
 use crate::shell::Shell;
 use crate::store::{Store, StoreEvent, operation_id};
@@ -512,8 +512,7 @@ impl Room {
                     .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    // ux2-icons
-                    .child(chat_icon("users", 14., p.muted))
+                    .child(crate::icon("users", 14., p.muted))
                     .child(
                         div()
                             .truncate()

@@ -385,7 +385,7 @@ impl Shell {
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         shell.select_panel_terminal(id.clone(), window, cx);
                     }))
-                    .child(super::layout_icon("square-terminal", 16., p.muted)) // ux2-icons
+                    .child(crate::icons::duotone(crate::icons::Duotone::Terminal, 16., p.muted))
                     .child(div().truncate().child(title)),
             );
         }
@@ -424,7 +424,7 @@ impl Shell {
                         .on_click(cx.listener(|shell, _, _, cx| shell.create_panel_terminal(cx)))
                 })
                 .when(self.drawer.panel_creating, |row| row.opacity(0.64))
-                .child(super::layout_icon("plus", 14., p.muted)) // ux2-icons
+                .child(crate::icon("plus", 14., p.muted))
                 .child(action),
         );
         if let Some(issue) = &self.drawer.issue {
@@ -973,7 +973,7 @@ impl Shell {
                             .on_click(cx.listener(|shell, _, window, cx| {
                                 shell.create_drawer_terminal(window, cx)
                             }))
-                            .child(super::layout_icon("plus", 14., p.muted)) // ux2-icons
+                            .child(crate::icon("plus", 14., p.muted))
                             .child(if zh { "新建终端" } else { "New terminal" }),
                     )
                 })
@@ -1066,8 +1066,8 @@ impl Shell {
                 .justify_center()
                 .hover(move |b| b.bg(p.fill_hover))
                 .focus_visible(move |b| b.border_2().border_color(p.primary))
-                .child(layout_icon(icon, 14., p.muted))
-        }; // ux2-icons
+                .child(crate::icon(icon, 14., p.muted))
+        };
         let bar = div()
             .h(px(30.))
             .flex_none()
@@ -1078,10 +1078,9 @@ impl Shell {
             .border_b_1()
             .border_color(p.border)
             .child(
-                layout_icon("square-terminal", 14., p.muted)
-                    .relative()
-                    .top(px(1.)),
-            ) // ux2-icons
+                div().size(px(14.)).flex_none().relative().top(px(1.))
+                    .child(crate::icons::duotone(crate::icons::Duotone::Terminal, 14., p.muted)),
+            )
             .child(
                 div()
                     .truncate()

@@ -1,5 +1,6 @@
 //! One catalogue drives the visible rows, keyboard order and runtime requests.
-use super::{ChatView, MODEL_MENU, UiOption, chat_icon as icon, options}; // ux2-icons
+use crate::icon;
+use super::{ChatView, MODEL_MENU, UiOption, options};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;

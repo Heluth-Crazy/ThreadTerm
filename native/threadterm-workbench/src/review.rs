@@ -3,7 +3,8 @@ mod verification;
 
 use crate::{
     Language, Scope, WorkbenchTheme,
-    git::branch_pair,
+    git::{branch_pair, commit_snapshot, selected_commit_payload, staged_changes},
+    icons::optical::file_row_icon,
     model::{Change, Group, Pair, Review, ReviewFiles, Status},
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -21,8 +22,12 @@ use gpui_kit::{
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
-use std::collections::{HashMap, HashSet};
-use threadterm_client::{Client, protocol::RuntimeEvent};
+use std::collections::{HashMap, HashSet, VecDeque};
+use threadterm_client::{Client, protocol::{RuntimeEvent, Session}};
+
+/// Covers the tallest supported review viewport plus a small scroll cushion.
+/// Later rows load when they receive pointer or keyboard focus.
+const BRANCH_SUMMARY_PREPAINT: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReviewScope {
@@ -38,6 +43,7 @@ pub struct Verification {
     pub result: Option<String>,
     pub time: Option<String>,
     pub changed_after_run: usize,
+    pub freshness_unknown: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,9 +55,9 @@ pub enum ReviewEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct GitError {
-    summary: String,
-    detail: String,
+pub(crate) struct GitError {
+    pub(crate) summary: String,
+    pub(crate) detail: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,13 +90,6 @@ struct BranchSummary {
     binary: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LegacyCommitGuard {
-    head: Option<Value>,
-    index_fingerprint: Option<String>,
-    staged: Vec<(String, Option<String>, String)>,
-}
-
 /// A live GPUI entity. It owns all Git reads and mutations for the sidebar;
 /// the shell only routes navigation events into the content pane.
 pub struct ReviewView {
@@ -103,6 +102,8 @@ pub struct ReviewView {
     verification: Verification,
     run_entry_id: Option<String>,
     status: Option<Status>,
+    status_fresh: bool,
+    status_refresh_failed: bool,
     review: Option<Review>,
     /// The newest labelled turn returned by `review.list`.
     latest_turn_range: Option<CheckpointRange>,
@@ -117,6 +118,9 @@ pub struct ReviewView {
     turn_files_failed: bool,
     session_files_failed: bool,
     branch_summaries: HashMap<String, BranchSummary>,
+    branch_summary_queue: VecDeque<Change>,
+    branch_summary_pending: HashSet<String>,
+    branch_summary_worker: Option<u64>,
     message: Entity<TextareaState>,
     clear_message: Option<(String, u64)>,
     message_revision: u64,
@@ -174,6 +178,8 @@ impl ReviewView {
             verification: Verification::default(),
             run_entry_id: None,
             status: None,
+            status_fresh: false,
+            status_refresh_failed: false,
             review: None,
             latest_turn_range: None,
             pinned_turn_range: None,
@@ -184,6 +190,9 @@ impl ReviewView {
             turn_files_failed: false,
             session_files_failed: false,
             branch_summaries: HashMap::new(),
+            branch_summary_queue: VecDeque::new(),
+            branch_summary_pending: HashSet::new(),
+            branch_summary_worker: None,
             message,
             clear_message: None,
             message_revision: 0,
@@ -211,6 +220,8 @@ impl ReviewView {
         self.session_id = next;
         self.tickets.clear();
         self.status = None;
+        self.status_fresh = false;
+        self.status_refresh_failed = false;
         self.review = None;
         self.latest_turn_range = None;
         self.pinned_turn_range = None;
@@ -220,7 +231,6 @@ impl ReviewView {
         self.session_files = None;
         self.turn_files_failed = false;
         self.session_files_failed = false;
-        self.branch_summaries.clear();
         self.verification = Verification::default();
         self.run_entry_id = None;
         self.busy = false;
@@ -244,13 +254,20 @@ impl ReviewView {
         self.client = client;
         self.tickets.clear();
         self.busy = false;
+        self.status_fresh = false;
+        self.status_refresh_failed = false;
         self.refresh(cx);
     }
 
     /// Runtime updates are filtered to the review's session or worktree.
     /// Keeping the filter here lets each retained panel review refresh without
     /// forcing its shell host to understand checkpoint state.
-    pub fn on_runtime_event(&mut self, event: &RuntimeEvent, cx: &mut Context<Self>) {
+    pub fn on_runtime_event(
+        &mut self,
+        event: &RuntimeEvent,
+        run: Option<(&Session, &str)>,
+        cx: &mut Context<Self>,
+    ) {
         let data = &event.data;
         let session_update = data["sessionId"].as_str() == Some(&self.session_id)
             && matches!(
@@ -262,7 +279,14 @@ impl ReviewView {
             && data["projectId"].as_str() == Some(&self.scope.project_id)
             && data["worktreePath"].as_str().unwrap_or("")
                 == self.scope.worktree_path.as_deref().unwrap_or("");
-        if session_update || git_update {
+        // Quick Launch reports its own terminal session ID. Verification belongs to
+        // the worktree and can be on screen in a different conversation.
+        let verification_update = run.is_some_and(|(session, project_root)| {
+            session.project_id.as_deref() == Some(&self.scope.project_id)
+                && verification::directory_key(session.worktree_path.as_deref().unwrap_or(project_root))
+                    == verification::directory_key(self.scope.worktree_path.as_deref().unwrap_or(project_root))
+        });
+        if session_update || git_update || verification_update {
             self.refresh(cx);
         }
     }
@@ -380,20 +404,33 @@ impl ReviewView {
                 this.tickets.remove(&key);
                 match result {
                     Ok(value) => apply(this, value, cx),
-                    Err(error) => {
-                        match key.as_str() {
-                            "turn-files" => {
-                                this.turn_files = Some(ReviewFiles { files: Vec::new() });
-                                this.turn_files_failed = true;
-                            }
-                            "session-files" => {
-                                this.session_files = Some(ReviewFiles { files: Vec::new() });
-                                this.session_files_failed = true;
-                            }
-                            _ => {}
+                    Err(error) => match key.as_str() {
+                        "status" => {
+                            this.status_fresh = false;
+                            this.status_refresh_failed = true;
+                            this.error = Some(GitError {
+                                summary: this
+                                    .t(
+                                        "The staged list could not be refreshed.",
+                                        "暂存清单未能刷新。",
+                                    )
+                                    .into(),
+                                detail: error.to_string(),
+                            });
+                            this.show_details = false;
                         }
-                        this.set_error(error.to_string());
-                    }
+                        "turn-files" => {
+                            this.turn_files = Some(ReviewFiles { files: Vec::new() });
+                            this.turn_files_failed = true;
+                            this.set_error(error.to_string());
+                        }
+                        "session-files" => {
+                            this.session_files = Some(ReviewFiles { files: Vec::new() });
+                            this.session_files_failed = true;
+                            this.set_error(error.to_string());
+                        }
+                        _ => this.set_error(error.to_string()),
+                    },
                 }
                 cx.notify();
             });
@@ -426,7 +463,18 @@ impl ReviewView {
                 this.busy = false;
                 match result {
                     Ok(value) => apply(this, value, cx),
-                    Err(error) => this.set_error(error.to_string()),
+                    Err(error) => {
+                        let detail = error.to_string();
+                        if let Some(summary) = crate::git::stale_commit_notice(&detail, this.lang) {
+                            this.refresh(cx);
+                            this.error = Some(GitError {
+                                summary: summary.into(),
+                                detail: error.message,
+                            });
+                        } else {
+                            this.set_error(detail);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -467,6 +515,9 @@ impl ReviewView {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.error = None;
         self.show_details = false;
+        self.status_fresh = false;
+        self.status_refresh_failed = false;
+        self.invalidate_branch_summaries();
         self.checkpoint_error = None;
         self.show_checkpoint_details = false;
         self.turn_files_failed = false;
@@ -476,10 +527,17 @@ impl ReviewView {
             "git.status",
             self.params(json!({})),
             |this, status: Status, cx| {
-                let changes = status.changes.clone();
-                let paths = changes.iter().map(|change| change.path.clone()).collect();
+                let paths = status
+                    .changes
+                    .iter()
+                    .flat_map(|change| {
+                        std::iter::once(change.path.clone())
+                            .chain(change.original_path.iter().cloned())
+                    })
+                    .collect();
                 this.status = Some(status);
-                this.refresh_branch_summaries(changes, cx);
+                this.status_fresh = true;
+                this.status_refresh_failed = false;
                 this.refresh_verification(paths, cx);
             },
             cx,
@@ -552,94 +610,199 @@ impl ReviewView {
         );
     }
 
-    fn refresh_branch_summaries(&mut self, changes: Vec<Change>, cx: &mut Context<Self>) {
-        self.tickets
-            .retain(|key, _| !key.starts_with("branch-diff:"));
+    fn invalidate_branch_summaries(&mut self) {
+        self.tickets.remove("branch-diffs");
         self.branch_summaries.clear();
-        for change in changes {
-            let path = change.path.clone();
-            let key = format!("branch-diff:{path}");
-            let ticket = self.next_ticket(&key);
-            let client = self.client.clone();
-            let scope = self.scope.clone();
-            let original_path = change.original_path.clone();
-            let compute = cx.background_executor().spawn(async move {
-                let pair = branch_pair(client, scope, path.clone(), original_path).await?;
-                Ok::<_, anyhow::Error>((path, branch_summary(&pair)))
-            });
-            cx.spawn(async move |weak, cx| {
-                let result = compute.await;
-                let _ = weak.update(cx, |this, cx| {
-                    if this.tickets.get(&key) != Some(&ticket) {
-                        return;
-                    }
-                    this.tickets.remove(&key);
-                    match result {
-                        Ok((path, summary)) => {
-                            this.branch_summaries.insert(path, summary);
-                        }
-                        Err(error) => this.set_error(error.to_string()),
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
+        self.branch_summary_queue.clear();
+        self.branch_summary_pending.clear();
+        self.branch_summary_worker = None;
+    }
+
+    fn prepaint_branch_summaries(&mut self, cx: &mut Context<Self>) {
+        if self.selected_scope != ReviewScope::WorkingTree
+            || !self.status_fresh
+            || self.tickets.contains_key("branch-diffs")
+        {
+            return;
         }
+        let Some(status) = &self.status else { return };
+        let changes = status
+            .changes
+            .iter()
+            .take(BRANCH_SUMMARY_PREPAINT)
+            .cloned()
+            .collect::<Vec<_>>();
+        let ticket = self.next_ticket("branch-diffs");
+        for change in changes {
+            self.queue_branch_summary(change, ticket, cx);
+        }
+    }
+
+    fn queue_branch_summary(&mut self, change: Change, ticket: u64, cx: &mut Context<Self>) {
+        if self.selected_scope != ReviewScope::WorkingTree
+            || self.tickets.get("branch-diffs") != Some(&ticket)
+            || self.branch_summaries.contains_key(&change.path)
+            || !self.branch_summary_pending.insert(change.path.clone())
+        {
+            return;
+        }
+        self.branch_summary_queue.push_back(change);
+        if self.branch_summary_worker == Some(ticket) {
+            return;
+        }
+        self.branch_summary_worker = Some(ticket);
+        let client = self.client.clone();
+        let scope = self.scope.clone();
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |weak, cx| {
+            loop {
+                let change = weak
+                    .update(cx, |this, _| {
+                        if this.selected_scope != ReviewScope::WorkingTree
+                            || this.tickets.get("branch-diffs") != Some(&ticket)
+                        {
+                            if this.branch_summary_worker == Some(ticket) {
+                                this.branch_summary_worker = None;
+                            }
+                            return None;
+                        }
+                        let next = this.branch_summary_queue.pop_front();
+                        if next.is_none() && this.branch_summary_worker == Some(ticket) {
+                            this.branch_summary_worker = None;
+                        }
+                        next
+                    })
+                    .ok()
+                    .flatten();
+                let Some(change) = change else {
+                    return;
+                };
+                let path = change.path.clone();
+                let pair = branch_pair(
+                    client.clone(),
+                    scope.clone(),
+                    path.clone(),
+                    change.original_path,
+                )
+                .await;
+                let result = match pair {
+                    Ok(pair) => Ok(background.spawn(async move { branch_summary(&pair) }).await),
+                    Err(error) => Err(error),
+                };
+                let current = weak
+                    .update(cx, |this, cx| {
+                        if this.selected_scope != ReviewScope::WorkingTree
+                            || this.tickets.get("branch-diffs") != Some(&ticket)
+                        {
+                            return false;
+                        }
+                        this.branch_summary_pending.remove(&path);
+                        match result {
+                            Ok(summary) => {
+                                this.branch_summaries.insert(path, summary);
+                            }
+                            Err(error) => this.set_error(error.to_string()),
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !current {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn queue_branch_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(ticket) = self.tickets.get("branch-diffs").copied() else {
+            return;
+        };
+        let Some(change) = self.status.as_ref().and_then(|status| {
+            status
+                .changes
+                .iter()
+                .find(|change| change.path == path)
+                .cloned()
+        }) else {
+            return;
+        };
+        self.queue_branch_summary(change, ticket, cx);
     }
 
     fn select_scope(&mut self, scope: ReviewScope, cx: &mut Context<Self>) {
         self.selected_scope = scope;
+        if scope != ReviewScope::WorkingTree {
+            self.invalidate_branch_summaries();
+        }
         self.active_row = 0;
         self.row_scroll.scroll_to_item(self.row_offset());
         cx.notify();
     }
 
     fn row_offset(&self) -> usize {
-        3 + usize::from(self.verification.changed_after_run > 0)
-            + usize::from(self.checkpoint_error.is_some())
+        3 + usize::from(
+            self.verification.changed_after_run > 0 || self.verification.freshness_unknown,
+        ) + usize::from(self.checkpoint_error.is_some())
     }
 
-    fn visible_rows(&self) -> Vec<(String, String)> {
+    fn visible_row_count(&self) -> usize {
         if self.selected_scope == ReviewScope::WorkingTree {
             return self
                 .status
                 .as_ref()
-                .into_iter()
-                .flat_map(|status| &status.changes)
-                .map(|change| (change.path.clone(), "working-tree".into()))
-                .collect();
+                .map_or(0, |status| status.changes.len());
         }
-        let Some(range) = self.range_for(self.selected_scope) else {
-            return Vec::new();
-        };
-        let scope = range.diff_scope();
         self.files_for(self.selected_scope)
-            .into_iter()
-            .flat_map(|files| &files.files)
-            .map(|file| (file.path.clone(), scope.clone()))
-            .collect()
+            .map_or(0, |files| files.files.len())
     }
 
     fn move_active(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = self.visible_rows().len();
+        let count = self.visible_row_count();
         if count == 0 {
             return;
         }
         self.active_row =
             (self.active_row as isize + delta).clamp(0, count.saturating_sub(1) as isize) as usize;
+        if self.selected_scope == ReviewScope::WorkingTree
+            && let Some(path) = self
+                .status
+                .as_ref()
+                .and_then(|status| status.changes.get(self.active_row))
+                .map(|change| change.path.clone())
+        {
+            self.queue_branch_path(&path, cx);
+        }
         self.row_scroll
             .scroll_to_item(self.active_row + self.row_offset());
         cx.notify();
     }
 
     fn open_active(&mut self, cx: &mut Context<Self>) {
-        let Some((path, scope)) = self.visible_rows().into_iter().nth(self.active_row) else {
-            return;
+        let selected = if self.selected_scope == ReviewScope::WorkingTree {
+            self.status
+                .as_ref()
+                .and_then(|status| status.changes.get(self.active_row))
+                .map(|change| (change.path.clone(), "working-tree".into()))
+        } else {
+            self.range_for(self.selected_scope).and_then(|range| {
+                let file = self
+                    .files_for(self.selected_scope)?
+                    .files
+                    .get(self.active_row)?;
+                Some((file.path.clone(), range.diff_scope()))
+            })
         };
-        cx.emit(ReviewEvent::OpenDiff { path, scope });
+        if let Some((path, scope)) = selected {
+            cx.emit(ReviewEvent::OpenDiff { path, scope });
+        }
     }
 
     fn stage(&mut self, path: String, currently_staged: bool, cx: &mut Context<Self>) {
+        if self.selected_scope != ReviewScope::WorkingTree || !self.status_fresh {
+            return;
+        }
         let method = if currently_staged {
             "git.unstage"
         } else {
@@ -660,6 +823,32 @@ impl ReviewView {
         if self.busy {
             return;
         }
+        if self.selected_scope != ReviewScope::WorkingTree {
+            self.error = Some(GitError {
+                summary: self
+                    .t(
+                        "Historical ranges are read-only. Open the working tree to commit.",
+                        "历史范围为只读；请到工作区提交。",
+                    )
+                    .into(),
+                detail: String::new(),
+            });
+            cx.notify();
+            return;
+        }
+        if !self.status_fresh {
+            self.error = Some(GitError {
+                summary: self
+                    .t(
+                        "The staged list could not be refreshed. Retry before committing.",
+                        "暂存清单未能刷新；请重试后再提交。",
+                    )
+                    .into(),
+                detail: String::new(),
+            });
+            cx.notify();
+            return;
+        }
         let draft = self.message.read(cx).value().to_string();
         let message = draft.trim().to_owned();
         if message.is_empty() {
@@ -674,20 +863,22 @@ impl ReviewView {
             return;
         };
         let Some((method, mut payload)) = commit_request(status, &message) else {
+            if !staged_names(Some(status)).is_empty() {
+                self.error = Some(GitError {
+                    summary: self
+                        .t(
+                            "The staged contents cannot be verified. Refresh with the current runtime before committing.",
+                            "无法核验已暂存内容；请使用当前运行时刷新后再提交。",
+                        )
+                        .into(),
+                    detail: String::new(),
+                });
+                cx.notify();
+            }
             return;
         };
         let submitted_revision = self.message_revision;
         payload["operationId"] = json!(uuid::Uuid::new_v4().to_string());
-        if method == "git.commit" {
-            self.preflight_legacy_commit(
-                legacy_commit_guard(status),
-                payload,
-                draft,
-                submitted_revision,
-                cx,
-            );
-            return;
-        }
         let submitted = draft;
         self.mutation(
             method,
@@ -698,91 +889,6 @@ impl ReviewView {
             },
             cx,
         );
-    }
-
-    fn preflight_legacy_commit(
-        &mut self,
-        expected: LegacyCommitGuard,
-        payload: Value,
-        submitted: String,
-        submitted_revision: u64,
-        cx: &mut Context<Self>,
-    ) {
-        self.busy = true;
-        self.error = None;
-        let key = "mutation".to_owned();
-        let ticket = self.next_ticket(&key);
-        let client = self.client.clone();
-        let params = self.params(json!({}));
-        cx.spawn(async move |weak, cx| {
-            let result = client.call::<Status>("git.status", params).await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.tickets.get(&key) != Some(&ticket) {
-                    return;
-                }
-                this.tickets.remove(&key);
-                match result {
-                    Ok(current) if legacy_commit_matches(&expected, &current) => {
-                        this.finish_legacy_commit(payload, submitted, submitted_revision, cx);
-                    }
-                    Ok(_) => {
-                        this.busy = false;
-                        this.refresh(cx);
-                        this.error = Some(GitError {
-                            summary: this
-                                .t(
-                                    "Staged changes changed. Review them before committing.",
-                                    "已暂存的改动发生变化，请检查后再提交。",
-                                )
-                                .into(),
-                            detail: String::new(),
-                        });
-                    }
-                    Err(error) => {
-                        this.busy = false;
-                        this.set_error(error.to_string());
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn finish_legacy_commit(
-        &mut self,
-        payload: Value,
-        submitted: String,
-        submitted_revision: u64,
-        cx: &mut Context<Self>,
-    ) {
-        // Old runtimes do not offer an atomic expected-index argument for
-        // git.commit. The status preflight above narrows (but cannot eliminate)
-        // the cross-process race between this read and the legacy mutation.
-        let key = "mutation".to_owned();
-        let ticket = self.next_ticket(&key);
-        let client = self.client.clone();
-        let params = self.params(payload);
-        cx.spawn(async move |weak, cx| {
-            let result = client.request("git.commit", params).await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.tickets.get(&key) != Some(&ticket) {
-                    return;
-                }
-                this.tickets.remove(&key);
-                this.busy = false;
-                match result {
-                    Ok(_) => {
-                        this.clear_message = Some((submitted, submitted_revision));
-                        this.refresh(cx);
-                    }
-                    Err(error) => this.set_error(error.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn files_for(&self, scope: ReviewScope) -> Option<&ReviewFiles> {
@@ -809,20 +915,17 @@ impl ReviewView {
         }
     }
 
-    fn stage_state(&self, path: &str) -> Option<(bool, bool, bool)> {
-        self.status
-            .as_ref()?
-            .changes
-            .iter()
-            .find(|change| change.path == path)
-            .map(|change| {
-                let groups = change.groups();
-                (
-                    groups.contains(&Group::Staged),
-                    groups.contains(&Group::Staged) && groups.contains(&Group::Changes),
-                    !groups.contains(&Group::Conflicts),
-                )
-            })
+    fn jump_to_working_tree(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.select_working_tree(cx);
+        if let Some(index) = self
+            .status
+            .as_ref()
+            .and_then(|status| status.changes.iter().position(|change| change.path == path))
+        {
+            self.active_row = index;
+            self.row_scroll.scroll_to_item(index + self.row_offset());
+        }
+        cx.notify();
     }
 
     fn row(&self, id: String, active: bool) -> Button {
@@ -839,6 +942,22 @@ impl ReviewView {
             .cursor_pointer()
             .selected(active)
             .when(active, move |row| row.bg(selected))
+    }
+
+    fn file_label(&self, path: &str, window: &Window) -> Div {
+        // Review's small Button content paints half a raster pixel below its
+        // shaped ink centre (measured as half-open pixel bounds). Keep this
+        // correction local: Explorer and Search have different row geometry.
+        let icon = file_row_icon(path, path, &self.theme, px(-0.5), window);
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .text_size(px(13.))
+            .child(icon)
+            .child(div().min_w_0().truncate().child(path.to_owned()))
     }
 
     fn stage_button(
@@ -871,7 +990,7 @@ impl ReviewView {
             } else {
                 self.t("Stage", "暂存")
             })
-            .disabled(self.busy || !enabled)
+            .disabled(self.busy || !self.status_fresh || !enabled)
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.stage(path.clone(), staged, cx);
@@ -901,7 +1020,12 @@ impl ReviewView {
         }
     }
 
-    fn checkpoint_rows(&self, body: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn checkpoint_rows(
+        &self,
+        body: Stateful<Div>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         if self.files_failed(self.selected_scope) {
             return body.child(self.note(self.t(
                 "Changes for this range are unavailable. The working-tree view still works.",
@@ -926,14 +1050,26 @@ impl ReviewView {
                 let path = file.path.clone();
                 let open_path = path.clone();
                 let open_scope = diff_scope.clone();
-                let mut row = self
+                let jump_path = path.clone();
+                let row = self
                     .row(format!("review-file/{path}"), index == self.active_row)
                     .accessibility_label(format!("{} {path}", self.t("Open diff", "打开差异")))
-                    .child(div().flex_1().min_w_0().truncate().child(path.clone()))
-                    .child(self.counts(file.added, file.removed, file.binary == Some(true)));
-                if let Some((staged, partial, enabled)) = self.stage_state(&path) {
-                    row = row.child(self.stage_button(path, staged, partial, enabled, cx));
-                }
+                    .child(self.file_label(&path, window))
+                    .child(self.counts(file.added, file.removed, file.binary == Some(true)))
+                    .child(
+                        Button::new(SharedString::from(format!("review-open-working/{path}")))
+                            .accessibility_label(format!(
+                                "{} {path}",
+                                self.t("Open in the working tree to stage", "到工作区中暂存")
+                            ))
+                            .ghost()
+                            .small()
+                            .label(self.t("Stage in working tree", "在工作区中暂存"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.jump_to_working_tree(&jump_path, cx);
+                            })),
+                    );
                 body.child(row.on_click(cx.listener(move |this, _, _, cx| {
                     this.active_row = index;
                     cx.emit(ReviewEvent::OpenDiff {
@@ -944,7 +1080,12 @@ impl ReviewView {
             })
     }
 
-    fn branch_rows(&self, mut body: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn branch_rows(
+        &self,
+        mut body: Stateful<Div>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let Some(status) = self.status.as_ref() else {
             return body.child(self.note(self.t("Loading changes…", "正在读取改动…")));
         };
@@ -955,6 +1096,7 @@ impl ReviewView {
         for (index, change) in status.changes.iter().enumerate() {
             let path = change.path.clone();
             let open_path = path.clone();
+            let hover_path = path.clone();
             let groups = change.groups();
             let staged = groups.contains(&Group::Staged);
             let partial = staged && groups.contains(&Group::Changes);
@@ -963,7 +1105,7 @@ impl ReviewView {
             body = body.child(
                 self.row(format!("review-branch/{path}"), index == self.active_row)
                     .accessibility_label(format!("{} {path}", self.t("Open diff", "打开差异")))
-                    .child(div().flex_1().min_w_0().truncate().child(path.clone()))
+                    .child(self.file_label(&path, window))
                     .child(match summary {
                         Some(summary) => {
                             self.counts(Some(summary.added), Some(summary.removed), summary.binary)
@@ -971,6 +1113,11 @@ impl ReviewView {
                         None => self.counts(None, None, false),
                     })
                     .child(self.stage_button(path, staged, partial, stage_enabled, cx))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.queue_branch_path(&hover_path, cx);
+                        }
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_row = index;
                         cx.emit(ReviewEvent::OpenDiff {
@@ -994,6 +1141,7 @@ impl ReviewView {
 
 impl Render for ReviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepaint_branch_summaries(cx);
         if let Some((submitted, revision)) = self.clear_message.take()
             && self.message_revision == revision
             && self.message.read(cx).value() == submitted
@@ -1003,7 +1151,7 @@ impl Render for ReviewView {
         }
         self.active_row = self
             .active_row
-            .min(self.visible_rows().len().saturating_sub(1));
+            .min(self.visible_row_count().saturating_sub(1));
 
         let mut body = div()
             .id("review-body")
@@ -1167,19 +1315,28 @@ impl Render for ReviewView {
                 .id("review-verification")
                 .accessibility_id("review-verification"),
         );
-        if self.verification.changed_after_run > 0 {
+        if self.verification.changed_after_run > 0 || self.verification.freshness_unknown {
             let entry_id = self.run_entry_id.clone();
+            let label = if self.verification.freshness_unknown {
+                self.t(
+                    "Could not confirm changes after verification · Rerun",
+                    "无法确认验证后是否有改动 · 重跑",
+                )
+                .to_owned()
+            } else {
+                format!(
+                    "{} {} {}",
+                    self.t("Changed after run:", "之后又改了"),
+                    self.verification.changed_after_run,
+                    self.t("files · Rerun", "个文件 · 重跑")
+                )
+            };
             body = body.child(
                 Button::new("review-rerun")
                     .accessibility_id("review-rerun")
                     .ghost()
                     .small()
-                    .label(format!(
-                        "{} {} {}",
-                        self.t("Changed after run:", "之后又改了"),
-                        self.verification.changed_after_run,
-                        self.t("files · Rerun", "个文件 · 重跑")
-                    ))
+                    .label(label)
                     .disabled(entry_id.is_none())
                     .on_click(cx.listener(move |_, _, _, cx| {
                         if let Some(entry_id) = entry_id.clone() {
@@ -1195,6 +1352,12 @@ impl Render for ReviewView {
                 div()
                     .id("review-checkpoint-error")
                     .accessibility_id("review-checkpoint-error")
+                    .role(Role::Group)
+                    .aria_label(format!(
+                        "{} · {}",
+                        self.t("Checkpoint failed", "检查点失败"),
+                        error.summary
+                    ))
                     .p(px(8.))
                     .flex()
                     .flex_col()
@@ -1209,30 +1372,37 @@ impl Render for ReviewView {
                             .child(self.t("Checkpoint failed", "检查点失败")),
                     )
                     .child(error.summary.clone())
-                    .child(
-                        Button::new("review-checkpoint-error-details")
-                            .accessibility_id("review-checkpoint-error-details")
-                            .ghost()
-                            .small()
-                            .label(self.t("Details", "详情"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_checkpoint_details = !this.show_checkpoint_details;
-                                cx.notify();
-                            })),
-                    )
-                    .when(self.show_checkpoint_details, |banner| {
+                    .when(!detail.is_empty(), |banner| {
                         banner.child(
-                            div()
-                                .id("review-checkpoint-error-detail")
-                                .accessibility_id("review-checkpoint-error-detail")
-                                .font_family(self.theme.mono_font.clone())
-                                .text_size(px(11.))
-                                .text_color(self.theme.muted)
-                                .max_h(px(160.))
-                                .overflow_y_scroll()
-                                .child(detail),
+                            Button::new("review-checkpoint-error-details")
+                                .accessibility_id("review-checkpoint-error-details")
+                                .ghost()
+                                .small()
+                                .label(self.t("Details", "详情"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_checkpoint_details = !this.show_checkpoint_details;
+                                    cx.notify();
+                                })),
                         )
-                    }),
+                    })
+                    .when(
+                        self.show_checkpoint_details && !detail.is_empty(),
+                        |banner| {
+                            banner.child(
+                                div()
+                                    .id("review-checkpoint-error-detail")
+                                    .accessibility_id("review-checkpoint-error-detail")
+                                    .role(Role::Group)
+                                    .aria_label(detail.clone())
+                                    .font_family(self.theme.mono_font.clone())
+                                    .text_size(px(11.))
+                                    .text_color(self.theme.muted)
+                                    .max_h(px(160.))
+                                    .overflow_y_scroll()
+                                    .child(detail),
+                            )
+                        },
+                    ),
             );
         }
 
@@ -1243,83 +1413,112 @@ impl Render for ReviewView {
             )));
         } else {
             body = if self.selected_scope == ReviewScope::WorkingTree {
-                self.branch_rows(body, cx)
+                self.branch_rows(body, window, cx)
             } else {
-                self.checkpoint_rows(body, cx)
+                self.checkpoint_rows(body, window, cx)
             };
         }
 
-        let staged_names = staged_names(self.status.as_ref());
-        let commit_label = if staged_names.is_empty() {
-            self.t("No staged files", "没有已暂存文件").to_owned()
+        if self.selected_scope != ReviewScope::WorkingTree {
+            body = body.child(self.note(self.t(
+                "Historical ranges are read-only. Use “Stage in working tree” to review the current version before staging.",
+                "历史范围为只读；请先用“在工作区中暂存”检查当前版本。",
+            )));
         } else {
-            format!(
-                "{} {} {}",
-                self.t("Commit", "提交已暂存的"),
-                staged_names.len(),
-                self.t("staged files", "个文件")
-            )
-        };
-        let names = if self.lang == Language::Chinese {
-            staged_names.join("、")
-        } else {
-            staged_names.join(", ")
-        };
-        let commit_disabled =
-            self.busy || staged_names.is_empty() || self.message.read(cx).value().trim().is_empty();
-        let commit_background = self.theme.accent;
-        let disabled_background = self.theme.hover;
-        let disabled_text = self.theme.muted;
-        body = body.child(
-            div()
-                .id("review-commit-box")
-                .accessibility_id("review-commit-box")
-                .mt(px(6.))
-                .p(px(8.))
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .rounded(px(9.))
-                .border_1()
-                .border_color(self.theme.border)
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(self.theme.muted)
-                        .child(self.t("Commit message", "提交说明")),
+            if self.status_refresh_failed {
+                body = body.child(
+                    Button::new("review-status-retry")
+                        .accessibility_id("review-status-retry")
+                        .ghost()
+                        .small()
+                        .label(self.t(
+                            "The staged list could not be refreshed · Retry",
+                            "暂存清单未能刷新 · 重试",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                );
+            }
+            let staged_names = staged_names(self.status.as_ref());
+            let guarded_commit = self.status.as_ref().and_then(commit_snapshot).is_some();
+            let commit_label = if staged_names.is_empty() {
+                self.t("No staged files", "没有已暂存文件").to_owned()
+            } else if !guarded_commit {
+                self.t("Cannot verify staged files", "无法核验暂存清单")
+                    .to_owned()
+            } else {
+                format!(
+                    "{} {} {}",
+                    self.t("Commit", "提交已暂存的"),
+                    staged_names.len(),
+                    self.t("staged files", "个文件")
                 )
-                .child(
-                    Textarea::new(&self.message)
-                        .appearance(false)
-                        .bordered(false)
-                        .accessibility_id("review-commit-message")
-                        .aria_label(self.t("Commit message", "提交说明")),
-                )
-                .child(
-                    self.note(if names.is_empty() {
-                        self.t("Stage files to commit them.", "暂存文件后即可提交。")
-                            .to_owned()
-                    } else {
-                        format!("{} {names}", self.t("Will commit:", "将提交："))
-                    })
-                    .id("review-commit-files")
-                    .accessibility_id("review-commit-files"),
-                )
-                .child(
-                    Button::new("review-commit")
-                        .accessibility_id("review-commit")
-                        .primary()
-                        .label(commit_label)
-                        .disabled(commit_disabled)
-                        .when(!commit_disabled, move |button| {
-                            button.bg(commit_background).text_color(rgb(0xffffff))
+            };
+            let names = if self.lang == Language::Chinese {
+                staged_names.join("、")
+            } else {
+                staged_names.join(", ")
+            };
+            let commit_disabled = !commit_action_available(
+                self.selected_scope,
+                self.status_fresh,
+                self.busy,
+                self.status.as_ref(),
+                &self.message.read(cx).value(),
+            );
+            let commit_background = self.theme.accent;
+            let disabled_background = self.theme.hover;
+            let disabled_text = self.theme.muted;
+            body = body.child(
+                div()
+                    .id("review-commit-box")
+                    .accessibility_id("review-commit-box")
+                    .mt(px(6.))
+                    .p(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(self.theme.border)
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(self.theme.muted)
+                            .child(self.t("Commit message", "提交说明")),
+                    )
+                    .child(
+                        Textarea::new(&self.message)
+                            .appearance(false)
+                            .bordered(false)
+                            .accessibility_id("review-commit-message")
+                            .aria_label(self.t("Commit message", "提交说明")),
+                    )
+                    .child(
+                        self.note(if names.is_empty() {
+                            self.t("Stage files to commit them.", "暂存文件后即可提交。")
+                                .to_owned()
+                        } else {
+                            format!("{} {names}", self.t("Will commit:", "将提交："))
                         })
-                        .when(commit_disabled, move |button| {
-                            button.bg(disabled_background).text_color(disabled_text)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.commit(cx))),
-                ),
-        );
+                        .id("review-commit-files")
+                        .accessibility_id("review-commit-files"),
+                    )
+                    .child(
+                        Button::new("review-commit")
+                            .accessibility_id("review-commit")
+                            .primary()
+                            .label(commit_label)
+                            .disabled(commit_disabled)
+                            .when(!commit_disabled, move |button| {
+                                button.bg(commit_background).text_color(rgb(0xffffff))
+                            })
+                            .when(commit_disabled, move |button| {
+                                button.bg(disabled_background).text_color(disabled_text)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.commit(cx))),
+                    ),
+            );
+        }
 
         if let Some(error) = self.error.as_ref()
             && self
@@ -1329,6 +1528,10 @@ impl Render for ReviewView {
         {
             body = body.child(
                 div()
+                    .id("review-error-summary")
+                    .accessibility_id("review-error-summary")
+                    .role(Role::Group)
+                    .aria_label(error.summary.clone())
                     .text_color(self.theme.danger)
                     .when(self.checkpoint_error.is_some(), |error| {
                         error.child(
@@ -1358,6 +1561,8 @@ impl Render for ReviewView {
                         div()
                             .id("review-error-detail")
                             .accessibility_id("review-error-detail")
+                            .role(Role::Group)
+                            .aria_label(detail.clone())
                             .p(px(8.))
                             .rounded(px(6.))
                             .bg(self.theme.background)
@@ -1444,29 +1649,50 @@ fn checkpoint_ranges(review: &Review) -> (Option<CheckpointRange>, Option<Checkp
             from: checkpoint.id.clone(),
             to: None,
         });
-    let turn_before = review.checkpoints.iter().find(|checkpoint| {
-        checkpoint.status == "ready" && checkpoint.kind == "turn" && checkpoint.label.is_some()
-    });
-    let turn = turn_before.map(|before| {
-        let to = before.turn_id.as_ref().and_then(|turn_id| {
-            review
-                .checkpoints
-                .iter()
-                .take_while(|checkpoint| checkpoint.id != before.id)
-                .find(|checkpoint| {
-                    checkpoint.status == "ready"
-                        && checkpoint.kind == "turn"
-                        && checkpoint.label.is_none()
-                        && checkpoint.turn_id.as_ref() == Some(turn_id)
-                })
-                .map(|checkpoint| checkpoint.id.clone())
+    // The first turn checkpoint is the newest turn state. Never skip a failed
+    // newest turn to show an older successful one, and never treat a failed
+    // post-turn checkpoint as an open-ended comparison to the live worktree.
+    let turn = review
+        .checkpoints
+        .iter()
+        .find(|checkpoint| checkpoint.kind == "turn")
+        .and_then(|newest| {
+            if newest.status != "ready" {
+                return None;
+            }
+            if newest.label.is_some() {
+                return Some(CheckpointRange {
+                    from: newest.id.clone(),
+                    to: None,
+                });
+            }
+            let turn_id = newest.turn_id.as_ref()?;
+            let before = review.checkpoints.iter().find(|checkpoint| {
+                checkpoint.kind == "turn"
+                    && checkpoint.label.is_some()
+                    && checkpoint.turn_id.as_ref() == Some(turn_id)
+            })?;
+            (before.status == "ready").then(|| CheckpointRange {
+                from: before.id.clone(),
+                to: Some(newest.id.clone()),
+            })
         });
-        CheckpointRange {
-            from: before.id.clone(),
-            to,
-        }
-    });
     (turn, session)
+}
+
+/// Returns the exact next checkpoint for a historical range. `Some(None)` is
+/// reserved for the newest ready checkpoint comparing to the live worktree;
+/// `None` means a failed boundary makes the requested range unsafe.
+pub(crate) fn checkpoint_end<'a>(review: &'a Review, from: &str) -> Option<Option<&'a str>> {
+    let index = review
+        .checkpoints
+        .iter()
+        .position(|checkpoint| checkpoint.id == from && checkpoint.status == "ready")?;
+    if index == 0 {
+        return Some(None);
+    }
+    let next = &review.checkpoints[index - 1];
+    (next.status == "ready").then(|| Some(next.id.as_str()))
 }
 
 fn line_counts(pair: &Pair) -> (usize, usize) {
@@ -1495,91 +1721,34 @@ fn branch_summary(pair: &Pair) -> BranchSummary {
 fn staged_names(status: Option<&Status>) -> Vec<String> {
     status
         .into_iter()
-        .flat_map(|status| &status.changes)
-        .filter(|change| change.groups().contains(&Group::Staged))
+        .flat_map(staged_changes)
         .map(|change| change.path.clone())
         .collect()
 }
 
-fn legacy_commit_guard(status: &Status) -> LegacyCommitGuard {
-    let snapshot = status.selected_commit.as_ref();
-    let mut staged = status
-        .changes
-        .iter()
-        .filter(|change| change.groups().contains(&Group::Staged))
-        .map(|change| {
-            (
-                change.path.clone(),
-                change.original_path.clone(),
-                change.index_status.clone(),
-            )
+fn commit_action_available(
+    scope: ReviewScope,
+    status_fresh: bool,
+    busy: bool,
+    status: Option<&Status>,
+    message: &str,
+) -> bool {
+    scope == ReviewScope::WorkingTree
+        && status_fresh
+        && !busy
+        && !message.trim().is_empty()
+        && status.is_some_and(|status| {
+            commit_snapshot(status).is_some() && staged_changes(status).next().is_some()
         })
-        .collect::<Vec<_>>();
-    staged.sort();
-    LegacyCommitGuard {
-        head: snapshot
-            .and_then(|snapshot| snapshot.get("head"))
-            .filter(|head| head.is_object())
-            .cloned(),
-        index_fingerprint: snapshot
-            .and_then(|snapshot| snapshot.get("indexFingerprint"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        staged,
-    }
-}
-
-fn legacy_commit_matches(expected: &LegacyCommitGuard, current: &Status) -> bool {
-    let current = legacy_commit_guard(current);
-    if expected.head != current.head {
-        return false;
-    }
-    match expected.index_fingerprint.as_ref() {
-        Some(expected_fingerprint) => {
-            current.index_fingerprint.as_ref() == Some(expected_fingerprint)
-        }
-        None => expected.staged == current.staged,
-    }
 }
 
 fn commit_request(status: &Status, message: &str) -> Option<(&'static str, Value)> {
-    let selected = status
-        .changes
-        .iter()
-        .filter(|change| change.groups().contains(&Group::Staged))
-        .map(|change| {
-            let mut entry = json!({"path": change.path, "indexStatus": change.index_status});
-            if let Some(original_path) = change.original_path.as_ref() {
-                entry["originalPath"] = json!(original_path);
-            }
-            entry
-        })
-        .collect::<Vec<_>>();
-    if selected.is_empty() {
-        return None;
-    }
-    let guarded = status.selected_commit.as_ref().filter(|snapshot| {
-        snapshot["supported"].as_bool() == Some(true)
-            && snapshot["head"].is_object()
-            && snapshot["indexFingerprint"].as_str().is_some()
-    });
-    if let Some(snapshot) = guarded {
-        Some((
-            "git.commit.selected",
-            json!({
-                "message": message,
-                "selected": selected,
-                "expectedHead": snapshot["head"],
-                "expectedIndexFingerprint": snapshot["indexFingerprint"]
-            }),
-        ))
-    } else {
-        Some(("git.commit", json!({"message": message})))
-    }
+    selected_commit_payload(status, None, message).map(|payload| ("git.commit.selected", payload))
 }
 
-/// Extracts one actionable line only when warning chatter dominates Git's
-/// stderr. The caller keeps the original string for the Details disclosure.
+/// Extracts one actionable Git line while callers retain the original string
+/// for the Details disclosure. A `git_failed` response always gets a visible
+/// summary, including fatal-only and empty-stderr failures.
 pub fn compact_git_error(error: &str) -> Option<String> {
     let marker = "git_failed:";
     let stderr = error
@@ -1591,51 +1760,47 @@ pub fn compact_git_error(error: &str) -> Option<String> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>();
-    let warning_count = lines
-        .iter()
-        .filter(|line| line.starts_with("warning:"))
-        .count();
     let non_warning = lines
         .iter()
         .copied()
         .filter(|line| !line.starts_with("warning:"))
         .collect::<Vec<_>>();
-    if warning_count == 0 || warning_count < non_warning.len() {
-        return None;
-    }
-    Some(
-        non_warning
-            .iter()
-            .rev()
-            .find(|line| line.starts_with("fatal:") || line.starts_with("error:"))
-            .or_else(|| non_warning.last())
-            .map_or_else(
-                || "Git operation failed.".to_owned(),
-                |line| (*line).to_owned(),
-            ),
-    )
+    let actionable = non_warning
+        .iter()
+        .rev()
+        .find(|line| line.starts_with("fatal:") || line.starts_with("error:"))
+        .or_else(|| non_warning.last());
+    Some(actionable.map_or_else(
+        || "Git operation failed.".to_owned(),
+        |line| (*line).to_owned(),
+    ))
 }
 
-fn checkpoint_git_error(review: &Review) -> Option<GitError> {
+pub(crate) fn checkpoint_git_error(review: &Review) -> Option<GitError> {
     review
         .checkpoints
         .iter()
-        .find(|checkpoint| checkpoint.status == "failed" && checkpoint.error.is_some())
-        .and_then(|checkpoint| checkpoint.error.as_ref())
-        .and_then(|detail| {
-            compact_git_error(detail).map(|summary| GitError {
-                summary,
-                detail: detail.clone(),
-            })
+        .find(|checkpoint| checkpoint.status == "failed")
+        .map(|checkpoint| {
+            let detail = checkpoint.error.clone().unwrap_or_default();
+            let summary = compact_git_error(&detail)
+                .or_else(|| {
+                    detail
+                        .lines()
+                        .find(|line| !line.trim().is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "Git operation failed.".to_owned());
+            GitError { summary, detail }
         })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CheckpointRange, ReviewScope, active_turn_range, checkpoint_git_error, checkpoint_ranges,
-        checkpoint_scope_unavailable, commit_request, compact_git_error, legacy_commit_guard,
-        legacy_commit_matches, line_counts, scope_name, working_tree_file_count,
+        CheckpointRange, ReviewScope, active_turn_range, checkpoint_end, checkpoint_git_error,
+        checkpoint_ranges, checkpoint_scope_unavailable, commit_action_available, commit_request,
+        compact_git_error, line_counts, scope_name, staged_names, working_tree_file_count,
     };
     use crate::model::{Pair, Review, Status};
     use serde_json::{Value, json};
@@ -1720,12 +1885,33 @@ mod tests {
         );
         assert_eq!(
             payload["expectedHead"],
-            status.selected_commit.unwrap()["head"]
+            status.selected_commit.as_ref().unwrap()["head"]
         );
+        assert!(commit_action_available(
+            ReviewScope::WorkingTree,
+            true,
+            false,
+            Some(&status),
+            "message"
+        ));
+        assert!(!commit_action_available(
+            ReviewScope::WorkingTree,
+            false,
+            false,
+            Some(&status),
+            "message"
+        ));
+        assert!(!commit_action_available(
+            ReviewScope::ThisTurn,
+            true,
+            false,
+            Some(&status),
+            "message"
+        ));
     }
 
     #[test]
-    fn unsupported_selected_commit_falls_back_to_all_staged_commit() {
+    fn unsupported_selected_commit_is_blocked_without_an_index_fingerprint() {
         let status: Status = serde_json::from_value(json!({
             "branch":"main","upstream":null,"ahead":0,"behind":0,
             "selectedCommit":{"supported":false,"head":{"kind":"unborn","target":"refs/heads/main"},"indexFingerprint":"x"},
@@ -1733,7 +1919,18 @@ mod tests {
                 {"path":"staged.txt","originalPath":null,"indexStatus":"A","worktreeStatus":" ","untracked":false}
             ]
         })).unwrap();
-        assert_eq!(commit_request(&status, "message").unwrap().0, "git.commit");
+        assert!(commit_request(&status, "message").is_none());
+    }
+    #[test]
+    fn unsupported_selected_commit_falls_back_to_all_staged_commit() {
+        // The legacy fallback was retired. Unborn HEAD still requires a guarded index.
+        let status: Status = serde_json::from_value(json!({
+            "branch":"main", "ahead":0, "behind":0,
+            "selectedCommit":{"supported":false,"head":{"kind":"unborn","target":"refs/heads/main"}},
+            "changes":[{"path":"staged.txt","indexStatus":"A","worktreeStatus":" ","untracked":false}]
+        })).unwrap();
+        assert!(commit_request(&status, "message").is_none());
+        assert!(!commit_action_available(ReviewScope::WorkingTree, true, false, Some(&status), "message"));
     }
 
     #[test]
@@ -1747,8 +1944,11 @@ mod tests {
     }
 
     #[test]
-    fn compact_error_requires_warning_chatter_and_keeps_full_failures_elsewhere() {
-        assert_eq!(compact_git_error("git_failed: fatal: no remote"), None);
+    fn compact_error_handles_fatal_warning_and_empty_stderr() {
+        assert_eq!(
+            compact_git_error("git_failed: fatal: no remote").as_deref(),
+            Some("fatal: no remote")
+        );
         assert_eq!(
             compact_git_error(
                 "review.changes: invalid_request: git_failed: warning: line endings\nwarning: line endings\nfatal: no remote"
@@ -1760,6 +1960,18 @@ mod tests {
             compact_git_error("git_failed: warning: line endings").as_deref(),
             Some("Git operation failed.")
         );
+        assert_eq!(
+            compact_git_error("git_failed:").as_deref(),
+            Some("Git operation failed.")
+        );
+    }
+    #[test]
+    fn compact_error_requires_warning_chatter_and_keeps_full_failures_elsewhere() {
+        assert_eq!(
+            compact_git_error("git_failed: fatal: clean filter failed").as_deref(),
+            Some("fatal: clean filter failed")
+        );
+        assert_eq!(compact_git_error("not a git failure"), None);
     }
 
     #[test]
@@ -1773,6 +1985,36 @@ mod tests {
         assert_eq!(failure.summary, "fatal: clean filter failed");
         assert!(failure.detail.contains("warning: line endings"));
         assert_eq!(checkpoint_ranges(&review).1.unwrap().from, "launch");
+        assert!(checkpoint_ranges(&review).0.is_none());
+    }
+
+    #[test]
+    fn failed_post_turn_checkpoint_never_uses_the_live_worktree_as_its_endpoint() {
+        let review = review(json!([
+            {"id":"after","kind":"turn","turnId":"t2","label":null,"status":"failed",
+             "error":"git_failed: fatal: snapshot failed"},
+            {"id":"before","kind":"turn","turnId":"t2","label":"latest","status":"ready"},
+            {"id":"old-after","kind":"turn","turnId":"t1","label":null,"status":"ready"},
+            {"id":"old-before","kind":"turn","turnId":"t1","label":"old","status":"ready"},
+            {"id":"launch","kind":"launch","turnId":null,"label":null,"status":"ready"}
+        ]));
+        assert!(checkpoint_ranges(&review).0.is_none());
+        assert_eq!(
+            checkpoint_git_error(&review).unwrap().summary,
+            "fatal: snapshot failed"
+        );
+        assert_eq!(checkpoint_end(&review, "before"), None);
+        assert_eq!(checkpoint_end(&review, "old-after"), Some(Some("before")));
+    }
+
+    #[test]
+    fn failed_checkpoint_without_stderr_still_has_a_visible_error() {
+        let review = review(json!([
+            {"id":"failed","kind":"turn","turnId":"t","label":"latest","status":"failed"}
+        ]));
+        let failure = checkpoint_git_error(&review).unwrap();
+        assert_eq!(failure.summary, "Git operation failed.");
+        assert!(failure.detail.is_empty());
     }
 
     #[test]
@@ -1837,41 +2079,33 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_staged_paths_are_listed_and_committed_once() {
+        let status: Status = serde_json::from_value(json!({
+            "branch":"main","upstream":null,"ahead":0,"behind":0,
+            "selectedCommit":{
+                "supported":true,
+                "head":{"kind":"branch","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","target":"refs/heads/main"},
+                "indexFingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            "changes":[
+                {"path":"same.txt","originalPath":"old.txt","indexStatus":"R","worktreeStatus":" ","untracked":false},
+                {"path":"same.txt","originalPath":"old.txt","indexStatus":"R","worktreeStatus":"M","untracked":false}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(staged_names(Some(&status)), ["same.txt"]);
+        let (_, payload) = commit_request(&status, "message").unwrap();
+        assert_eq!(payload["selected"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["selected"][0]["originalPath"], "old.txt");
+    }
+    #[test]
     fn legacy_commit_preflight_fences_the_displayed_index() {
-        let status = |fingerprint: Option<&str>, staged: &[&str]| -> Status {
-            let selected_commit = fingerprint.map(|fingerprint| {
-                json!({
-                    "supported": false,
-                    "head": {"kind":"branch","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","target":"refs/heads/main"},
-                    "indexFingerprint": fingerprint
-                })
-            });
-            serde_json::from_value(json!({
-                "branch":"main","upstream":null,"ahead":0,"behind":0,
-                "selectedCommit": selected_commit,
-                "changes": staged.iter().map(|path| json!({
-                    "path": path,"originalPath":null,"indexStatus":"M","worktreeStatus":" ","untracked":false
-                })).collect::<Vec<_>>()
-            }))
-            .unwrap()
-        };
-
-        let shown = status(Some("one"), &["a.txt"]);
-        let expected = legacy_commit_guard(&shown);
-        assert!(legacy_commit_matches(
-            &expected,
-            &status(Some("one"), &["a.txt"])
-        ));
-        assert!(!legacy_commit_matches(
-            &expected,
-            &status(Some("two"), &["a.txt"])
-        ));
-
-        let fallback = legacy_commit_guard(&status(None, &["a.txt"]));
-        assert!(!legacy_commit_matches(
-            &fallback,
-            &status(None, &["a.txt", "b.txt"])
-        ));
+        let status: Status = serde_json::from_value(json!({
+            "branch":"main", "ahead":0, "behind":0, "selectedCommit":null,
+            "changes":[{"path":"a.txt","indexStatus":"M","worktreeStatus":" ","untracked":false}]
+        })).unwrap();
+        assert!(commit_request(&status, "message").is_none());
+        assert!(!commit_action_available(ReviewScope::WorkingTree, true, false, Some(&status), "message"));
     }
 }
 

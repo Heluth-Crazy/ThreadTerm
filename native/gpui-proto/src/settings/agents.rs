@@ -117,6 +117,72 @@ fn model_choices(state: &Value) -> Option<Value> {
             .map(|option| option["choices"].clone())
     })
 }
+
+fn model_sessions(
+    sessions: &[threadterm_client::protocol::Session],
+    provider: &str,
+) -> Vec<String> {
+    let mut chats: Vec<_> = sessions
+        .iter()
+        .filter(|s| s.provider == provider && s.mode == "chat" && !s.archived)
+        .collect();
+    chats.sort_by_key(|s| {
+        (
+            s.read_only
+                || !matches!(
+                    s.status.as_str(),
+                    "idle" | "running" | "waiting" | "starting"
+                ),
+            std::cmp::Reverse(&s.updated_at),
+        )
+    });
+    chats.into_iter().map(|s| s.id.clone()).collect()
+}
+
+async fn discover_models<E>(
+    requests: impl IntoIterator<Item = impl std::future::Future<Output = Result<Value, E>>>,
+) -> (&'static str, Value) {
+    let mut unavailable = false;
+    for request in requests {
+        match request.await {
+            Ok(reply) => {
+                if let Some(models) = model_choices(&reply)
+                    && models.as_array().is_some_and(|choices| !choices.is_empty())
+                {
+                    return ("ready", models);
+                }
+            }
+            Err(_) => unavailable = true,
+        }
+    }
+    (
+        if unavailable {
+            "unavailable"
+        } else {
+            "unsupported"
+        },
+        Value::Null,
+    )
+}
+
+fn detail_action(
+    id: impl Into<SharedString>,
+    label: &'static str,
+    p: Palette,
+) -> gpui_kit::base::Button {
+    let id = id.into();
+    gpui_kit::base::Button::new(id.clone())
+        .accessibility_id(id)
+        .aria_label(label)
+        .cursor_pointer()
+        .min_h(px(26.))
+        .rounded(px(6.))
+        .bg(p.control)
+        .border_1()
+        .border_color(p.border)
+        .focus_visible(move |b| b.border_color(p.primary))
+        .hover(move |b| b.bg(p.fill_hover))
+}
 fn display_arguments(agent: &Value) -> String {
     for key in ["arguments", "args"] {
         if let Some(value) = agent[key].as_str().filter(|value| !value.is_empty()) {
@@ -151,50 +217,37 @@ impl Dialog {
     }
 
     fn ensure_agent_models(&mut self, provider: &str, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let sessions = model_sessions(&store.sessions, provider);
         if self.draft["modelOptionsProvider"] == provider
-            && !self.draft["modelOptionsGeneration"].is_null()
+            && self.draft["modelOptionsSessions"] == json!(sessions)
         {
             return;
         }
-        let session = self
-            .store
-            .read(cx)
-            .sessions
-            .iter()
-            .find(|session| {
-                session.provider == provider && session.mode == "chat" && !session.archived
-            })
-            .cloned();
+        self.draft["modelOptionsSessions"] = json!(sessions);
         self.draft["modelOptionsProvider"] = json!(provider);
         let generation = self.draft["modelOptionsGeneration"].as_u64().unwrap_or(0) + 1;
         self.draft["modelOptionsGeneration"] = json!(generation);
-        let Some(session) = session else {
+        if sessions.is_empty() {
             self.resources.insert(
                 "agent-model-options",
                 json!({"provider":provider,"generation":generation,"state":"no-session"}),
             );
             return;
-        };
+        }
         self.resources.insert(
             "agent-model-options",
             json!({"provider":provider,"generation":generation,"state":"loading"}),
         );
-        let request = self
-            .store
-            .read(cx)
-            .request("chat.options", json!({"sessionId":session.id}));
+        let requests: Vec<_> = sessions
+            .iter()
+            .map(|id| store.request("chat.options", json!({"sessionId":id})))
+            .collect();
         let provider = provider.to_owned();
         cx.spawn(async move |this, cx| {
-            let response = request.await;
+            let (state, models) = discover_models(requests).await;
             let _ = this.update(cx, |s, cx| {
                 if s.draft["modelOptionsProvider"] != provider || s.draft["modelOptionsGeneration"].as_u64() != Some(generation) { return; }
-                let (state, models) = match response {
-                    Ok(state) => {
-                        let models = model_choices(&state).unwrap_or(Value::Null);
-                        (if models.is_array() { "ready" } else { "unsupported" }, models)
-                    }
-                    Err(_) => ("unavailable", Value::Null),
-                };
                 s.resources.insert("agent-model-options", json!({"provider":provider,"generation":generation,"state":state,"models":models}));
                 cx.notify();
             });
@@ -368,6 +421,7 @@ impl Dialog {
         {
             return self.agent_settings_page(agent, zh, w, cx);
         }
+        self.draft["modelOptionsProvider"] = Value::Null;
         let installed = agents
             .iter()
             .filter(|v| v["installed"] == true && v["auth"] != "unauthenticated")
@@ -458,12 +512,17 @@ impl Dialog {
                     .border_t_1()
                     .border_color(p.border)
                     .child(
-                        div()
-                            .id(format!("agent-row-{id}"))
+                        gpui_kit::base::Button::new(SharedString::from(format!("agent-row-{id}")))
                             .accessibility_id(format!("agent-row-{id}"))
                             .role(Role::Button)
                             .aria_label(name.to_owned())
                             .cursor_pointer()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(transparent_black())
+                            .focus_visible(move |b| b.border_color(p.primary))
+                            .hover(move |b| b.bg(p.fill_hover))
+                            .h_full()
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.agent_list_offset = Some(s.body_scroll.offset());
                                 s.detail = Some(details_id.clone());
@@ -473,9 +532,10 @@ impl Dialog {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(4.))
+                            .justify_start()
+                            .gap(px(9.))
                             .text_size(px(12.))
-                            .child(crate::tile(id, 22., &p))
+                            .child(crate::tile(id, 14., &p))
                             .child(name.to_owned())
                             .child(
                                 div()
@@ -793,8 +853,9 @@ impl Dialog {
             );
         }
         status_actions = status_actions.child(
-            button(detail_menu.clone(), "⋯", p)
-                .aria_label(tr(zh, "更多操作", "More actions"))
+            detail_action(detail_menu.clone(), tr(zh, "更多操作", "More actions"), p)
+                .size(px(28.))
+                .child("⋯")
                 .on_click(cx.listener(move |s, _, _, cx| {
                     s.popup = Some(detail_menu_action.clone());
                     cx.notify()
@@ -836,11 +897,21 @@ impl Dialog {
             status = status.child(
                 row()
                     .child(
-                        button("agent-detail-refresh", tr(zh, "重新检测", "Check again"), p)
+                        detail_action("agent-detail-refresh", tr(zh, "重新检测", "Check again"), p)
+                            .px(px(10.))
+                            .text_size(px(12.))
+                            .child(tr(zh, "重新检测", "Check again"))
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.popup = None;
-                                s.load("provider.refresh", cx);
-                                s.load("provider.list", cx);
+                                s.draft["modelOptionsProvider"] = Value::Null;
+                                s.run(
+                                    "provider.refresh",
+                                    json!({}),
+                                    "agent-detail-refresh",
+                                    |s, _, cx| s.load("provider.list", cx),
+                                    cx,
+                                );
+                                cx.notify();
                             })),
                     )
                     .child(
@@ -1032,6 +1103,30 @@ mod tests {
         ]});
         assert_eq!(model_choices(&state).unwrap()[0]["value"], "gpt-5");
         assert!(model_choices(&json!({"options":[]})).is_none());
+    }
+    #[test]
+    fn model_detection_prefers_live_chats_and_retries_after_failure() {
+        let sessions = serde_json::from_value::<Vec<threadterm_client::protocol::Session>>(json!([
+            {"id":"old","provider":"codex","mode":"chat","title":"old","status":"exited"},
+            {"id":"other","provider":"pi","mode":"chat","title":"pi","status":"idle"},
+            {"id":"archived","provider":"codex","mode":"chat","title":"shelf","status":"running","archived":true},
+            {"id":"active","provider":"codex","mode":"chat","title":"live","status":"idle"}
+        ])).unwrap();
+        assert_eq!(super::model_sessions(&sessions, "codex"), ["active", "old"]);
+        let detect = |replies: Vec<Result<serde_json::Value, ()>>| {
+            futures::executor::block_on(super::discover_models(
+                replies.into_iter().map(std::future::ready),
+            ))
+        };
+        assert_eq!(detect(vec![Err(())]).0, "unavailable");
+        let model = json!({"value":"chosen"});
+        let (state, choices) = detect(vec![
+            Err(()),
+            Ok(json!({"options":[]})),
+            Ok(json!({"options":[{"category":"model","choices":[model]}]})),
+        ]);
+        assert_eq!(state, "ready");
+        assert_eq!(choices, json!([model]));
     }
     #[test]
     fn default_model_updates_merge_concurrent_agent_choices() {

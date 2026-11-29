@@ -1,5 +1,4 @@
 //! Room actions shared by both catalogue projections.
-use super::sidebar_modes::sidebar_icon; // ux2-icons
 use super::*;
 
 pub(super) struct RoomMenu {
@@ -118,7 +117,7 @@ impl Shell {
                                         .on_click(cx.listener(move |shell, _, w, cx| {
                                             shell.select_room_action(index, w, cx)
                                         }))
-                                        .child(sidebar_icon(glyph, 15., p.muted))
+                                        .child(crate::icon(glyph, 15., p.muted))
                                         .child(label)
                                 },
                             )),

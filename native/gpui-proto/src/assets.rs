@@ -34,24 +34,27 @@ const TILES: &[(&str, &[u8])] = &[
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        // ux2-c / ux2-icons: scope the Lucide weight override to the new chat controls.
-        if let Some(icon_path) = path.strip_prefix("ux2-c/") {
-            return Ok(gpui_kit::assets::AllAssets.load(icon_path)?.map(|bytes| {
-                Cow::Owned(String::from_utf8_lossy(&bytes)
-                    .replace("stroke-width=\"2\"", "stroke-width=\"1.75\"").into_bytes())
-            }));
-        }
         if let Some((_, bytes)) = TILES.iter().find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        // ux2-icons: the revised controls use the lighter Lucide stroke.
-        if let Some(name) = path.strip_prefix("layout-icons/").or_else(|| path.strip_prefix("sidebar-lucide/")) {
-            let resource = format!("icons/{name}");
-            return Ok(gpui_kit::assets::AllAssets.load(&resource)?.map(|svg| {
-                Cow::Owned(String::from_utf8_lossy(&svg).replace("stroke-width=\"2\"", "stroke-width=\"1.75\"").into_bytes())
-            }));
-        }
-        gpui_kit::assets::AllAssets.load(path)
+        let asset = gpui_kit::assets::AllAssets.load(path)?;
+        // Lucide's upstream catalogue uses a 2px default. The workbench's
+        // compact controls use the approved 1.75px optical stroke instead.
+        Ok(asset.map(|bytes| {
+            if path.starts_with("icons/")
+                && bytes
+                    .windows(b"stroke-width=\"2\"".len())
+                    .any(|window| window == b"stroke-width=\"2\"")
+            {
+                Cow::Owned(
+                    String::from_utf8_lossy(&bytes)
+                        .replace("stroke-width=\"2\"", "stroke-width=\"1.75\"")
+                        .into_bytes(),
+                )
+            } else {
+                bytes
+            }
+        }))
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {

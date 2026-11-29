@@ -599,7 +599,7 @@ impl Shell {
                 self.open_session(s.id.clone(), window, cx);
                 self.open_surface(
                     super::right_panel::Surface::Terminal {
-                        session_id: Some(s.id),
+                        session_id: (s.mode == "terminal").then_some(s.id),
                     },
                     window,
                     cx,

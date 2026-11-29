@@ -154,17 +154,20 @@ impl Dialog {
                 };
                 let selected = !current.starts_with("custom:") && active.id == *id;
                 line = line.child(
-                    div()
-                        .id(format!("preset-{id}"))
+                    gpui_kit::base::Button::new(SharedString::from(format!("preset-{id}")))
                         .role(Role::Button)
                         .accessibility_id(format!("preset-{id}"))
                         .aria_label(preset.name.clone())
                         .cursor_pointer()
+                        .flex_col()
+                        .items_stretch()
+                        .justify_start()
                         .flex_1()
                         .min_w_0()
                         .p(px(5.))
                         .border_1()
                         .border_color(if selected { p.primary } else { p.border })
+                        .focus_visible(move |v| v.border_color(p.primary).bg(p.fill_hover))
                         .rounded(px(7.))
                         .on_click(cx.listener(move |s, _, _, cx| s.apply_selection(&sel, cx)))
                         .child(
@@ -235,7 +238,20 @@ impl Dialog {
                                             .child(tr(zh, "当前", "Current")),
                                     )
                                 }),
-                        ),
+                        )
+                        .when_some(preset.description.as_ref(), |card, description| {
+                            card.child(
+                                div()
+                                    .mt(px(2.))
+                                    .text_size(px(11.))
+                                    .text_color(p.muted)
+                                    .child(if zh {
+                                        description.clone()
+                                    } else {
+                                        "Based on T3 Code colours".into()
+                                    }),
+                            )
+                        }),
                 );
                 count += 1;
                 if count == columns {

@@ -23,7 +23,6 @@ use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
 use crate::palette::Palette;
-use crate::shell::layout_icon; // ux2-icons
 
 #[cfg(windows)]
 mod capture;
@@ -1011,7 +1010,7 @@ impl Browser {
             .hover(move |s| s.bg(self.p.fill_hover))
             .active(move |s| s.bg(self.p.fill_selected))
             .focus_visible(move |s| s.border_2().border_color(self.p.primary))
-            .child(layout_icon(
+            .child(crate::icon(
                 name,
                 15.,
                 if enabled {
@@ -1048,7 +1047,7 @@ impl Browser {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.navigate(url.clone(), window, cx)),
             )
-            .child(layout_icon(glyph, 14., p.muted))
+            .child(crate::icon(glyph, 14., p.muted))
             .child(
                 div()
                     .flex_shrink(1.)
@@ -1285,7 +1284,7 @@ impl Render for Browser {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(layout_icon(if secure { "lock" } else { "globe" }, 12., p.faint).relative().top(px(2.)))
+                    .child(crate::icon(if secure { "lock" } else { "globe" }, 12., p.faint).relative().top(px(2.)))
                     .child(
                         div().flex_1().min_w_0().text_size(px(12.)).child(
                             Input::new(&self.address).accessibility_id("browser-address")
@@ -1311,7 +1310,7 @@ impl Render for Browser {
                             .hover(move |s| s.bg(p.fill_hover))
                             .active(move |s| s.bg(p.fill_selected))
                             .focus_visible(move |s| s.border_2().border_color(p.primary))
-                            .child(layout_icon("message-square", 14., p.muted).relative().top(px(0.5)))
+                            .child(crate::icon("message-square", 14., p.muted).relative().top(px(0.5)))
                             .child(if zh { "指出问题" } else { "Report issue" })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.start_issue_picker(window, cx)
@@ -1539,7 +1538,7 @@ impl Render for Browser {
                 .gap(px(10.))
                 .text_size(px(12.5))
                 .text_color(p.muted)
-                .child(layout_icon("globe", 28., p.faint))
+                .child(crate::icons::duotone(crate::icons::Duotone::Globe, 28., p.faint))
                 .child(if zh {
                     "页面打不开"
                 } else {

@@ -124,8 +124,7 @@ impl Shell {
             .active(move |s| s.bg(p.fill_selected))
             .focus_visible(move |s| s.border_2().border_color(p.primary))
             .on_click(cx.listener(|shell, _, window, cx| shell.open_command(window, cx)))
-            // ux2-icons: matched 14 px icon for the 12.5 px search label.
-            .child(super::sidebar_modes::sidebar_icon("search", 14., p.muted))
+            .child(crate::icon("search", 14., p.muted))
             .child(
                 div()
                     .flex_1()
@@ -268,6 +267,14 @@ mod tests {
             assert_eq!(SidebarView::shortcut(key), Some(view));
         }
         assert_eq!(SidebarView::shortcut("k"), None);
+    }
+    #[test]
+    fn shortcuts_select_the_four_sidebar_views() {
+        assert_eq!(SidebarView::shortcut("1"), Some(SidebarView::Sessions));
+        assert_eq!(SidebarView::shortcut("e"), Some(SidebarView::Files));
+        assert_eq!(SidebarView::shortcut("F"), Some(SidebarView::Search));
+        assert_eq!(SidebarView::shortcut("g"), Some(SidebarView::Git));
+        assert_eq!(SidebarView::shortcut("s"), None);
     }
 
     #[test]

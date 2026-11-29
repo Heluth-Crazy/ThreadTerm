@@ -275,10 +275,10 @@ impl Shell {
                     })
                     .on_click(cx.listener(move |s, _, w, cx| s.choose_tool(i, w, cx)))
                     .child(
-                        layout_icon(glyph, 16., p.muted)
-                            .relative()
-                            .top(px(if zh && i > 0 { 0.5 } else { 1.5 })),
-                    ) // ux2-icons
+                        div().size(px(16.)).flex_none().relative()
+                            .top(px(if zh && i > 0 { 0.5 } else { 1.5 }))
+                            .child(crate::icons::tool_icon(glyph, 16., p.muted)),
+                    )
                     .child(div().flex_1().text_size(px(13.)).child(label))
                     .child(
                         div()

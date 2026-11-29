@@ -313,7 +313,7 @@ impl Shell {
                                     .rounded(px(6.))
                                     .cursor_pointer()
                                     .hover(move |button| button.bg(p.fill_hover))
-                                    .child(layout_icon("chevron-left", 14., p.muted))
+                                    .child(crate::icon("chevron-left", 14., p.muted))
                                     .child(label)
                                     .on_click(cx.listener(|shell, _, _, cx| {
                                         if let Some(session) = shell.active.as_ref()
