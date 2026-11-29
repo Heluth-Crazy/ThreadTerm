@@ -48,13 +48,17 @@ as supplied by Pierre. The complete Pierre Apache-2.0 license and notice are car
 `native/gpui-proto/third_party/Pierre-LICENSE.md` and `native/gpui-proto/third_party/Pierre-NOTICE.md`. T3 Code's MIT
 license text appears below with the other MIT-licensed source attributions.
 
-## GPUI window hit testing
+## GPUI Windows patches
 
 The native workspace carries local copies of GPUI Kit's existing Apache-2.0 dependencies
 `gpui-pre` and `gpui-pre-windows`, both version 0.3.14. ThreadTerm modified the frame
 and Windows input paths to resolve the frontmost hitbox at the coordinates of each
-Windows hit-test message. Their licenses are in `native/vendor/gpui-pre/LICENSE-APACHE`
-and `native/vendor/gpui-pre-windows/LICENSE-APACHE`. [GPUI Kit](https://github.com/longbridge/gpui-kit)
+Windows hit-test message. ThreadTerm also extended the Windows crate's existing `fxc.exe`
+build step to embed DirectX shader bytecode by default in every build profile. Shader
+developers can opt into reading and compiling the vendored HLSL at runtime with the
+`gpui-pre-windows/runtime-shader-compilation` Cargo feature. The licenses are in
+`native/vendor/gpui-pre/LICENSE-APACHE` and `native/vendor/gpui-pre-windows/LICENSE-APACHE`.
+[GPUI Kit](https://github.com/longbridge/gpui-kit)
 
 ## Licence text
 

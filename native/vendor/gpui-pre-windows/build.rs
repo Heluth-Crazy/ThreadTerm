@@ -1,17 +1,12 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 
 fn main() {
-    #[cfg(not(all(target_os = "windows", not(debug_assertions))))]
     println!("cargo:rerun-if-changed=build.rs");
-    #[cfg(target_os = "windows")]
-    {
-        // Compile HLSL shaders
-        #[cfg(not(debug_assertions))]
-        compile_shaders();
-    }
+    #[cfg(all(target_os = "windows", not(feature = "runtime-shader-compilation")))]
+    shader_compilation::compile_shaders();
 }
 
-#[cfg(all(target_os = "windows", not(debug_assertions)))]
+#[cfg(all(target_os = "windows", not(feature = "runtime-shader-compilation")))]
 mod shader_compilation {
     use std::{
         fs,
@@ -26,6 +21,8 @@ mod shader_compilation {
         let out_dir = std::env::var("OUT_DIR").unwrap();
 
         println!("cargo:rerun-if-changed={}", shader_path.display());
+        println!("cargo:rerun-if-changed=src/alpha_correction.hlsl");
+        println!("cargo:rerun-if-env-changed=GPUI_FXC_PATH");
 
         // Check if fxc.exe is available
         let fxc_path = find_fxc_compiler();
@@ -227,6 +224,3 @@ mod shader_compilation {
             .expect("Failed to write Rust binding file");
     }
 }
-
-#[cfg(all(target_os = "windows", not(debug_assertions)))]
-use shader_compilation::compile_shaders;
