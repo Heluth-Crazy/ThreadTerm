@@ -1,5 +1,138 @@
 # Third-party notices
 
+## Local chat math and diagrams
+
+The native chat renderer embeds these browser resources in the executable. They run only in
+the transient, isolated WebView2 renderer and receive no network access. Mermaid's published
+production bundle retains the dependencies listed below under their respective licences.
+
+| Component | Version | Upstream project | Copyright | Licence |
+| --- | --- | --- | --- | --- |
+| KaTeX | 0.19.0 | https://github.com/KaTeX/KaTeX | Copyright (c) 2013–2020 Khan Academy and other contributors | MIT |
+| Mermaid | 12.1.0 | https://github.com/mermaid-js/mermaid | Copyright (c) 2014–2022 Knut Sveidqvist | MIT |
+| DOMPurify | 3.4.15 | https://github.com/cure53/DOMPurify | Copyright (c) Cure53 | MPL-2.0 or Apache-2.0 |
+
+No GPL component is bundled. KaTeX and Mermaid's complete MIT licence text is carried in
+their published package licences. DOMPurify is distributed under the MPL-2.0 or Apache-2.0 option.
+
+The following conservative closure records each installed production dependency reachable from
+Mermaid 12.1.0. It retains upstream declaration packages as well as browser code, so the notice
+covers the compiled module graph even where a published minified chunk tree has removed a type
+or host-only branch. Package metadata was read from the locked installed node_modules tree.
+
+| Mermaid production dependency closure | Version | Licence |
+| --- | --- | --- |
+| @antfu/install-pkg | 2.1.0 | MIT |
+| @braintree/sanitize-url | 7.1.2 | MIT |
+| @chevrotain/cst-dts-gen | 13.2.0 | Apache-2.0 |
+| @chevrotain/gast | 13.2.0 | Apache-2.0 |
+| @chevrotain/regexp-to-ast | 13.2.0 | Apache-2.0 |
+| @chevrotain/types | 13.2.0 | Apache-2.0 |
+| @chevrotain/utils | 13.2.0 | Apache-2.0 |
+| @iconify/types | 2.0.0 | MIT |
+| @iconify/utils | 3.1.7 | MIT |
+| @mermaid-js/parser | 2.0.1 | MIT |
+| @types/d3 | 7.4.3 | MIT |
+| @types/d3-array | 3.2.2 | MIT |
+| @types/d3-axis | 3.0.6 | MIT |
+| @types/d3-brush | 3.0.6 | MIT |
+| @types/d3-chord | 3.0.6 | MIT |
+| @types/d3-color | 3.1.3 | MIT |
+| @types/d3-contour | 3.0.6 | MIT |
+| @types/d3-delaunay | 6.0.4 | MIT |
+| @types/d3-dispatch | 3.0.7 | MIT |
+| @types/d3-drag | 3.0.7 | MIT |
+| @types/d3-dsv | 3.0.7 | MIT |
+| @types/d3-ease | 3.0.2 | MIT |
+| @types/d3-fetch | 3.0.7 | MIT |
+| @types/d3-force | 3.0.10 | MIT |
+| @types/d3-format | 3.0.4 | MIT |
+| @types/d3-geo | 3.1.1 | MIT |
+| @types/d3-hierarchy | 3.1.7 | MIT |
+| @types/d3-interpolate | 3.0.4 | MIT |
+| @types/d3-path | 3.1.1 | MIT |
+| @types/d3-polygon | 3.0.2 | MIT |
+| @types/d3-quadtree | 3.0.6 | MIT |
+| @types/d3-random | 3.0.4 | MIT |
+| @types/d3-scale | 4.0.9 | MIT |
+| @types/d3-scale-chromatic | 3.1.0 | MIT |
+| @types/d3-selection | 3.0.12 | MIT |
+| @types/d3-shape | 3.2.0 | MIT |
+| @types/d3-time | 3.0.4 | MIT |
+| @types/d3-time-format | 4.0.3 | MIT |
+| @types/d3-timer | 3.0.2 | MIT |
+| @types/d3-transition | 3.0.9 | MIT |
+| @types/d3-zoom | 3.0.9 | MIT |
+| @types/geojson | 7946.0.16 | MIT |
+| @types/trusted-types | 2.0.7 | MIT |
+| @upsetjs/venn.js | 2.0.0 | MIT |
+| chevrotain | 13.2.0 | Apache-2.0 |
+| commander | 5.1.0 | MIT |
+| cose-base | 1.0.3 | MIT |
+| cytoscape | 3.34.3 | MIT |
+| cytoscape-cose-bilkent | 4.1.0 | MIT |
+| cytoscape-fcose | 2.2.0 | MIT |
+| d3 | 7.9.0 | ISC |
+| d3-array | 3.2.4 | ISC |
+| d3-axis | 3.0.0 | ISC |
+| d3-brush | 3.0.0 | ISC |
+| d3-chord | 3.0.1 | ISC |
+| d3-color | 3.1.0 | ISC |
+| d3-contour | 4.0.2 | ISC |
+| d3-delaunay | 6.0.4 | ISC |
+| d3-dispatch | 3.0.1 | ISC |
+| d3-drag | 3.0.0 | ISC |
+| d3-dsv | 3.0.1 | ISC |
+| d3-ease | 3.0.1 | BSD-3-Clause |
+| d3-fetch | 3.0.1 | ISC |
+| d3-force | 3.0.0 | ISC |
+| d3-format | 3.1.2 | ISC |
+| d3-geo | 3.1.1 | ISC |
+| d3-hierarchy | 3.1.2 | ISC |
+| d3-interpolate | 3.0.1 | ISC |
+| d3-path | 3.1.0 | ISC |
+| d3-polygon | 3.0.1 | ISC |
+| d3-quadtree | 3.0.1 | ISC |
+| d3-random | 3.0.1 | ISC |
+| d3-sankey | 0.12.3 | BSD-3-Clause |
+| d3-scale | 4.0.2 | ISC |
+| d3-scale-chromatic | 3.1.0 | ISC |
+| d3-selection | 3.0.0 | ISC |
+| d3-shape | 3.2.0 | ISC |
+| d3-time | 3.1.0 | ISC |
+| d3-time-format | 4.1.0 | ISC |
+| d3-timer | 3.0.1 | ISC |
+| d3-transition | 3.0.1 | ISC |
+| d3-zoom | 3.0.0 | ISC |
+| dagre-d3-es | 7.0.14 | MIT |
+| dayjs | 1.11.23 | MIT |
+| delaunator | 5.1.0 | ISC |
+| dompurify | 3.4.15 | (MPL-2.0 OR Apache-2.0) |
+| elkjs | 0.9.3 | EPL-2.0 |
+| es-toolkit | 1.52.0 | MIT |
+| hachure-fill | 0.5.2 | MIT |
+| iconv-lite | 0.6.3 | MIT |
+| import-meta-resolve | 4.2.0 | MIT |
+| internmap | 2.0.3 | ISC |
+| katex | 0.19.0 | MIT |
+| khroma | 2.1.0 | MIT |
+| layout-base | 1.0.2 | MIT |
+| lodash-es | 4.18.1 | MIT |
+| marked | 18.0.12 | MIT |
+| mermaid | 12.1.0 | MIT |
+| package-manager-detector | 1.9.0 | MIT |
+| path-data-parser | 0.1.0 | MIT |
+| points-on-curve | 0.2.0 | MIT |
+| points-on-path | 0.2.1 | MIT |
+| robust-predicates | 3.0.3 | Unlicense |
+| roughjs | 4.6.6 | MIT |
+| rw | 1.3.3 | BSD-3-Clause |
+| safer-buffer | 2.1.2 | MIT |
+| stylis | 4.4.0 | MIT |
+| tinyexec | 1.3.1 | MIT |
+| ts-dedent | 2.3.0 | MIT |
+| uuid | 14.0.3 | MIT |
+
 ThreadTerm includes colour data adapted from the community palettes below (ready-made themes in
 `renderer/src/themePresets.ts`, terminal colours in `renderer/src/terminalTheme.ts`). No upstream source code is
 bundled; only colour values were mapped onto ThreadTerm's colour roles. Each palette stays under its own licence

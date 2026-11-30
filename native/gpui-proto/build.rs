@@ -1,10 +1,156 @@
-//! Embeds the app icon (resource 1, which GPUI uses for its windows) and the version information.
+//! Embeds the app icon (resource 1, which GPUI uses for its windows), the version
+//! information, and the sealed local assets used by the transient chat renderer.
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+fn mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+    {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    }
+}
+
+fn collect_files(root: &Path, directory: &Path, output: &mut Vec<(String, PathBuf)>) {
+    for entry in fs::read_dir(directory).expect("read bundled chat renderer directory") {
+        let entry = entry.expect("read bundled chat renderer entry");
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(root, &path, output);
+        } else {
+            let relative = path
+                .strip_prefix(root)
+                .expect("bundled asset relative path")
+                .to_string_lossy()
+                .replace('\\', "/");
+            output.push((relative, path));
+        }
+    }
+}
+
+fn add_file(output: &mut Vec<(String, PathBuf)>, relative: &str, path: PathBuf) {
+    println!("cargo:rerun-if-changed={}", path.display());
+    output.push((relative.to_owned(), path));
+}
+
+fn add_tree(output: &mut Vec<(String, PathBuf)>, root: PathBuf, prefix: &str) {
+    let mut collected = Vec::new();
+    collect_files(&root, &root, &mut collected);
+    for (relative, path) in collected {
+        let file_name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        if extension == "map" || file_name.ends_with(".d.ts") {
+            continue;
+        }
+        add_file(output, &format!("{prefix}/{relative}"), path);
+    }
+}
+
+fn require_package_version(package: &Path, expected: &str) {
+    println!("cargo:rerun-if-changed={}", package.display());
+    let manifest = fs::read_to_string(package).expect("read bundled package manifest");
+    let marker = format!("\"version\": \"{expected}\"");
+    assert!(
+        manifest.contains(&marker),
+        "Bundled package {} must stay at {expected}",
+        package.display()
+    );
+}
+
+fn emit_chat_renderer_assets() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest directory"));
+    let app_assets = manifest.join("assets/chat-renderer");
+    let node_modules = manifest.join("../../node_modules");
+    let mut files = Vec::new();
+    for name in ["index.html", "renderer.css", "renderer.js"] {
+        add_file(&mut files, name, app_assets.join(name));
+    }
+
+    // The renderer only references the browser production builds below. KaTeX CSS
+    // resolves all font weights from `fonts/`; retain that complete subtree so every
+    // formula uses the same glyphs as the desktop renderer. Mermaid dynamically
+    // imports diagram chunks, so the minified entry and its minified chunk tree are
+    // the complete offline module graph for all supported diagram types.
+    require_package_version(&node_modules.join("katex/package.json"), "0.19.0");
+    require_package_version(&node_modules.join("mermaid/package.json"), "12.1.0");
+    require_package_version(&node_modules.join("dompurify/package.json"), "3.4.15");
+    let katex = node_modules.join("katex/dist");
+    add_file(
+        &mut files,
+        "vendor/katex/katex.min.js",
+        katex.join("katex.min.js"),
+    );
+    add_file(
+        &mut files,
+        "vendor/katex/katex.min.css",
+        katex.join("katex.min.css"),
+    );
+    add_tree(&mut files, katex.join("fonts"), "vendor/katex/fonts");
+
+    let mermaid = node_modules.join("mermaid/dist");
+    add_file(
+        &mut files,
+        "vendor/mermaid/mermaid.esm.min.mjs",
+        mermaid.join("mermaid.esm.min.mjs"),
+    );
+    add_tree(
+        &mut files,
+        mermaid.join("chunks/mermaid.esm.min"),
+        "vendor/mermaid/chunks/mermaid.esm.min",
+    );
+    add_file(
+        &mut files,
+        "vendor/dompurify/purify.min.js",
+        node_modules.join("dompurify/dist/purify.min.js"),
+    );
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    let destination = PathBuf::from(env::var("OUT_DIR").expect("build output directory"))
+        .join("chat_renderer_assets.rs");
+    let mut generated = String::from(
+        "// Generated by build.rs. Browser resources are embedded in the executable.\n",
+    );
+    generated.push_str("pub static ASSETS: &[(&str, &str, &[u8])] = &[\n");
+    for (relative, path) in files {
+        generated.push_str(&format!(
+            "    ({relative:?}, {:?}, include_bytes!({:?})),\n",
+            mime_type(&path),
+            path
+        ));
+    }
+    generated.push_str("];\n");
+    fs::write(destination, generated).expect("write chat renderer asset manifest");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/badge-running.ico");
     println!("cargo:rerun-if-changed=assets/badge-needs.ico");
     println!("cargo:rerun-if-changed=assets/threadterm.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        embed_resource::compile("assets/app.rc", embed_resource::NONE).manifest_optional().unwrap();
+        embed_resource::compile("assets/app.rc", embed_resource::NONE)
+            .manifest_optional()
+            .unwrap();
     }
+    emit_chat_renderer_assets();
 }

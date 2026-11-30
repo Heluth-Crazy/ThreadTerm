@@ -1,0 +1,15 @@
+:root {
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--chat-font, system-ui, sans-serif);
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+html, body, #render-target { margin: 0; min-width: max-content; min-height: max-content; }
+body { background: var(--surface); overflow: hidden; }
+.math { display: inline-block; padding: 1px 2px; white-space: nowrap; color: var(--text); }
+.math .katex-display { display: inline-block; margin: 0; }
+.baseline { display: inline-block; width: 0; height: 0; vertical-align: baseline; }
+.mermaid { display: block; width: max-content; color: var(--text); }
+.mermaid svg { display: block; overflow: visible; }

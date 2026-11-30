@@ -14,6 +14,7 @@
 
 mod attachments;
 mod connection;
+mod generated_ui;
 mod mention_context;
 mod mentions;
 mod menus;
@@ -1838,6 +1839,30 @@ impl ChatView {
         }))
     }
 
+    fn markdown_insert(&self, cx: &Context<Self>) -> Option<generated_ui::InsertText> {
+        if !self.writable(cx) {
+            return None;
+        }
+        let chat = cx.weak_entity();
+        Some(Arc::new(move |text, window, cx| {
+            let _ = chat.update(cx, |chat, cx| {
+                if !chat.writable(cx) {
+                    return;
+                }
+                chat.composer.update(cx, |composer, cx| {
+                    let current = composer.value().to_string();
+                    let caret = composer.selected_range().start;
+                    let (before, after) = current.split_at(caret);
+                    let lead = if !before.is_empty() && !before.ends_with(char::is_whitespace) { " " } else { "" };
+                    let trail = if !after.starts_with(char::is_whitespace) { " " } else { "" };
+                    let offset = before.encode_utf16().count();
+                    composer.replace_text_in_range(Some(offset..offset), &format!("{lead}{text}{trail}"), window, cx);
+                    composer.focus(window, cx);
+                });
+            });
+        }))
+    }
+
     fn render_step(&self, step: &turns::Step, id: String, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let glyph = match step.kind {
@@ -1873,6 +1898,7 @@ impl ChatView {
                     p,
                     self.zh,
                     self.markdown_navigation(cx),
+                    self.markdown_insert(cx),
                 ))
                 .into_any_element();
         }
@@ -1913,7 +1939,7 @@ impl ChatView {
                 .when(expanded, |this| this.child(
                     div().ml(px(24.)).pl(px(8.)).border_l_1().border_color(p.border)
                         .pt(px(3.)).text_size(px(12.5)).line_height(px(20.))
-                        .child(markdown::transient(format!("thinking-body-{id}"), body.to_owned(), p, self.zh, self.markdown_navigation(cx)))
+                        .child(markdown::transient(format!("thinking-body-{id}"), body.to_owned(), p, self.zh, self.markdown_navigation(cx), self.markdown_insert(cx)))
                 ))
                 .into_any_element();
         }
@@ -2176,6 +2202,7 @@ impl ChatView {
                             p,
                             zh,
                             self.markdown_navigation(cx),
+                            self.markdown_insert(cx),
                         )),
                 )
             })
@@ -2221,6 +2248,7 @@ impl ChatView {
                                     p,
                                     zh,
                                     self.markdown_navigation(cx),
+                                    self.markdown_insert(cx),
                                 )),
                         )
                         .child(div().max_w(px(560.)).mt(px(10.)).flex().flex_col().gap(px(8.)).children(
@@ -2684,7 +2712,7 @@ impl ChatView {
                                 .line_height(px(22.3))
                                 .text_color(p.text)
                                 .child(
-                                    markdown::view(&state, p, zh, markdown::Surface::Conversation, self.markdown_navigation(cx)),
+                                    markdown::view_with_insert(&state, p, zh, markdown::Surface::Conversation, self.markdown_navigation(cx), self.markdown_insert(cx)),
                                 ),
                         )
                     })
@@ -2713,7 +2741,7 @@ impl ChatView {
                                     cx.notify();
                                 }
                             })))
-                            .when(details, |card| card.child(markdown::transient(id, error.clone(), p, zh, self.markdown_navigation(cx))))
+                            .when(details, |card| card.child(markdown::transient(id, error.clone(), p, zh, self.markdown_navigation(cx), self.markdown_insert(cx))))
                     }))
                     .when_some(footer, |row, footer| row.child(footer)),
             )

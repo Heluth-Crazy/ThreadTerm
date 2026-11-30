@@ -136,7 +136,28 @@ pub fn stream_into(chat: Entity<ChatView>, window: AnyWindowHandle, cx: &mut Con
         until_ready(&chat, cx).await;
         cx.background_executor().timer(Duration::from_millis(1500)).await;
         let _ = window.update(cx, |_, window, _| frame_probe(window, "streaming", Duration::from_secs(8)));
-        let text = SAMPLE.repeat(6);
+        // A debug QA replay can pause at specific byte boundaries, such as
+        // immediately after the opening delimiter of a streamed Markdown block.
+        let supplied = if cfg!(debug_assertions) {
+            std::env::var("THREADTERM_QA_STREAM_SAMPLE")
+                .ok()
+                .filter(|text| !text.is_empty() && text.len() <= 64 * 1024)
+        } else {
+            None
+        };
+        let mut pauses = Vec::new();
+        let text = if let Some(supplied) = supplied {
+            let mut text = String::new();
+            for segment in supplied.split('\x1e').filter(|segment| !segment.is_empty()) {
+                text.push_str(segment);
+                pauses.push(text.len());
+            }
+            pauses.pop();
+            if text.is_empty() { SAMPLE.repeat(6) } else { text }
+        } else {
+            SAMPLE.repeat(6)
+        };
+        let mut pauses = pauses.into_iter().peekable();
         let user = item(json!({"id":"stress-user","role":"user","parts":[{"type":"text","text":"流式测试：请连续输出"}]}));
         let _ = chat.update(cx, |chat, cx| chat.on_item(i64::MAX, user, cx));
         let started = Instant::now();
@@ -144,7 +165,8 @@ pub fn stream_into(chat: Entity<ChatView>, window: AnyWindowHandle, cx: &mut Con
         let mut shown = 0;
         while shown < text.len() {
             cx.background_executor().timer(Duration::from_millis(25)).await;
-            shown = (shown + 24).min(text.len());
+            let boundary = pauses.peek().copied().unwrap_or(text.len());
+            shown = (shown + 24).min(boundary);
             while !text.is_char_boundary(shown) {
                 shown += 1;
             }
@@ -156,6 +178,10 @@ pub fn stream_into(chat: Entity<ChatView>, window: AnyWindowHandle, cx: &mut Con
             let handling = Instant::now();
             chat.update(cx, |chat, cx| chat.on_item(i64::MAX, answer, cx));
             costs.push(handling.elapsed().as_micros());
+            if pauses.next_if_eq(&shown).is_some() {
+                eprintln!("stream sample paused at {shown}");
+                cx.background_executor().timer(Duration::from_millis(1600)).await;
+            }
         }
         costs.sort_unstable();
         let at = |q: f64| costs[((costs.len() - 1) as f64 * q) as usize];
