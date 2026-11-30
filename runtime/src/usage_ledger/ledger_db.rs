@@ -24,12 +24,13 @@ use std::{
 pub const LEDGER_FILE: &str = "usage-ledger.sqlite";
 const MAIN_SCHEMA: &str = "tt";
 /// ThreadTerm tables the ledger reads through a temporary view.
-const MAIN_TABLES: [&str; 5] = [
+const MAIN_TABLES: [&str; 6] = [
     "sessions",
     "projects",
     "usage_records",
     "usage_live_events",
     "chat_items",
+    "usage_quota_snapshots",
 ];
 const LEGACY_STATE_KEY: &str = "ledger-rescan-required";
 

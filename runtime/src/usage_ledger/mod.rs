@@ -19,6 +19,7 @@ mod membership;
 mod native_rebuild;
 pub mod prices;
 pub mod queries;
+pub mod quota_snapshots;
 pub mod readers;
 #[cfg(test)]
 mod revision_tests;
@@ -40,5 +41,6 @@ pub use service::schedule_pricing;
 /// keeps the durable live-usage log. Numbered migrations retire UA1 tables.
 pub fn initialize_connection(conn: &rusqlite::Connection) -> anyhow::Result<()> {
     live::initialize_log(conn)?;
+    quota_snapshots::initialize(conn)?;
     Ok(())
 }

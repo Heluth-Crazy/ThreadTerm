@@ -1311,55 +1311,62 @@ impl Render for Dialog {
                 let p = self.p;
                 column()
                     .child(
-                        div()
-                            .id("settings-usage-open")
-                            .accessibility_id("settings-usage-open")
-                            .role(Role::Button)
-                            .aria_label(tr(zh, "用量", "Usage"))
-                            .tab_stop(true)
-                            .cursor_pointer()
-                            .rounded(px(8.))
-                            .p(px(12.))
-                            .bg(p.control)
-                            .border_1()
-                            .border_color(p.border)
-                            .hover(move |row| row.bg(p.fill_hover))
-                            .active(move |row| row.bg(p.fill_selected))
-                            .focus_visible(move |row| row.border_2().border_color(p.primary))
-                            .on_click(
-                                cx.listener(|settings, _, _, cx| settings.open_usage_page(cx)),
-                            )
-                            .flex()
-                            .items_center()
+                        mac::group(mac_tokens)
                             .child(
-                                div()
-                                    .flex_1()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(tr(zh, "用量", "Usage")),
-                                    )
-                                    .child(div().text_size(px(11.)).text_color(p.muted).child(tr(
-                                        zh,
-                                        "提供商历史、周汇总和模型单价",
-                                        "Provider history, weekly totals and model prices",
-                                    ))),
+                                mac::group_row()
+                                    .id("settings-usage-open")
+                                    .accessibility_id("settings-usage-open")
+                                    .role(Role::Button)
+                                    .aria_label(tr(zh, "用量", "Usage"))
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .rounded_t(px(mac::radius::GROUP - 1.))
+                                    .hover(move |row| row.bg(p.fill_hover))
+                                    .active(move |row| row.bg(p.fill_selected))
+                                    .focus_visible(move |row| mac::focus_ring(row, mac_tokens))
+                                    .on_click(cx.listener(|settings, _, _, cx| {
+                                        settings.open_usage_page(cx)
+                                    }))
+                                    .child(labels(
+                                        tr(zh, "用量", "Usage"),
+                                        tr(
+                                            zh,
+                                            "提供商历史、周汇总和模型单价",
+                                            "Provider history, weekly totals and model prices",
+                                        ),
+                                        p,
+                                    ))
+                                    .child(icon("chevron-right", 15., p.muted)),
                             )
-                            .child(icon("chevron-right", 15., p.muted)),
-                    )
-                    .child(
-                        mac::button(
-                            "settings-usage-statistics",
-                            tr(zh, "查看用量统计", "View usage statistics"),
-                            p.into(), mac::ButtonKind::Ghost,
-                        )
-                        .child(icon("chart-column", 15., p.muted))
-                        .on_click(cx.listener(|settings, _, window, cx| {
-                            let _ = settings.shell.update(cx, |shell, cx| {
-                                shell.close_settings(window, cx);
-                                shell.show_page(crate::shell::Page::Usage, window, cx);
-                            });
-                        })),
+                            .child(mac::inset_separator(mac_tokens))
+                            .child(
+                                mac::group_row()
+                                    .id("settings-usage-statistics")
+                                    .accessibility_id("settings-usage-statistics")
+                                    .role(Role::Button)
+                                    .aria_label(tr(zh, "查看用量统计", "View usage statistics"))
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .rounded_b(px(mac::radius::GROUP - 1.))
+                                    .hover(move |row| row.bg(p.fill_hover))
+                                    .active(move |row| row.bg(p.fill_selected))
+                                    .focus_visible(move |row| mac::focus_ring(row, mac_tokens))
+                                    .on_click(cx.listener(|settings, _, window, cx| {
+                                        let _ = settings.shell.update(cx, |shell, cx| {
+                                            shell.close_settings(window, cx);
+                                            shell.show_page(crate::shell::Page::Usage, window, cx);
+                                        });
+                                    }))
+                                    .child(icon("chart-column", 15., p.muted))
+                                    .child(div().flex_1().min_w_0().child(tr(
+                                        zh,
+                                        "查看用量统计",
+                                        "View usage statistics",
+                                    )))
+                                    .child(icon("chevron-right", 15., p.muted)),
+                            ),
                     )
                     .child(self.archive_preferences(zh, cx))
                     .child(self.data(zh, w, cx))

@@ -69,6 +69,11 @@ pub fn dispatch(db: &Arc<Database>, method: &str, params: &Value) -> Result<Opti
             let mut value = with_ledger_reader(db.path(), scanner::sources)?;
             let setting = settings(db)?;
             let history_enabled = setting["value"]["includeOutside"].as_bool().unwrap_or(true);
+            let roots = discovery::roots();
+            let installed: BTreeSet<_> = roots.iter()
+                .filter(|root| root.trees.iter().any(|tree| std::fs::symlink_metadata(tree).is_ok()))
+                .map(|root| root.provider.clone())
+                .collect();
             if let Some(providers) = value["providers"].as_array_mut() {
                 let known: BTreeSet<String> = providers
                     .iter()
@@ -79,6 +84,8 @@ pub fn dispatch(db: &Arc<Database>, method: &str, params: &Value) -> Result<Opti
                         && setting["value"]["providers"][source["provider"].as_str().unwrap_or("")]
                             .as_bool()
                             != Some(false);
+                    source["found"] = json!(source["provider"].as_str()
+                        .is_some_and(|provider| installed.contains(provider)));
                     source["historyReadEnabled"] = json!(enabled);
                     source["historyReadLabelKey"] = if enabled {
                         Value::Null
@@ -89,19 +96,16 @@ pub fn dispatch(db: &Arc<Database>, method: &str, params: &Value) -> Result<Opti
                         source["status"] = json!("history_not_read");
                     }
                 }
-                for root in discovery::roots() {
+                for root in roots {
                     if known.contains(&root.provider) {
                         continue;
                     }
                     let enabled = history_enabled
                         && setting["value"]["providers"][&root.provider].as_bool() != Some(false);
-                    let installed = root
-                        .trees
-                        .iter()
-                        .any(|tree| std::fs::symlink_metadata(tree).is_ok());
+                    let found = installed.contains(&root.provider);
                     let status = if !enabled {
                         "history_not_read"
-                    } else if installed {
+                    } else if found {
                         "ready"
                     } else {
                         "not_installed"
@@ -110,6 +114,7 @@ pub fn dispatch(db: &Arc<Database>, method: &str, params: &Value) -> Result<Opti
                         "provider": root.provider,
                         "root": root.path.to_string_lossy(),
                         "status": status,
+                        "found": found,
                         "missingSources": 0,
                         "historyReadEnabled": enabled,
                         "historyReadLabelKey": if enabled {Value::Null} else {json!("historyNotReadThreadtermOnly")},
@@ -419,6 +424,9 @@ fn start(db: &Arc<Database>, params: &Value, rebuild: bool, scan_history: bool) 
     let spawned = std::thread::Builder::new().name("usage-history".into()).spawn(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             let conn = ledger_db::open_worker(worker_db.path())?;
+            if scan_history {
+                scanner::preserve_last_sync(&conn)?;
+            }
             // Rebuildable live-usage rows the Chat projection could not forward.
             live::import_log(&conn, &cancel)?;
             if !store::rebuild_query_cache(&conn, &cancel)? {
@@ -451,6 +459,9 @@ fn start(db: &Arc<Database>, params: &Value, rebuild: bool, scan_history: bool) 
                 store::reprice_all(&conn,overrides,&cancel)?;
                 let mut guard=jobs().lock().map_err(|_|anyhow!("usage_job_lock"))?;
                 if settings(&worker_db)?["value"]["priceOverrides"]==*overrides {
+                    if scan_history && !cancel.load(Ordering::Relaxed) {
+                        scanner::complete_sync(&conn, &chrono::Utc::now().to_rfc3339())?;
+                    }
                     if let Some(job)=guard.get_mut(worker_db.path()).filter(|j|j.id==worker_id){job.running=false;}
                     break;
                 }

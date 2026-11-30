@@ -258,6 +258,28 @@ the editor background. Some official colours miss those floors, so the following
 
 Everything else (all other presets and roles) matches `prototypes/appearance/themes.js` exactly.
 
+## Native usage brand marks
+
+The seven usage-provider tile masks below are mechanically derived into
+single-colour native SVG layers by `native/gpui-proto/reference/export_tiles.py`.
+Lobe Icons publishes its listed marks under the MIT License (Copyright (c) 2023
+LobeHub) and derives them from the respective vendors' published marks.
+GitHub Copilot and ZCode use CC Switch's exact bundled product assets under its
+MIT License (Copyright (c) 2025 Jason Young). The latter was traced from CC
+Switch's 1024 px PNG into the white mark's three geometry paths. Oh My Pi has
+no mark with a clear reusable licence and continues to use its existing shell
+glyph.
+
+| Native tile files | Source | Licence |
+| --- | --- | --- |
+| `agy-0.svg` | `https://raw.githubusercontent.com/lobehub/lobe-icons/master/src/Antigravity/components/Mono.tsx` | MIT |
+| `copilot-0.svg` | `https://raw.githubusercontent.com/farion1231/cc-switch/main/src/icons/extracted/githubcopilot.svg` | MIT |
+| `dsh-0.svg` | `https://raw.githubusercontent.com/lobehub/lobe-icons/master/src/DeepSeek/components/Mono.tsx` | MIT |
+| `zcode-0.svg` | `https://raw.githubusercontent.com/farion1231/cc-switch/main/src/icons/extracted/zcode.png` | MIT |
+| `codebuddy-0.svg` | `https://raw.githubusercontent.com/lobehub/lobe-icons/master/src/CodeBuddy/components/Mono.tsx` | MIT |
+| `workbuddy-0.svg` | `https://raw.githubusercontent.com/lobehub/lobe-icons/master/src/WorkBuddy/components/Color.tsx` | MIT |
+| `mcode-0.svg` | `https://raw.githubusercontent.com/lobehub/lobe-icons/master/src/Minimax/components/Mono.tsx` | MIT |
+
 ## Native usage ledger readers
 
 The Gemini CLI, GitHub Copilot CLI, Antigravity, Oh My Pi (shared Pi parser),

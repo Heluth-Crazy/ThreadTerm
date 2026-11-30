@@ -6,7 +6,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, rc::Rc, sync::LazyLock};
 
 use crate::palette::Palette;
 use crate::shell::Shell;
@@ -64,6 +64,9 @@ fn inclusive_days(from: NaiveDate, through: NaiveDate) -> Option<(NaiveDate, Nai
 fn source_state(source: &Value, zh: bool) -> &'static str {
     if source["historyReadEnabled"] == false {
         return localized(zh, "未读取外部历史", "Outside history off");
+    }
+    if source["found"] == false {
+        return localized(zh, "未找到", "Not found");
     }
     match source["status"].as_str() {
         Some("ready") => localized(zh, "已找到", "Found"),
@@ -123,7 +126,11 @@ fn cost(value: &Value) -> Option<f64> {
 }
 
 fn money(value: Option<f64>) -> String {
-    value.map_or_else(|| "—".into(), |value| format!("${value:.2}"))
+    match value {
+        Some(value) if value > 0. && value < 0.01 => "<$0.01".into(),
+        Some(value) => format!("${value:.2}"),
+        None => "—".into(),
+    }
 }
 
 fn request_money(value: Option<f64>) -> String {
@@ -150,24 +157,38 @@ fn number_cell(value: String, width: f32) -> Div {
     div()
         .w(px(width))
         .flex_none()
-        .font_family(crate::MONO_FONT)
         .text_align(TextAlign::Right)
         .child(value)
 }
 
 fn display_time(value: &Value) -> String {
+    local_time(value, "%m/%d %H:%M:%S")
+}
+
+fn local_time(value: &Value, format: &str) -> String {
     value
         .as_str()
         .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
         .map_or_else(
             || "—".into(),
-            |value| {
-                value
-                    .with_timezone(&Local)
-                    .format("%m/%d %H:%M:%S")
-                    .to_string()
-            },
+            |value| value.with_timezone(&Local).format(format).to_string(),
         )
+}
+
+fn source_found(source: &Value) -> bool {
+    source["found"]
+        .as_bool()
+        .unwrap_or_else(|| matches!(source["status"].as_str(), Some("ready" | "partial")))
+}
+
+fn middle_path(path: &str) -> String {
+    let mut chars = path.chars();
+    if chars.clone().count() <= 47 {
+        return path.to_owned();
+    }
+    let prefix = chars.by_ref().take(20).collect::<String>();
+    let suffix = chars.rev().take(26).collect::<Vec<_>>();
+    format!("{prefix}…{}", suffix.iter().rev().collect::<String>())
 }
 
 fn quota_text(quota: &Value, zh: bool) -> Option<String> {
@@ -259,6 +280,7 @@ pub struct UsagePage {
     pub p: Palette,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    sources_scroll: ScrollHandle,
     scope: Scope,
     range: &'static str,
     custom_from: Entity<InputState>,
@@ -272,6 +294,8 @@ pub struct UsagePage {
     ledger_settings: Value,
     breakdowns: HashMap<String, Value>,
     series: Value,
+    trend_ranks: Option<Value>,
+    has_history: Option<bool>,
     heatmap: Value,
     sources: Value,
     requests: Value,
@@ -351,6 +375,9 @@ impl UsagePage {
                 }
                 page.scan_notice = Some(event.data.clone());
                 if state != "running" {
+                    if page.has_history != Some(true) {
+                        page.load_history(cx);
+                    }
                     page.load(cx);
                 }
                 cx.notify();
@@ -362,6 +389,7 @@ impl UsagePage {
             p,
             focus,
             scroll: ScrollHandle::new(),
+            sources_scroll: ScrollHandle::new(),
             scope: Scope::All,
             range: "30d",
             custom_from,
@@ -375,6 +403,8 @@ impl UsagePage {
             ledger_settings: Value::Null,
             breakdowns: HashMap::new(),
             series: Value::Null,
+            trend_ranks: None,
+            has_history: None,
             heatmap: Value::Null,
             sources: Value::Null,
             requests: Value::Null,
@@ -403,6 +433,7 @@ impl UsagePage {
             _subscriptions: subscriptions,
         };
         page.load(cx);
+        page.load_history(cx);
         page
     }
 
@@ -489,6 +520,7 @@ impl UsagePage {
         self.request_cursors.clear();
         self.request_detail = None;
         self.requests = Value::Null;
+        self.series = Value::Null;
         self.breakdowns.clear();
         self.picker = None;
         self.range_open = false;
@@ -540,22 +572,74 @@ impl UsagePage {
         self.load_active_table(filters, cx);
         cx.notify();
     }
+
+    fn load_history(&mut self, cx: &mut Context<Self>) {
+        let (_, outside) = self.labels(cx);
+        let request = self.store.read(cx).request(
+            "usage.ledger.summary",
+            json!({"filters":self.filters(outside, cx), "includeTrendRanks":true}),
+        );
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |page, cx| {
+                match result {
+                    Ok(value) => {
+                        page.has_history = value["trendRanks"]["hasFacts"].as_bool();
+                        page.trend_ranks = Some(value["trendRanks"].clone());
+                    }
+                    Err(error) => {
+                        page.issue = Some(error.to_string());
+                        page.trend_ranks = Some(Value::Null);
+                    }
+                }
+                page.load_trend(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trend_keys(&self) -> Vec<&str> {
+        let mut keys = self.trend_ranks.as_ref().unwrap_or(&Value::Null)[self.trend_stack]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(7)
+            .collect::<Vec<_>>();
+        let selected = if self.trend_stack == "provider" {
+            &self.provider
+        } else {
+            &self.model
+        };
+        if let Some(key) = selected.as_deref()
+            && !keys.contains(&key)
+        {
+            keys = vec![key];
+        }
+        keys
+    }
+
     fn load_trend(&mut self, cx: &mut Context<Self>) {
+        if self.trend_ranks.is_none() {
+            return;
+        }
         let (zh, outside) = self.labels(cx);
         let filters = self.filters(outside, cx);
         let granularity = if self.trend_weekly { "week" } else { "day" };
         let week = self.week_start(zh);
-        self.request(
-            "usage.ledger.series",
-            json!({"filters":filters,"granularity":granularity,"stack":self.trend_stack,"weekStart":week}),
-            cx,
-            move |page, value, _| {
-                if page.trend_stack == value["stack"].as_str().unwrap_or_default()
-                    && (if page.trend_weekly { "week" } else { "day" }) == granularity {
-                    page.series = value;
-                }
-            },
-        );
+        let stack = self.trend_stack;
+        let params = json!({"filters":filters,"granularity":granularity,"stack":stack,
+            "weekStart":week,"rankedKeys":self.trend_keys()});
+        self.series = Value::Null;
+        self.request("usage.ledger.series", params, cx, move |page, value, _| {
+            if page.trend_stack == stack
+                && (if page.trend_weekly { "week" } else { "day" }) == granularity
+                && page.week_start(zh) == week
+            {
+                page.series = value;
+            }
+        });
     }
 
     fn week_start(&self, zh: bool) -> &'static str {
@@ -711,9 +795,7 @@ impl UsagePage {
     }
     fn metric(&self, title: &str, value: String, detail: &str) -> Div {
         mac::group(self.p.into())
-            .w(px(178.))
-            .max_w(px(290.))
-            .flex_grow_1()
+            .flex_1()
             .min_h(px(94.))
             .p(px(14.))
             .gap(px(5.))
@@ -729,12 +811,30 @@ impl UsagePage {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(value),
             )
-            .child(
+            .when(!detail.is_empty(), |card| {
+                card.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(self.p.faint)
+                        .child(detail.to_owned()),
+                )
+            })
+    }
+    fn metric_row(cards: [Div; 4]) -> Div {
+        let [first, second, third, fourth] = cards;
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(10.))
+            .children([[first, second], [third, fourth]].map(|pair| {
                 div()
-                    .text_size(px(11.))
-                    .text_color(self.p.faint)
-                    .child(detail.to_owned()),
-            )
+                    .flex()
+                    .flex_basis(px(310.))
+                    .flex_grow_1()
+                    .min_w_0()
+                    .gap(px(10.))
+                    .children(pair)
+            }))
     }
     fn provider_name(id: &str) -> &str {
         crate::tiles::usage_provider_name(id)
@@ -774,13 +874,19 @@ impl UsagePage {
                 _ => {}
             }
         }
-        let latest = self.sources["providers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|source| source["lastRead"].as_str())
-            .filter_map(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-            .max();
+        let latest = if let Some(last_completed) = self.sources.get("lastCompletedSync") {
+            last_completed
+                .as_str()
+                .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
+        } else {
+            self.sources["providers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|source| source["lastRead"].as_str())
+                .filter_map(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .max()
+        };
         if let Some(last_read) = latest {
             let minutes = Utc::now()
                 .signed_duration_since(last_read)
@@ -799,7 +905,7 @@ impl UsagePage {
                 )
             };
         }
-        prefix.into()
+        format!("{prefix} · {}", localized(zh, "尚未同步", "Never synced"))
     }
     fn activate_row(
         row: Stateful<Div>,
@@ -832,26 +938,6 @@ impl UsagePage {
 
     fn render_rows(&self, zh: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = self.p;
-        if self.rows().is_empty() {
-            let pending = self.issue.is_none()
-                && match self.tab {
-                    Tab::Requests => self.request_loading,
-                    Tab::Agents => !self.breakdowns.contains_key("provider"),
-                    Tab::Models => !self.breakdowns.contains_key("model"),
-                    Tab::Sessions => !self.breakdowns.contains_key("session"),
-                };
-            return vec![
-                div()
-                    .py(px(14.))
-                    .text_color(p.muted)
-                    .child(if self.loading || pending {
-                        localized(zh, "正在加载用量…", "Loading usage…")
-                    } else {
-                        localized(zh, "此范围没有用量记录", "No usage in this range")
-                    })
-                    .into_any_element(),
-            ];
-        }
         self.rows()
             .iter()
             .map(|value| match self.tab {
@@ -868,7 +954,6 @@ impl UsagePage {
                             div()
                                 .w(px(131.))
                                 .flex_none()
-                                .font_family(crate::MONO_FONT)
                                 .child(display_time(&value["time"])),
                         )
                         .child(
@@ -892,6 +977,7 @@ impl UsagePage {
                                 .flex_1()
                                 .min_w(px(130.))
                                 .truncate()
+                                .font_family(crate::MONO_FONT)
                                 .tooltip(move |_, cx| mac::tip(tip.clone(), p.into(), cx))
                                 .child(model),
                         )
@@ -934,6 +1020,7 @@ impl UsagePage {
                                 .flex_1()
                                 .min_w(px(145.))
                                 .truncate()
+                                .when(!agent, |label| label.font_family(crate::MONO_FONT))
                                 .tooltip(move |_, cx| mac::tip(tip.clone(), p.into(), cx))
                                 .child(title),
                         )
@@ -1115,7 +1202,6 @@ impl UsagePage {
             .child(
                 div()
                     .text_color(p.muted)
-                    .font_family(crate::MONO_FONT)
                     .child((self.request_cursors.len() + 1).to_string()),
             )
             .child(
@@ -1143,12 +1229,6 @@ impl UsagePage {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let peak = points
-            .iter()
-            .filter_map(|point| point["tokens"]["total"].as_i64())
-            .max()
-            .unwrap_or(0)
-            .max(1) as f32;
         let controls = mac::segment_track(p.into()).children(
             [
                 ("provider", localized(zh, "智能体", "Agents")),
@@ -1193,76 +1273,61 @@ impl UsagePage {
                 }))
             }),
         );
-        let shades = [
-            p.primary,
-            p.running,
-            p.warning,
-            p.danger,
-            p.shell_ink,
-            p.primary.opacity(0.72),
-            p.running.opacity(0.65),
-            p.warning.opacity(0.65),
-        ];
-        let mut series = Vec::<String>::new();
-        for point in points {
-            for value in point["values"].as_array().into_iter().flatten() {
-                if let Some(key) = value["key"].as_str()
-                    && !series.iter().any(|id| id == key)
-                {
-                    series.push(key.to_owned());
-                }
-            }
-        }
-        let display_key = |key: &str| {
-            if key == "__other__" {
-                localized(zh, "其他", "Other").to_owned()
-            } else if self.trend_stack == "provider" {
-                Self::provider_name(key).to_owned()
-            } else if key.is_empty() {
-                localized(zh, "未知模型", "Unknown model").to_owned()
-            } else {
-                key.to_owned()
-            }
+        let metric = self.heat_metric;
+        let numeric = |amount: Option<f64>| match metric {
+            Metric::Cost => money(amount),
+            _ => Self::fmt(amount.map(|value| value as i64)),
         };
-        let chart = div()
-            .flex()
-            .items_end()
-            .gap(px(2.))
-            .h(px(96.))
-            .min_w_0()
-            .children(points.iter().enumerate().map(|(index, point)| {
-                let date = point["start"].as_str().unwrap_or("—");
-                let total = Self::fmt(point["tokens"]["total"].as_i64());
-                let tip = format!("{date} · {total} Tokens");
-                div()
-                    .id(("usage-trend-bar", index))
-                    .flex()
-                    .flex_col()
-                    .justify_end()
-                    .flex_1()
-                    .min_w(px(1.))
-                    .h_full()
-                    .tooltip(move |_, cx| mac::tip(tip.clone(), p.into(), cx))
-                    .children(point["values"].as_array().into_iter().flatten().filter_map(
-                        |value| {
-                            let count = value["tokens"].as_i64()?;
-                            if count <= 0 {
-                                return None;
-                            }
-                            let key = value["key"].as_str().unwrap_or_default();
-                            let color =
-                                shades[series.iter().position(|id| id == key).unwrap_or_default()
-                                    % shades.len()];
-                            Some(
-                                div()
-                                    .w_full()
-                                    .h(px((count as f32 / peak * 94.).max(1.)))
-                                    .bg(color),
-                            )
-                        },
-                    ))
-            }));
-        mac::group(p.into())
+        let metric_name = match metric {
+            Metric::Tokens => "Tokens",
+            Metric::Requests => localized(zh, "请求", "Requests"),
+            Metric::Cost => localized(zh, "成本", "Cost"),
+        };
+        let shades = p.usage_trend();
+        let keys = self.trend_keys();
+        let mut labels = keys
+            .iter()
+            .map(|key| {
+                if self.trend_stack == "provider" {
+                    Self::provider_name(key).to_owned()
+                } else if key.is_empty() {
+                    localized(zh, "未知模型", "Unknown model").to_owned()
+                } else {
+                    (*key).to_owned()
+                }
+            })
+            .collect::<Vec<_>>();
+        labels.resize(7, String::new());
+        labels.push(localized(zh, "其他", "Other").into());
+        let mut visible = [false; 8];
+        let bars = points
+            .iter()
+            .map(|point| {
+                let mut slots = [0.; 8];
+                for value in point["values"].as_array().into_iter().flatten() {
+                    let key = value["key"].as_str().unwrap_or_default();
+                    let slot = keys.iter().position(|ranked| *ranked == key).unwrap_or(7);
+                    let amount = match metric {
+                        Metric::Tokens => value["tokens"].as_f64(),
+                        Metric::Requests => value["requests"].as_f64(),
+                        Metric::Cost => value["costUsd"].as_f64(),
+                    };
+                    if let Some(amount) = amount.filter(|amount| *amount > 0.) {
+                        slots[slot] += amount;
+                        visible[slot] = true;
+                    }
+                }
+                slots
+            })
+            .collect::<Vec<_>>();
+        let peak = bars
+            .iter()
+            .map(|segments| segments.iter().sum::<f64>())
+            .fold(0., f64::max);
+        let empty = !points
+            .iter()
+            .any(|point| point["requests"].as_i64().unwrap_or(0) > 0);
+        let card = mac::group(p.into())
             .flex_none()
             .p(px(14.))
             .gap(px(9.))
@@ -1280,46 +1345,160 @@ impl UsagePage {
                     )
                     .child(controls)
                     .child(interval),
-            )
-            .child(chart)
-            .child(
+            );
+        if empty {
+            return card.child(
                 div()
+                    .id("usage-trend-empty")
+                    .h(px(113.))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .text_size(px(10.))
+                    .justify_center()
                     .text_color(p.muted)
-                    .child(
-                        points
-                            .first()
-                            .and_then(|point| point["start"].as_str())
-                            .unwrap_or_default()
-                            .to_owned(),
-                    )
-                    .child(
-                        points
-                            .last()
-                            .and_then(|point| point["start"].as_str())
-                            .unwrap_or_default()
-                            .to_owned(),
-                    ),
-            )
-            .child(
+                    .child(if self.series.is_null() && self.issue.is_none() {
+                        localized(zh, "正在加载用量…", "Loading usage…")
+                    } else {
+                        localized(zh, "此范围没有用量", "No usage in this range")
+                    }),
+            );
+        }
+
+        const PLOT_HEIGHT: f64 = 96.;
+        let chart =
+            div()
+                .relative()
+                .flex()
+                .items_end()
+                .gap(px(2.))
+                .h(px(PLOT_HEIGHT as f32))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(relative(0.5))
+                        .h(px(1.))
+                        .bg(mac::Tokens::from(p).hairline()),
+                )
+                .children(bars.iter().enumerate().map(|(index, slots)| {
+                    let point = &points[index];
+                    let start = point["start"].as_str().unwrap_or("—");
+                    let date = if self.trend_weekly {
+                        let until = point["end"]
+                            .as_str()
+                            .and_then(|end| NaiveDate::parse_from_str(end, "%F").ok())
+                            .and_then(|end| end.pred_opt())
+                            .map_or_else(|| start.to_owned(), |end| end.to_string());
+                        format!("{start} – {until}")
+                    } else {
+                        start.to_owned()
+                    };
+                    let total = if metric == Metric::Cost && cost(&point["cost"]).is_none() {
+                        None
+                    } else {
+                        Some(slots.iter().sum())
+                    };
+                    let mut segments = slots
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|(_, value)| *value > 0.)
+                        .collect::<Vec<_>>();
+                    let mut ordered = segments.clone();
+                    ordered.sort_by(|left, right| right.1.total_cmp(&left.1));
+                    let mut tip = format!(
+                        "{date}\n{} · {} {metric_name}",
+                        localized(zh, "合计", "Total"),
+                        numeric(total)
+                    );
+                    for (slot, amount) in ordered {
+                        tip.push_str(&format!("\n■ {} {}", labels[slot], numeric(Some(amount))));
+                    }
+                    let count = segments.len() as f64;
+                    let gaps = segments.len().saturating_sub(1) as f64;
+                    let total = total.unwrap_or(0.);
+                    let proportional =
+                        (PLOT_HEIGHT * total / peak.max(f64::MIN_POSITIVE) - gaps - count).max(0.);
+                    segments.reverse();
+                    div()
+                        .id(("usage-trend-bar", index))
+                        .accessibility_id(format!("usage-trend-bar-{index}"))
+                        .role(Role::Group)
+                        .aria_label(tip.clone())
+                        .flex()
+                        .flex_col()
+                        .justify_end()
+                        .flex_1()
+                        .min_w(px(1.))
+                        .h_full()
+                        .gap(px(1.))
+                        .tooltip(move |_, cx| mac::tip(tip.clone(), p.into(), cx))
+                        .children(segments.into_iter().enumerate().map(
+                            |(index, (slot, amount))| {
+                                div()
+                                    .flex_none()
+                                    .w_full()
+                                    .h(px((1. + proportional * amount / total) as f32))
+                                    .bg(shades[slot])
+                                    .when(index == 0, |top| {
+                                        top.rounded_t(px(mac::radius::CHART_BAR))
+                                    })
+                            },
+                        ))
+                }));
+        let last = points.len() - 1;
+        let tick_count = points.len().min(6);
+        let ticks = div()
+            .flex()
+            .justify_between()
+            .text_size(px(10.))
+            .text_color(p.muted)
+            .children((0..tick_count).map(|tick| {
+                let index = (tick * last + (tick_count - 1) / 2) / (tick_count - 1).max(1);
+                points[index]["start"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            }));
+        card.child(
+            div().id("usage-trend-plot").overflow_x_scroll().child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .text_size(px(11.))
-                    .text_color(p.muted)
-                    .children(series.iter().enumerate().map(|(index, key)| {
+                    .flex_col()
+                    .gap(px(4.))
+                    .min_w(px((points.len() as f32 * 3. - 2.).max(330.)))
+                    .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(div().size(px(6.)).bg(shades[index % shades.len()]))
-                            .child(display_key(key))
-                    })),
-            )
+                            .text_size(px(10.))
+                            .text_color(p.muted)
+                            .child(numeric(Some(peak))),
+                    )
+                    .child(chart)
+                    .child(ticks),
+            ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .text_size(px(11.))
+                .text_color(p.muted)
+                .children(
+                    labels
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(slot, _)| visible[*slot])
+                        .map(|(index, label)| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(div().size(px(6.)).bg(shades[index]))
+                                .child(label)
+                        }),
+                ),
+        )
     }
 
     fn render_heatmap(&self, zh: bool, cx: &mut Context<Self>) -> Div {
@@ -1526,6 +1705,10 @@ impl UsagePage {
                     .flatten()
             });
         let icons = mac::segment_track(p.into())
+            .id("usage-tool-row")
+            .accessibility_id("usage-tool-row")
+            .role(Role::Group)
+            .aria_label(localized(zh, "用量工具", "Usage tools"))
             .flex_wrap()
             .child(
                 mac::segment(
@@ -1652,10 +1835,11 @@ impl UsagePage {
         let p = self.p;
         let id = source["provider"].as_str().unwrap_or("unknown").to_owned();
         let selected = self.selected_source.as_deref() == Some(id.as_str());
+        let available = source_found(source);
         let key = id.clone();
         let state = source_state(source, zh);
-        let path = source["root"].as_str().unwrap_or_default().to_owned();
-        let tip = path.clone();
+        let tip = source["root"].as_str().unwrap_or_default().to_owned();
+        let path = middle_path(&tip);
         let requests = source["stats"]["facts"].as_i64().unwrap_or(0);
         let files = source["stats"]["filesRead"].as_i64().unwrap_or(0);
         let found = source["stats"]["filesFound"].as_i64().unwrap_or(0);
@@ -1682,7 +1866,12 @@ impl UsagePage {
         let row = mac::list_row(format!("usage-source-{id}"), p.into(), selected)
             .aria_label(format!("{} · {state}", Self::provider_name(&id)))
             .h(px(44.))
-            .child(tile(&id, 20., &p))
+            .text_color(if available { p.text } else { p.muted })
+            .child(
+                div()
+                    .opacity(if available { 1. } else { 0.65 })
+                    .child(tile(&id, 20., &p)),
+            )
             .child(
                 div()
                     .min_w_0()
@@ -1758,15 +1947,66 @@ impl UsagePage {
         let label = localized(zh, "请求详情", "Request details");
         let provider = value["provider"].as_str().unwrap_or_default();
         let model = value["model"].as_str().unwrap_or("—").to_owned();
-        let reason = value["speed"]["excludedReason"].as_str().map(|_| {
-            localized(
-                zh,
-                "输出速度超过 10,000 tok/s，已排除。",
-                "Output speed exceeded 10,000 tok/s and was excluded.",
-            )
-        });
+        let model_tip = model.clone();
+        let timing = &value["speed"];
+        let reason = if timing["excludedReason"] == "above_10000_tokens_per_second" {
+            Some(localized(zh, "超过 10,000 tok/s", "Over 10,000 tok/s"))
+        } else if timing["tokensPerSecond"].is_null() {
+            Some(localized(zh, "没有生成计时", "No generation timing"))
+        } else {
+            None
+        };
+        let date = local_time(&value["time"], "%Y-%m-%d %H:%M:%S");
+        let session = if let Some(id) = value["threadtermSessionId"].as_str() {
+            let target = id.to_owned();
+            let title = self
+                .store
+                .read(cx)
+                .sessions
+                .iter()
+                .find(|session| session.id == id)
+                .map(|session| session.title.clone())
+                .or_else(|| value["sessionTitle"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| "ThreadTerm".into());
+            mac::button("usage-detail-session", "", p.into(), mac::ButtonKind::Ghost)
+                .accessibility_label(title.clone())
+                .role(Role::Link)
+                .max_w_full()
+                .px(px(4.))
+                .text_color(p.primary)
+                .child(div().min_w_0().truncate().child(title.clone()))
+                .tooltip(move |_, cx| mac::tip(title.clone(), p.into(), cx))
+                .on_click(cx.listener(move |page, _, window, cx| {
+                    page.request_detail = None;
+                    let _ = page.shell.update(cx, |shell, cx| {
+                        shell.open_session(target.clone(), window, cx)
+                    });
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .child(if value["scope"] == "threadterm" {
+                    "ThreadTerm"
+                } else {
+                    localized(zh, "外部", "Outside")
+                })
+                .into_any_element()
+        };
+        let detail_row = |label, value: AnyElement| {
+            mac::group_row()
+                .min_h(px(28.))
+                .px_0()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(92.))
+                        .text_color(p.muted)
+                        .child(label),
+                )
+                .child(div().min_w_0().flex_1().flex().justify_end().child(value))
+        };
         let rows = [
-            (localized(zh, "时间", "Time"), display_time(&value["time"])),
             (
                 localized(zh, "新增输入", "Fresh input"),
                 Self::fmt(value["freshInput"].as_i64()),
@@ -1782,10 +2022,6 @@ impl UsagePage {
             (
                 localized(zh, "成本", "Cost"),
                 request_money(value["costUsd"].as_f64()),
-            ),
-            (
-                localized(zh, "输出速度", "Output speed"),
-                speed(&value["speed"]),
             ),
         ];
         mac::dialog("usage-request-detail", label, p.into())
@@ -1807,26 +2043,431 @@ impl UsagePage {
             )
             .child(
                 mac::dialog_body()
-                    .gap(px(8.))
+                    .gap(px(2.))
                     .child(
                         div()
                             .flex()
+                            .min_w_0()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(8.))
                             .child(tile(provider, 22., &p))
                             .child(Self::provider_name(provider).to_owned())
-                            .child(div().flex_1().min_w_0().truncate().child(model)),
+                            .child(
+                                div()
+                                    .id("usage-detail-model")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(crate::MONO_FONT)
+                                    .text_size(px(11.))
+                                    .text_color(p.muted)
+                                    .tooltip(move |_, cx| mac::tip(model_tip.clone(), p.into(), cx))
+                                    .child(model),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(p.muted)
+                                    .text_size(px(11.))
+                                    .child(date),
+                            ),
                     )
-                    .children(rows.into_iter().map(|(label, value)| {
-                        mac::group_row()
-                            .justify_between()
-                            .child(label)
-                            .child(div().font_family(crate::MONO_FONT).child(value))
+                    .child(mac::separator(p.into()).mx_0())
+                    .child(detail_row(localized(zh, "会话", "Session"), session))
+                    .children(
+                        rows.into_iter()
+                            .map(|(label, value)| detail_row(label, value.into_any_element())),
+                    )
+                    .child(detail_row(
+                        localized(zh, "输出速度", "Output speed"),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .py(px(3.))
+                            .child(speed(timing))
+                            .when_some(reason, |value, reason| {
+                                value.child(
+                                    div().text_size(px(11.)).text_color(p.muted).child(reason),
+                                )
+                            })
+                            .into_any_element(),
+                    )),
+            )
+    }
+
+    fn sync_button(
+        &self,
+        id: &'static str,
+        zh: bool,
+        kind: mac::ButtonKind,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.p;
+        let label = if self.refreshing {
+            localized(zh, "取消", "Cancel")
+        } else {
+            localized(zh, "同步", "Sync")
+        };
+        mac::button(id, label, p.into(), kind)
+            .flex_row_reverse()
+            .when(self.refreshing, |button| {
+                button.child(icon("loader-circle", 12., p.muted).with_animation(
+                    "usage-sync-spinner",
+                    Animation::new(std::time::Duration::from_millis(800)).repeat(),
+                    |icon, progress| {
+                        icon.with_transformation(Transformation::rotate(radians(
+                            std::f32::consts::TAU * progress,
+                        )))
+                    },
+                ))
+            })
+            .when(!self.refreshing, |button| {
+                let ink = if kind == mac::ButtonKind::Primary {
+                    p.on_accent
+                } else {
+                    p.muted
+                };
+                button.child(icon("refresh-cw", 12., ink))
+            })
+            .on_click(cx.listener(|page, _, _, cx| {
+                if page.refreshing {
+                    page.cancel_refresh(cx);
+                } else {
+                    page.refresh(cx);
+                }
+            }))
+    }
+
+    fn sources_button(
+        &self,
+        id: &'static str,
+        zh: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        mac::button(
+            id,
+            localized(zh, "数据来源", "Data sources"),
+            self.p.into(),
+            mac::ButtonKind::Default,
+        )
+        .on_click(cx.listener(|page, _, _, cx| {
+            if !page.sources_open {
+                page.sources_scroll = ScrollHandle::new();
+                page.selected_source = None;
+            }
+            page.sources_open = !page.sources_open;
+            cx.notify();
+        }))
+    }
+
+    fn empty_dashboard(&self, zh: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id("usage-empty")
+            .accessibility_id("usage-empty")
+            .role(Role::Group)
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .items_center()
+            .gap(px(8.))
+            .child(icon("chart-column", 28., self.p.muted))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(localized(
+                zh, "还没有用量记录", "No usage records yet",
+            )))
+            .child(div().text_color(self.p.muted).child(localized(
+                zh,
+                "同步会读取本机智能体的会话记录，只读，不上传",
+                "Sync reads agent session records on this device without changing or uploading them.",
+            )))
+            .child(
+                div().flex().gap(px(8.)).mt(px(5.))
+                    .child(self.sync_button("usage-empty-sync", zh, mac::ButtonKind::Primary, cx))
+                    .child(self.sources_button("usage-empty-sources", zh, cx)),
+            )
+    }
+
+    fn sources_sheet(&self, zh: bool, height: Pixels, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = self.p;
+        let mut providers: Vec<_> = self.sources["providers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect();
+        providers.sort_by_key(|source| !source_found(source));
+        let found = providers
+            .iter()
+            .take_while(|source| source_found(source))
+            .count();
+        let count = providers.len();
+        let label = localized(zh, "数据来源", "Data sources");
+        mac::dialog("usage-sources-sheet", label, p.into())
+            .w(px(620.))
+            .max_w_full()
+            .child(
+                mac::dialog_header().child(label).child(
+                    mac::icon_button(
+                        "usage-sources-close",
+                        localized(zh, "关闭", "Close"),
+                        p.into(),
+                        icon("x", 15., p.text),
+                    )
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        page.sources_open = false;
+                        cx.notify();
+                    })),
+                ),
+            )
+            .child(
+                mac::dialog_body()
+                    .gap(px(8.))
+                    .child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
+                        format!("{count} 个来源 · {found} 个已找到")
+                    } else {
+                        format!("{count} sources · {found} found")
                     }))
-                    .when_some(reason, |body, reason| {
-                        body.child(div().text_size(px(11.)).text_color(p.muted).child(reason))
+                    .child(
+                        div()
+                            .relative()
+                            .child(
+                                div()
+                                    .id("usage-source-list")
+                                    .accessibility_id("usage-source-list")
+                                    .role(Role::List)
+                                    .aria_label(label)
+                                    .max_h((height - px(172.)).max(px(44.)))
+                                    .pr(px(8.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.sources_scroll)
+                                    .children(
+                                        providers
+                                            .into_iter()
+                                            .map(|source| self.render_source(source, zh, cx)),
+                                    ),
+                            )
+                            .child(mac::sheet_scrollbar(&self.sources_scroll, p.into())),
+                    ),
+            )
+    }
+
+    fn dashboard(&self, zh: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = self.p;
+        let summary = if !self.loading && self.summary["requests"].as_i64().unwrap_or(0) > 0 {
+            &self.summary
+        } else {
+            &Value::Null
+        };
+        let metrics = Self::metric_row([
+            self.metric(
+                localized(zh, "总成本", "Total cost"),
+                money(cost(&summary["cost"])),
+                localized(zh, "已知模型价格", "Known model prices"),
+            ),
+            self.metric(
+                localized(zh, "请求数", "Requests"),
+                Self::fmt(summary["requests"].as_i64()),
+                "",
+            ),
+            self.metric("Tokens", Self::fmt(summary["tokens"]["total"].as_i64()), ""),
+            self.metric(
+                localized(zh, "缓存命中率", "Cache hit rate"),
+                percentage(&summary["cacheHit"]["rate"]),
+                "",
+            ),
+        ]);
+        let more = div().flex().justify_end().child(
+            mac::button(
+                "usage-more-metrics",
+                localized(zh, "更多指标", "More metrics"),
+                p.into(),
+                mac::ButtonKind::Ghost,
+            )
+            .aria_expanded(self.more_metrics)
+            .text_color(p.muted)
+            .child(icon(
+                if self.more_metrics {
+                    "chevron-up"
+                } else {
+                    "chevron-down"
+                },
+                12.,
+                p.muted,
+            ))
+            .on_click(cx.listener(|page, _, _, cx| {
+                page.more_metrics = !page.more_metrics;
+                cx.notify();
+            })),
+        );
+        let extras = self.more_metrics.then(|| {
+            let tokens = &summary["tokens"];
+            let writes = ["cacheWrite5m", "cacheWrite1h", "cacheWriteUnknown"]
+                .into_iter()
+                .filter_map(|bucket| tokens[bucket].as_i64())
+                .reduce(|left, right| left + right);
+            let compact = |amount| match amount {
+                Some(n @ 10_000..=999_999) => format!("{:.0}K", n as f64 / 1e3),
+                _ => Self::fmt(amount),
+            };
+            let split = |first, second| match (first, second) {
+                (None, None) => "—".into(),
+                _ => format!("{} / {}", compact(first), compact(second)),
+            };
+            Self::metric_row([
+                self.metric(
+                    localized(zh, "输出速度", "Output speed"),
+                    speed(&summary["outputSpeed"]),
+                    "",
+                ),
+                self.metric(
+                    localized(zh, "会话数", "Sessions"),
+                    Self::fmt(summary["sessions"].as_i64()),
+                    "",
+                ),
+                self.metric(
+                    localized(zh, "新增输入 / 输出", "Fresh input / Output"),
+                    split(tokens["input"].as_i64(), tokens["output"].as_i64()),
+                    "",
+                ),
+                self.metric(
+                    localized(zh, "缓存读取 / 写入", "Cache read / Write"),
+                    split(tokens["cacheRead"].as_i64(), writes),
+                    "",
+                ),
+            ])
+            .id("usage-more-metrics-panel")
+            .accessibility_id("usage-more-metrics-panel")
+            .role(Role::Group)
+        });
+        let heatmap = self.render_heatmap(zh, cx);
+        let tabs = mac::segment_track(p.into())
+            .child(self.tab_button(
+                "usage-tab-requests",
+                if zh { "请求日志" } else { "Requests" },
+                self.tab == Tab::Requests,
+                Tab::Requests,
+                cx,
+            ))
+            .child(self.tab_button(
+                "usage-tab-agents",
+                if zh { "智能体" } else { "Agents" },
+                self.tab == Tab::Agents,
+                Tab::Agents,
+                cx,
+            ))
+            .child(self.tab_button(
+                "usage-tab-models",
+                if zh { "模型" } else { "Models" },
+                self.tab == Tab::Models,
+                Tab::Models,
+                cx,
+            ))
+            .child(self.tab_button(
+                "usage-tab-sessions",
+                if zh { "会话" } else { "Sessions" },
+                self.tab == Tab::Sessions,
+                Tab::Sessions,
+                cx,
+            ));
+        let body = self.render_rows(zh, cx);
+        let table_empty = body.is_empty().then(|| {
+            let pending = self.issue.is_none()
+                && match self.tab {
+                    Tab::Requests => self.request_loading,
+                    Tab::Agents => !self.breakdowns.contains_key("provider"),
+                    Tab::Models => !self.breakdowns.contains_key("model"),
+                    Tab::Sessions => !self.breakdowns.contains_key("session"),
+                };
+            div()
+                .flex()
+                .justify_center()
+                .py(px(14.))
+                .text_color(p.muted)
+                .child(if self.loading || pending {
+                    localized(zh, "正在加载用量…", "Loading usage…")
+                } else {
+                    localized(zh, "此范围没有用量记录", "No usage in this range")
+                })
+        });
+        div()
+            .id("usage-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .px(px(24.))
+            .pb(px(24.))
+            .gap(px(18.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap(px(4.))
+                    .child(metrics)
+                    .child(more)
+                    .when_some(extras, |metrics, extras| metrics.child(extras)),
+            )
+            .child(heatmap)
+            .child(self.render_trend(zh, cx))
+            .child(
+                mac::group(p.into())
+                    .flex_none()
+                    .p(px(12.))
+                    .gap(px(6.))
+                    .child(tabs)
+                    .child(
+                        div()
+                            .id("usage-table")
+                            .w_full()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.table_scroll)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w(px(904.))
+                                    .child(self.table_header(zh))
+                                    .child(mac::separator(p.into()))
+                                    .children(body),
+                            ),
+                    )
+                    .when_some(table_empty, |card, empty| card.child(empty))
+                    .when(self.tab == Tab::Requests, |card| {
+                        card.child(self.paging(zh, cx))
                     }),
             )
+            .when(self.issue.is_some(), |view| {
+                view.child(
+                    mac::group(p.into())
+                        .p(px(12.))
+                        .gap(px(7.))
+                        .child(div().text_color(p.danger).child(localized(
+                            zh,
+                            "无法读取用量，请重试同步。",
+                            "Usage could not be loaded. Try syncing again.",
+                        )))
+                        .child(
+                            mac::button(
+                                "usage-error-details",
+                                localized(zh, "详情", "Details"),
+                                p.into(),
+                                mac::ButtonKind::Ghost,
+                            )
+                            .on_click(cx.listener(|page, _, _, cx| {
+                                page.show_issue = !page.show_issue;
+                                cx.notify();
+                            })),
+                        )
+                        .when(self.show_issue, |card| {
+                            card.child(self.issue.clone().unwrap_or_default())
+                        }),
+                )
+            })
     }
 
     fn tab_button(
@@ -1850,15 +2491,11 @@ impl UsagePage {
 }
 
 impl Render for UsagePage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        static TABULAR: LazyLock<FontFeatures> =
+            LazyLock::new(|| FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])));
         let (zh, outside_allowed) = self.labels(cx);
         let p = self.p;
-        let requests = self.summary["requests"].as_i64();
-        let tokens = self.summary["tokens"]["total"]
-            .as_i64()
-            .or_else(|| self.summary["tokens"].as_i64());
-        let total_cost = cost(&self.summary["cost"]);
-        let hit = percentage(&self.summary["cacheHit"]["rate"]);
         let scope_label = |scope: Scope| match (zh, scope) {
             (true, Scope::All) => "全部",
             (true, Scope::ThreadTerm) => "ThreadTerm",
@@ -1867,7 +2504,6 @@ impl Render for UsagePage {
             (false, Scope::ThreadTerm) => "ThreadTerm",
             (false, Scope::Outside) => "Outside",
         };
-        let body = self.render_rows(zh, cx);
         let header = div()
             .flex_none()
             .px(px(24.))
@@ -1892,42 +2528,8 @@ impl Render for UsagePage {
                     .text_color(p.muted)
                     .child(self.sync_notice(zh)),
             )
-            .child(
-                mac::button(
-                    "usage-refresh",
-                    if self.refreshing {
-                        if zh { "取消" } else { "Cancel" }
-                    } else {
-                        if zh { "同步" } else { "Sync" }
-                    },
-                    p.into(),
-                    mac::ButtonKind::Default,
-                )
-                .child(icon(
-                    if self.refreshing { "x" } else { "refresh-cw" },
-                    12.,
-                    p.muted,
-                ))
-                .on_click(cx.listener(|page, _, _, cx| {
-                    if page.refreshing {
-                        page.cancel_refresh(cx)
-                    } else {
-                        page.refresh(cx)
-                    }
-                })),
-            )
-            .child(
-                mac::button(
-                    "usage-sources",
-                    if zh { "数据来源" } else { "Sources" },
-                    p.into(),
-                    mac::ButtonKind::Default,
-                )
-                .on_click(cx.listener(|page, _, _, cx| {
-                    page.sources_open = !page.sources_open;
-                    cx.notify();
-                })),
-            );
+            .child(self.sync_button("usage-refresh", zh, mac::ButtonKind::Default, cx))
+            .child(self.sources_button("usage-sources", zh, cx));
         let active_scope = self.effective_scope(outside_allowed);
         let scopes = mac::segment_track(p.into()).children(
             [
@@ -2110,239 +2712,34 @@ impl Render for UsagePage {
                     row.child(div().text_size(px(11.)).text_color(p.danger).child(message))
                 })
         });
-        let metrics = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(10.))
-            .child(self.metric(
-                if zh { "总成本" } else { "Total cost" },
-                money(total_cost),
-                if zh {
-                    "已知模型价格"
-                } else {
-                    "Known model prices"
-                },
-            ))
-            .child(self.metric(
-                if zh { "请求数" } else { "Requests" },
-                Self::fmt(requests),
-                "",
-            ))
-            .child(self.metric("Tokens", Self::fmt(tokens), ""))
-            .child(self.metric(
-                if zh {
-                    "缓存命中率"
-                } else {
-                    "Cache hit rate"
-                },
-                hit,
-                "",
-            ))
-            .child(
-                mac::button(
-                    "usage-more-metrics",
-                    localized(zh, "更多指标", "More metrics"),
-                    p.into(),
-                    mac::ButtonKind::Ghost,
-                )
-                .child(icon(
-                    if self.more_metrics {
-                        "chevron-up"
-                    } else {
-                        "chevron-down"
-                    },
-                    12.,
-                    p.muted,
-                ))
-                .on_click(cx.listener(|page, _, _, cx| {
-                    page.more_metrics = !page.more_metrics;
-                    cx.notify();
-                })),
-            );
-        let extras = self.more_metrics.then(|| {
-            let tokens = &self.summary["tokens"];
-            let write_parts = ["cacheWrite5m", "cacheWrite1h", "cacheWriteUnknown"]
-                .into_iter()
-                .filter_map(|bucket| tokens[bucket].as_i64())
-                .collect::<Vec<_>>();
-            let writes = (!write_parts.is_empty()).then(|| write_parts.iter().sum());
-            div().flex().flex_wrap().gap(px(8.)).children(
-                [
-                    (
-                        localized(zh, "输出速度", "Output speed"),
-                        speed(&self.summary["outputSpeed"]),
-                    ),
-                    (
-                        localized(zh, "会话数", "Sessions"),
-                        Self::fmt(self.summary["sessions"].as_i64()),
-                    ),
-                    (
-                        localized(zh, "新增输入", "Fresh input"),
-                        Self::fmt(tokens["input"].as_i64()),
-                    ),
-                    (
-                        localized(zh, "输出", "Output"),
-                        Self::fmt(tokens["output"].as_i64()),
-                    ),
-                    (
-                        localized(zh, "缓存读取", "Cache reads"),
-                        Self::fmt(tokens["cacheRead"].as_i64()),
-                    ),
-                    (localized(zh, "缓存写入", "Cache writes"), Self::fmt(writes)),
-                ]
-                .into_iter()
-                .map(|(key, value)| {
-                    mac::group(p.into())
-                        .flex_none()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .child(div().text_color(p.muted).text_size(px(11.)).child(key))
-                        .child(div().font_family(crate::MONO_FONT).child(value))
-                }),
-            )
-        });
-        let sources_dialog = self.sources_open.then(|| {
-            let providers = self.sources["providers"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            let label = localized(zh, "数据来源", "Data sources");
-            mac::dialog("usage-sources-sheet", label, p.into())
-                .w(px(620.))
-                .max_w_full()
-                .max_h(px(560.))
-                .child(
-                    mac::dialog_header().child(label).child(
-                        mac::icon_button(
-                            "usage-sources-close",
-                            localized(zh, "关闭", "Close"),
-                            p.into(),
-                            icon("x", 15., p.text),
-                        )
-                        .on_click(cx.listener(|page, _, _, cx| {
-                            page.sources_open = false;
-                            cx.notify();
-                        })),
-                    ),
-                )
-                .child(
-                    mac::dialog_body().child(
-                        div()
-                            .id("usage-source-list")
-                            .max_h(px(480.))
-                            .overflow_y_scroll()
-                            .children(
-                                providers
-                                    .iter()
-                                    .map(|source| self.render_source(source, zh, cx)),
-                            ),
-                    ),
-                )
-        });
-        let heatmap = self.render_heatmap(zh, cx);
-        let tabs = mac::segment_track(p.into())
-            .child(self.tab_button(
-                "usage-tab-requests",
-                if zh { "请求日志" } else { "Requests" },
-                self.tab == Tab::Requests,
-                Tab::Requests,
-                cx,
-            ))
-            .child(self.tab_button(
-                "usage-tab-agents",
-                if zh { "智能体" } else { "Agents" },
-                self.tab == Tab::Agents,
-                Tab::Agents,
-                cx,
-            ))
-            .child(self.tab_button(
-                "usage-tab-models",
-                if zh { "模型" } else { "Models" },
-                self.tab == Tab::Models,
-                Tab::Models,
-                cx,
-            ))
-            .child(self.tab_button(
-                "usage-tab-sessions",
-                if zh { "会话" } else { "Sessions" },
-                self.tab == Tab::Sessions,
-                Tab::Sessions,
-                cx,
-            ));
-        let content = div()
-            .id("usage-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .px(px(24.))
-            .pb(px(24.))
-            .gap(px(18.))
-            .flex()
-            .flex_col()
-            .child(metrics)
-            .when_some(extras, |content, extras| content.child(extras))
-            .child(heatmap)
-            .child(self.render_trend(zh, cx))
-            .child(
-                mac::group(p.into())
-                    .flex_none()
-                    .p(px(12.))
-                    .gap(px(6.))
-                    .child(tabs)
-                    .child(
-                        div()
-                            .id("usage-table")
-                            .w_full()
-                            .min_w_0()
-                            .overflow_x_scroll()
-                            .track_scroll(&self.table_scroll)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w(px(904.))
-                                    .child(self.table_header(zh))
-                                    .child(mac::separator(p.into()))
-                                    .children(body),
-                            ),
-                    )
-                    .when(self.tab == Tab::Requests, |card| {
-                        card.child(self.paging(zh, cx))
-                    }),
-            )
-            .when(self.issue.is_some(), |view| {
-                view.child(
-                    mac::group(p.into())
-                        .p(px(12.))
-                        .gap(px(7.))
-                        .child(div().text_color(p.danger).child(localized(
-                            zh,
-                            "无法读取用量，请重试同步。",
-                            "Usage could not be loaded. Try syncing again.",
-                        )))
-                        .child(
-                            mac::button(
-                                "usage-error-details",
-                                localized(zh, "详情", "Details"),
-                                p.into(),
-                                mac::ButtonKind::Ghost,
-                            )
-                            .on_click(cx.listener(|page, _, _, cx| {
-                                page.show_issue = !page.show_issue;
-                                cx.notify();
-                            })),
-                        )
-                        .when(self.show_issue, |card| {
-                            card.child(self.issue.clone().unwrap_or_default())
-                        }),
-                )
-            });
+        let sources_dialog = self
+            .sources_open
+            .then(|| self.sources_sheet(zh, window.viewport_size().height, cx));
         let modal = sources_dialog.or_else(|| {
             self.request_detail
                 .as_ref()
                 .map(|value| self.request_sheet(value, zh, cx))
         });
+        let scroll = self.scroll.clone();
+        let show_dashboard = self.has_history != Some(false);
+        let separator = canvas(
+            move |_, _, _| show_dashboard && scroll.offset().y < px(0.),
+            move |bounds, scrolled, window, _| {
+                if scrolled {
+                    window.paint_quad(fill(bounds, mac::Tokens::from(p).hairline()));
+                }
+            },
+        )
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .h(px(1.));
+        let content = if show_dashboard {
+            self.dashboard(zh, cx)
+        } else {
+            self.empty_dashboard(zh, cx)
+        };
         div()
             .id("usage-page")
             .accessibility_id("usage-page")
@@ -2369,10 +2766,19 @@ impl Render for UsagePage {
             .flex()
             .flex_col()
             .bg(p.bg)
-            .child(header)
-            .child(filters)
-            .child(shortcuts)
-            .when_some(custom_range, |page, picker| page.child(picker))
+            .font_features(TABULAR.clone())
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .child(header)
+                    .child(filters)
+                    .child(shortcuts)
+                    .when_some(custom_range, |page, picker| page.child(picker))
+                    .child(separator),
+            )
             .child(content)
             .when_some(
                 range_menu.or_else(|| self.picker.map(|picker| self.picker_menu(picker, zh, cx))),
@@ -2385,6 +2791,7 @@ impl Render for UsagePage {
                         .justify_center()
                         .items_start()
                         .pt(px(68.))
+                        .pb(px(16.))
                         .px(px(12.))
                         .child(mac::sheet_slide("usage-sheet-slide", sheet)),
                 )

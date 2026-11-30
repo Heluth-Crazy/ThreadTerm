@@ -67,6 +67,20 @@ impl From<Palette> for threadterm_mac::Tokens {
 }
 
 impl Palette {
+    /// Ordered chart colours per appearance, followed by the secondary-ink "Other" slot.
+    pub fn usage_trend(self) -> [Hsla; 8] {
+        let channels = if self.dark {
+            [[57, 135, 229], [217, 89, 38], [25, 158, 112], [201, 133, 0],
+             [213, 81, 129], [0, 131, 0], [144, 133, 233]]
+        } else {
+            [[42, 120, 214], [235, 104, 52], [27, 175, 122], [237, 161, 0],
+             [232, 123, 164], [0, 131, 0], [98, 80, 214]]
+        };
+        let [blue, orange, aqua, yellow, magenta, green, violet] = channels
+            .map(|[r, g, b]| rgb(u32::from_be_bytes([0, r, g, b])).into());
+        [blue, orange, aqua, yellow, magenta, green, violet, self.muted]
+    }
+
     pub fn dark() -> Self {
         Self {
             dark: true,

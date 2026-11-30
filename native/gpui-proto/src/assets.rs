@@ -20,16 +20,23 @@ const TILES: &[(&str, &[u8])] = &[
     ("settings/data.svg", include_bytes!("../assets/settings/data.svg")),
     ("settings/usage.svg", include_bytes!("../assets/settings/usage.svg")),
     ("tiles/claude-0.svg", include_bytes!("../assets/tiles/claude-0.svg")),
+    ("tiles/agy-0.svg", include_bytes!("../assets/tiles/agy-0.svg")),
+    ("tiles/codebuddy-0.svg", include_bytes!("../assets/tiles/codebuddy-0.svg")),
+    ("tiles/copilot-0.svg", include_bytes!("../assets/tiles/copilot-0.svg")),
     ("tiles/codex-0.svg", include_bytes!("../assets/tiles/codex-0.svg")),
+    ("tiles/dsh-0.svg", include_bytes!("../assets/tiles/dsh-0.svg")),
     ("tiles/gemini.svg", include_bytes!("../assets/tiles/gemini.svg")),
     ("tiles/grok-0.svg", include_bytes!("../assets/tiles/grok-0.svg")),
     ("tiles/kimi-0.svg", include_bytes!("../assets/tiles/kimi-0.svg")),
     ("tiles/kimi-1.svg", include_bytes!("../assets/tiles/kimi-1.svg")),
+    ("tiles/mcode-0.svg", include_bytes!("../assets/tiles/mcode-0.svg")),
     ("tiles/opencode-0.svg", include_bytes!("../assets/tiles/opencode-0.svg")),
     ("tiles/pi-0.svg", include_bytes!("../assets/tiles/pi-0.svg")),
     ("tiles/pi-1.svg", include_bytes!("../assets/tiles/pi-1.svg")),
     ("tiles/pi-2.svg", include_bytes!("../assets/tiles/pi-2.svg")),
     ("tiles/shell-0.svg", include_bytes!("../assets/tiles/shell-0.svg")),
+    ("tiles/workbuddy-0.svg", include_bytes!("../assets/tiles/workbuddy-0.svg")),
+    ("tiles/zcode-0.svg", include_bytes!("../assets/tiles/zcode-0.svg")),
 ];
 
 impl AssetSource for Assets {

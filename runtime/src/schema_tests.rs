@@ -37,7 +37,7 @@ fn schema_empty_first_creation_has_no_upgrade_data_to_back_up() {
     drop(Database::open(&path).unwrap());
     assert!(backups(root.path()).is_empty());
     let conn = Connection::open(path).unwrap();
-    assert_eq!(value(&conn, "schema.version"), "7");
+    assert_eq!(value(&conn, "schema.version"), "8");
     let history: Value = serde_json::from_str(&value(&conn, "schema.history")).unwrap();
     assert!(history[0]["backupFile"].is_null());
 }
@@ -66,7 +66,7 @@ fn schema_migration_three_creates_review_draft_tables_and_reopens() {
     drop(conn);
     drop(Database::open(&path).unwrap());
     let conn = Connection::open(path).unwrap();
-    assert_eq!(value(&conn, "schema.version"), "7");
+    assert_eq!(value(&conn, "schema.version"), "8");
 }
 
 #[test]
@@ -92,7 +92,7 @@ fn schema_migration_four_preserves_legacy_phone_credentials() {
     }
     drop(Database::open(&path).unwrap());
     let conn = Connection::open(&path).unwrap();
-    assert_eq!(value(&conn, "schema.version"), "7");
+    assert_eq!(value(&conn, "schema.version"), "8");
     let device: (String, Vec<u8>, Option<String>) = conn.query_row(
         "SELECT profile,token_hash,last_address FROM paired_devices WHERE id='phone'", [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -126,10 +126,10 @@ fn schema_old_copy_is_backed_up_verified_and_migrated_only_once() {
         "Daily"
     );
     let conn = Connection::open(&path).unwrap();
-    assert_eq!(value(&conn, "schema.version"), "7");
-    assert_eq!(value(&conn, "schema.minReader"), "6");
+    assert_eq!(value(&conn, "schema.version"), "8");
+    assert_eq!(value(&conn, "schema.minReader"), "7");
     let history: Value = serde_json::from_str(&value(&conn, "schema.history")).unwrap();
-    assert_eq!(history.as_array().unwrap().len(), 7);
+    assert_eq!(history.as_array().unwrap().len(), 8);
     assert_eq!(history[0]["version"], 1);
     assert!(history[0]["appliedAt"].as_str().is_some());
     assert_eq!(history[0]["appVersion"], crate::RUNTIME_VERSION);
@@ -174,7 +174,7 @@ fn schema_unversioned_database_without_presets_upgrades_without_a_backup() {
         "nothing unrecoverable to back up"
     );
     let conn = Connection::open(&path).unwrap();
-    assert_eq!(value(&conn, "schema.version"), "7");
+    assert_eq!(value(&conn, "schema.version"), "8");
     let history: Value = serde_json::from_str(&value(&conn, "schema.history")).unwrap();
     assert!(history[0]["backupFile"].is_null());
     assert!(conn.prepare("SELECT * FROM usage_facts").is_err());
@@ -508,7 +508,7 @@ fn schema_migration_five_preserves_listener_preferences_and_defaults_policy_off(
     let conn = Connection::open(&path).unwrap();
     let row: (bool,u16,String,bool) = conn.query_row("SELECT enabled,port,last_error,tailscale_only FROM remote_access_state", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap();
     assert_eq!(row,(true,12345,"retained".into(),false));
-    assert_eq!(value(&conn,"schema.version"),"7");
+    assert_eq!(value(&conn,"schema.version"),"8");
 }
 
 #[test]
@@ -533,7 +533,7 @@ fn schema_migration_six_adds_cross_network_settings_off_and_the_device_key_colum
     let mut columns = conn.prepare("PRAGMA table_info(paired_devices)").unwrap();
     let columns: Vec<String> = columns.query_map([], |row| row.get(1)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
     assert!(columns.iter().any(|column| column == "iroh_endpoint_id"));
-    assert_eq!(value(&conn, "schema.version"), "7");
+    assert_eq!(value(&conn, "schema.version"), "8");
 }
 
 #[test]
@@ -576,8 +576,8 @@ fn schema_migration_seven_backfills_timeline_without_rewriting_chat_rows() {
     drop(Database::open(&path).unwrap());
     assert!(backups(root.path()).is_empty(), "timeline migration is additive");
     let conn = Connection::open(&path).unwrap();
-    assert_eq!(value(&conn, "schema.version"), "7");
-    assert_eq!(value(&conn, "schema.minReader"), "6");
+    assert_eq!(value(&conn, "schema.version"), "8");
+    assert_eq!(value(&conn, "schema.minReader"), "7");
     let after = conn
         .prepare("SELECT id,turn_id,kind,data,created_at FROM chat_items ORDER BY id")
         .unwrap()
@@ -630,4 +630,49 @@ fn schema_migration_seven_backfills_timeline_without_rewriting_chat_rows() {
         .query_row("SELECT timeline_seq FROM chat_items WHERE id='z'", [], |row| row.get(0))
         .unwrap();
     assert_eq!(retained, crate::db::CHAT_TIMELINE_STRIDE * 2);
+}
+
+#[test]
+fn schema_migration_eight_backfills_latest_quota_snapshots() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("quota-v7.sqlite");
+    drop(Database::open(&path).unwrap());
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions(id,title,provider,mode,status,created_at,updated_at,followed,read_only,released)
+         VALUES ('codex','Codex','codex','chat','idle','2026-11-30T00:00:00Z','2026-11-30T00:00:00Z',0,0,0),
+                ('grok','Grok','grok','chat','idle','2026-11-30T00:00:00Z','2026-11-30T00:00:00Z',0,0,0);
+         INSERT INTO chat_items(id,session_id,kind,data,created_at) VALUES
+           ('codex-recent','codex','message','{\"parts\":[{\"type\":\"status\",\"data\":{\"observedAt\":\"2026-11-30T12:00:00Z\",\"rateLimitsLoaded\":true,\"account\":{\"type\":\"chatgpt\"},\"rateLimits\":[{\"primary\":{\"usedPercent\":10}}]}}]}','2026-11-30T12:00:00Z'),
+           ('codex-stale','codex','message','{\"parts\":[{\"type\":\"status\",\"data\":{\"observedAt\":\"2026-11-30T11:00:00Z\",\"rateLimitsLoaded\":true,\"rateLimits\":[{\"primary\":{\"usedPercent\":99}}]}}]}','2026-11-30T12:01:00Z'),
+           ('grok-plan','grok','message','{\"parts\":[{\"type\":\"text\",\"data\":{\"kind\":\"plan\",\"rows\":[{\"label\":\"Weekly\",\"percent\":60}]}}]}','2026-11-30T12:02:00Z'),
+           ('malformed','grok','message','{not-json','2026-11-30T12:03:00Z');
+         DELETE FROM usage_quota_snapshots;
+         UPDATE metadata SET value='7' WHERE key IN ('schema.version','schema.minReader');",
+    )
+    .unwrap();
+    drop(conn);
+
+    drop(Database::open(&path).unwrap());
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(value(&conn, "schema.version"), "8");
+    let codex: String = conn
+        .query_row(
+            "SELECT limits FROM usage_quota_snapshots WHERE provider='codex'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&codex).unwrap()[0]["primary"]["usedPercent"],
+        10
+    );
+    let grok: String = conn
+        .query_row(
+            "SELECT limits FROM usage_quota_snapshots WHERE provider='grok'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&grok).unwrap()[0]["percent"], 60);
 }

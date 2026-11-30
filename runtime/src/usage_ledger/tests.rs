@@ -51,7 +51,9 @@ fn ua1_tables_in_the_main_database_are_dropped_and_trigger_a_rescan() {
     let probe = Connection::open(&main).unwrap();
     let has_ledger_tables: i64 = probe
         .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'usage\\_%' ESCAPE '\\' AND name<>'usage_records' AND name<>'usage_live_events'",
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type='table' AND name LIKE 'usage\\_%' ESCAPE '\\'
+               AND name NOT IN ('usage_records','usage_live_events','usage_quota_snapshots')",
             [],
             |row| row.get(0),
         )

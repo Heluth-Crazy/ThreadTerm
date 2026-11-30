@@ -545,6 +545,7 @@ fn record_tx(
    if changed {
     let payload=serde_json::to_string(&item)?;
     tx.execute("INSERT INTO chat_items(id,session_id,turn_id,kind,data,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,turn_id=excluded.turn_id",params![id,session_id,turn,"message",payload,item.created_at])?;
+    crate::usage_ledger::quota_snapshots::record_item(tx, session_id, &item)?;
     tx.execute("INSERT INTO outbox(event,data,created_at) VALUES ('chat.item',?,?)",params![serde_json::to_string(&json!({"sessionId":session_id,"item":item}))?,now])?;
    }
    return Ok(());
@@ -570,6 +571,7 @@ fn record_tx(
   if changed {
    let payload=serde_json::to_string(&item)?;
    tx.execute("INSERT INTO chat_items(id,session_id,turn_id,kind,data,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,turn_id=excluded.turn_id",params![id,session_id,turn,"message",payload,item.created_at])?;
+   crate::usage_ledger::quota_snapshots::record_item(tx, session_id, &item)?;
    tx.execute("INSERT INTO outbox(event,data,created_at) VALUES ('chat.item',?,?)",params![serde_json::to_string(&json!({"sessionId":session_id,"item":item}))?,now])?;
   }
   let status=match kind {"chat.turn.started"=>Some("running"),"chat.turn.completed"=>Some(if has_pending_approval(tx,session_id)? {"waiting"}else{"idle"}),"chat.approval" if data.pointer("/part/data/runtimeOwned").and_then(Value::as_bool)==Some(true) && data.pointer("/part/data/waitingForPrompt").and_then(Value::as_bool)==Some(true)=>Some("idle"),"chat.approval"=>Some("waiting"),"chat.approval.resolved" if data.get("preserveSessionState").and_then(Value::as_bool)==Some(true)=>None,"chat.approval.resolved" if data.get("returnToIdle").and_then(Value::as_bool)==Some(true) && !has_pending_approval(tx,session_id)?=>Some("idle"),"chat.approval.resolved" if !resolved_pending_approval || data.get("status").and_then(Value::as_str)==Some("expired")=>None,"chat.approval.resolved"=>Some(if has_pending_approval(tx,session_id)? {"waiting"}else{"running"}),"chat.error"=>Some("error"),_=>None};

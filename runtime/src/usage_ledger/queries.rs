@@ -769,7 +769,13 @@ pub fn query(conn: &Connection, method: &str, params: &Value) -> Result<Value> {
     conn.pragma_update(None, "cache_size", -131072)?;
     let f = filters(params)?;
     match method {
-        "usage.ledger.summary" => summary(conn, &f),
+        "usage.ledger.summary" => {
+            let mut value = summary(conn, &f)?;
+            if params["includeTrendRanks"] == true {
+                value["trendRanks"] = trend_ranks(conn)?;
+            }
+            Ok(value)
+        }
         "usage.ledger.series" => series(conn, &f, params),
         "usage.ledger.breakdown" => breakdown(conn, &f, params),
         "usage.ledger.sessions" => sessions(conn, &f, params),
@@ -812,7 +818,7 @@ fn requests(conn: &Connection, f: &Filter, params: &Value) -> Result<Value> {
     let cte = format!(
         "WITH canonical AS (
             SELECT f.fact_key,f.provider,COALESCE(f.model,'') model,f.occurred_at,
-                   f.local_day,f.native_session_id,f.project_id,f.scope,
+                   f.local_day,f.native_session_id,f.project_id,f.scope,f.threadterm_session_id,
                    f.input_tokens,f.output_tokens,f.cache_read_tokens,
                    f.reported_cost,f.estimated_cost,f.started_at,f.ended_at,0 mode
             FROM usage_facts f WHERE {}
@@ -840,7 +846,7 @@ fn requests(conn: &Connection, f: &Filter, params: &Value) -> Result<Value> {
          ), live AS (
             SELECT live_observations.fact_key,live_observations.provider,
                    live_observations.model,live_observations.occurred_at,
-                   f.local_day,f.native_session_id,f.project_id,'threadterm' scope,
+                   f.local_day,f.native_session_id,f.project_id,'threadterm' scope,f.threadterm_session_id,
                    live_observations.input_tokens,live_observations.output_tokens,
                    live_observations.cache_read_tokens,live_observations.reported_cost,
                    live_observations.estimated_cost,live_observations.started_at,
@@ -855,23 +861,30 @@ fn requests(conn: &Connection, f: &Filter, params: &Value) -> Result<Value> {
     let page = |table| {
         format!(
             "SELECT fact_key,provider,model,occurred_at,input_tokens,output_tokens,
-                    cache_read_tokens,reported_cost,estimated_cost,started_at,ended_at
+                    cache_read_tokens,reported_cost,estimated_cost,started_at,ended_at,
+                    scope,threadterm_session_id
              FROM {table}{clause} {order}"
         )
     };
     let mut args = filter.values;
     args.push(SqlValue::Integer(limit + 1));
-    let sql = if let Some(table) = source {
-        format!("{cte} {}", page(table))
+    let bounded = if let Some(table) = source {
+        page(table)
     } else {
         args.extend_from_within(..);
         args.push(SqlValue::Integer(limit + 1));
         format!(
-            "{cte} SELECT * FROM ({}) UNION ALL SELECT * FROM ({}) {order}",
+            "SELECT * FROM ({}) UNION ALL SELECT * FROM ({}) {order}",
             page("canonical"),
             page("live")
         )
     };
+    let sql = format!(
+        "{cte}, request_page AS ({bounded})
+         SELECT request_page.*, s.title FROM request_page
+         LEFT JOIN sessions s ON s.id=request_page.threadterm_session_id
+         ORDER BY occurred_at DESC,fact_key DESC"
+    );
     let mut statement = conn.prepare(&sql)?;
     let mut rows = statement.query(params_from_iter(args))?;
     let mut items = Vec::new();
@@ -888,6 +901,9 @@ fn requests(conn: &Connection, f: &Filter, params: &Value) -> Result<Value> {
             "time":row.get::<_,String>(3)?,
             "provider":row.get::<_,String>(1)?,
             "model":if model.is_empty(){Value::Null}else{json!(model)},
+            "scope":row.get::<_,String>(11)?,
+            "threadtermSessionId":row.get::<_,Option<String>>(12)?.filter(|id| !id.is_empty()),
+            "sessionTitle":row.get::<_,Option<String>>(13)?,
             "freshInput":row.get::<_,Option<i64>>(4)?,
             "output":output,
             "cacheRead":row.get::<_,Option<i64>>(6)?,
@@ -935,46 +951,16 @@ fn request_speed(output: Option<i64>, started_at: Option<&str>, ended_at: Option
 }
 
 fn quotas(conn: &Connection) -> Result<Value> {
-    let sql = "WITH snapshots AS (
-                   SELECT s.provider,i.id,i.created_at,part.value,
-                          COALESCE(json_extract(part.value,'$.data.observedAt'),
-                                   i.created_at) observed_at
-                   FROM (SELECT session_id,id,data,created_at FROM chat_items
-                         WHERE json_valid(data)) i
-                   JOIN sessions s ON s.id=i.session_id
-                   JOIN json_each(i.data,'$.parts') part
-                   WHERE (s.provider='codex' AND json_extract(part.value,'$.data.rateLimitsLoaded')=1)
-                      OR (s.provider IN ('kimi','grok')
-                          AND json_extract(part.value,'$.data.kind')='plan'
-                          AND json_array_length(part.value,'$.data.rows') > 0)
-               ), ranked AS (
-                   SELECT *,ROW_NUMBER() OVER (
-                       PARTITION BY provider
-                       ORDER BY julianday(observed_at) DESC,observed_at DESC,
-                                created_at DESC,id DESC) ordinal
-                   FROM snapshots
-               )
-               SELECT provider,observed_at,value FROM ranked
-               WHERE ordinal=1 ORDER BY provider";
+    let sql = "SELECT provider,observed_at,account,limits
+               FROM usage_quota_snapshots ORDER BY provider";
     let mut statement = conn.prepare(sql)?;
     let mut rows = statement.query([])?;
     let mut agents = Vec::new();
     while let Some(row) = rows.next()? {
         let provider: String = row.get(0)?;
         let observed_at: String = row.get(1)?;
-        let part: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
-        let data = &part["data"];
-        let (account, limits) = if provider == "codex" {
-            (
-                data.get("account").cloned().unwrap_or(Value::Null),
-                data.get("rateLimits").cloned().unwrap_or_else(|| json!([])),
-            )
-        } else {
-            (
-                Value::Null,
-                data.get("rows").cloned().unwrap_or_else(|| json!([])),
-            )
-        };
+        let account: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        let limits: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
         agents.push(json!({
             "provider":provider,
             "observedAt":observed_at,
@@ -1082,6 +1068,31 @@ fn end_of_bucket(start: &str, g: Granularity) -> Result<String> {
     };
     Ok(end.format("%F").to_string())
 }
+
+fn trend_ranks(conn: &Connection) -> Result<Value> {
+    let projected = projection_ready(conn)?;
+    let query = |key: &str, dimensions: i64| -> Result<Vec<String>> {
+        let source = if projected {
+            format!("usage_daily_cube WHERE mode=0 AND dimensions_mask={dimensions}")
+        } else {
+            "usage_daily_rollups WHERE 1".into()
+        };
+        let tokens = TOKEN_COLUMNS[..6].join("+");
+        let mut statement = conn.prepare(&format!(
+            "SELECT {key} FROM {source} AND {key}<>'__other__'
+             GROUP BY {key} HAVING SUM(requests)>0
+             ORDER BY SUM({tokens}) DESC,{key} ASC LIMIT 7"
+        ))?;
+        let keys = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(keys)
+    };
+    let provider = query("provider", 1)?;
+    let model = query("model", 2)?;
+    Ok(json!({"hasFacts":!provider.is_empty(),"provider":provider,"model":model}))
+}
+
 fn series(conn: &Connection, f: &Filter, params: &Value) -> Result<Value> {
     let g_name = params
         .get("granularity")
@@ -1096,6 +1107,23 @@ fn series(conn: &Connection, f: &Filter, params: &Value) -> Result<Value> {
     if !matches!(stack, "provider" | "model" | "tokens") {
         return Err(anyhow!("invalid_usage_stack"));
     }
+    let ranked_keys = params
+        .get("rankedKeys")
+        .map(|keys| {
+            let keys = keys
+                .as_array()
+                .filter(|keys| stack != "tokens" && keys.len() <= 7)
+                .ok_or_else(|| anyhow!("invalid_usage_ranked_keys"))?;
+            keys.iter()
+                .map(|key| {
+                    key.as_str()
+                        .filter(|key| *key != "__other__")
+                        .map(str::to_owned)
+                        .ok_or_else(|| anyhow!("invalid_usage_ranked_keys"))
+                })
+                .collect::<Result<BTreeSet<_>>>()
+        })
+        .transpose()?;
     let bucket = match g {
         Granularity::Day => "local_day".to_owned(),
         Granularity::Month => "substr(local_day,1,7)||'-01'".into(),
@@ -1240,8 +1268,9 @@ fn series(conn: &Connection, f: &Filter, params: &Value) -> Result<Value> {
     if stack == "tokens" {
         keys = BUCKETS[..6].iter().map(|s| s.to_string()).collect();
     }
-    let mut other_model_keys = BTreeSet::new();
-    if stack == "model" && keys.len() > 20 {
+    let keep_keys = if let Some(keep) = ranked_keys.as_ref() {
+        Some(keep.intersection(&keys).cloned().collect::<BTreeSet<_>>())
+    } else if stack == "model" && keys.len() > 20 {
         let mut totals = BTreeMap::<String, i64>::new();
         for (_, models) in map.values() {
             for (model, value) in models {
@@ -1250,15 +1279,20 @@ fn series(conn: &Connection, f: &Filter, params: &Value) -> Result<Value> {
         }
         let mut ranked = totals.into_iter().collect::<Vec<_>>();
         ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-        let keep = ranked
+        Some(ranked
             .into_iter()
             .take(19)
             .map(|(model, _)| model)
-            .collect::<BTreeSet<_>>();
-        other_model_keys = keys.difference(&keep).cloned().collect();
+            .collect::<BTreeSet<_>>())
+    } else {
+        None
+    };
+    let mut other_keys = BTreeSet::new();
+    if let Some(keep) = keep_keys {
+        other_keys = keys.difference(&keep).cloned().collect();
         for (_, models) in map.values_mut() {
             let mut other = Aggregate::default();
-            for model in &other_model_keys {
+            for model in &other_keys {
                 if let Some(value) = models.remove(model) {
                     other.merge(&value);
                 }
@@ -1268,7 +1302,9 @@ fn series(conn: &Connection, f: &Filter, params: &Value) -> Result<Value> {
             }
         }
         keys = keep;
-        keys.insert("__other__".into());
+        if !other_keys.is_empty() {
+            keys.insert("__other__".into());
+        }
     }
     let from = f.from.clone().or_else(|| map.keys().next().cloned());
     let to =
@@ -1310,7 +1346,7 @@ fn series(conn: &Connection, f: &Filter, params: &Value) -> Result<Value> {
             if matches!(stack, "provider" | "model") {
                 let p = providers.get(key).cloned().unwrap_or_default();
                 let active_ms = if key == "__other__" {
-                    other_model_keys
+                    other_keys
                         .iter()
                         .map(|model| {
                             activity
@@ -1327,7 +1363,12 @@ fn series(conn: &Connection, f: &Filter, params: &Value) -> Result<Value> {
                         .unwrap_or((0, false))
                         .0
                 };
-                values.push(json!({"key":key,"tokens":p.total(),"costUsd":if pending||p.priced_requests==0{Value::Null}else{json!(p.estimated_usd)},"requests":p.requests,"activeTimeMs":active_ms}));
+                let cost_usd = if ranked_keys.is_some() && (pending || a.priced_requests == 0) {
+                    (p.reported_requests > 0).then_some(p.reported_usd)
+                } else {
+                    (!pending && p.priced_requests > 0).then_some(p.estimated_usd)
+                };
+                values.push(json!({"key":key,"tokens":p.total(),"costUsd":cost_usd,"requests":p.requests,"activeTimeMs":active_ms}));
             } else {
                 let i = BUCKETS.iter().position(|b| b == key).unwrap();
                 values.push(json!({"key":key,"tokens":a.tokens[i],"costUsd":Value::Null,"requests":a.reported[i],"activeTimeMs":0}));

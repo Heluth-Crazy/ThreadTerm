@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) const MAIN_VERSION: u32 = 7;
+pub(crate) const MAIN_VERSION: u32 = 8;
 pub(crate) const LEDGER_VERSION: u32 = 2;
 const HISTORY_LIMIT: usize = 16;
 
@@ -305,6 +305,14 @@ const MAIN_MIGRATIONS: &[Migration] = &[Migration {
             ))?;
             Ok(())
         },
+    }, Migration {
+        // Quota status cards used to be read by scanning every chat item on
+        // each Usage visit. Preserve their newest values in a compact table.
+        version: 8,
+        min_reader: 7,
+        destructive: false,
+        needs_backup: |_| Ok(false),
+        apply: |tx| crate::usage_ledger::quota_snapshots::backfill(tx),
     },
 ];
 

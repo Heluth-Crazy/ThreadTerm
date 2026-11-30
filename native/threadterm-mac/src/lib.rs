@@ -451,6 +451,21 @@ pub fn dialog_header() -> Div {
 pub fn dialog_body() -> Div {
     div().flex().flex_col().min_h_0().px(px(20.)).py(px(8.))
 }
+pub fn sheet_scrollbar(handle: &ScrollHandle, t: Tokens) -> Div {
+    use gpui_kit::base::{Scrollbar, ScrollbarMode};
+    div().absolute().inset_0().child(
+        Scrollbar::vertical(handle)
+            .viewport_from_layout()
+            .mode(ScrollbarMode::Always)
+            .styles(|style| {
+                style
+                    .track(|track| track.width(px(8.)))
+                    .thumb(|thumb| thumb.bg(t.muted.opacity(0.65)).width(px(5.)).radius(px(3.)))
+                    .thumb_hover(|thumb| thumb.bg(t.muted))
+                    .thumb_active(|thumb| thumb.bg(t.text))
+            }),
+    )
+}
 pub fn dialog_footer() -> Div {
     div()
         .flex_none()

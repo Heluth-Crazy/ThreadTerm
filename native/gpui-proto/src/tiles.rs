@@ -52,12 +52,38 @@ fn brand(name: &str) -> Option<Brand> {
         "grok" => plain(0x3A3A3F, 0x0E0E10, &[("grok-0", 0xFFFFFF)], 0.72),
         "opencode" => plain(0x4A4441, 0x211E1D, &[("opencode-0", 0xFFFFFF)], 0.56),
         "pi" => plain(0x34343A, 0x111114, &[("pi-0", 0xF09082), ("pi-1", 0x4D9ABF), ("pi-2", 0xF1BE58)], 0.72),
+        "agy" => plain(tile_rgb([66, 133, 244]), tile_rgb([0, 185, 92]), &[("agy-0", TILE_WHITE)], 0.68),
+        "copilot" => plain(tile_rgb([36, 41, 47]), tile_rgb([13, 17, 23]), &[("copilot-0", TILE_WHITE)], 0.72),
+        "dsh" => plain(tile_rgb([113, 132, 255]), tile_rgb([77, 107, 254]), &[("dsh-0", TILE_WHITE)], 0.68),
+        "zcode" => plain(tile_rgb([36, 38, 40]), tile_rgb([5, 5, 5]), &[("zcode-0", TILE_WHITE)], 0.72),
+        "codebuddy" => plain(tile_rgb([108, 77, 255]), tile_rgb([46, 169, 157]), &[("codebuddy-0", TILE_WHITE)], 0.66),
+        "workbuddy" => plain(tile_rgb([1, 200, 134]), tile_rgb([148, 211, 120]), &[("workbuddy-0", TILE_WHITE)], 0.62),
+        "mcode" => plain(tile_rgb([226, 22, 126]), tile_rgb([254, 96, 60]), &[("mcode-0", TILE_WHITE)], 0.66),
         _ => return None,
     })
 }
 
+const TILE_WHITE: u32 = tile_rgb([255; 3]);
+
+const fn tile_rgb([r, g, b]: [u8; 3]) -> u32 {
+    u32::from_be_bytes([0, r, g, b])
+}
+
 pub fn tile(provider: &str, size: f32, p: &Palette) -> Div {
-    let name = provider.to_ascii_lowercase().replace(" code", "");
+    let normalized = provider.to_ascii_lowercase();
+    let name = match normalized.as_str() {
+        "antigravity" => "agy",
+        "claude code" => "claude",
+        "github copilot cli" => "copilot",
+        "gemini cli" => "gemini",
+        "grok build" => "grok",
+        "kimi code" => "kimi",
+        "deepseek harness" => "dsh",
+        "minimax code" => "mcode",
+        "oh my pi" => "omp",
+        _ => normalized.as_str(),
+    }
+    .to_owned();
     let brand = brand(&name);
     let radius = px(size * 0.27);
     let black = |a: f32| hsla(0., 0., 0., a);

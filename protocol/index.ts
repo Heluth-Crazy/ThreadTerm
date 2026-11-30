@@ -7,7 +7,7 @@ export interface BrowserEvalApprovalRead {
 }
 export const PROTOCOL_VERSION = 1 as const;
 /** Semantic contract includes remote-machine peer handshakes and device profiles. Framing/HMAC still use PROTOCOL_VERSION. */
-export const PROTOCOL_CONTRACT = 24 as const;
+export const PROTOCOL_CONTRACT = 25 as const;
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 /** Largest answer the runtime writes for one request. A bigger answer is a typed
  * `response_too_large` error for that request; the connection stays open. */
@@ -723,6 +723,11 @@ export interface UsageLedgerSummary extends UsageLedgerAggregate {
   /** Echoed exclusive local range boundary, or null. */ to: string|null;
   /** Echoed ownership scope after defaults. */ scope: UsageLedgerScope;
   /** Sessions matching scope that have no selected usage facts. */ sessionsWithoutUsage: number;
+  /** All-time trend colour ranks, present when requested. */ trendRanks?: {
+    /** Whether any request facts exist across ledger scopes. */ hasFacts: boolean;
+    /** At most seven provider IDs, ranked by total tokens. */ provider: string[];
+    /** At most seven model IDs, ranked by total tokens. */ model: string[];
+  };
 }
 export interface UsageLedgerSeriesValue {
   /** Provider id or token-bucket key selected by stack. */ key: string;
@@ -787,6 +792,10 @@ export interface UsageLedgerRequestItem {
   /** Provider request completion time in UTC. */ time: string;
   provider: string;
   model: string|null;
+  /** Ownership and linked ThreadTerm session, when available. */
+  scope?: 'threadterm'|'outside';
+  threadtermSessionId?: string|null;
+  sessionTitle?: string|null;
   /** Fresh input, null when the tool did not report it. */ freshInput: number|null;
   output: number|null;
   cacheRead: number|null;
@@ -818,6 +827,7 @@ export interface UsageLedgerScanStats {
 export interface UsageLedgerSource {
   /** Provider identifier. */ provider: string;
   /** Provider root only; never a transcript child path. */ root: string;
+  /** Whether a configured source exists locally, independent of read settings. */ found?: boolean;
   /** Latest source state. `history_not_read` means settings retain ThreadTerm live facts without reading native history. */ status: 'ready'|'partial'|'not_installed'|'not_supported_yet'|'history_not_read'|'cancelled'|'failed';
   /** Retained native source records whose files disappeared; their historical facts remain until rebuild. */ missingSources: number;
   /** Whether this provider's native history is currently allowed to be read. */ historyReadEnabled: boolean;
@@ -830,6 +840,7 @@ export interface UsageLedgerSources {
   /** Sources in provider-id order. */ providers: UsageLedgerSource[];
   /** Parser version used by incremental cursors. */ parserVersion: number;
   /** Process-local worker state, or null before any job starts. */ scan: UsageLedgerScanState|null;
+  /** Last completed history sync, or null before the first completion. */ lastCompletedSync?: string|null;
 }
 export interface UsageLedgerPriceOverride {
   /** USD per million uncached input tokens. */ input?: number;
@@ -863,10 +874,14 @@ export interface UsageLedgerScanState {
 export type UsageLedgerQueryParams = UsageLedgerFilters & {
   /** Nested filters take precedence over the optional root-level filters. */ filters?: UsageLedgerFilters;
 };
+export interface UsageLedgerSummaryRequest extends UsageLedgerQueryParams {
+  /** Include the unfiltered all-time provider and model trend ranks. */ includeTrendRanks?: boolean;
+}
 export interface UsageLedgerSeriesRequest extends UsageLedgerQueryParams {
   /** Local calendar bucket width; default day. */ granularity?: UsageLedgerGranularity;
   /** Provider, model, or disjoint-token stacks; default provider. */ stack?: UsageLedgerStack;
   /** Overrides the saved week-boundary preference for this query. */ weekStart?: UsageLedgerWeekStart;
+  /** Keep these provider or model keys and combine all remaining series as Other. */ rankedKeys?: string[];
 }
 export interface UsageLedgerBreakdownRequest extends UsageLedgerQueryParams {
   /** Dimension whose groups are ordered by descending known tokens. */ dimension: 'provider'|'model'|'project';
@@ -906,7 +921,7 @@ export interface UsageLedgerSettingsUpdate extends UsageLedgerStartRequest {
   /** Existing global settings revision for optimistic concurrency. */ expectedRevision: number;
 }
 export interface UsageLedgerRequestMap {
-  'usage.ledger.summary': UsageLedgerQueryParams;
+  'usage.ledger.summary': UsageLedgerSummaryRequest;
   'usage.ledger.series': UsageLedgerSeriesRequest;
   'usage.ledger.breakdown': UsageLedgerBreakdownRequest;
   'usage.ledger.sessions': UsageLedgerSessionsRequest;
@@ -1582,8 +1597,10 @@ export function validateRequest(method:unknown,params:unknown):asserts method is
   if(filters.scope!==undefined&&!['all','threadterm','outside'].includes(String(filters.scope))) throw new Error('Invalid usage scope');
   if(filters.includeOutside!==undefined&&typeof filters.includeOutside!=='boolean') throw new Error('Invalid usage scope');
   if(filters.enabledProviders!==undefined&&(!Array.isArray(filters.enabledProviders)||filters.enabledProviders.length>128||filters.enabledProviders.some(value=>typeof value!=='string'||!value||value.length>64))) throw new Error('Invalid usage providers');
+  if(m==='usage.ledger.summary'&&ledger.includeTrendRanks!==undefined&&typeof ledger.includeTrendRanks!=='boolean') throw new Error('Invalid usage trend ranks');
   if(m==='usage.ledger.series'&&ledger.granularity!==undefined&&!['day','week','month'].includes(String(ledger.granularity))) throw new Error('Invalid usage granularity');
   if(m==='usage.ledger.series'&&ledger.stack!==undefined&&!['provider','model','tokens'].includes(String(ledger.stack))) throw new Error('Invalid usage stack');
+  if(m==='usage.ledger.series'&&ledger.rankedKeys!==undefined&&(ledger.stack==='tokens'||!Array.isArray(ledger.rankedKeys)||ledger.rankedKeys.length>7||ledger.rankedKeys.some(key=>typeof key!=='string'||key==='__other__'))) throw new Error('Invalid usage ranked keys');
   if((m==='usage.ledger.series'||m==='usage.ledger.session')&&ledger.weekStart!==undefined&&!['auto','monday','sunday'].includes(String(ledger.weekStart))) throw new Error('Invalid usage week start');
   if(m==='usage.ledger.breakdown'&&!['provider','model','project'].includes(String(ledger.dimension))) throw new Error('Invalid usage breakdown');
   if(m==='usage.ledger.sessions') {

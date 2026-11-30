@@ -366,6 +366,36 @@
         "sessionsWithoutUsage": {
           "type": "number",
           "description": "Sessions matching scope that have no selected usage facts."
+        },
+        "trendRanks": {
+          "type": "object",
+          "properties": {
+            "hasFacts": {
+              "type": "boolean",
+              "description": "Whether any request facts exist across ledger scopes."
+            },
+            "provider": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "At most seven provider IDs, ranked by total tokens."
+            },
+            "model": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "At most seven model IDs, ranked by total tokens."
+            }
+          },
+          "required": [
+            "hasFacts",
+            "provider",
+            "model"
+          ],
+          "additionalProperties": false,
+          "description": "All-time trend colour ranks, present when requested."
         }
       },
       "required": [
@@ -1476,6 +1506,26 @@
             "null"
           ]
         },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "threadterm",
+            "outside"
+          ],
+          "description": "Ownership and linked ThreadTerm session, when available."
+        },
+        "threadtermSessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionTitle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "freshInput": {
           "type": [
             "number",
@@ -1656,6 +1706,13 @@
             }
           ],
           "description": "Process-local worker state, or null before any job starts."
+        },
+        "lastCompletedSync": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Last completed history sync, or null before the first completion."
         }
       },
       "required": [
@@ -1675,6 +1732,10 @@
         "root": {
           "type": "string",
           "description": "Provider root only; never a transcript child path."
+        },
+        "found": {
+          "type": "boolean",
+          "description": "Whether a configured source exists locally, independent of read settings."
         },
         "status": {
           "type": "string",

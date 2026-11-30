@@ -518,11 +518,10 @@
       "additionalProperties": false
     },
     "RequestParams<\"usage.ledger.summary\">": {
-      "$ref": "#/definitions/UsageLedgerQueryParams"
+      "$ref": "#/definitions/UsageLedgerSummaryRequest"
     },
-    "UsageLedgerQueryParams": {
+    "UsageLedgerSummaryRequest": {
       "type": "object",
-      "additionalProperties": false,
       "properties": {
         "filters": {
           "$ref": "#/definitions/UsageLedgerFilters",
@@ -566,8 +565,13 @@
             "type": "string"
           },
           "description": "Explicit native-history provider selection; ThreadTerm live facts remain available for excluded providers."
+        },
+        "includeTrendRanks": {
+          "type": "boolean",
+          "description": "Include the unfiltered all-time provider and model trend ranks."
         }
-      }
+      },
+      "additionalProperties": false
     },
     "UsageLedgerFilters": {
       "type": "object",
@@ -683,6 +687,13 @@
         "weekStart": {
           "$ref": "#/definitions/UsageLedgerWeekStart",
           "description": "Overrides the saved week-boundary preference for this query."
+        },
+        "rankedKeys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Keep these provider or model keys and combine all remaining series as Other."
         }
       },
       "additionalProperties": false

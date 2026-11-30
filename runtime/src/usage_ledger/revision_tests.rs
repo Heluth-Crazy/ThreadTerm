@@ -1,4 +1,4 @@
-use super::{facts::Fact, ledger_db, queries, store};
+use super::{facts::Fact, ledger_db, queries, scanner, store};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::{path::Path, sync::atomic::AtomicBool};
@@ -87,6 +87,72 @@ fn session_ids(value: &Value) -> Vec<String> {
         .iter()
         .map(|item| item["nativeSessionId"].as_str().unwrap().to_owned())
         .collect()
+}
+
+#[test]
+fn trend_ranks_ignore_range_and_preserve_visible_stack_totals() {
+    let (_dir, conn) = scratch();
+    let filters = json!({"from":"2026-10-01","to":"2026-10-02"});
+    let get_ranks = || query(&conn, "usage.ledger.summary",
+        json!({"filters":filters,"includeTrendRanks":true}));
+    assert_eq!(get_ranks()["trendRanks"]["hasFacts"], false);
+    for index in 0..9 {
+        let provider = format!("tool-{index}");
+        let model = format!("model-{index}");
+        let history = fact(&provider, "a", &format!("past-{index}"),
+            "2026-09-01T12:00:00Z", &model, 1000 - index * 100, "native:history");
+        let recent = fact(&provider, "b", &format!("recent-{index}"),
+            "2026-10-01T12:00:00Z", &model, 1 + index, "native:recent");
+        store::upsert_facts(&conn, &[history, recent]).unwrap();
+    }
+    let ranks = get_ranks();
+    assert_eq!(ranks["trendRanks"]["hasFacts"], true);
+    for (stack, prefix) in [("provider", "tool"), ("model", "model")] {
+        let keys = &ranks["trendRanks"][stack];
+        assert_eq!(keys, &json!((0..7).map(|index| format!("{prefix}-{index}")).collect::<Vec<_>>()));
+        let series = query(&conn, "usage.ledger.series",
+            json!({"filters":filters,"stack":stack,"rankedKeys":keys}));
+        let point = series_point(&series, "2026-10-01");
+        let segments = point["values"].as_array().unwrap();
+        assert_eq!(segments.len(), 8);
+        let other = segments.iter().find(|part| part["key"] == "__other__").unwrap();
+        assert_eq!(other["tokens"], 17);
+        assert_eq!(other["requests"], 2);
+        assert_eq!(total(point), segments.iter().map(|part| part["tokens"].as_i64().unwrap()).sum::<i64>());
+    }
+}
+
+#[test]
+fn request_page_includes_the_linked_threadterm_session() {
+    let (_dir, conn) = scratch();
+    threadterm_session(&conn, "link-target", "codex", "native-linked");
+    let mut linked = fact("codex", "native-linked", "linked", "2026-10-01T12:00:00Z",
+        "example", 10, "live:usage-record");
+    linked.threadterm_session_id = Some("link-target".into());
+    let outside = fact("codex", "native-outside", "outside", "2026-10-01T11:00:00Z",
+        "example", 5, "native:fixture");
+    store::upsert_facts(&conn, &[linked, outside]).unwrap();
+    let page = query(&conn, "usage.ledger.requests", json!({}));
+    assert_eq!(page["items"][0]["scope"], "threadterm");
+    assert_eq!(page["items"][0]["threadtermSessionId"], "link-target");
+    assert_eq!(page["items"][0]["sessionTitle"], "Fixture link-target");
+    assert_eq!(page["items"][1]["scope"], "outside");
+    assert!(page["items"][1]["threadtermSessionId"].is_null());
+}
+
+#[test]
+fn source_reads_from_an_interrupted_first_sync_do_not_set_last_completion() {
+    let (_dir, conn) = scratch();
+    scanner::preserve_last_sync(&conn).unwrap();
+    let stamp = "2026-10-01T12:00:00Z";
+    conn.execute(
+        "INSERT INTO usage_scan_providers(provider,root,status,stats,last_read)
+         VALUES('codex','fixture','ready','{}',?)",
+        [stamp],
+    ).unwrap();
+    assert!(scanner::sources(&conn).unwrap()["lastCompletedSync"].is_null());
+    scanner::complete_sync(&conn, stamp).unwrap();
+    assert_eq!(scanner::sources(&conn).unwrap()["lastCompletedSync"], stamp);
 }
 
 #[test]

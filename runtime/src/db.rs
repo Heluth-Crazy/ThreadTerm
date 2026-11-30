@@ -1672,7 +1672,10 @@ impl Database {
         self.transaction(|tx| {
             for item in &items {
                 let changed=tx.execute("INSERT OR IGNORE INTO chat_items(id,session_id,turn_id,kind,data,created_at) VALUES (?,?,?,'message',?,?)",params![item.id,id,item.turn_id,serde_json::to_string(&item)?,item.created_at])?;
-                if changed>0 {emit(tx,"chat.item",json!({"sessionId":id,"item":item}))?;}
+                if changed>0 {
+                    crate::usage_ledger::quota_snapshots::record_item(tx, id, item)?;
+                    emit(tx,"chat.item",json!({"sessionId":id,"item":item}))?;
+                }
             }
             Ok(())
         })
@@ -1702,6 +1705,7 @@ impl Database {
                     "INSERT INTO chat_items(id,session_id,turn_id,kind,data,created_at) VALUES (?,?,?,'message',?,?)",
                     params![item.id, session.id, item.turn_id, serde_json::to_string(&item)?, item.created_at],
                 )?;
+                crate::usage_ledger::quota_snapshots::record_item(tx, &session.id, item)?;
                 emit(tx,"chat.item",json!({"sessionId":session.id,"item":item}))?;
             }
             complete(tx,request.operation_id,"history.import",&session)?;

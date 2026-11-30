@@ -1410,7 +1410,45 @@ pub fn sources(conn: &Connection) -> Result<Value> {
             "stats":serde_json::from_str::<Value>(&stats)?,"missingSources":missing_sources,
             "bucketsReported": super::discovery::buckets_reported(&provider)}));
     }
-    Ok(json!({"providers":providers,"parserVersion":PARSER_VERSION}))
+    Ok(json!({"providers":providers,"parserVersion":PARSER_VERSION,
+        "lastCompletedSync":last_completed_sync(conn)?}))
+}
+
+const LAST_COMPLETED_SYNC: &str = "last-completed-sync";
+
+fn last_completed_sync(conn: &Connection) -> Result<Option<String>> {
+    let recorded: Option<String> = conn.query_row(
+        "SELECT value FROM usage_ledger_state WHERE key=?",
+        [LAST_COMPLETED_SYNC],
+        |row| row.get(0),
+    ).optional()?;
+    if let Some(recorded) = recorded {
+        return Ok((!recorded.is_empty()).then_some(recorded));
+    }
+    // A legacy database only has per-provider timestamps.
+    Ok(conn.query_row(
+        "SELECT MAX(NULLIF(last_read,'')) FROM usage_scan_providers",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn preserve_last_sync(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO usage_ledger_state(key,value)
+         SELECT ?,COALESCE(MAX(last_read),'') FROM usage_scan_providers",
+        [LAST_COMPLETED_SYNC],
+    )?;
+    Ok(())
+}
+
+pub(super) fn complete_sync(conn: &Connection, timestamp: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO usage_ledger_state(key,value) VALUES(?,?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![LAST_COMPLETED_SYNC, timestamp],
+    )?;
+    Ok(())
 }
 
 pub fn rebuild(conn: &Connection) -> Result<()> {

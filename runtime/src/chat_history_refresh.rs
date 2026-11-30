@@ -391,6 +391,7 @@ pub(crate) fn commit(
             "INSERT INTO chat_items(id,session_id,turn_id,kind,data,created_at,timeline_seq) VALUES (?1,?2,?3,'history',?4,?5,?6)",
             params![item.id, session_id, item.turn_id, serde_json::to_string(&item)?, item.created_at, sequence],
         )?;
+        crate::usage_ledger::quota_snapshots::record_item(tx, session_id, &item)?;
     }
     let now = Utc::now().to_rfc3339();
     if changed {

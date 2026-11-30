@@ -1,4 +1,4 @@
-use super::{discovery, facts::Fact, ledger_db, queries, scanner, store, time};
+use super::{discovery, facts::Fact, ledger_db, queries, quota_snapshots, scanner, store, time};
 use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde_json::json;
@@ -164,7 +164,7 @@ fn cache_hit_speed_outliers_request_paging_and_quota_snapshots_are_exact() {
     assert_eq!(filtered["items"].as_array().unwrap().len(), 1);
     assert_eq!(filtered["items"][0]["provider"], "alpha");
 
-    let main = ledger_db::fixture_main(&conn);
+    let mut main = ledger_db::fixture_main(&conn);
     main.execute(
         "INSERT INTO sessions(id,project_id,title,provider,mode,status,created_at,updated_at,followed,read_only)
          VALUES('quota',NULL,'Quota','codex','chat','idle','2026-10-03T00:00:00Z','2026-10-03T00:00:00Z',0,0)",
@@ -207,6 +207,9 @@ fn cache_hit_speed_outliers_request_paging_and_quota_snapshots_are_exact() {
         [json!({"parts":[{"type":"text","data":{"kind":"plan","rows":[{"label":"Weekly limit","percent":60,"resetAt":"2026-10-07T10:00:00Z"}]}}]}).to_string()],
     )
     .unwrap();
+    let transaction = main.transaction().unwrap();
+    quota_snapshots::backfill(&transaction).unwrap();
+    transaction.commit().unwrap();
     drop(main);
     let quota = queries::query(&conn, "usage.ledger.quotas", &json!({})).unwrap();
     assert_eq!(quota["agents"][0]["provider"], "codex");
