@@ -18,6 +18,10 @@ use threadterm_mac as mac;
 
 use crate::{MONO_FONT, palette::Palette};
 
+use super::generated_ui::InsertText;
+
+mod extras;
+mod extras_renderer;
 mod pictures;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,13 +31,13 @@ pub(crate) enum Surface {
 }
 
 pub(super) fn parse_extensions(fold_json: bool, surface: Surface) -> MarkdownExtensions {
-    let extensions = MarkdownExtensions::default()
+    let extensions = extras::parsers(MarkdownExtensions::default()
         .parser_revision(u64::from(fold_json) | (u64::from(surface == Surface::Group) << 1))
         .soft_line_breaks()
         .decimal_lists()
         .html_details()
         .image_node(move |image| (surface == Surface::Conversation).then(|| pictures::parse(image)))
-        .block_parser(move |node, context| parse_fold(node, context, fold_json));
+        .block_parser(move |node, context| parse_fold(node, context, fold_json)));
     if surface == Surface::Conversation {
         extensions.text_links(file_links)
     } else {
@@ -105,7 +109,18 @@ pub(crate) fn view(
     surface: Surface,
     navigate: Option<Navigation>,
 ) -> TextView {
-    configure(TextView::new(state), p, zh, true, surface, navigate)
+    view_with_insert(state, p, zh, surface, navigate, None)
+}
+
+pub(super) fn view_with_insert(
+    state: &Entity<TextViewState>,
+    p: Palette,
+    zh: bool,
+    surface: Surface,
+    navigate: Option<Navigation>,
+    insert: Option<InsertText>,
+) -> TextView {
+    configure(TextView::new(state), p, zh, true, surface, navigate, insert)
 }
 
 pub(super) fn transient(
@@ -114,6 +129,7 @@ pub(super) fn transient(
     p: Palette,
     zh: bool,
     navigate: Option<Navigation>,
+    insert: Option<InsertText>,
 ) -> TextView {
     configure(
         TextView::markdown(id, text),
@@ -122,6 +138,7 @@ pub(super) fn transient(
         true,
         Surface::Conversation,
         navigate,
+        insert,
     )
 }
 
@@ -132,6 +149,7 @@ fn configure(
     fold_json: bool,
     surface: Surface,
     navigate: Option<Navigation>,
+    insert: Option<InsertText>,
 ) -> TextView {
     let tokens = p.into();
     let style = TextViewStyle::default()
@@ -176,6 +194,7 @@ fn configure(
         )
         .with_table_cell(StyleRefinement::default().px(px(8.)).py(px(5.)));
     let fold_navigation = navigate.clone();
+    let fold_insert = insert.clone();
     let extensions = parse_extensions(fold_json, surface)
         .code_action_header()
         .language_highlighter("diff", diff_highlighter(p))
@@ -184,8 +203,9 @@ fn configure(
             pictures::render(node, tokens, zh, window, cx)
         })
         .block_renderer("chat-fold", move |node, window, cx| {
-            render_fold(node, p, zh, surface, fold_navigation.clone(), window, cx)
+            render_fold(node, p, zh, surface, fold_navigation.clone(), fold_insert.clone(), window, cx)
         });
+    let extensions = extras::renderers(extensions, p, zh, insert);
 
     view.selectable(true)
         .style(style)
@@ -376,6 +396,7 @@ fn render_fold(
     zh: bool,
     surface: Surface,
     navigate: Option<Navigation>,
+    insert: Option<InsertText>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -426,6 +447,7 @@ fn render_fold(
                     true,
                     surface,
                     navigate,
+                    insert,
                 ),
                 Fold::Json { .. } => configure(
                     TextView::markdown(id, node.as_markdown().to_owned()),
@@ -434,6 +456,7 @@ fn render_fold(
                     false,
                     surface,
                     navigate,
+                    insert,
                 ),
             };
             this.child(div().min_w_0().px(px(8.)).pb(px(6.)).child(body))

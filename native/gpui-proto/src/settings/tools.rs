@@ -265,6 +265,38 @@ impl Dialog {
                     )),
             )
         }
+        // Generated UI is deliberately opt-in. Unlike the existing tools it
+        // lives in the runtime's nested chatTools object, so keep the patch
+        // nested as well instead of using the legacy dotted-key convention.
+        let generated_ui = settings
+            .extra
+            .get("chatTools")
+            .and_then(Value::as_object)
+            .and_then(|tools| tools.get("generatedUi"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let generated_name = tr(zh, "生成式界面", "Generated UI");
+        chat = chat.child(mac::inset_separator(p.into())).child(
+            row()
+                .min_h(px(42.))
+                .child(labels(
+                    generated_name,
+                    tr(
+                        zh,
+                        "让后续对话生成卡片和图表。已有内容始终可以显示。",
+                        "Enable cards and charts in future chats. Existing blocks always render.",
+                    ),
+                    p,
+                ))
+                .child(self.settings_toggle(
+                    "generated-ui-switch",
+                    generated_name,
+                    generated_ui,
+                    json!({"chatTools":{"generatedUi":!generated_ui}}),
+                    true,
+                    cx,
+                )),
+        );
         let chat = self.indexed_card("settings-tools", chat);
 
         let selected = projects
