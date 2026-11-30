@@ -12,6 +12,27 @@ use gpui_kit::*;
 
 use crate::palette::Palette;
 
+pub(crate) fn usage_provider_name(id: &str) -> &str {
+    match id {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "grok" => "Grok Build",
+        "kimi" => "Kimi Code",
+        "opencode" => "OpenCode",
+        "pi" => "Pi",
+        "gemini" => "Gemini CLI",
+        "copilot" => "GitHub Copilot CLI",
+        "agy" => "Antigravity",
+        "omp" => "Oh My Pi",
+        "zcode" => "ZCode",
+        "dsh" => "DeepSeek Harness",
+        "codebuddy" => "CodeBuddy",
+        "workbuddy" => "WorkBuddy",
+        "mcode" => "MiniMax Code",
+        _ => id,
+    }
+}
+
 struct Brand {
     /// The fill, top to bottom; Codex has a middle stop.
     fill: (u32, Option<(u32, f32)>, u32),
@@ -68,7 +89,24 @@ pub fn tile(provider: &str, size: f32, p: &Palette) -> Div {
                 ]
             }))
             .into_any_element(),
-        None => svg().path("tiles/shell-0.svg").size(px(mark_size)).text_color(p.shell_ink).into_any_element(),
+        None => {
+            let glyph = match name.as_str() {
+                "copilot" => Some("messages-square"),
+                "agy" => Some("sparkles"),
+                "omp" => Some("git-branch"),
+                "zcode" => Some("square-pen"),
+                "dsh" => Some("layers"),
+                "codebuddy" => Some("message-square"),
+                "workbuddy" => Some("users"),
+                "mcode" => Some("target"),
+                _ => None,
+            };
+            if let Some(glyph) = glyph {
+                crate::icon(glyph, mark_size, p.shell_ink).into_any_element()
+            } else {
+                svg().path("tiles/shell-0.svg").size(px(mark_size)).text_color(p.shell_ink).into_any_element()
+            }
+        }
     };
     let layer = || div().absolute().left_0().right_0();
     div()

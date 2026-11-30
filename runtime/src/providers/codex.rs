@@ -2302,6 +2302,8 @@ struct CodexStatusState {
     /// Whether a rate-limit read or native update has completed. An empty
     /// rate-limit list before this flips is still loading, not unavailable.
     rate_limits_loaded: bool,
+    /// When the app-server supplied the retained official rate-limit snapshot.
+    rate_limits_observed_at: Option<String>,
     rate_limits_error: Option<String>,
 }
 
@@ -2908,6 +2910,7 @@ fn codex_status_report(
         warning_parts.push("a usage limit is nearly exhausted");
     }
     let mut report = json!({
+        "observedAt":status.and_then(|state| state.rate_limits_observed_at.as_deref()),
         "cliVersion":cli_version,
         "usageUrl":"https://chatgpt.com/codex/settings/usage",
         "model":model,
@@ -3237,6 +3240,9 @@ fn merge_status_runtime_data(target: &mut CodexStatusState, prior: &CodexStatusS
     }
     target.account_loaded |= prior.account_loaded;
     target.rate_limits_loaded |= prior.rate_limits_loaded;
+    if target.rate_limits_observed_at.is_none() {
+        target.rate_limits_observed_at = prior.rate_limits_observed_at.clone();
+    }
     if target.account_error.is_none() {
         target.account_error = prior.account_error.clone();
     }
@@ -3402,6 +3408,7 @@ fn schedule_codex_status_reads(
                     if let Ok(mut state) = rate_ui.lock() {
                         merge_json_values(&mut state.status.rate_limits, &response);
                         state.status.rate_limits_loaded = true;
+                        state.status.rate_limits_observed_at = Some(Utc::now().to_rfc3339());
                         state.status.rate_limits_error = None;
                     }
                     if let Some(update) = rate_update.as_ref() {
@@ -4793,6 +4800,7 @@ fn emit_codex_message(
             if let Ok(mut state) = ui.lock() {
                 merge_json_values(&mut state.status.rate_limits, &params);
                 state.status.rate_limits_loaded = true;
+                state.status.rate_limits_observed_at = Some(Utc::now().to_rfc3339());
                 state.status.rate_limits_error = None;
             }
         }

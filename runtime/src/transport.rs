@@ -324,7 +324,8 @@ fn request_lane(method: &str) -> Lane {
         | "quickLaunch.list" | "quickLaunch.setup.read" | "quickLaunch.setup.status"
         | "data.status" | "data.relocation.status" | "device.list" | "device.status"
         | "usage.ledger.summary" | "usage.ledger.series" | "usage.ledger.breakdown" | "usage.ledger.sessions"
-        | "usage.ledger.session" | "usage.ledger.sources" | "usage.ledger.settings"
+        | "usage.ledger.session" | "usage.ledger.requests" | "usage.ledger.quotas"
+        | "usage.ledger.sources" | "usage.ledger.settings"
         | "filesystem.image" | "filesystem.preview.read" | "attachment.read" | "filesystem.resolve"
         | "runtime.health" | "terminal.host" | "browser.approval.read" => Lane::Concurrent,
         "chat.connect" | "session.resume" => Lane::Connect,
@@ -1702,7 +1703,8 @@ mod decoder_tests {
             "chat.subagent.read", "chat.backgroundTasks.list", "agentReview.list", "reviewDrafts.list",
             "session.documents.list", "session.config.read", "session.retry.read", "quickLaunch.list",
             "quickLaunch.setup.read", "quickLaunch.setup.status", "data.status", "data.relocation.status",
-            "device.list", "device.status", "usage.ledger.summary", "usage.ledger.settings",
+            "device.list", "device.status", "usage.ledger.summary", "usage.ledger.requests",
+            "usage.ledger.quotas", "usage.ledger.settings",
             "filesystem.image", "filesystem.preview.read", "attachment.read", "filesystem.resolve",
             "runtime.health", "terminal.host", "browser.approval.read",
         ] {

@@ -1,7 +1,7 @@
 //! Offline API-equivalent price estimates for normalized usage facts.
 //!
-//! The bundled catalog is generated from LiteLLM's public MIT-licensed model
-//! price data. It never performs network I/O at runtime. A missing rate leaves
+//! The bundled catalog uses LiteLLM's MIT-licensed price data and supplemental
+//! entries with links to their price sources. It is offline. A missing rate leaves
 //! the request unpriced so callers can report coverage rather than a $0 cost.
 
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use super::facts::Fact;
 
 const SNAPSHOT: &str = include_str!("prices.snapshot.json");
-const ALIAS_NORMALIZATION_VERSION: &str = "alias-normalization-v3";
+const ALIAS_NORMALIZATION_VERSION: &str = "alias-normalization-v4";
 
 /// Stable input to the ledger's pricing revision. A snapshot or safe alias
 /// normalization change must reprice existing facts even when user overrides
@@ -63,6 +63,7 @@ struct Rates {
     cache_read: Option<f64>,
     cache_write5m: Option<f64>,
     cache_write1h: Option<f64>,
+    cache_write_unknown: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,12 +84,6 @@ fn snapshot() -> Option<&'static Snapshot> {
 /// reported bucket has no usable rate. Null buckets are not silently converted
 /// to zero; they remain outside priced-token coverage in the caller's totals.
 pub fn estimate(fact: &Fact, overrides: &Value) -> Option<f64> {
-    // Legacy Claude writes can report a cache creation total but omit the TTL.
-    // It is counted in token totals, but choosing either cache-write rate would
-    // turn an unknown rate into a misleading API-equivalent amount.
-    if fact.buckets.cache_write_unknown.unwrap_or(0) > 0 {
-        return None;
-    }
     let model = fact.model.as_deref()?;
     let override_rates = override_rates(overrides, &fact.provider, model);
     let price = snapshot().and_then(|catalog| find_model(catalog, &fact.provider, model));
@@ -193,6 +188,13 @@ fn model_candidates(provider: &str, model: &str) -> Vec<String> {
     if let Some(kimi) = kimi_code_alias(model) {
         candidates.push(kimi);
     }
+    if matches!(provider, "dsh" | "mcode") {
+        // These journals prefix the model with the named routing profile.
+        // Keep the native spelling in the ledger and use the suffix for prices.
+        if let Some((_, model)) = model.split_once(':') {
+            candidates.push(normalize_exact(model));
+        }
+    }
     // Do not drop `-fast` or service-tier suffixes. An unlisted variant can
     // carry a premium, so it is intentionally unpriced rather than mapped to
     // a possibly cheaper base model.
@@ -280,6 +282,7 @@ fn prompt_tokens(fact: &Fact) -> Option<i64> {
         fact.buckets.cache_read,
         fact.buckets.cache_write5m,
         fact.buckets.cache_write1h,
+        fact.buckets.cache_write_unknown,
     ]
     .into_iter()
     .try_fold(0_i64, |sum, value| sum.checked_add(value.unwrap_or(0)))
@@ -292,6 +295,7 @@ fn merge_rates(mut base: Rates, overlay: &Rates) -> Rates {
         (&mut base.cache_read, overlay.cache_read),
         (&mut base.cache_write5m, overlay.cache_write5m),
         (&mut base.cache_write1h, overlay.cache_write1h),
+        (&mut base.cache_write_unknown, overlay.cache_write_unknown),
     ] {
         if override_rate.is_some() {
             *base_rate = override_rate;
@@ -320,6 +324,9 @@ fn override_rates(overrides: &Value, provider: &str, model: &str) -> Option<Rate
         cache_read: rate(&["cacheRead", "cacheReadPerMillion"]),
         cache_write5m: rate(&["cacheWrite5m", "cacheWrite5mPerMillion"]),
         cache_write1h: rate(&["cacheWrite1h", "cacheWrite1hPerMillion"]),
+        // Unknown TTL is priceable only where a published model rate applies
+        // to every cache write, regardless of duration.
+        cache_write_unknown: None,
     })
 }
 
@@ -329,6 +336,7 @@ fn estimate_with_rates(fact: &Fact, rates: &Rates) -> Option<f64> {
         (fact.buckets.cache_read, rates.cache_read),
         (fact.buckets.cache_write5m, rates.cache_write5m),
         (fact.buckets.cache_write1h, rates.cache_write1h),
+        (fact.buckets.cache_write_unknown, rates.cache_write_unknown),
         (fact.buckets.output, rates.output),
     ];
     dimensions
@@ -344,6 +352,24 @@ fn estimate_with_rates(fact: &Fact, rates: &Rates) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sourced_rates_cover_gateway_aliases_and_uniform_cache_writes() {
+        assert_eq!(
+            catalog_model_id("dsh", "global:deepseek-v4.1-flash").as_deref(),
+            Some("deepseek-v4.1-flash"),
+        );
+        let mut fact = Fact::new("mcode", "session", "request", "2026-11-30T00:00:00Z");
+        fact.model = Some("MiniMax-M2.7".into());
+        fact.buckets.input = Some(1000);
+        fact.buckets.cache_read = Some(1000);
+        fact.buckets.cache_write_unknown = Some(1000);
+        fact.buckets.output = Some(1000);
+        let cost = estimate(&fact, &Value::Null).unwrap();
+        assert!((cost - 0.001935).abs() < 1e-12);
+        fact.model = Some("unlisted-model".into());
+        assert_eq!(estimate(&fact, &Value::Null), None);
+    }
     use crate::usage_ledger::facts::Buckets;
 
     #[test]
@@ -544,6 +570,7 @@ mod tests {
             cache_read: Some(2.0),
             cache_write5m: Some(3.0),
             cache_write1h: Some(4.0),
+            cache_write_unknown: None,
             output: Some(5.0),
         };
         assert_eq!(

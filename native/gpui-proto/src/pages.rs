@@ -65,12 +65,14 @@ pub(crate) fn labels(title: &str, detail: Option<&str>, p: Palette) -> Div {
 mod catalogue;
 mod history;
 mod inbox;
+mod usage;
 
 pub(crate) use catalogue::TerminalsPage;
 pub(crate) use inbox::{
     InboxPage, InboxReceipts, SupervisionMonitor, inbox_label, page_snapshot, session_time,
     sync_supervision,
 };
+pub(crate) use usage::UsagePage;
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

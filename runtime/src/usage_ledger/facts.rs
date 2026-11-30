@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PARSER_VERSION: u32 = 3;
+pub const PARSER_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -11,7 +11,7 @@ pub struct Buckets {
     pub cache_write5m: Option<i64>,
     pub cache_write1h: Option<i64>,
     /// Exact cache writes where the native format does not report a TTL.
-    /// They remain token coverage but are deliberately not priceable.
+    /// These are priceable only when the model publishes a single write rate.
     pub cache_write_unknown: Option<i64>,
     pub output: Option<i64>,
     pub reasoning: Option<i64>,
@@ -138,7 +138,7 @@ pub fn timestamp(value: &Value) -> Option<String> {
         });
     }
     let n = value.as_i64()?;
-    let millis = if n.abs() < 100_000_000_000 {
+    let millis = if n.unsigned_abs() < 100_000_000_000 {
         n.checked_mul(1000)?
     } else {
         n

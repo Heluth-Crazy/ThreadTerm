@@ -678,7 +678,7 @@
         },
         "stack": {
           "$ref": "#/definitions/UsageLedgerStack",
-          "description": "Provider or disjoint-token stacks; default provider."
+          "description": "Provider, model, or disjoint-token stacks; default provider."
         },
         "weekStart": {
           "$ref": "#/definitions/UsageLedgerWeekStart",
@@ -699,6 +699,7 @@
       "type": "string",
       "enum": [
         "provider",
+        "model",
         "tokens"
       ]
     },
@@ -915,6 +916,71 @@
         "nativeSessionId"
       ],
       "additionalProperties": false
+    },
+    "RequestParams<\"usage.ledger.requests\">": {
+      "$ref": "#/definitions/UsageLedgerRequestsRequest"
+    },
+    "UsageLedgerRequestsRequest": {
+      "type": "object",
+      "properties": {
+        "filters": {
+          "$ref": "#/definitions/UsageLedgerFilters",
+          "description": "Nested filters take precedence over the optional root-level filters."
+        },
+        "from": {
+          "type": "string",
+          "description": "Inclusive local day (YYYY-MM-DD)."
+        },
+        "to": {
+          "type": "string",
+          "description": "Exclusive local day (YYYY-MM-DD)."
+        },
+        "scope": {
+          "$ref": "#/definitions/UsageLedgerScope",
+          "description": "ThreadTerm/native ownership scope."
+        },
+        "projectId": {
+          "type": "string",
+          "description": "ThreadTerm project identifier filter."
+        },
+        "provider": {
+          "type": "string",
+          "description": "Provider identifier filter."
+        },
+        "model": {
+          "type": "string",
+          "description": "Recorded model identifier filter."
+        },
+        "nativeSessionId": {
+          "type": "string",
+          "description": "Exact native coordinate, normally used by session detail."
+        },
+        "includeOutside": {
+          "type": "boolean",
+          "description": "False selects ThreadTerm live facts only, even when scope requests outside history."
+        },
+        "enabledProviders": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Explicit native-history provider selection; ThreadTerm live facts remain available for excluded providers."
+        },
+        "limit": {
+          "type": "number"
+        },
+        "cursor": {
+          "type": "string",
+          "description": "Opaque cursor returned by the preceding page."
+        }
+      },
+      "additionalProperties": false
+    },
+    "RequestParams<\"usage.ledger.quotas\">": {
+      "type": "object",
+      "additionalProperties": {
+        "not": {}
+      }
     },
     "RequestParams<\"usage.ledger.sources\">": {
       "type": "object",
@@ -7730,6 +7796,58 @@
         },
         "params": {
           "$ref": "#/definitions/RequestParams%3C%22usage.ledger.session%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "usage.ledger.requests"
+        },
+        "params": {
+          "$ref": "#/definitions/RequestParams%3C%22usage.ledger.requests%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "usage.ledger.quotas"
+        },
+        "params": {
+          "$ref": "#/definitions/RequestParams%3C%22usage.ledger.quotas%22%3E"
         }
       },
       "required": [

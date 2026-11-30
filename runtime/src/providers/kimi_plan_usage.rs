@@ -584,6 +584,8 @@ fn format_block(payload: &Value, now: u64) -> Option<PlanUsage> {
     }
     let data = json!({
         "kind": "plan",
+        "observedAt": chrono::DateTime::<chrono::Utc>::from_timestamp(now as i64, 0)
+            .map(|value| value.to_rfc3339()),
         "rows": rows
             .iter()
             .zip(&hints)
@@ -592,6 +594,9 @@ fn format_block(payload: &Value, now: u64) -> Option<PlanUsage> {
                 "percent": usage_percent(row),
                 "ratio": used_ratio(row),
                 "reset": hint,
+                "resetAt": row.reset_at,
+                "used": row.used,
+                "limit": row.limit,
             }))
             .collect::<Vec<_>>(),
         "extra": extra_detail

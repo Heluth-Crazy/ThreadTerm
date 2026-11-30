@@ -89,7 +89,7 @@ impl TerminalHost for TermHost {
 }
 use crate::desktop::{self, DesktopEvent};
 use crate::new_session::NewSession;
-use crate::pages::{InboxPage, TerminalsPage};
+use crate::pages::{InboxPage, TerminalsPage, UsagePage};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
@@ -97,6 +97,7 @@ pub enum Page {
     Session,
     Inbox,
     Terminals,
+    Usage,
 }
 use crate::palette::Palette;
 use crate::sidebar::{self, ProjectRow, Row};
@@ -183,6 +184,8 @@ pub struct Shell {
     settings_dialog: Option<Entity<crate::settings::Dialog>>,
     inbox_page: Option<Entity<InboxPage>>,
     terminals_page: Option<Entity<TerminalsPage>>,
+    usage_page: Option<Entity<UsagePage>>,
+    usage_project: Option<String>,
     /// A right-click menu (`shell/menus.rs`): a session's, project's or branch's, and where it opened.
     menu: Option<(MenuTarget, threadterm_mac::MenuPosition)>,
     menu_index: Option<usize>, // ux-w1
@@ -443,6 +446,8 @@ impl Shell {
             settings_dialog: None,
             inbox_page: None,
             terminals_page: None,
+            usage_page: None,
+            usage_project: None,
             menu: None,
             menu_index: None, // ux-w1
             menu_scroll: ScrollHandle::new(),
@@ -841,6 +846,7 @@ impl Shell {
             Some("settings") => self.open_settings("appearance", window, cx),
             Some("inbox") => self.show_page(Page::Inbox, window, cx),
             Some("terminals") => self.show_page(Page::Terminals, window, cx),
+            Some("usage") => self.show_page(Page::Usage, window, cx),
             _ => {}
         }
     }
@@ -892,6 +898,9 @@ impl Shell {
                 page.p = p;
                 cx.notify();
             });
+        }
+        if let Some(page) = &self.usage_page {
+            page.update(cx, |page, cx| { page.p = p; cx.notify(); });
         }
     }
 
@@ -962,6 +971,14 @@ impl Shell {
             }
             Page::Inbox if self.inbox_page.is_none() => self.inbox_page = Some(cx.new(|cx| InboxPage::new(store, shell, p, window, cx))), // parity-p4
             Page::Terminals if self.terminals_page.is_none() => self.terminals_page = Some(cx.new(|cx| TerminalsPage::new(store, shell, p, window, cx))), // parity-p4
+            Page::Usage => {
+                let project = self.usage_project.take();
+                if let Some(page) = &self.usage_page {
+                    page.update(cx, |page, cx| page.set_project(project, cx));
+                } else {
+                    self.usage_page = Some(cx.new(|cx| UsagePage::new(store, shell, p, project, window, cx)));
+                }
+            }
             _ => {}
         }
         self.visible_room(None, cx);
@@ -970,6 +987,11 @@ impl Shell {
         self.runs.scope_changed();
         self.page = page;
         cx.notify();
+    }
+
+    pub(crate) fn show_usage_for_project(&mut self, project_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.usage_project = Some(project_id);
+        self.show_page(Page::Usage, window, cx);
     }
 
     /// Where 运行 runs: the open session's project and worktree (or project folder).
@@ -1568,6 +1590,10 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.page != Page::Usage || self.catalogue_scope.is_some() {
+            self.usage_page.take();
+            self.usage_project = None;
+        }
         if self.opened_first
             && let Some(action) = self.machine_action.take()
         {
@@ -1626,6 +1652,7 @@ impl Render for Shell {
                     .map(|room| room.clone().into_any_element()),
                 Page::Inbox => self.inbox_page.clone().map(|v| v.into_any_element()),
                 Page::Terminals => self.terminals_page.clone().map(|v| v.into_any_element()),
+                Page::Usage => self.usage_page.clone().map(|v| v.into_any_element()),
             });
         let terminal = self
             .active
@@ -1634,7 +1661,7 @@ impl Render for Shell {
             .map(|(view, _)| view.clone());
         // 待处理, 所有终端, 设置 and 电脑 replace the session area (`App.tsx` routes): no tabs, tools or side panel.
         let on_session = self.page == Page::Session && self.catalogue_scope.is_none();
-        let catalog_page = matches!(self.page, Page::Inbox | Page::Terminals);
+        let catalog_page = matches!(self.page, Page::Inbox | Page::Terminals | Page::Usage);
         self.begin_terminal_mount_pass();
         if on_session && !self.fullscreen {self.prepare_terminal_drawer(window,cx);}
         let viewport = f32::from(window.viewport_size().width);

@@ -1,12 +1,12 @@
+use super::db_snapshot;
 use crate::usage_ledger::facts::{number, text, timestamp, Buckets, Fact, Parsed, ReaderState};
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::{
     fs,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Debug, Default)]
@@ -74,7 +74,12 @@ fn parse_message(
     {
         return None;
     }
-    let _ = occurred_at; // completed is the provider's final request timestamp.
+    // SQLite `time_created` is the request's durable start coordinate and the
+    // message payload carries its provider completion coordinate.
+    if occurred_at <= completed {
+        fact.started_at = Some(occurred_at);
+        fact.ended_at = Some(completed);
+    }
     Some(fact)
 }
 
@@ -119,74 +124,6 @@ pub fn parse(value: &Value, offset: u64, file_id: &str, state: &mut ReaderState)
     parsed
 }
 
-fn temp_snapshot_path() -> Result<(std::path::PathBuf, std::path::PathBuf)> {
-    let base = std::env::temp_dir().join("threadterm-usage-opencode");
-    fs::create_dir_all(&base)?;
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let dir = base.join(format!("{}-{nonce}", std::process::id()));
-    fs::create_dir(&dir)?;
-    Ok((dir.clone(), dir.join("opencode-snapshot.db")))
-}
-
-fn source_fingerprint(source: &Path) -> Result<Vec<(String, u64, Option<SystemTime>)>> {
-    let mut files = vec![source.to_path_buf()];
-    let wal = source.with_file_name(format!(
-        "{}-wal",
-        source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("opencode.db")
-    ));
-    if wal.is_file() {
-        files.push(wal);
-    }
-    files
-        .into_iter()
-        .map(|path| {
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_symlink() {
-                return Err(anyhow!("opencode source sidecar is a symlink"));
-            }
-            Ok((
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_default()
-                    .to_owned(),
-                metadata.len(),
-                metadata.modified().ok(),
-            ))
-        })
-        .collect()
-}
-
-fn copy_snapshot(source: &Path, snapshot: &Path) -> Result<u64> {
-    // Never let SQLite open the provider copy: even a read-only connection can
-    // create a shared-memory sidecar for a WAL database. Copying the database
-    // and its WAL together preserves SQLite's overlay while confining any SHM
-    // creation and recovery writes to the disposable snapshot directory.
-    let snapshot_wal = snapshot.with_file_name("opencode-snapshot.db-wal");
-    let mut bytes = 0;
-    for _ in 0..2 {
-        let before = source_fingerprint(source)?;
-        bytes += fs::copy(source, snapshot)?;
-        let source_wal = source.with_file_name(format!(
-            "{}-wal",
-            source
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("opencode.db")
-        ));
-        let _ = fs::remove_file(&snapshot_wal);
-        if source_wal.is_file() {
-            bytes += fs::copy(&source_wal, &snapshot_wal)?;
-        }
-        if before == source_fingerprint(source)? {
-            return Ok(bytes);
-        }
-    }
-    Err(anyhow!("opencode source changed during snapshot read"))
-}
-
 /// Reads OpenCode from a temp copy of the database and its WAL overlay. SQLite
 /// never opens the provider database, so it cannot create `-wal`, `-shm`, or
 /// journal files beside the source.
@@ -195,12 +132,8 @@ pub fn read_database(
     emit: &mut dyn FnMut(Fact) -> Result<()>,
     cancelled: &AtomicBool,
 ) -> Result<DatabaseRead> {
-    if !path.is_file() {
-        return Err(anyhow!("OpenCode database is not a file"));
-    }
-    let (dir, snapshot) = temp_snapshot_path()?;
+    let (dir, snapshot, bytes_read) = db_snapshot::snapshot(path, "opencode")?;
     let result = (|| -> Result<DatabaseRead> {
-        let bytes_read = copy_snapshot(path, &snapshot)?;
         let destination = Connection::open(&snapshot)?;
         destination.pragma_update(None, "query_only", "ON")?;
         let mut statement = destination.prepare(

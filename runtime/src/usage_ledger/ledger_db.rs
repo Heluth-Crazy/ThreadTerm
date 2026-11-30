@@ -14,7 +14,7 @@
 
 use super::{live, scanner, store};
 use anyhow::{anyhow, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -24,7 +24,13 @@ use std::{
 pub const LEDGER_FILE: &str = "usage-ledger.sqlite";
 const MAIN_SCHEMA: &str = "tt";
 /// ThreadTerm tables the ledger reads through a temporary view.
-const MAIN_TABLES: [&str; 4] = ["sessions", "projects", "usage_records", "usage_live_events"];
+const MAIN_TABLES: [&str; 5] = [
+    "sessions",
+    "projects",
+    "usage_records",
+    "usage_live_events",
+    "chat_items",
+];
 const LEGACY_STATE_KEY: &str = "ledger-rescan-required";
 
 /// Tables UA1 created inside the main database before the ledger moved to its
@@ -91,11 +97,20 @@ pub fn migrate_legacy_main_tables(conn: &Connection) -> Result<()> {
 
 /// Deliver a committed migration's rescan marker outside the main transaction.
 pub(crate) fn finish_legacy_main_migration(conn: &Connection) -> Result<()> {
-    let pending = conn.query_row("SELECT value FROM metadata WHERE key='schema.usageRescanRequired'", [], |row| row.get::<_, String>(0)).optional()?;
+    let pending = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key='schema.usageRescanRequired'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
     if pending.as_deref() == Some("1") {
         if let Some(main) = conn.path() {
             mark_rescan_required(Path::new(main))?;
-            conn.execute("DELETE FROM metadata WHERE key='schema.usageRescanRequired'", [])?;
+            conn.execute(
+                "DELETE FROM metadata WHERE key='schema.usageRescanRequired'",
+                [],
+            )?;
         }
     }
     Ok(())
@@ -257,7 +272,8 @@ fn open_file(main: &Path, create: bool) -> Result<Connection> {
     if let Ok(mut paths) = MAIN_PATHS.get_or_init(Default::default).lock() {
         paths.insert(path.clone(), absolute(main));
     }
-    if create || schema_version == 0 {
+    if create || schema_version < crate::db::schema::LEDGER_VERSION {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         initialize(&conn)?;
     }
     // Bounded 64 MiB page cache: a sessions page hydrates slices, ranges and
@@ -270,11 +286,13 @@ fn open_file(main: &Path, create: bool) -> Result<Connection> {
 
 /// Ledger schema, owned entirely by the ledger file.
 pub fn initialize(conn: &Connection) -> Result<()> {
-    crate::db::schema::check_reader(conn, crate::db::schema::LEDGER_VERSION)?;
-    scanner::initialize(conn)?;
-    store::initialize(conn)?;
-    live::initialize(conn)?;
-    crate::db::schema::stamp_ledger(conn)?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    crate::db::schema::check_reader(&tx, crate::db::schema::LEDGER_VERSION)?;
+    scanner::initialize(&tx)?;
+    store::initialize(&tx)?;
+    live::initialize(&tx)?;
+    crate::db::schema::stamp_ledger(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -461,7 +479,8 @@ mod tests {
         let conn = open_worker(&main).unwrap();
         crate::usage_ledger::live::import_log(&conn, &AtomicBool::new(false)).unwrap();
         assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM usage_facts", [], |row| row.get::<_, i64>(0))
+            conn.query_row("SELECT COUNT(*) FROM usage_facts", [], |row| row
+                .get::<_, i64>(0))
                 .unwrap(),
             1
         );
@@ -665,6 +684,42 @@ mod tests {
             before,
             "a ledger connection wrote the main database file"
         );
+    }
+
+    #[test]
+    fn first_read_upgrades_a_version_one_sidecar_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (main, probe) = seeded_main(dir.path());
+        {
+            let conn = test_connection(&main).unwrap();
+            let mut fact = crate::usage_ledger::facts::Fact::new(
+                "claude",
+                "old-session",
+                "old-request",
+                "2026-10-03T12:00:00.000Z",
+            );
+            fact.source = "native:old-journal@1".into();
+            fact.buckets.input = Some(1);
+            store::upsert_fact(&conn, &fact).unwrap();
+            conn.execute_batch(
+                "DROP INDEX usage_facts_request_model;
+                 ALTER TABLE usage_daily_cube DROP COLUMN timed_output_tokens;
+                 UPDATE metadata SET value='1' WHERE key IN ('schema.version','schema.minReader');",
+            )
+            .unwrap();
+        }
+        let main_version = data_version(&probe);
+        let ledger = reader(&main).unwrap();
+        let conn = ledger.lock().unwrap();
+        assert_eq!(
+            crate::db::schema::check_reader(&conn, crate::db::schema::LEDGER_VERSION).unwrap(),
+            2
+        );
+        let summary = queries::query(&conn, "usage.ledger.summary", &json!({})).unwrap();
+        let page = queries::query(&conn, "usage.ledger.requests", &json!({})).unwrap();
+        assert_eq!(summary["requests"], 1);
+        assert_eq!(page["items"][0]["id"], "claude:old-request");
+        assert_eq!(data_version(&probe), main_version);
     }
 
     /// The delete-the-ledger-file recovery path also has to stay inside the

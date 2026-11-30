@@ -28,6 +28,27 @@ pub fn initialize(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS usage_live_intervals_day
              ON usage_live_intervals(local_day,start_ms,end_ms);",
     )?;
+    for column in [
+        "timed_output_tokens",
+        "generation_ms",
+        "timed_requests",
+        "speed_outlier_requests",
+    ] {
+        ensure_column(conn, "usage_live_rollups", column)?;
+    }
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str) -> Result<()> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|name| name == column) {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+        ))?;
+    }
     Ok(())
 }
 
@@ -54,7 +75,8 @@ pub fn refresh(conn: &Connection, provider: &str, native_session_id: &str) -> Re
                 CASE WHEN SUM(quality='exact')>0 THEN 'exact'
                      WHEN SUM(quality='derived')>0 THEN 'derived'
                      ELSE 'estimated' END AS quality, MAX(reported_cost) AS reported_cost,
-                MAX(estimated_cost) AS estimated_cost
+                MAX(estimated_cost) AS estimated_cost,
+                MIN(started_at) AS started_at, MAX(ended_at) AS ended_at
             FROM usage_fact_observations observation
             WHERE observation.provider=? AND observation.native_session_id=?
               AND observation.source LIKE 'live:%'
@@ -81,6 +103,7 @@ pub fn refresh(conn: &Connection, provider: &str, native_session_id: &str) -> Re
             reported_cost,estimated_cost,priced_tokens,unpriced_tokens,requests,
             reported_requests,priced_requests,exact_requests,derived_requests,
             estimated_requests,exact_tokens,derived_tokens,estimated_tokens,
+            timed_output_tokens,generation_ms,timed_requests,speed_outlier_requests,
             first_occurred_at,last_occurred_at)
         SELECT f.local_day,f.provider,COALESCE(live.model,''),f.project_id,
             f.native_session_id,COALESCE(f.threadterm_session_id,''),f.scope,
@@ -114,6 +137,20 @@ pub fn refresh(conn: &Connection, provider: &str, native_session_id: &str) -> Re
                 COALESCE(live.input_tokens,0)+COALESCE(live.cache_read_tokens,0)+
                 COALESCE(live.cache_write5m_tokens,0)+COALESCE(live.cache_write1h_tokens,0)+
                 COALESCE(live.cache_write_unknown_tokens,0)+COALESCE(live.output_tokens,0) ELSE 0 END),
+            SUM(CASE WHEN live.output_tokens IS NOT NULL AND live.started_at IS NOT NULL
+                     AND live.ended_at IS NOT NULL AND CAST(ROUND((julianday(live.ended_at)-julianday(live.started_at))*86400000.0) AS INTEGER)>0
+                     AND live.output_tokens*1000.0<=10000.0*CAST(ROUND((julianday(live.ended_at)-julianday(live.started_at))*86400000.0) AS INTEGER)
+                THEN live.output_tokens ELSE 0 END),
+            SUM(CASE WHEN live.output_tokens IS NOT NULL AND live.started_at IS NOT NULL
+                     AND live.ended_at IS NOT NULL AND CAST(ROUND((julianday(live.ended_at)-julianday(live.started_at))*86400000.0) AS INTEGER)>0
+                     AND live.output_tokens*1000.0<=10000.0*CAST(ROUND((julianday(live.ended_at)-julianday(live.started_at))*86400000.0) AS INTEGER)
+                THEN CAST(ROUND((julianday(live.ended_at)-julianday(live.started_at))*86400000.0) AS INTEGER) ELSE 0 END),
+            SUM(live.output_tokens IS NOT NULL AND live.started_at IS NOT NULL
+                AND live.ended_at IS NOT NULL AND CAST(ROUND((julianday(live.ended_at)-julianday(live.started_at))*86400000.0) AS INTEGER)>0
+                AND live.output_tokens*1000.0<=10000.0*CAST(ROUND((julianday(live.ended_at)-julianday(live.started_at))*86400000.0) AS INTEGER)),
+            SUM(live.output_tokens IS NOT NULL AND live.started_at IS NOT NULL
+                AND live.ended_at IS NOT NULL AND CAST(ROUND((julianday(live.ended_at)-julianday(live.started_at))*86400000.0) AS INTEGER)>0
+                AND live.output_tokens*1000.0>10000.0*CAST(ROUND((julianday(live.ended_at)-julianday(live.started_at))*86400000.0) AS INTEGER)),
             MIN(f.occurred_at),MAX(f.occurred_at)
         FROM live
         JOIN usage_facts f ON f.fact_key=live.fact_key
@@ -445,4 +482,3 @@ mod tests {
         );
     }
 }
-

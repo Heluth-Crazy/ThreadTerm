@@ -14,13 +14,68 @@ const MAX_CWD_BYTES: usize = 4096;
 
 pub fn initial_state(provider: &str, path: &Path) -> ReaderState {
     match provider {
+        "agy" => super::readers::agy::initial_state(path),
         "claude" => ReaderState {
             data: json!({"claudeAgentId":path.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("agent-")).and_then(|s|s.strip_suffix(".jsonl")).and_then(|s|bounded(Some(s),MAX_ID_BYTES))}),
             ..Default::default()
         },
         "kimi" => kimi(path),
         "grok" => grok(path),
+        "copilot" => copilot(path),
+        "codebuddy" | "workbuddy" => buddy(path),
+        "dsh" => dsh(path),
         _ => ReaderState::default(),
+    }
+}
+
+fn copilot(path: &Path) -> ReaderState {
+    // ~/.copilot/session-state/<session>/events.jsonl
+    let session = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .and_then(|s| bounded(Some(s), MAX_ID_BYTES));
+    ReaderState {
+        session_id: session.unwrap_or_default(),
+        data: json!({"sourceMetadataVersion":1}),
+        ..Default::default()
+    }
+}
+
+fn buddy(path: &Path) -> ReaderState {
+    let parts = components(path);
+    let subagents = parts.iter().rposition(|part| part == "subagents");
+    let (session, parent) = match subagents {
+        Some(index) => (
+            path.file_stem().and_then(|s| s.to_str()).map(str::to_owned),
+            parts.get(index.saturating_sub(1)).cloned(),
+        ),
+        None => (
+            path.file_stem().and_then(|s| s.to_str()).map(str::to_owned),
+            None,
+        ),
+    };
+    let session = session.and_then(|s| bounded(Some(&s), MAX_ID_BYTES));
+    let parent = parent.and_then(|s| bounded(Some(&s), MAX_ID_BYTES));
+    ReaderState {
+        session_id: session.unwrap_or_default(),
+        parent_session_id: parent,
+        data: json!({"sourceMetadataVersion":1,"buddySubagent":subagents.is_some()}),
+        ..Default::default()
+    }
+}
+
+fn dsh(path: &Path) -> ReaderState {
+    // $DSH_HOME/sessions/<project>/<session>/session.v4.jsonl(.zstd)
+    let session = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .and_then(|s| bounded(Some(s), MAX_ID_BYTES));
+    ReaderState {
+        session_id: session.unwrap_or_default(),
+        data: json!({"sourceMetadataVersion":1}),
+        ..Default::default()
     }
 }
 
@@ -321,5 +376,20 @@ mod tests {
             .data
             .to_string()
             .contains("DISTINCTIVE_PROMPT_DO_NOT_STORE"));
+    }
+
+    #[test]
+    fn buddy_subagent_is_credited_to_its_parent_session() {
+        let path = Path::new("C:/fixture/projects/repo/parent/subagents/child.jsonl");
+        let state = initial_state("codebuddy", path);
+        assert_eq!(state.session_id, "child");
+        assert_eq!(state.parent_session_id.as_deref(), Some("parent"));
+        assert_eq!(state.data["buddySubagent"], true);
+    }
+
+    #[test]
+    fn dsh_metadata_uses_the_session_directory() {
+        let path = Path::new("C:/fixture/sessions/project/session-a/session.v4.jsonl.zstd");
+        assert_eq!(initial_state("dsh", path).session_id, "session-a");
     }
 }

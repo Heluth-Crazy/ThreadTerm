@@ -85,25 +85,37 @@ pub fn dispatch(db: &Arc<Database>, method: &str, params: &Value) -> Result<Opti
                     } else {
                         json!("historyNotReadThreadtermOnly")
                     };
+                    if !enabled {
+                        source["status"] = json!("history_not_read");
+                    }
                 }
                 for root in discovery::roots() {
-                    if known.contains(&root.provider)
-                        || (history_enabled
-                            && setting["value"]["providers"][&root.provider].as_bool()
-                                != Some(false))
-                    {
+                    if known.contains(&root.provider) {
                         continue;
                     }
+                    let enabled = history_enabled
+                        && setting["value"]["providers"][&root.provider].as_bool() != Some(false);
+                    let installed = root
+                        .trees
+                        .iter()
+                        .any(|tree| std::fs::symlink_metadata(tree).is_ok());
+                    let status = if !enabled {
+                        "history_not_read"
+                    } else if installed {
+                        "ready"
+                    } else {
+                        "not_installed"
+                    };
                     providers.push(json!({
                         "provider": root.provider,
                         "root": root.path.to_string_lossy(),
-                        "status": "history_not_read",
+                        "status": status,
                         "missingSources": 0,
-                        "historyReadEnabled": false,
-                        "historyReadLabelKey": "historyNotReadThreadtermOnly",
+                        "historyReadEnabled": enabled,
+                        "historyReadLabelKey": if enabled {Value::Null} else {json!("historyNotReadThreadtermOnly")},
                         "lastRead": Value::Null,
                         "stats": {"filesFound":0,"filesRead":0,"bytesRead":0,"facts":0,"problems":{},"cancelled":false},
-                        "bucketsReported": Vec::<&str>::new(),
+                        "bucketsReported": discovery::buckets_reported(&root.provider),
                     }));
                 }
                 providers.sort_by(|left, right| {
@@ -121,7 +133,9 @@ pub fn dispatch(db: &Arc<Database>, method: &str, params: &Value) -> Result<Opti
         | "usage.ledger.series"
         | "usage.ledger.breakdown"
         | "usage.ledger.sessions"
-        | "usage.ledger.session" => {
+        | "usage.ledger.session"
+        | "usage.ledger.requests"
+        | "usage.ledger.quotas" => {
             let setting = settings(db)?;
             let mut query = params.clone();
             let filter = if query.get("filters").is_some() {
@@ -585,6 +599,3 @@ mod tests {
         assert!(!job.pending_reprice);
     }
 }
-
-
-

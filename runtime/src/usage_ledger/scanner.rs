@@ -20,6 +20,7 @@ use std::{
 };
 
 const MAX_LINE: usize = 8 * 1024 * 1024;
+const MAX_GEMINI_DOCUMENT: u64 = 32 * 1024 * 1024;
 const PREFIX: u64 = 4096;
 const MAX_ZSTD_WINDOW: u64 = 64 * 1024 * 1024;
 
@@ -101,6 +102,8 @@ struct Cursor {
     prefix_hash: String,
     #[serde(default)]
     content_hash: String,
+    #[serde(default)]
+    auxiliary_revision: String,
     parser_version: u32,
     #[serde(default)]
     exhausted: bool,
@@ -524,14 +527,10 @@ pub fn scan(
     #[cfg(test)]
     profile_begin();
     let mut stats = ScanStats::default();
-    if root.provider == "gemini" {
-        problem(&mut stats, "not_supported_yet");
-        save_provider(conn, root, "not_supported_yet", &stats)?;
-        store::force_checkpoint_index_connection(conn)?;
-        #[cfg(test)]
-        profile_print(&root.provider);
-        return Ok(stats);
-    }
+    let mut inputs = ScanInputs {
+        shared_pi_roots: shared_pi_roots(root),
+        agy_summaries: BTreeMap::new(),
+    };
     let mut last_progress = None;
     let mut report = |provider: &str, stats: &ScanStats| {
         let now = std::time::Instant::now();
@@ -570,6 +569,7 @@ pub fn scan(
                 &mut stats,
                 &mut report,
                 &mut seen_sources,
+                &mut inputs,
             ) {
                 if database_busy(&error) {
                     return Err(error);
@@ -620,6 +620,7 @@ pub fn scan(
                             &mut stats,
                             &mut report,
                             &mut seen_sources,
+                            &mut inputs,
                         ) {
                             if database_busy(&error) {
                                 return Err(error);
@@ -652,6 +653,46 @@ pub fn scan(
     #[cfg(test)]
     profile_print(&root.provider);
     Ok(stats)
+}
+
+struct ScanInputs {
+    shared_pi_roots: Vec<std::path::PathBuf>,
+    agy_summaries: BTreeMap<std::path::PathBuf, Option<readers::agy::SummaryIndex>>,
+}
+
+fn shared_pi_roots(root: &Root) -> Vec<std::path::PathBuf> {
+    let other = match root.provider.as_str() {
+        "pi" => "omp",
+        "omp" => "pi",
+        _ => return Vec::new(),
+    };
+    let Some(other_root) = super::discovery::roots()
+        .into_iter()
+        .find(|candidate| candidate.provider == other)
+    else {
+        return Vec::new();
+    };
+    root.trees
+        .iter()
+        .filter_map(|tree| tree.canonicalize().ok())
+        .filter(|tree| {
+            other_root
+                .trees
+                .iter()
+                .any(|other| other.canonicalize().is_ok_and(|p| p == *tree))
+        })
+        .collect()
+}
+
+fn opens_with_omp_title(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut line = Vec::new();
+    BufReader::new(file.take(PREFIX))
+        .read_until(b'\n', &mut line)
+        .is_ok()
+        && serde_json::from_slice::<Value>(&line).is_ok_and(|record| record["type"] == "title")
 }
 
 fn save_provider(conn: &Connection, root: &Root, status: &str, stats: &ScanStats) -> Result<()> {
@@ -701,12 +742,36 @@ fn scan_candidate(
     stats: &mut ScanStats,
     progress: &mut dyn FnMut(&str, &ScanStats),
     seen_sources: &mut BTreeSet<String>,
+    inputs: &mut ScanInputs,
 ) -> Result<()> {
     if !super::discovery::accepted(&root.provider, path) {
         return Ok(());
     }
+    if !inputs.shared_pi_roots.is_empty()
+        && path.canonicalize().is_ok_and(|candidate| {
+            inputs
+                .shared_pi_roots
+                .iter()
+                .any(|root| candidate.starts_with(root))
+        })
+        && opens_with_omp_title(path) != (root.provider == "omp")
+    {
+        return Ok(());
+    }
+    let extension = path.extension().and_then(|value| value.to_str());
+    let database = if root.provider == "opencode" {
+        // The first tree is its explicit database. Files under storage/message are journals.
+        if root.trees.first().is_some_and(|database| database == path) && extension != Some("json")
+        {
+            readers::database_reader(&root.provider)
+        } else {
+            None
+        }
+    } else {
+        readers::database_reader(&root.provider)
+    };
     stats.files_found += 1;
-    let compressed = path.extension().is_some_and(|extension| extension == "zst");
+    let compressed = matches!(extension, Some("zst" | "zstd"));
     if compressed {
         stats.compressed_files_found += 1;
     }
@@ -738,13 +803,36 @@ fn scan_candidate(
         }
     };
     let size = meta.len();
+    let mut agy_state = None;
+    let auxiliary_revision = if root.provider == "agy" {
+        let mut state = readers::agy::initial_state(path);
+        if let Some(summary_path) = readers::agy::summary_database(path) {
+            let index = inputs
+                .agy_summaries
+                .entry(summary_path.clone())
+                .or_insert_with(|| readers::agy::SummaryIndex::open(&summary_path));
+            state.parent_session_id = index
+                .as_ref()
+                .and_then(|index| index.parent(&state.session_id));
+        }
+        let parent = state.parent_session_id.as_deref().unwrap_or_default();
+        let revision = format!(
+            "{}:{}",
+            readers::agy::companion_revision(path),
+            hex::encode(Sha256::digest(parent.as_bytes()))
+        );
+        agy_state = Some(state);
+        revision
+    } else {
+        String::new()
+    };
     let mut mtime = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|t| t.as_nanos().to_string())
         .unwrap_or_default();
-    if root.provider == "opencode" && path.file_name().is_some_and(|s| s == "opencode.db") {
+    if database.is_some() {
         let wal = std::path::PathBuf::from(format!("{}-wal", path.to_string_lossy()));
         if let Ok(meta) = fs::metadata(wal) {
             mtime.push_str(&format!(
@@ -761,6 +849,7 @@ fn scan_candidate(
     if cursor.parser_version == PARSER_VERSION
         && cursor.size == size
         && cursor.mtime == mtime
+        && cursor.auxiliary_revision == auxiliary_revision
         && cursor.exhausted
     {
         for (kind, count) in old_problems {
@@ -773,7 +862,7 @@ fn scan_candidate(
         stats.compressed_files_read += 1;
     }
     let source = format!("native:{id}@");
-    if root.provider == "opencode" && path.file_name().is_some_and(|s| s == "opencode.db") {
+    if let Some(read_database) = database {
         store::remove_source(conn, &source)?;
         let mut pending = Vec::new();
         let mut covered = BTreeSet::new();
@@ -790,7 +879,7 @@ fn scan_candidate(
             }
             Ok(())
         };
-        match readers::opencode::read_database(path, &mut emit, cancelled) {
+        match read_database(path, &mut emit, cancelled) {
             Ok(read) => {
                 stats.bytes_read += read.bytes_read;
                 flush(conn, &mut pending, &mut covered, &root.provider, &source)?;
@@ -832,15 +921,20 @@ fn scan_candidate(
             return Ok(());
         }
     };
-    if root.provider == "opencode" && path.extension().is_some_and(|value| value == "json") {
-        store::remove_source(conn, &source)?;
-        if size > MAX_LINE as u64 {
+    if matches!(root.provider.as_str(), "opencode" | "gemini") && extension == Some("json") {
+        let max_size = if root.provider == "gemini" {
+            MAX_GEMINI_DOCUMENT
+        } else {
+            MAX_LINE as u64
+        };
+        if size > max_size {
             problem(stats, "record_too_large");
             return Ok(());
         }
         stats.bytes_read += size;
-        match serde_json::from_reader::<_, Value>(BufReader::new(file.take(MAX_LINE as u64))) {
+        match serde_json::from_reader::<_, Value>(BufReader::new(file.take(size))) {
             Ok(value) => {
+                store::remove_source(conn, &source)?;
                 let mut state = super::source_metadata::initial_state(&root.provider, path);
                 let mut parsed = readers::parse(&root.provider, &value, 0, &id, &mut state);
                 for fact in &mut parsed.facts {
@@ -918,20 +1012,26 @@ fn scan_candidate(
             &source,
             &before_problems,
             &mut cursor,
+            None,
             &mut |reader, cursor| {
                 if let Some(content_hash) = reader.get_mut().content_hash() {
                     cursor.content_hash = content_hash;
                 }
             },
         );
-        if let Some(kind) = reader.get_mut().problem.take() {
-            problem(stats, kind);
-            return Ok(());
+        if let Err(error) = result {
+            if let Some(kind) = reader.get_mut().problem.take() {
+                problem(stats, kind);
+            } else if root.provider == "dsh" && error.downcast_ref::<std::io::Error>().is_some() {
+                problem(stats, "truncated_zstd_frame");
+            } else {
+                return Err(error);
+            }
         }
-        result?;
         return Ok(());
     }
     let resume = cursor.parser_version == PARSER_VERSION
+        && cursor.auxiliary_revision == auxiliary_revision
         && size >= cursor.size
         && cursor.offset <= size
         && cursor.prefix_len <= size
@@ -948,18 +1048,25 @@ fn scan_candidate(
     } else {
         store::remove_source(conn, &source)?;
         Cursor {
-            state: super::source_metadata::initial_state(&root.provider, path),
+            state: agy_state
+                .unwrap_or_else(|| super::source_metadata::initial_state(&root.provider, path)),
             ..Default::default()
         }
     };
     cursor.exhausted = false;
     cursor.size = size;
     cursor.mtime = mtime;
+    cursor.auxiliary_revision = auxiliary_revision;
     cursor.parser_version = PARSER_VERSION;
     cursor.prefix_len = size.min(PREFIX);
     cursor.prefix_hash = prefix(&mut file, cursor.prefix_len, stats)?;
     file.seek(SeekFrom::Start(cursor.offset))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file.take(size - cursor.offset));
+    let enrichment = if root.provider == "agy" {
+        readers::agy::load_enrichment(path)
+    } else {
+        None
+    };
     scan_lines(
         &mut reader,
         root,
@@ -971,6 +1078,7 @@ fn scan_candidate(
         &source,
         &before_problems,
         &mut cursor,
+        enrichment.as_ref(),
         &mut |_, _| {},
     )
 }
@@ -986,6 +1094,7 @@ fn scan_lines<R, F>(
     source: &str,
     before_problems: &BTreeMap<String, u64>,
     cursor: &mut Cursor,
+    enrichment: Option<&readers::agy::Enrichment>,
     finalize_cursor: &mut F,
 ) -> Result<()>
 where
@@ -998,11 +1107,18 @@ where
     let mut replaced = Vec::new();
     let mut covered = BTreeSet::new();
     let mut line = Vec::new();
+    let mut terminal_read_error = None;
     while !cancelled.load(Ordering::Relaxed) {
         let start = cursor.offset;
         #[cfg(test)]
         let read_started = std::time::Instant::now();
-        let (consumed, complete, oversized) = bounded_line(&mut *reader, &mut line)?;
+        let (consumed, complete, oversized) = match bounded_line(&mut *reader, &mut line) {
+            Ok(read) => read,
+            Err(error) => {
+                terminal_read_error = Some(error);
+                break;
+            }
+        };
         #[cfg(test)]
         profile_add(|profile| &mut profile.read, read_started.elapsed());
         stats.bytes_read += consumed;
@@ -1038,6 +1154,9 @@ where
             }
         };
         let mut parsed = readers::parse(&root.provider, &value, start, &id, &mut cursor.state);
+        if let Some(enrichment) = enrichment {
+            enrichment.apply(&mut parsed);
+        }
         replaced.extend(parsed.replaced_keys);
         for fact in &mut parsed.facts {
             fact.source = format!("{source}{start}");
@@ -1076,7 +1195,7 @@ where
             std::thread::yield_now();
         }
     }
-    cursor.exhausted = !cancelled.load(Ordering::Relaxed);
+    cursor.exhausted = !cancelled.load(Ordering::Relaxed) && terminal_read_error.is_none();
     finalize_cursor(reader, cursor);
     let cursor = serialize_cursor(&cursor, &file_problems(stats, &before_problems))?;
     flush_reconciled(
@@ -1090,7 +1209,7 @@ where
         &root.provider,
         Some(&cursor),
     )?;
-    Ok(())
+    terminal_read_error.map_or(Ok(()), Err)
 }
 
 fn flush_reconciled(
@@ -1288,13 +1407,8 @@ pub fn sources(conn: &Connection) -> Result<Value> {
     for row in rows {
         let (provider, root, status, stats, last_read, missing_sources) = row?;
         providers.push(json!({"provider":provider,"root":root,"status":status,"lastRead":(!last_read.is_empty()).then_some(last_read),
-            "stats":serde_json::from_str::<Value>(&stats)?,"missingSources":missing_sources,"bucketsReported": match provider.as_str() {
-                "claude" => vec!["input","cacheRead","cacheWrite5m","cacheWrite1h","cacheWriteUnknown","output"],
-                "opencode" | "pi" | "kimi" => vec!["input","cacheRead","cacheWriteUnknown","output","reasoning"],
-                "grok" => vec!["input","cacheRead","output"],
-                "gemini" => vec![],
-                _ => vec!["input","cacheRead","cacheWrite5m","output","reasoning"],
-            }}));
+            "stats":serde_json::from_str::<Value>(&stats)?,"missingSources":missing_sources,
+            "bucketsReported": super::discovery::buckets_reported(&provider)}));
     }
     Ok(json!({"providers":providers,"parserVersion":PARSER_VERSION}))
 }
@@ -1348,6 +1462,226 @@ mod scanner_revision_tests {
         compressor.set_drain(&mut output);
         compressor.compress();
         output
+    }
+
+    #[test]
+    fn dsh_keeps_complete_frames_when_an_append_is_incomplete() {
+        let (dir, conn) = scratch();
+        let session = dir.path().join("sessions/dsh-fixture");
+        fs::create_dir_all(&session).unwrap();
+        let path = session.join("session.v4.jsonl.zstd");
+        let frame = |id| {
+            zstd(format!("{}\n", json!({"type":"assistant/message","time":1767351845000_i64,
+                "data":{"message":{"id":id,"source":{"model":"deepseek-flash"}},"usage":{"inputTokens":7,"outputTokens":4}}})).as_bytes())
+        };
+        let first = frame("request-one");
+        let next = frame("request-two");
+        let mut bytes = first;
+        bytes.extend_from_slice(&next[..next.len() / 2]);
+        fs::write(&path, &bytes).unwrap();
+        let root = Root {
+            provider: "dsh".into(),
+            path: dir.path().to_owned(),
+            trees: vec![session],
+        };
+        let cancelled = AtomicBool::new(false);
+        let scan_now = || scan(&root, &conn, &cancelled, &mut |_, _| {}).unwrap();
+        assert_eq!(scan_now().facts, 1);
+        bytes.extend_from_slice(&next[next.len() / 2..]);
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(scan_now().facts, 2);
+        assert_eq!(scan_now().files_read, 0);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM usage_facts", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            2,
+        );
+    }
+
+    #[test]
+    fn archived_gemini_document_does_not_duplicate_a_session_request() {
+        let (dir, conn) = scratch();
+        let chats = dir.path().join("tmp/project/chats");
+        fs::create_dir_all(&chats).unwrap();
+        let document = json!({"sessionId":"fixture","messages":[{"id":"request","type":"gemini","model":"gemini-3.5-flash",
+            "timestamp":"2026-11-20T12:00:00Z","tokens":{"input":13,"cached":5,"output":2,"thoughts":3}}]});
+        for name in ["session-active.json", "session-archived.json"] {
+            fs::write(chats.join(name), serde_json::to_vec(&document).unwrap()).unwrap();
+        }
+        let root = Root {
+            provider: "gemini".into(),
+            path: dir.path().to_owned(),
+            trees: vec![dir.path().join("tmp")],
+        };
+        let cancelled = AtomicBool::new(false);
+        scan(&root, &conn, &cancelled, &mut |_, _| {}).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*),SUM(output_tokens),SUM(cache_write_unknown_tokens) FROM usage_facts", [], |row|
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<i64>>(2)?))).unwrap(),
+            (1, 5, None),
+        );
+    }
+
+    /// Real-format validation uses the production readers but never persists a
+    /// ledger observation or serializes parser state from an owner's history.
+    #[test]
+    #[ignore = "Run only with explicit authorization for the selected local history"]
+    fn usage_real_format_aggregates_only() {
+        assert_eq!(
+            std::env::var("TT_USAGE_AGGREGATE_SMOKE").as_deref(),
+            Ok("1")
+        );
+        for root in super::super::discovery::roots() {
+            if !matches!(
+                root.provider.as_str(),
+                "gemini" | "copilot" | "agy" | "omp" | "zcode" | "dsh" | "grok" | "pi" | "opencode"
+            ) {
+                continue;
+            }
+            let mut counts = BTreeMap::<(String, String), usize>::new();
+            let mut seen = BTreeSet::<[u8; 32]>::new();
+            let mut stats = ScanStats::default();
+            let mut emit = |fact: Fact| -> Result<()> {
+                if seen.insert(Sha256::digest(fact.key.as_bytes()).into()) {
+                    let model = fact
+                        .model
+                        .filter(|model| {
+                            model.len() <= 128
+                                && !model.contains(":/")
+                                && model
+                                    .as_bytes()
+                                    .first()
+                                    .is_some_and(u8::is_ascii_alphanumeric)
+                                && model.bytes().all(|byte| {
+                                    byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte)
+                                })
+                        })
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    let day = fact.occurred_at.get(..10).unwrap_or("unknown").to_owned();
+                    *counts.entry((model, day)).or_default() += 1;
+                }
+                Ok(())
+            };
+            for tree in &root.trees {
+                if root.provider == "agy" && !tree.starts_with(&root.path) {
+                    continue;
+                }
+                let mut paths = vec![tree.clone()];
+                while let Some(path) = paths.pop() {
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    if meta.is_dir() {
+                        if let Ok(entries) = fs::read_dir(&path) {
+                            paths.extend(entries.flatten().map(|entry| entry.path()));
+                        }
+                        continue;
+                    }
+                    if meta.is_file() && super::super::discovery::accepted(&root.provider, &path) {
+                        if let Err(error) =
+                            aggregate_smoke_file(&root, &path, meta.len(), &mut emit, &mut stats)
+                        {
+                            candidate_error(&mut stats, &error);
+                        }
+                    }
+                }
+            }
+            drop(emit);
+            let total: usize = counts.values().sum();
+            let rows: Vec<_> = counts
+                .into_iter()
+                .map(
+                    |((model, day), requests)| json!({"model":model,"day":day,"requests":requests}),
+                )
+                .collect();
+            println!(
+                "{}",
+                json!({"source":root.provider,"requests":total,"byModelDay": rows,"problems":stats.problems})
+            );
+        }
+    }
+
+    fn aggregate_smoke_file(
+        root: &Root,
+        path: &Path,
+        size: u64,
+        emit: &mut dyn FnMut(Fact) -> Result<()>,
+        stats: &mut ScanStats,
+    ) -> Result<()> {
+        let provider = root.provider.as_str();
+        let extension = path.extension().and_then(|value| value.to_str());
+        if let Some(read) = readers::database_reader(provider)
+            .filter(|_| provider != "opencode" || extension != Some("json"))
+        {
+            let summary = read(path, emit, &AtomicBool::new(false))?;
+            for kind in summary.problems {
+                problem(stats, &kind);
+            }
+            return Ok(());
+        }
+        let file = File::open(path)?;
+        let mut state = super::super::source_metadata::initial_state(provider, path);
+        let enrichment = (provider == "agy")
+            .then(|| readers::agy::load_enrichment(path))
+            .flatten();
+        let id = file_id(path);
+        let mut parse = |value: &Value, offset, stats: &mut ScanStats| -> Result<()> {
+            let mut parsed = readers::parse(provider, value, offset, &id, &mut state);
+            if let Some(enrichment) = &enrichment {
+                enrichment.apply(&mut parsed);
+            }
+            for kind in parsed.problems {
+                problem(stats, &kind);
+            }
+            for fact in parsed.facts {
+                emit(fact)?;
+            }
+            Ok(())
+        };
+        if extension == Some("json") {
+            if size > MAX_GEMINI_DOCUMENT {
+                problem(stats, "record_too_large");
+            } else if let Ok(value) =
+                serde_json::from_reader::<_, Value>(BufReader::new(file.take(size)))
+            {
+                parse(&value, 0, stats)?;
+            } else {
+                problem(stats, "invalid_json");
+            }
+            return Ok(());
+        }
+        let mut stream: Box<dyn BufRead> = if matches!(extension, Some("zst" | "zstd")) {
+            Box::new(BufReader::new(MultiFrameZstdReader::new(
+                HashingFile::new(file),
+                size,
+            )?))
+        } else {
+            Box::new(BufReader::new(file.take(size)))
+        };
+        let mut line = Vec::new();
+        let mut offset = 0;
+        loop {
+            let (consumed, complete, oversized) = bounded_line(&mut stream, &mut line)?;
+            if consumed == 0 {
+                return Ok(());
+            }
+            if oversized {
+                problem(stats, "record_too_large");
+            } else if !complete {
+                problem(stats, "truncated_last_line");
+            } else if !line.iter().all(u8::is_ascii_whitespace) {
+                if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+                    parse(&value, offset, stats)?;
+                } else {
+                    problem(stats, "invalid_json");
+                }
+            }
+            offset += consumed;
+        }
     }
 
     #[test]

@@ -266,6 +266,10 @@ impl Shell {
                     )), self.machine_switcher_open)),
             )
             .child(
+                sidebar_icon_button("open-usage", if zh { "用量" } else { "Usage" }, "chart-column", p)
+                    .on_click(cx.listener(|shell, _, window, cx| shell.show_page(Page::Usage, window, cx))),
+            )
+            .child(
                 sidebar_icon_button("open-settings", if zh { "设置" } else { "Settings" }, "settings", p)
                     .on_click(cx.listener(|shell, _, window, cx| {
                         shell.open_settings("appearance", window, cx)

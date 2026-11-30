@@ -13,12 +13,15 @@ const point={...aggregate,start:'2026-10-01',end:'2026-10-02',values:[{key:'code
 const session={...aggregate,provider:'codex',nativeSessionId:'native',threadtermSessionId:null,projectId:null,projectName:null,cwd:null,parentNativeSessionId:null,subagent:false,models:['gpt-test'],firstOccurredAt:'2026-10-01T00:00:00Z',lastOccurredAt:'2026-10-01T00:00:01Z',scope:'outside',subagentCount:0};
 
 test('usage ledger requests are registered and bound their filters',()=>{
- for(const method of ['usage.ledger.summary','usage.ledger.series','usage.ledger.breakdown','usage.ledger.sessions','usage.ledger.session','usage.ledger.sources','usage.ledger.refresh','usage.ledger.rebuild','usage.ledger.cancel','usage.ledger.settings','usage.ledger.settings.update']) assert.ok(METHODS.includes(method));
+ for(const method of ['usage.ledger.summary','usage.ledger.series','usage.ledger.breakdown','usage.ledger.sessions','usage.ledger.session','usage.ledger.requests','usage.ledger.quotas','usage.ledger.sources','usage.ledger.refresh','usage.ledger.rebuild','usage.ledger.cancel','usage.ledger.settings','usage.ledger.settings.update']) assert.ok(METHODS.includes(method));
  validateRequest('usage.ledger.summary',{from:'2026-10-01',to:'2026-10-02',scope:'all'});
  validateRequest('usage.ledger.series',{filters:{scope:'threadterm'},granularity:'week',stack:'tokens',weekStart:'monday'});
+ validateRequest('usage.ledger.series',{granularity:'day',stack:'model'});
  validateRequest('usage.ledger.breakdown',{dimension:'project'});
  validateRequest('usage.ledger.sessions',{limit:200,offset:0,sort:'activeTime',order:'asc'});
  validateRequest('usage.ledger.session',{provider:'codex',nativeSessionId:'native'});
+ validateRequest('usage.ledger.requests',{filters:{provider:'codex',model:'gpt-test',from:'2026-10-01',to:'2026-10-02'},limit:50,cursor:'["2026-10-01T00:00:00Z","fact"]'});
+ validateRequest('usage.ledger.quotas',{});
  validateRequest('usage.ledger.sources',{});
  validateRequest('usage.ledger.refresh',{operationId:'refresh'});
  validateRequest('usage.ledger.rebuild',{operationId:'rebuild'});
@@ -26,6 +29,8 @@ test('usage ledger requests are registered and bound their filters',()=>{
  validateRequest('usage.ledger.settings',{});
  validateRequest('usage.ledger.settings.update',{value:{includeOutside:false,weekStart:'sunday'},expectedRevision:0,operationId:'settings'});
  for(const input of [{from:'not-a-day'},{scope:'everywhere'},{enabledProviders:['']},{limit:201},{offset:-1},{search:'x'.repeat(257)}]) assert.throws(()=>validateRequest('usage.ledger.sessions',input));
+ assert.throws(()=>validateRequest('usage.ledger.requests',{limit:0}));
+ assert.throws(()=>validateRequest('usage.ledger.requests',{cursor:1}));
  assert.throws(()=>validateRequest('usage.ledger.settings.update',{value:{other:true},expectedRevision:0,operationId:'settings'}));
 });
 
@@ -36,6 +41,9 @@ test('usage ledger results express coverage, pending prices, source status, and 
  validateResult('usage.ledger.breakdown',{dimension:'model',items:[{...aggregate,key:'',label:'Grok — model not reported',labelKey:'grokModelNotReported'}]});
  validateResult('usage.ledger.sessions',{total:1,offset:0,limit:1,items:[session]});
  validateResult('usage.ledger.session',{...session,days:[point],subagents:[]});
+ validateResult('usage.ledger.requests',{items:[{id:'fact',time:'2026-10-01T00:00:01Z',provider:'codex',model:'gpt-test',freshInput:2,output:8,cacheRead:3,costUsd:0.0002,costKind:'apiEquivalent',speed:{tokensPerSecond:8,generationMs:1000,excludedReason:null},startedAt:'2026-10-01T00:00:00Z',endedAt:'2026-10-01T00:00:01Z'}],nextCursor:null});
+ validateResult('usage.ledger.quotas',{agents:[{provider:'codex',observedAt:'2026-10-01T00:00:01Z',account:{type:'chatgpt'},limits:[{limitId:'codex',primary:{usedPercent:6,resetsAt:1791028800}}]}]});
+ validateResult('usage.ledger.summary',{...aggregate,cacheHit:{readTokens:3,cacheableTokens:6,rate:0.5},outputSpeed:{outputTokens:8,generationMs:1000,requests:1,tokensPerSecond:8,excludedOutlierRequests:0,exclusionReason:null},from:null,to:null,scope:'all',sessionsWithoutUsage:0});
  validateResult('usage.ledger.sources',{providers:[{provider:'codex',root:'history-root',status:'ready',missingSources:1,historyReadEnabled:false,historyReadLabelKey:'historyNotReadThreadtermOnly',lastRead:'2026-10-01T00:00:00Z',stats:{filesFound:1,filesRead:1,bytesRead:512,facts:1,problems:{},cancelled:false},bucketsReported:['input','output']}],parserVersion:1,scan:null});
  validateResult('usage.ledger.sources',{providers:[{provider:'claude',root:'history-root',status:'history_not_read',missingSources:0,historyReadEnabled:false,historyReadLabelKey:'historyNotReadThreadtermOnly',lastRead:null,stats:{filesFound:0,filesRead:0,bytesRead:0,facts:0,problems:{},cancelled:false},bucketsReported:[]}],parserVersion:1,scan:null});
  validateResult('usage.ledger.refresh',{scanId:'scan',state:'running'});

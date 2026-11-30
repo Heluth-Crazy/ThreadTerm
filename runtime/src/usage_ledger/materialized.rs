@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const METRICS: [&str; 27] = [
+pub const METRICS: [&str; 31] = [
     "input_tokens",
     "cache_read_tokens",
     "cache_write5m_tokens",
@@ -32,6 +32,10 @@ pub const METRICS: [&str; 27] = [
     "exact_tokens",
     "derived_tokens",
     "estimated_tokens",
+    "timed_output_tokens",
+    "generation_ms",
+    "timed_requests",
+    "speed_outlier_requests",
 ];
 
 pub fn initialize(conn: &Connection) -> Result<()> {
@@ -79,7 +83,28 @@ pub fn initialize(conn: &Connection) -> Result<()> {
             first_at TEXT NOT NULL,last_at TEXT NOT NULL,has_requests INTEGER NOT NULL,
             PRIMARY KEY(slice_id,local_day)) WITHOUT ROWID;"
     ))?;
+    for column in [
+        "timed_output_tokens",
+        "generation_ms",
+        "timed_requests",
+        "speed_outlier_requests",
+    ] {
+        ensure_cube_column(conn, column)?;
+    }
     conn.execute("INSERT OR IGNORE INTO usage_ledger_state(key,value) SELECT 'query-projection-complete','1' WHERE NOT EXISTS(SELECT 1 FROM usage_facts LIMIT 1)",[])?;
+    Ok(())
+}
+
+fn ensure_cube_column(conn: &Connection, column: &str) -> Result<()> {
+    let mut statement = conn.prepare("PRAGMA table_info(usage_daily_cube)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|name| name == column) {
+        conn.execute_batch(&format!(
+            "ALTER TABLE usage_daily_cube ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+        ))?;
+    }
     Ok(())
 }
 

@@ -34,6 +34,7 @@ enum Action {
     Group(String),
     Terminals,
     Inbox,
+    Usage,
     Settings,
     Sidebar(SidebarMode),
     Surface(Surface),
@@ -320,6 +321,16 @@ impl Shell {
                 tone: None,
                 action: Action::Settings,
             },
+            Entry {
+                key: "usage".into(),
+                group: t("Actions", "动作"),
+                label: t("Usage", "用量").into(),
+                detail: t("Usage statistics", "用量统计").into(),
+                glyph: "chart-column",
+                provider: None,
+                tone: None,
+                action: Action::Usage,
+            },
         ];
         for (key, label, glyph, mode) in [
             (
@@ -512,6 +523,7 @@ impl Shell {
             ),
             Action::NewSession
             | Action::Inbox
+            | Action::Usage
             | Action::Terminals
             | Action::NewGroup
             | Action::Settings => (1, 0),
@@ -616,6 +628,7 @@ impl Shell {
             Action::Group(id) => self.open_group(&id, window, cx),
             Action::Terminals => self.show_page(Page::Terminals, window, cx),
             Action::Inbox => self.show_page(Page::Inbox, window, cx),
+            Action::Usage => self.show_page(Page::Usage, window, cx),
             Action::Settings => self.open_settings("appearance", window, cx),
             Action::Sidebar(mode) => self.set_sidebar_mode(mode, window, cx),
             Action::Surface(surface) => self.open_surface(surface, window, cx),

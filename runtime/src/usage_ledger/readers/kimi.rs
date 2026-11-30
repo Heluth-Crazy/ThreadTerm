@@ -1,11 +1,120 @@
+//! Kimi Desktop step-end compatibility is adapted from cc-switch, MIT.
+
 use crate::usage_ledger::facts::{number, text, timestamp, Buckets, Fact, Parsed, ReaderState};
 use serde_json::Value;
+
+fn journal_session(state: &ReaderState) -> (String, bool) {
+    let child = state.data["kimiSubagent"].as_bool() == Some(true);
+    let independent = state.data["kimiIndependent"].as_bool() == Some(true);
+    let session = match (child || independent, state.data["kimiAgentId"].as_str()) {
+        (true, Some(agent)) => format!("{}:agent:{agent}", state.session_id),
+        _ => state.session_id.clone(),
+    };
+    (session, child)
+}
+
+fn precedes_fork(state: &ReaderState, occurred_at: &str) -> bool {
+    state.data["kimiForkCreatedAt"]
+        .as_i64()
+        .is_some_and(|created| {
+            chrono::DateTime::parse_from_rfc3339(occurred_at)
+                .is_ok_and(|time| time.timestamp_millis() < created)
+        })
+}
 
 /// Parses Kimi Code 2.x `usage.record` journal entries.  The scanner supplies
 /// the physical journal coordinate, which is the only stable request identity
 /// Kimi persists for these records.
 pub fn parse(value: &Value, offset: u64, file_id: &str, state: &mut ReaderState) -> Parsed {
     let mut parsed = Parsed::default();
+    if matches!(
+        text(value, &["type"]),
+        Some("agent.switched" | "agent.turn.started")
+    ) || (text(value, &["type"]) == Some("context.append_loop_event")
+        && value.pointer("/event/type").and_then(Value::as_str) == Some("step.begin"))
+    {
+        if let Some(object) = state.data.as_object_mut() {
+            object.remove("kimiPendingUsage");
+        }
+    }
+    // Kimi Desktop v4.0.40 writes a step-end wire record instead of the
+    // previous usage.record projection. The message id is stable across the
+    // two formats, so its key prevents duplicate accounting when both exist.
+    if text(value, &["type"]) == Some("context.append_loop_event")
+        && value.pointer("/event/type").and_then(Value::as_str) == Some("step.end")
+    {
+        let event = &value["event"];
+        let usage = match event.get("usage") {
+            Some(usage) => usage,
+            None => return parsed,
+        };
+        let Some(parent) = (!state.session_id.is_empty()).then(|| state.session_id.clone()) else {
+            parsed
+                .problems
+                .push("kimi step.end has no native session metadata".into());
+            return parsed;
+        };
+        let Some(occurred_at) = value.get("time").and_then(timestamp) else {
+            return parsed;
+        };
+        let Some(id) = event.get("messageId").and_then(Value::as_str) else {
+            return parsed;
+        };
+        let (session, child) = journal_session(state);
+        if precedes_fork(state, &occurred_at) {
+            parsed.covered_sessions.push(session);
+            return parsed;
+        }
+        let mut fact = Fact::new(
+            "kimi",
+            &session,
+            &format!("{session}:message:{id}"),
+            &occurred_at,
+        );
+        fact.parent_native_session_id = child.then_some(parent);
+        fact.subagent = child;
+        fact.cwd = state.cwd.clone();
+        let signature = format!(
+            "{}:{}:{}:{}",
+            number(usage, &["inputOther"]).unwrap_or(-1),
+            number(usage, &["inputCacheRead"]).unwrap_or(-1),
+            number(usage, &["inputCacheCreation"]).unwrap_or(-1),
+            number(usage, &["output"]).unwrap_or(-1)
+        );
+        let pending = state.data["kimiPendingUsage"][signature.as_str()]
+            .as_array_mut()
+            .and_then(|entries| (!entries.is_empty()).then(|| entries.remove(0)));
+        fact.model = event
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                pending
+                    .as_ref()
+                    .and_then(|entry| entry.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| state.model.clone());
+        fact.buckets = Buckets {
+            input: number(usage, &["inputOther"]),
+            cache_read: number(usage, &["inputCacheRead"]),
+            cache_write_unknown: number(usage, &["inputCacheCreation"]),
+            output: number(usage, &["output"]),
+            ..Default::default()
+        };
+        if let Some(key) = pending
+            .as_ref()
+            .and_then(|entry| entry.get("key"))
+            .and_then(Value::as_str)
+        {
+            parsed.replaced_keys.push(key.to_owned());
+        }
+        fact.source = format!("native:{file_id}@{offset}");
+        parsed.covered_sessions.push(session);
+        parsed.facts.push(fact);
+        return parsed;
+    }
     if text(value, &["type"]) != Some("usage.record") {
         return parsed;
     }
@@ -44,7 +153,6 @@ pub fn parse(value: &Value, offset: u64, file_id: &str, state: &mut ReaderState)
     // session metadata that identifies a child.  Treating every agentId as a
     // child wrongly splits the primary `main` journal.
     let agent = state.data.get("kimiAgentId").and_then(Value::as_str);
-    let child = state.data["kimiSubagent"].as_bool().unwrap_or(false);
     if let (Some(agent), Some(record_agent)) = (agent, text(value, &["agentId"])) {
         if agent != record_agent {
             parsed
@@ -53,20 +161,8 @@ pub fn parse(value: &Value, offset: u64, file_id: &str, state: &mut ReaderState)
             return parsed;
         }
     }
-    let session = match (
-        child || state.data["kimiIndependent"].as_bool() == Some(true),
-        agent,
-    ) {
-        (true, Some(agent)) => format!("{parent}:agent:{agent}"),
-        _ => parent.clone(),
-    };
-    if state.data["kimiForkCreatedAt"]
-        .as_i64()
-        .is_some_and(|created| {
-            chrono::DateTime::parse_from_rfc3339(&occurred_at)
-                .is_ok_and(|time| time.timestamp_millis() < created)
-        })
-    {
+    let (session, child) = journal_session(state);
+    if precedes_fork(state, &occurred_at) {
         parsed.covered_sessions.push(session);
         return parsed;
     }
@@ -76,6 +172,38 @@ pub fn parse(value: &Value, offset: u64, file_id: &str, state: &mut ReaderState)
         &format!("{session}:journal:{offset}"),
         &occurred_at,
     );
+    // A v4 wire can retain several legacy projections before their step-end
+    // events. Queue every exact key by counters so same-sized calls pair FIFO.
+    if !state.data.is_object() {
+        state.data = serde_json::json!({});
+    }
+    let signature = format!(
+        "{}:{}:{}:{}",
+        number(usage, &["inputOther"]).unwrap_or(-1),
+        number(usage, &["inputCacheRead"]).unwrap_or(-1),
+        number(usage, &["inputCacheCreation"]).unwrap_or(-1),
+        number(usage, &["output"]).unwrap_or(-1)
+    );
+    let pending = state
+        .data
+        .as_object_mut()
+        .expect("reader state object")
+        .entry("kimiPendingUsage")
+        .or_insert_with(|| serde_json::json!({}));
+    let pending = pending.as_object_mut().expect("pending usage object");
+    if pending.len() >= 64 && !pending.contains_key(&signature) {
+        pending.clear();
+    }
+    let entries = pending
+        .entry(signature)
+        .or_insert_with(|| serde_json::json!([]))
+        .as_array_mut()
+        .expect("pending usage array");
+    if entries.len() >= 8 {
+        entries.remove(0);
+    }
+    let pending_model = text(value, &["model"]).filter(|model| model.len() <= 1024);
+    entries.push(serde_json::json!({"model":pending_model,"key":fact.key}));
     fact.parent_native_session_id = child.then_some(parent);
     fact.subagent = child;
     fact.model = text(value, &["model"])
@@ -178,5 +306,41 @@ mod tests {
             Some("root")
         );
         assert!(parsed.facts[0].subagent);
+    }
+
+    #[test]
+    fn v440_step_end_uses_the_message_identity() {
+        let mut state = ReaderState {
+            session_id: "root".into(),
+            ..Default::default()
+        };
+        let parsed = parse(
+            &json!({"type":"context.append_loop_event","time":1,"event":{"type":"step.end","messageId":"m","usage":{"inputOther":1,"output":2}}}),
+            7,
+            "wire",
+            &mut state,
+        );
+        assert_eq!(parsed.facts[0].key, "kimi:root:message:m");
+    }
+
+    #[test]
+    fn v440_step_replaces_its_legacy_usage_projection() {
+        let mut state = ReaderState {
+            session_id: "root".into(),
+            ..Default::default()
+        };
+        let legacy = parse(
+            &json!({"type":"usage.record","time":1,"model":"m","usage":{"inputOther":1,"output":2}}),
+            9,
+            "wire",
+            &mut state,
+        );
+        let step = parse(
+            &json!({"type":"context.append_loop_event","time":2,"event":{"type":"step.end","messageId":"m","usage":{"inputOther":1,"output":2}}}),
+            10,
+            "wire",
+            &mut state,
+        );
+        assert_eq!(step.replaced_keys, vec![legacy.facts[0].key.clone()]);
     }
 }

@@ -2,9 +2,8 @@
 /**
  * Produces the small, offline price catalog used by the usage ledger.
  *
- * This intentionally reads one public source only. LiteLLM does not expose a
- * stable data commit through this endpoint, so the response ETag and SHA-256
- * are recorded as the reproducible source revision.
+ * The LiteLLM response ETag and SHA-256 identify the generated rates. Keep
+ * model entries with explicit price-page provenance during regeneration.
  */
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -66,9 +65,15 @@ const body = sourceFile ? await readFile(sourceFile) : Buffer.from(await respons
 const etag = sourceFile ? process.env.USAGE_PRICES_ETAG : response.headers.get('etag');
 if (!etag) throw new Error('LiteLLM price source requires an ETag for reproducibility');
 const data = JSON.parse(body.toString('utf8'));
-const models = Object.fromEntries(Object.entries(data)
+const generated = Object.entries(data)
   .map(([name, row]) => [name, entry(name, row)])
-  .filter(([, row]) => row)
+  .filter(([, row]) => row);
+const prior = await readFile(output, 'utf8').then(JSON.parse, error => {
+  if (error.code !== 'ENOENT') throw error;
+  return { models: {} };
+});
+const verified = Object.entries(prior.models).filter(([, row]) => typeof row.source === 'string');
+const models = Object.fromEntries([...new Map([...generated, ...verified])]
   .sort(([left], [right]) => left.localeCompare(right)));
 const snapshot = {
   version: 1,

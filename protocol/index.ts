@@ -7,7 +7,7 @@ export interface BrowserEvalApprovalRead {
 }
 export const PROTOCOL_VERSION = 1 as const;
 /** Semantic contract includes remote-machine peer handshakes and device profiles. Framing/HMAC still use PROTOCOL_VERSION. */
-export const PROTOCOL_CONTRACT = 23 as const;
+export const PROTOCOL_CONTRACT = 24 as const;
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 /** Largest answer the runtime writes for one request. A bigger answer is a typed
  * `response_too_large` error for that request; the connection stays open. */
@@ -644,7 +644,7 @@ export function parseGroupMentions(text:string,handles:readonly string[],previou
 export type UsageLedgerScope = 'all'|'threadterm'|'outside';
 export type UsageLedgerBucket = 'input'|'cacheRead'|'cacheWrite5m'|'cacheWrite1h'|'cacheWriteUnknown'|'output'|'reasoning';
 export type UsageLedgerGranularity = 'day'|'week'|'month';
-export type UsageLedgerStack = 'provider'|'tokens';
+export type UsageLedgerStack = 'provider'|'model'|'tokens';
 export type UsageLedgerWeekStart = 'auto'|'monday'|'sunday';
 
 export interface UsageLedgerFilters {
@@ -692,6 +692,19 @@ export interface UsageLedgerQuality {
   /** derivedTokens / known token subtotal. */ derivedShare: number;
   /** estimatedTokens / known token subtotal. */ estimatedShare: number;
 }
+export interface UsageLedgerCacheHit {
+  /** Cache reads included in the selected facts. */ readTokens: number;
+  /** Fresh input, cache reads, and cache writes that form the cacheable input total. */ cacheableTokens: number;
+  /** readTokens / cacheableTokens, or null when no cacheable input was reported. */ rate: number|null;
+}
+export interface UsageLedgerOutputSpeed {
+  /** Output tokens from accepted timed facts. */ outputTokens: number;
+  /** Sum of positive generation durations from accepted timed facts. */ generationMs: number;
+  /** Accepted timed request count. */ requests: number;
+  /** outputTokens / generation time, or null when no timed fact was accepted. */ tokensPerSecond: number|null;
+  /** Timed facts excluded for exceeding 10,000 tokens/second. */ excludedOutlierRequests: number;
+  /** Stable detail reason when one or more outliers were excluded. */ exclusionReason: 'above_10000_tokens_per_second'|null;
+}
 export interface UsageLedgerAggregate {
   /** Disjoint known/unknown bucket values. */ tokens: UsageLedgerTokens;
   /** Provider and API-equivalent cost coverage. */ cost: UsageLedgerCost;
@@ -702,6 +715,8 @@ export interface UsageLedgerAggregate {
   /** Request and known-token evidence shares. */ quality: UsageLedgerQuality;
   /** Per-bucket reported-request coverage. */ bucketCoverage: Record<UsageLedgerBucket,UsageLedgerBucketCoverage>;
   /** True while a bounded reprice index job is updating derived values. */ pricingPending: boolean;
+  /** Additive cache-hit numerator, denominator, and ratio. */ cacheHit?: UsageLedgerCacheHit;
+  /** Additive output-speed inputs, result, and outlier evidence. */ outputSpeed?: UsageLedgerOutputSpeed;
 }
 export interface UsageLedgerSummary extends UsageLedgerAggregate {
   /** Echoed inclusive local range boundary, or null. */ from: string|null;
@@ -762,6 +777,36 @@ export interface UsageLedgerSessionDetail extends UsageLedgerSession {
   /** Local-day aggregates for this session's own requests. */ days: UsageLedgerSeriesPoint[];
   /** Separate child/sub-agent aggregates; do not re-add them to global totals. */ subagents: UsageLedgerSession[];
 }
+export interface UsageLedgerRequestSpeed {
+  /** Per-request speed, or null when timing is absent or excluded. */ tokensPerSecond: number|null;
+  /** Positive provider generation duration, or null when unavailable. */ generationMs: number|null;
+  /** Stable reason for an excluded speed outlier. */ excludedReason: 'above_10000_tokens_per_second'|null;
+}
+export interface UsageLedgerRequestItem {
+  /** Stable native request-fact coordinate. */ id: string;
+  /** Provider request completion time in UTC. */ time: string;
+  provider: string;
+  model: string|null;
+  /** Fresh input, null when the tool did not report it. */ freshInput: number|null;
+  output: number|null;
+  cacheRead: number|null;
+  /** Provider-reported cost preferred over API-equivalent cost. */ costUsd: number|null;
+  costKind: 'reported'|'apiEquivalent'|'unpriced';
+  speed: UsageLedgerRequestSpeed;
+  startedAt: string|null;
+  endedAt: string|null;
+}
+export interface UsageLedgerRequests {
+  items: UsageLedgerRequestItem[];
+  /** Stable descending seek cursor, null on the final page. */ nextCursor: string|null;
+}
+export interface UsageLedgerQuotaAgent {
+  provider: string;
+  /** Time the persisted official status snapshot was observed. */ observedAt: string;
+  /** Provider-owned account descriptor when the status card supplies one. */ account: unknown|null;
+  /** Provider-owned limit rows, including their reset fields. */ limits: unknown[];
+}
+export interface UsageLedgerQuotas { agents: UsageLedgerQuotaAgent[] }
 export interface UsageLedgerScanStats {
   /** Candidate history files discovered. */ filesFound: number;
   /** Progress: files read this scan. Sources: present files with persisted index cursors. */ filesRead: number;
@@ -820,7 +865,7 @@ export type UsageLedgerQueryParams = UsageLedgerFilters & {
 };
 export interface UsageLedgerSeriesRequest extends UsageLedgerQueryParams {
   /** Local calendar bucket width; default day. */ granularity?: UsageLedgerGranularity;
-  /** Provider or disjoint-token stacks; default provider. */ stack?: UsageLedgerStack;
+  /** Provider, model, or disjoint-token stacks; default provider. */ stack?: UsageLedgerStack;
   /** Overrides the saved week-boundary preference for this query. */ weekStart?: UsageLedgerWeekStart;
 }
 export interface UsageLedgerBreakdownRequest extends UsageLedgerQueryParams {
@@ -837,6 +882,10 @@ export interface UsageLedgerSessionRequest extends UsageLedgerQueryParams {
   /** Required provider half of the native coordinate. */ provider: string;
   /** Required native session half of the coordinate. */ nativeSessionId: string;
   /** Optional week preference; daily detail itself remains local-day based. */ weekStart?: UsageLedgerWeekStart;
+}
+export interface UsageLedgerRequestsRequest extends UsageLedgerQueryParams {
+  limit?: number;
+  /** Opaque cursor returned by the preceding page. */ cursor?: string;
 }
 export interface UsageLedgerStartRequest {
   /** Stable idempotency key, bound to this exact operation and request. */ operationId: string;
@@ -862,6 +911,8 @@ export interface UsageLedgerRequestMap {
   'usage.ledger.breakdown': UsageLedgerBreakdownRequest;
   'usage.ledger.sessions': UsageLedgerSessionsRequest;
   'usage.ledger.session': UsageLedgerSessionRequest;
+  'usage.ledger.requests': UsageLedgerRequestsRequest;
+  'usage.ledger.quotas': Record<string,never>;
   'usage.ledger.sources': Record<string,never>;
   'usage.ledger.refresh': UsageLedgerStartRequest;
   'usage.ledger.rebuild': UsageLedgerStartRequest;
@@ -875,6 +926,8 @@ export interface UsageLedgerSuccessMap {
   'usage.ledger.breakdown': UsageLedgerBreakdown;
   'usage.ledger.sessions': UsageLedgerSessions;
   'usage.ledger.session': UsageLedgerSessionDetail|null;
+  'usage.ledger.requests': UsageLedgerRequests;
+  'usage.ledger.quotas': UsageLedgerQuotas;
   'usage.ledger.sources': UsageLedgerSources;
   'usage.ledger.refresh': UsageLedgerStartResult;
   'usage.ledger.rebuild': UsageLedgerStartResult;
@@ -911,6 +964,8 @@ export interface RequestMap {
  'usage.ledger.breakdown':[UsageLedgerRequestMap['usage.ledger.breakdown'],UsageLedgerSuccessMap['usage.ledger.breakdown']];
  'usage.ledger.sessions':[UsageLedgerRequestMap['usage.ledger.sessions'],UsageLedgerSuccessMap['usage.ledger.sessions']];
  'usage.ledger.session':[UsageLedgerRequestMap['usage.ledger.session'],UsageLedgerSuccessMap['usage.ledger.session']];
+ 'usage.ledger.requests':[UsageLedgerRequestMap['usage.ledger.requests'],UsageLedgerSuccessMap['usage.ledger.requests']];
+ 'usage.ledger.quotas':[UsageLedgerRequestMap['usage.ledger.quotas'],UsageLedgerSuccessMap['usage.ledger.quotas']];
  'usage.ledger.sources':[UsageLedgerRequestMap['usage.ledger.sources'],UsageLedgerSuccessMap['usage.ledger.sources']];
  'usage.ledger.refresh':[UsageLedgerRequestMap['usage.ledger.refresh'],UsageLedgerSuccessMap['usage.ledger.refresh']];
  'usage.ledger.rebuild':[UsageLedgerRequestMap['usage.ledger.rebuild'],UsageLedgerSuccessMap['usage.ledger.rebuild']];
@@ -1322,10 +1377,7 @@ export interface ThreadTermBridge {
  exportDiagnostics():Promise<string|null>;
  scheduleElectronCacheCleanup(schedule:boolean):Promise<{scheduled:boolean;available:boolean;result?:string}>;
 }
-export const METHODS = ['git.history.plan','git.cherryPick','git.revert','git.reset','git.operation.abort','git.operation.continue','browser.approval.read','browser.approval.resolve','git.commit.selected','preview.attach','preview.detach','preview.snapshot','preview.prepare','preview.ack','preview.observe','preview.close','chat.repair','chat.refreshHistory','filesystem.resolve','filesystem.external.open','filesystem.external.read','filesystem.external.image','filesystem.external.list','filesystem.external.forget','session.launch.read','catalog.visibility.list','catalog.visibility.update','session.resume','session.organize','git.merge','git.merge.abort','project.catalog.list','project.update','worktree.branches','worktree.relocate','session.rerun','git.fetch','git.pull','git.push','git.push.preview','session.config.read','session.config.save','session.retry.read','session.retry.update','chat.draft.read','chat.draft.save','device.status','device.tailscaleOnly.set','device.iroh.set','device.peer.dial','device.enable','device.disable','device.identity.reset','device.pairing.create','device.pairing.cancel','device.list','device.rename','device.renew','device.revoke','git.stage','git.unstage','git.commit','filesystem.image','chat.snapshot','chat.image.read','terminal.read','session.lookup','session.present','chat.read','chat.subagent.read','data.status','data.backup','data.backup.verify','data.relocation.status','data.relocation.prepare','data.relocation.cancel','settings.export','settings.import.preview','settings.import.apply','usage.query','usage.ledger.summary','usage.ledger.series','usage.ledger.breakdown','usage.ledger.sessions','usage.ledger.session','usage.ledger.sources','usage.ledger.refresh','usage.ledger.rebuild','usage.ledger.cancel','usage.ledger.settings','usage.ledger.settings.update','runtime.events.filter','runtime.health','terminal.host','runtime.shutdown','runtime.snapshot','project.add','project.remove','session.create','history.import','session.stop','session.releaseResources','session.update','session.attention.acknowledge','session.claim','session.renew','session.release','terminal.input','terminal.resize','settings.update','provider.list','provider.refresh','plugin.list','plugin.setEnabled','plugin.selectBrowserBinding','plugin.reload','chat.queue.read','chat.queue.add','chat.queue.update','chat.queue.remove','chat.queue.move','chat.queue.pause','chat.queue.resume','chat.queue.send','quickLaunch.list','quickLaunch.save','quickLaunch.delete','quickLaunch.run','quickLaunch.restart','quickLaunch.detect','quickLaunch.repo.list','quickLaunch.repo.save','quickLaunch.repo.delete','quickLaunch.repo.trust','quickLaunch.setup.read','quickLaunch.setup.save','quickLaunch.setup.run','quickLaunch.setup.status','chat.tool.run.list','chat.tool.run.start','chat.tool.run.status','chat.tool.run.logs','chat.tool.run.stop','chat.tool.run.restart','history.list','history.read','chat.send','chat.cancel','chat.approve','chat.answer','chat.options','chat.option.set','chat.connection','chat.context.read','chat.connect','filesystem.list','filesystem.read','filesystem.write','draft.list','draft.put','draft.delete','git.status','git.fingerprints','git.diff','worktree.list','worktree.create','worktree.remove','workspace.save','workspace.delete','inbox.read','git.index.write','git.discard','git.checkout','git.branch.delete','git.branches','git.stash.list','git.stash.show','git.stash.push','git.stash.apply','git.stash.drop','git.log','git.commit.show','git.commit.diff','git.blame','git.compare.files','git.compare.diff','filesystem.create','filesystem.rename','filesystem.delete','filesystem.files','filesystem.search','review.list','review.changes','review.diff','review.revert','review.checkpoint','agentReview.start','agentReview.list','agentReview.mark','codeReview.options','codeReview.start','codeReview.cancel','group.prerequisites','group.create','group.list','group.read','group.send','group.stop','group.resend','group.member.add','group.member.update','group.member.remove','group.rename','group.archive','session.documents.list','session.documents.pin','session.documents.unpin','chat.projectTrust.set','chat.feedback.add','chat.feedback.read','chat.feedback.dismiss','chat.fork','chat.backgroundTasks.list','chat.backgroundTask.stop','chat.steer'] as const satisfies readonly Method[];
-/* feat/run-p3 additions are registered below without rebuilding the legacy literal.
-export const METHODS = ['git.history.plan','git.cherryPick','git.revert','git.reset','git.operation.abort','git.operation.continue','browser.approval.read','browser.approval.resolve','git.commit.selected','preview.attach','preview.detach','preview.snapshot','preview.prepare','preview.ack','preview.observe','preview.close','chat.repair','chat.refreshHistory','filesystem.resolve','filesystem.external.open','filesystem.external.read','filesystem.external.image','filesystem.external.list','filesystem.external.forget','session.launch.read','catalog.visibility.list','catalog.visibility.update','session.resume','session.organize','git.merge','git.merge.abort','project.catalog.list','project.update','worktree.branches','worktree.relocate','session.rerun','git.fetch','git.pull','git.push','git.push.preview','session.config.read','session.config.save','session.retry.read','session.retry.update','chat.draft.read','chat.draft.save','device.status','device.tailscaleOnly.set','device.enable','device.disable','device.identity.reset','device.pairing.create','device.pairing.cancel','device.list','device.rename','device.renew','device.revoke','git.stage','git.unstage','git.commit','filesystem.image','chat.snapshot','chat.image.read','terminal.read','session.lookup','session.present','chat.read','chat.subagent.read','data.status','data.backup','data.backup.verify','data.relocation.status','data.relocation.prepare','data.relocation.cancel','settings.export','settings.import.preview','settings.import.apply','usage.query','usage.ledger.summary','usage.ledger.series','usage.ledger.breakdown','usage.ledger.sessions','usage.ledger.session','usage.ledger.sources','usage.ledger.refresh','usage.ledger.rebuild','usage.ledger.cancel','usage.ledger.settings','usage.ledger.settings.update','runtime.events.filter','runtime.health','terminal.host','runtime.shutdown','runtime.snapshot','project.add','project.remove','session.create','history.import','session.stop','session.update','session.attention.acknowledge','session.claim','session.renew','session.release','terminal.input','terminal.resize','settings.update','provider.list','provider.refresh','plugin.list','plugin.setEnabled','plugin.selectBrowserBinding','plugin.reload','chat.queue.read','chat.queue.add','chat.queue.update','chat.queue.remove','chat.queue.move','chat.queue.pause','chat.queue.resume','chat.queue.send','quickLaunch.list','quickLaunch.save','quickLaunch.delete','quickLaunch.run','quickLaunch.restart','quickLaunch.detect','quickLaunch.setup.read','quickLaunch.setup.save','quickLaunch.setup.run','quickLaunch.setup.status','quickLaunch.recent','quickLaunch.proposals.list','quickLaunch.proposals.accept','quickLaunch.proposals.reject','chat.tool.run.list','chat.tool.run.start','chat.tool.run.status','chat.tool.run.logs','chat.tool.run.stop','chat.tool.run.restart','chat.tool.run.propose','history.list','history.read','chat.send','chat.cancel','chat.approve','chat.answer','chat.options','chat.option.set','chat.connection','chat.context.read','chat.connect','filesystem.list','filesystem.read','filesystem.write','draft.list','draft.put','draft.delete','git.status','git.fingerprints','git.diff','worktree.list','worktree.create','worktree.remove','workspace.save','workspace.delete','inbox.read','git.index.write','git.discard','git.checkout','git.branch.delete','git.branches','git.stash.list','git.stash.show','git.stash.push','git.stash.apply','git.stash.drop','git.log','git.commit.show','git.commit.diff','git.blame','git.compare.files','git.compare.diff','filesystem.create','filesystem.rename','filesystem.delete','filesystem.files','filesystem.search','review.list','review.changes','review.diff','review.revert','review.checkpoint','agentReview.start','agentReview.list','agentReview.mark','group.prerequisites','group.create','group.list','group.read','group.send','group.stop','group.resend','group.member.add','group.member.update','group.member.remove','group.rename','group.archive','session.documents.list','session.documents.pin','session.documents.unpin','chat.projectTrust.set','chat.feedback.add','chat.feedback.read','chat.feedback.dismiss','chat.fork','chat.backgroundTasks.list','chat.backgroundTask.stop','chat.steer'] as const satisfies readonly Method[];
-*/
+export const METHODS = ['git.history.plan','git.cherryPick','git.revert','git.reset','git.operation.abort','git.operation.continue','browser.approval.read','browser.approval.resolve','git.commit.selected','preview.attach','preview.detach','preview.snapshot','preview.prepare','preview.ack','preview.observe','preview.close','chat.repair','chat.refreshHistory','filesystem.resolve','filesystem.external.open','filesystem.external.read','filesystem.external.image','filesystem.external.list','filesystem.external.forget','session.launch.read','catalog.visibility.list','catalog.visibility.update','session.resume','session.organize','git.merge','git.merge.abort','project.catalog.list','project.update','worktree.branches','worktree.relocate','session.rerun','git.fetch','git.pull','git.push','git.push.preview','session.config.read','session.config.save','session.retry.read','session.retry.update','chat.draft.read','chat.draft.save','device.status','device.tailscaleOnly.set','device.iroh.set','device.peer.dial','device.enable','device.disable','device.identity.reset','device.pairing.create','device.pairing.cancel','device.list','device.rename','device.renew','device.revoke','git.stage','git.unstage','git.commit','filesystem.image','chat.snapshot','chat.image.read','terminal.read','session.lookup','session.present','chat.read','chat.subagent.read','data.status','data.backup','data.backup.verify','data.relocation.status','data.relocation.prepare','data.relocation.cancel','settings.export','settings.import.preview','settings.import.apply','usage.query','usage.ledger.summary','usage.ledger.series','usage.ledger.breakdown','usage.ledger.sessions','usage.ledger.session','usage.ledger.requests','usage.ledger.quotas','usage.ledger.sources','usage.ledger.refresh','usage.ledger.rebuild','usage.ledger.cancel','usage.ledger.settings','usage.ledger.settings.update','runtime.events.filter','runtime.health','terminal.host','runtime.shutdown','runtime.snapshot','project.add','project.remove','session.create','history.import','session.stop','session.releaseResources','session.update','session.attention.acknowledge','session.claim','session.renew','session.release','terminal.input','terminal.resize','settings.update','provider.list','provider.refresh','plugin.list','plugin.setEnabled','plugin.selectBrowserBinding','plugin.reload','chat.queue.read','chat.queue.add','chat.queue.update','chat.queue.remove','chat.queue.move','chat.queue.pause','chat.queue.resume','chat.queue.send','quickLaunch.list','quickLaunch.save','quickLaunch.delete','quickLaunch.run','quickLaunch.restart','quickLaunch.detect','quickLaunch.repo.list','quickLaunch.repo.save','quickLaunch.repo.delete','quickLaunch.repo.trust','quickLaunch.setup.read','quickLaunch.setup.save','quickLaunch.setup.run','quickLaunch.setup.status','chat.tool.run.list','chat.tool.run.start','chat.tool.run.status','chat.tool.run.logs','chat.tool.run.stop','chat.tool.run.restart','history.list','history.read','chat.send','chat.cancel','chat.approve','chat.answer','chat.options','chat.option.set','chat.connection','chat.context.read','chat.connect','filesystem.list','filesystem.read','filesystem.write','draft.list','draft.put','draft.delete','git.status','git.fingerprints','git.diff','worktree.list','worktree.create','worktree.remove','workspace.save','workspace.delete','inbox.read','git.index.write','git.discard','git.checkout','git.branch.delete','git.branches','git.stash.list','git.stash.show','git.stash.push','git.stash.apply','git.stash.drop','git.log','git.commit.show','git.commit.diff','git.blame','git.compare.files','git.compare.diff','filesystem.create','filesystem.rename','filesystem.delete','filesystem.files','filesystem.search','review.list','review.changes','review.diff','review.revert','review.checkpoint','agentReview.start','agentReview.list','agentReview.mark','codeReview.options','codeReview.start','codeReview.cancel','group.prerequisites','group.create','group.list','group.read','group.send','group.stop','group.resend','group.member.add','group.member.update','group.member.remove','group.rename','group.archive','session.documents.list','session.documents.pin','session.documents.unpin','chat.projectTrust.set','chat.feedback.add','chat.feedback.read','chat.feedback.dismiss','chat.fork','chat.backgroundTasks.list','chat.backgroundTask.stop','chat.steer'] as const satisfies readonly Method[];
 // Kept additive while this long-standing literal remains source-compatible.
 // The legacy list predates review-draft RPCs; extend it here so old callers of
 // `validateRequest` accept the additive methods without rebuilding that list.
@@ -1531,7 +1583,7 @@ export function validateRequest(method:unknown,params:unknown):asserts method is
   if(filters.includeOutside!==undefined&&typeof filters.includeOutside!=='boolean') throw new Error('Invalid usage scope');
   if(filters.enabledProviders!==undefined&&(!Array.isArray(filters.enabledProviders)||filters.enabledProviders.length>128||filters.enabledProviders.some(value=>typeof value!=='string'||!value||value.length>64))) throw new Error('Invalid usage providers');
   if(m==='usage.ledger.series'&&ledger.granularity!==undefined&&!['day','week','month'].includes(String(ledger.granularity))) throw new Error('Invalid usage granularity');
-  if(m==='usage.ledger.series'&&ledger.stack!==undefined&&!['provider','tokens'].includes(String(ledger.stack))) throw new Error('Invalid usage stack');
+  if(m==='usage.ledger.series'&&ledger.stack!==undefined&&!['provider','model','tokens'].includes(String(ledger.stack))) throw new Error('Invalid usage stack');
   if((m==='usage.ledger.series'||m==='usage.ledger.session')&&ledger.weekStart!==undefined&&!['auto','monday','sunday'].includes(String(ledger.weekStart))) throw new Error('Invalid usage week start');
   if(m==='usage.ledger.breakdown'&&!['provider','model','project'].includes(String(ledger.dimension))) throw new Error('Invalid usage breakdown');
   if(m==='usage.ledger.sessions') {
@@ -1540,6 +1592,8 @@ export function validateRequest(method:unknown,params:unknown):asserts method is
    if(ledger.offset!==undefined&&(!Number.isSafeInteger(ledger.offset)||Number(ledger.offset)<0)) throw new Error('Invalid usage offset');
    if(ledger.search!==undefined&&(typeof ledger.search!=='string'||ledger.search.length>256)) throw new Error('Invalid usage search');
   }
+  if((m==='usage.ledger.sessions'||m==='usage.ledger.requests')&&ledger.limit!==undefined&&(!Number.isSafeInteger(ledger.limit)||Number(ledger.limit)<1||Number(ledger.limit)>200)) throw new Error('Invalid usage page limit');
+  if(m==='usage.ledger.requests'&&ledger.cursor!==undefined&&(typeof ledger.cursor!=='string'||ledger.cursor.length>8192)) throw new Error('Invalid usage cursor');
   if(m==='usage.ledger.settings.update') {
    if(!Number.isSafeInteger(ledger.expectedRevision)||Number(ledger.expectedRevision)<0||!isRecord(ledger.value)) throw new Error('Invalid usage settings revision');
    for(const key of Object.keys(ledger.value)) if(!['includeOutside','providers','weekStart','priceOverrides'].includes(key)) throw new Error('Invalid usage settings');

@@ -337,6 +337,14 @@
           "type": "boolean",
           "description": "True while a bounded reprice index job is updating derived values."
         },
+        "cacheHit": {
+          "$ref": "#/definitions/UsageLedgerCacheHit",
+          "description": "Additive cache-hit numerator, denominator, and ratio."
+        },
+        "outputSpeed": {
+          "$ref": "#/definitions/UsageLedgerOutputSpeed",
+          "description": "Additive output-speed inputs, result, and outlier evidence."
+        },
         "from": {
           "type": [
             "string",
@@ -566,6 +574,80 @@
       ],
       "additionalProperties": false
     },
+    "UsageLedgerCacheHit": {
+      "type": "object",
+      "properties": {
+        "readTokens": {
+          "type": "number",
+          "description": "Cache reads included in the selected facts."
+        },
+        "cacheableTokens": {
+          "type": "number",
+          "description": "Fresh input, cache reads, and cache writes that form the cacheable input total."
+        },
+        "rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "readTokens / cacheableTokens, or null when no cacheable input was reported."
+        }
+      },
+      "required": [
+        "readTokens",
+        "cacheableTokens",
+        "rate"
+      ],
+      "additionalProperties": false
+    },
+    "UsageLedgerOutputSpeed": {
+      "type": "object",
+      "properties": {
+        "outputTokens": {
+          "type": "number",
+          "description": "Output tokens from accepted timed facts."
+        },
+        "generationMs": {
+          "type": "number",
+          "description": "Sum of positive generation durations from accepted timed facts."
+        },
+        "requests": {
+          "type": "number",
+          "description": "Accepted timed request count."
+        },
+        "tokensPerSecond": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "outputTokens / generation time, or null when no timed fact was accepted."
+        },
+        "excludedOutlierRequests": {
+          "type": "number",
+          "description": "Timed facts excluded for exceeding 10,000 tokens/second."
+        },
+        "exclusionReason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "above_10000_tokens_per_second",
+            null
+          ],
+          "description": "Stable detail reason when one or more outliers were excluded."
+        }
+      },
+      "required": [
+        "outputTokens",
+        "generationMs",
+        "requests",
+        "tokensPerSecond",
+        "excludedOutlierRequests",
+        "exclusionReason"
+      ],
+      "additionalProperties": false
+    },
     "UsageLedgerScope": {
       "type": "string",
       "enum": [
@@ -632,6 +714,7 @@
       "type": "string",
       "enum": [
         "provider",
+        "model",
         "tokens"
       ]
     },
@@ -706,6 +789,14 @@
         "pricingPending": {
           "type": "boolean",
           "description": "True while a bounded reprice index job is updating derived values."
+        },
+        "cacheHit": {
+          "$ref": "#/definitions/UsageLedgerCacheHit",
+          "description": "Additive cache-hit numerator, denominator, and ratio."
+        },
+        "outputSpeed": {
+          "$ref": "#/definitions/UsageLedgerOutputSpeed",
+          "description": "Additive output-speed inputs, result, and outlier evidence."
         },
         "start": {
           "type": "string",
@@ -876,6 +967,14 @@
           "type": "boolean",
           "description": "True while a bounded reprice index job is updating derived values."
         },
+        "cacheHit": {
+          "$ref": "#/definitions/UsageLedgerCacheHit",
+          "description": "Additive cache-hit numerator, denominator, and ratio."
+        },
+        "outputSpeed": {
+          "$ref": "#/definitions/UsageLedgerOutputSpeed",
+          "description": "Additive output-speed inputs, result, and outlier evidence."
+        },
         "key": {
           "type": "string",
           "description": "Stable provider, model, or project key."
@@ -1014,6 +1113,14 @@
         "pricingPending": {
           "type": "boolean",
           "description": "True while a bounded reprice index job is updating derived values."
+        },
+        "cacheHit": {
+          "$ref": "#/definitions/UsageLedgerCacheHit",
+          "description": "Additive cache-hit numerator, denominator, and ratio."
+        },
+        "outputSpeed": {
+          "$ref": "#/definitions/UsageLedgerOutputSpeed",
+          "description": "Additive output-speed inputs, result, and outlier evidence."
         },
         "provider": {
           "type": "string",
@@ -1198,6 +1305,14 @@
           "type": "boolean",
           "description": "True while a bounded reprice index job is updating derived values."
         },
+        "cacheHit": {
+          "$ref": "#/definitions/UsageLedgerCacheHit",
+          "description": "Additive cache-hit numerator, denominator, and ratio."
+        },
+        "outputSpeed": {
+          "$ref": "#/definitions/UsageLedgerOutputSpeed",
+          "description": "Additive output-speed inputs, result, and outlier evidence."
+        },
         "provider": {
           "type": "string",
           "description": "Provider identifier."
@@ -1312,6 +1427,205 @@
         "subagents",
         "threadtermSessionId",
         "tokens"
+      ],
+      "additionalProperties": false
+    },
+    "RequestResult<\"usage.ledger.requests\">": {
+      "$ref": "#/definitions/UsageLedgerRequests"
+    },
+    "UsageLedgerRequests": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UsageLedgerRequestItem"
+          }
+        },
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Stable descending seek cursor, null on the final page."
+        }
+      },
+      "required": [
+        "items",
+        "nextCursor"
+      ],
+      "additionalProperties": false
+    },
+    "UsageLedgerRequestItem": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Stable native request-fact coordinate."
+        },
+        "time": {
+          "type": "string",
+          "description": "Provider request completion time in UTC."
+        },
+        "provider": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "freshInput": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Fresh input, null when the tool did not report it."
+        },
+        "output": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cacheRead": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "costUsd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Provider-reported cost preferred over API-equivalent cost."
+        },
+        "costKind": {
+          "type": "string",
+          "enum": [
+            "reported",
+            "apiEquivalent",
+            "unpriced"
+          ]
+        },
+        "speed": {
+          "$ref": "#/definitions/UsageLedgerRequestSpeed"
+        },
+        "startedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "endedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "time",
+        "provider",
+        "model",
+        "freshInput",
+        "output",
+        "cacheRead",
+        "costUsd",
+        "costKind",
+        "speed",
+        "startedAt",
+        "endedAt"
+      ],
+      "additionalProperties": false
+    },
+    "UsageLedgerRequestSpeed": {
+      "type": "object",
+      "properties": {
+        "tokensPerSecond": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Per-request speed, or null when timing is absent or excluded."
+        },
+        "generationMs": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Positive provider generation duration, or null when unavailable."
+        },
+        "excludedReason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "above_10000_tokens_per_second",
+            null
+          ],
+          "description": "Stable reason for an excluded speed outlier."
+        }
+      },
+      "required": [
+        "tokensPerSecond",
+        "generationMs",
+        "excludedReason"
+      ],
+      "additionalProperties": false
+    },
+    "RequestResult<\"usage.ledger.quotas\">": {
+      "$ref": "#/definitions/UsageLedgerQuotas"
+    },
+    "UsageLedgerQuotas": {
+      "type": "object",
+      "properties": {
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UsageLedgerQuotaAgent"
+          }
+        }
+      },
+      "required": [
+        "agents"
+      ],
+      "additionalProperties": false
+    },
+    "UsageLedgerQuotaAgent": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "observedAt": {
+          "type": "string",
+          "description": "Time the persisted official status snapshot was observed."
+        },
+        "account": {
+          "anyOf": [
+            {},
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Provider-owned account descriptor when the status card supplies one."
+        },
+        "limits": {
+          "type": "array",
+          "items": {},
+          "description": "Provider-owned limit rows, including their reset fields."
+        }
+      },
+      "required": [
+        "provider",
+        "observedAt",
+        "account",
+        "limits"
       ],
       "additionalProperties": false
     },
@@ -12033,6 +12347,58 @@
         },
         "result": {
           "$ref": "#/definitions/RequestResult%3C%22usage.ledger.session%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "usage.ledger.requests"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22usage.ledger.requests%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "usage.ledger.quotas"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22usage.ledger.quotas%22%3E"
         }
       },
       "required": [

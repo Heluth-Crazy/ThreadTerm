@@ -1347,6 +1347,20 @@ impl Render for Dialog {
                             )
                             .child(icon("chevron-right", 15., p.muted)),
                     )
+                    .child(
+                        mac::button(
+                            "settings-usage-statistics",
+                            tr(zh, "查看用量统计", "View usage statistics"),
+                            p.into(), mac::ButtonKind::Ghost,
+                        )
+                        .child(icon("chart-column", 15., p.muted))
+                        .on_click(cx.listener(|settings, _, window, cx| {
+                            let _ = settings.shell.update(cx, |shell, cx| {
+                                shell.close_settings(window, cx);
+                                shell.show_page(crate::shell::Page::Usage, window, cx);
+                            });
+                        })),
+                    )
                     .child(self.archive_preferences(zh, cx))
                     .child(self.data(zh, w, cx))
             }

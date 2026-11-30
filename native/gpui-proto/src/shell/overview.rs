@@ -86,6 +86,8 @@ impl Shell {
                         .gap(px(8.))
                         .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child(title))
                         .child(div().text_size(px(12.)).text_color(p.muted).child(menus::display_path(root.unwrap_or(&project.path))))
+                        .child(mac::button("overview-usage", if self.zh { "查看用量统计" } else { "View usage statistics" }, p.into(), mac::ButtonKind::Default)
+                            .on_click(cx.listener({ let project_id = project.id.clone(); move |shell, _, window, cx| shell.show_usage_for_project(project_id.clone(), window, cx) })))
                         .when(root.is_none(), |el| {
                             el.children(self.trees.get(&project.id).into_iter().flatten().map(|tree| {
                                 let dest = WbScope {

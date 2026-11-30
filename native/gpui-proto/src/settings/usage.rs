@@ -7,6 +7,7 @@ const RATES: [(&str, &str, &str); 5] = [
     ("cacheWrite1h", "写入 1h", "Write 1h"),
 ];
 const LEDGER: &str = "usage.ledger.settings";
+use crate::tiles::usage_provider_name as source_name;
 fn collisions(base: &Value, stored: &Value, patch: &Value) -> bool {
     patch.as_object().is_some_and(|fields| {
         fields
@@ -135,29 +136,45 @@ impl Dialog {
             }
         }
         let sources = &self.resource("usage.ledger.sources")["providers"];
-        for (id, name, installed) in ids {
-            let installed = installed
-                && !items(sources).any(|v| v["provider"] == id && v["status"] == "notInstalled");
+        for source in items(sources) {
+            if let Some(id) = source["provider"].as_str()
+                && !ids.iter().any(|(current, _, _)| current == id)
+            {
+                ids.push((id.to_owned(), source_name(id).to_owned(), false));
+            }
+        }
+        for (id, mut name, installed) in ids {
+            if name == id {
+                name = source_name(&id).into();
+            }
+            let found = items(sources)
+                .find(|source| source["provider"] == id)
+                .and_then(|source| match source["status"].as_str() {
+                    Some("ready" | "partial" | "cancelled") => Some(true),
+                    Some("not_installed") => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(installed);
             let mut values = val["providers"].clone();
             let on = values[&id] != false;
             values[&id] = json!(!on);
-            let hint = if zh {
-                format!(
-                    "{}{} {name} 历史",
-                    if installed { "" } else { "未安装 · " },
-                    if incl && on { "读取" } else { "不读取" }
-                )
+            let state = if found {
+                tr(zh, "已找到", "Found")
             } else {
-                format!(
-                    "{} {name} history",
-                    if incl && on { "Read" } else { "Skip" }
-                )
+                tr(zh, "未找到", "Not found")
             };
+            let history = if incl && on {
+                tr(zh, "读取历史", "Read history")
+            } else {
+                tr(zh, "不读取历史", "Skip history")
+            };
+            let hint = format!("{state} · {history}");
             providers = providers.child(
                 row()
                     .border_t_1()
                     .border_color(p.border)
                     .py(px(6.))
+                    .child(crate::tile(&id, 18., &p))
                     .child(labels(name.clone(), hint, p))
                     .child(
                         toggle(format!("usage-{id}"), name, on, p)
@@ -341,7 +358,7 @@ impl Dialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{collisions, json};
+    use super::{collisions, json, source_name};
     #[test]
     fn unrelated_ledger_edits_do_not_conflict() {
         let base = json!({"weekStart":"auto","includeOutside":true});
@@ -353,5 +370,12 @@ mod tests {
         ));
         assert!(collisions(&base, &current, &json!({"weekStart":"sunday"})));
         assert!(!collisions(&base, &current, &json!({"weekStart":"monday"})));
+    }
+
+    #[test]
+    fn new_usage_sources_have_readable_settings_names() {
+        assert_eq!(source_name("copilot"), "GitHub Copilot CLI");
+        assert_eq!(source_name("dsh"), "DeepSeek Harness");
+        assert_eq!(source_name("mcode"), "MiniMax Code");
     }
 }

@@ -43,7 +43,7 @@ export function UsagePage({ initialProjectId, data, onOpenSession }: Props) {
   const [model, setModel] = useState<string>();
   // A saved "outside off" setting forces the ThreadTerm scope; turning it back on restores what the user had.
   const forcedScope = useRef<UsageLedgerScope | undefined>(undefined);
-  const [stack, setStack] = useState<UsageLedgerStack>('provider');
+  const [stack, setStack] = useState<Exclude<UsageLedgerStack, 'model'>>('provider');
   const [granularity, setGranularity] = useState<'day' | 'week' | 'month' | undefined>(undefined);
   useEffect(() => { setProjectId(initialProjectId); }, [initialProjectId]);
 

@@ -1,3 +1,5 @@
+//! Pi journal parsing. Shared Oh My Pi handling is adapted from cc-switch, MIT.
+
 use serde_json::Value;
 
 use crate::usage_ledger::facts::{number, text, timestamp, Fact, Parsed, ReaderState};
@@ -56,6 +58,14 @@ fn reported_cost(usage: &Value) -> Option<f64> {
     })
 }
 
+fn milliseconds(value: &Value, name: &str) -> Option<i64> {
+    value
+        .get(name)
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value.round() as i64)
+}
+
 /// Parses one Pi session-tree row. Entry ids are provider-native and stay
 /// global across copied fork prefixes, so the ledger's key UPSERT removes the
 /// duplicate instead of treating the child file as a second request.
@@ -91,7 +101,8 @@ pub fn parse(value: &Value, offset: u64, file_id: &str, state: &mut ReaderState)
         return parsed;
     };
 
-    let mut fact = Fact::new("pi", &session, &entry_id, &occurred_at);
+    let provider = state.data["provider"].as_str().unwrap_or("pi");
+    let mut fact = Fact::new(provider, &session, &entry_id, &occurred_at);
     if state.data["forkCreatedAtMs"]
         .as_i64()
         .is_some_and(|created| {
@@ -121,7 +132,29 @@ pub fn parse(value: &Value, offset: u64, file_id: &str, state: &mut ReaderState)
     fact.subagent =
         fact.parent_native_session_id.is_some() && state.data["piFork"].as_bool() != Some(true);
     fact.cwd = state.cwd.clone();
+    // OMP child journals live below their parent and name that parent directly.
+    // Attribute their requests to the parent session without treating copied
+    // fork history as a separate request stream.
+    if provider == "omp" && state.data["ompChild"].as_bool() == Some(true) {
+        if let Some(parent) = state.parent_session_id.clone() {
+            fact.native_session_id = parent;
+            fact.parent_native_session_id = None;
+            fact.subagent = false;
+        }
+    }
     fact.source = format!("native:{file_id}@{offset}");
+    // Pi and Oh My Pi record the measured generation duration in milliseconds.
+    // It is the only documented interval available for output-speed reporting.
+    if let Some(duration) = milliseconds(message, "duration") {
+        fact.ended_at = Some(occurred_at.clone());
+        let generation = milliseconds(message, "ttft")
+            .map(|ttft| duration.saturating_sub(ttft))
+            .unwrap_or(duration);
+        fact.started_at = chrono::DateTime::parse_from_rfc3339(&occurred_at)
+            .ok()
+            .and_then(|end| end.checked_sub_signed(chrono::Duration::milliseconds(generation)))
+            .map(|start| start.to_rfc3339());
+    }
     parsed.covered_sessions.push(session);
     parsed.facts.push(fact);
     parsed

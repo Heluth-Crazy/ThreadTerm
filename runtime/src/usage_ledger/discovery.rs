@@ -23,6 +23,7 @@ pub fn resolve(vars: &HashMap<String, String>, windows: bool) -> Vec<Root> {
         .unwrap_or_default();
     let at = |name: &str, default: PathBuf| {
         vars.get(name)
+            .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or(default)
@@ -47,6 +48,75 @@ pub fn resolve(vars: &HashMap<String, String>, windows: bool) -> Vec<Root> {
         pi
     };
     let data = at("XDG_DATA_HOME", home.join(".local/share"));
+    let gemini = at(
+        "GEMINI_HOME",
+        at("GEMINI_CLI_HOME", home.clone()).join(".gemini"),
+    );
+    let omp_config = at("OMP_HOME", at("PI_CONFIG_DIR", home.join(".omp")));
+    let omp_config = if omp_config.is_absolute() {
+        omp_config
+    } else {
+        home.join(omp_config)
+    };
+    let profile = vars
+        .get("OMP_PROFILE")
+        .or_else(|| vars.get("PI_PROFILE"))
+        .filter(|value| {
+            !matches!(value.as_str(), "" | "default" | "." | "..")
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        });
+    let omp_agent = match profile {
+        Some(profile) => omp_config.join("profiles").join(profile).join("agent"),
+        None if !vars
+            .get("OMP_HOME")
+            .is_some_and(|value| !value.trim().is_empty()) =>
+        {
+            at("PI_CODING_AGENT_DIR", omp_config.join("agent"))
+        }
+        None => omp_config.join("agent"),
+    };
+    let omp_data = if windows {
+        omp_agent
+    } else {
+        let xdg = data.join("omp");
+        let xdg = match profile {
+            Some(profile) => xdg.join("profiles").join(profile),
+            None => xdg,
+        };
+        if xdg.is_dir() {
+            xdg
+        } else {
+            omp_agent
+        }
+    };
+    let omp_sessions = at(
+        "OMP_SESSION_DIR",
+        at("PI_CODING_AGENT_SESSION_DIR", omp_data.join("sessions")),
+    );
+    let opencode = data.join("opencode");
+    let opencode_db = opencode.join(at("OPENCODE_DB", PathBuf::from("opencode.db")));
+    let agy = at("AGY_HOME", gemini.clone());
+    let mut agy_trees: Vec<_> = [
+        "antigravity-cli/brain",
+        "antigravity/brain",
+        "antigravity-ide/brain",
+        "antigravity-acp/brain",
+    ]
+    .into_iter()
+    .map(|tree| agy.join(tree))
+    .collect();
+    for state in ["userdata", "dev"] {
+        agy_trees.push(
+            at("T3CODE_HOME", home.join(".t3"))
+                .join(state)
+                .join("providers/antigravity"),
+        );
+    }
+    if home.is_absolute() {
+        agy_trees.push(home.join(".cc-switch/agy"));
+    }
     // A missing home directory must not turn a provider default into a
     // workspace-relative path. Explicit portable roots are absolute too.
     vec![
@@ -66,20 +136,63 @@ pub fn resolve(vars: &HashMap<String, String>, windows: bool) -> Vec<Root> {
             &["sessions"],
         ),
         make("grok", at("GROK_HOME", home.join(".grok")), &["sessions"]),
-        make(
-            "opencode",
-            data.join("opencode"),
-            &["opencode.db", "storage/message"],
-        ),
+        Root {
+            provider: "opencode".into(),
+            trees: vec![opencode_db.clone(), opencode.join("storage/message")],
+            path: if opencode.is_absolute() {
+                opencode
+            } else {
+                opencode_db.parent().unwrap_or(&opencode_db).to_owned()
+            },
+        },
         Root {
             provider: "pi".into(),
             path: pi_root,
             trees: vec![pi_sessions],
         },
+        make("gemini", gemini, &["tmp"]),
         make(
-            "gemini",
-            at("GEMINI_CLI_HOME", home).join(".gemini"),
-            &["tmp"],
+            "copilot",
+            at("COPILOT_HOME", home.join(".copilot")),
+            &["session-state"],
+        ),
+        Root {
+            provider: "agy".into(),
+            path: agy,
+            trees: agy_trees,
+        },
+        Root {
+            provider: "omp".into(),
+            path: if omp_data.is_absolute() {
+                omp_data
+            } else {
+                omp_sessions.clone()
+            },
+            trees: vec![omp_sessions],
+        },
+        make(
+            "zcode",
+            at("ZCODE_HOME", home.join(".zcode")),
+            &["cli/db/db.sqlite"],
+        ),
+        make("dsh", at("DSH_HOME", home.join(".dsh")), &["sessions"]),
+        make(
+            "codebuddy",
+            at("CODEBUDDY_CONFIG_DIR", home.join(".codebuddy")),
+            &["projects"],
+        ),
+        make(
+            "workbuddy",
+            at("WORKBUDDY_CONFIG_DIR", home.join(".workbuddy")),
+            &["projects"],
+        ),
+        make(
+            "mcode",
+            at(
+                "MINIMAX_DATA_DIR",
+                at("MAVIS_DATA_DIR", home.join(".minimax")),
+            ),
+            &["v2/sqlite/runtime-state.sqlite"],
         ),
     ]
     .into_iter()
@@ -106,19 +219,76 @@ fn pi_session_setting(root: &Path) -> Option<PathBuf> {
 
 pub fn accepted(provider: &str, path: &Path) -> bool {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if matches!(
-        name,
-        "auth.json" | ".credentials.json" | "credentials.json" | "tokens.json" | "oauth.json"
-    ) {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower
+        .trim_start_matches('.')
+        .split('.')
+        .next()
+        .unwrap_or_default();
+    if matches!(stem, "auth" | "credentials" | "tokens" | "oauth") {
         return false;
     }
     match provider {
         "kimi" => name == "wire.jsonl",
         "grok" => name == "updates.jsonl",
-        "opencode" => name == "opencode.db" || path.extension().is_some_and(|s| s == "json"),
-        "gemini" => false,
+        "opencode" => path
+            .extension()
+            .is_some_and(|s| matches!(s.to_str(), Some("db" | "sqlite" | "sqlite3" | "json"))),
+        "gemini" => {
+            name.starts_with("session-")
+                && (name.ends_with(".json") || name.ends_with(".jsonl"))
+                && path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|part| part == "chats")
+        }
+        "copilot" => name == "events.jsonl",
+        "agy" => {
+            name == "transcript_full.jsonl"
+                && path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|part| part == "logs")
+                && path
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .is_some_and(|part| part == ".system_generated")
+        }
+        "zcode" => name == "db.sqlite",
+        "dsh" => {
+            name.starts_with("session.")
+                && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zstd"))
+        }
+        "mcode" => name == "runtime-state.sqlite",
         "codex" => name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"),
-        _ => name.ends_with(".jsonl"),
+        "claude" | "pi" | "omp" | "codebuddy" | "workbuddy" => name.ends_with(".jsonl"),
+        _ => false,
+    }
+}
+
+pub fn buckets_reported(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "claude" => &[
+            "input",
+            "cacheRead",
+            "cacheWrite5m",
+            "cacheWrite1h",
+            "cacheWriteUnknown",
+            "output",
+        ],
+        "opencode" | "pi" | "omp" | "kimi" | "mcode" | "zcode" | "agy" | "dsh" | "codebuddy"
+        | "workbuddy" => &[
+            "input",
+            "cacheRead",
+            "cacheWriteUnknown",
+            "output",
+            "reasoning",
+        ],
+        "gemini" | "grok" => &["input", "cacheRead", "output", "reasoning"],
+        "copilot" => &["input", "cacheRead", "cacheWriteUnknown", "output"],
+        "codex" => &["input", "cacheRead", "cacheWrite5m", "output", "reasoning"],
+        _ => &[],
     }
 }
 
@@ -134,6 +304,7 @@ mod tests {
                 ("USERPROFILE".into(), temp.to_string_lossy().into_owned()),
             ]);
             let defaults = resolve(&vars, windows);
+            assert_eq!(defaults.len(), 15);
             assert_eq!(defaults[0].path, temp.join(".claude"));
             assert_eq!(defaults[4].path, temp.join(".local/share/opencode"));
             for (provider, key) in [
@@ -142,6 +313,13 @@ mod tests {
                 ("kimi", "KIMI_CODE_HOME"),
                 ("grok", "GROK_HOME"),
                 ("pi", "PI_CODING_AGENT_DIR"),
+                ("copilot", "COPILOT_HOME"),
+                ("agy", "AGY_HOME"),
+                ("zcode", "ZCODE_HOME"),
+                ("dsh", "DSH_HOME"),
+                ("codebuddy", "CODEBUDDY_CONFIG_DIR"),
+                ("workbuddy", "WORKBUDDY_CONFIG_DIR"),
+                ("mcode", "MINIMAX_DATA_DIR"),
             ] {
                 let custom = temp.join(provider);
                 vars.insert(key.into(), custom.to_string_lossy().into_owned());
@@ -166,13 +344,18 @@ mod tests {
     }
     #[test]
     fn credentials_are_never_candidates() {
-        for provider in [
-            "claude", "codex", "kimi", "grok", "opencode", "pi", "gemini",
-        ] {
-            assert!(!accepted(provider, Path::new("auth.json")));
+        let home = std::env::temp_dir().to_string_lossy().into_owned();
+        for root in resolve(&HashMap::from([("HOME".into(), home)]), false) {
+            for name in [
+                "auth.json",
+                ".credentials.json",
+                "tokens.json",
+                "OAuth.json",
+                ".credentials.yaml",
+            ] {
+                assert!(!accepted(&root.provider, &root.path.join(name)));
+            }
         }
-        // OpenCode candidates are restricted to its message tree by discovery.
-        assert!(!accepted("kimi", Path::new(".credentials.json")));
     }
 
     #[test]

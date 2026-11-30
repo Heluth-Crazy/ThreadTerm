@@ -19,6 +19,7 @@ const PRICE_REVISION_KEY: &str = "pricing-revision";
 const PRICE_PENDING_KEY: &str = "pricing-pending-revision";
 const PRICE_PENDING_COMPAT_KEY: &str = "pricing-pending";
 const NATIVE_TIMESTAMP_ORDER_KEY: &str = "native-timestamp-order-verified";
+const TIMING_PROJECTION_KEY: &str = "timing-projection-v1";
 const ATTRIBUTION_ALGORITHM_REVISION: &[u8] = b"subagent-parent-chain-v2";
 const MAX_ATTRIBUTION_PARENT_HOPS: usize = 32;
 static WRITE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -221,7 +222,11 @@ pub fn initialize(conn: &Connection) -> Result<()> {
             priced_requests INTEGER NOT NULL, exact_requests INTEGER NOT NULL,
             derived_requests INTEGER NOT NULL, estimated_requests INTEGER NOT NULL,
             exact_tokens INTEGER NOT NULL, derived_tokens INTEGER NOT NULL,
-            estimated_tokens INTEGER NOT NULL, first_occurred_at TEXT NOT NULL,
+            estimated_tokens INTEGER NOT NULL,
+            timed_output_tokens INTEGER NOT NULL,
+            generation_ms INTEGER NOT NULL, timed_requests INTEGER NOT NULL,
+            speed_outlier_requests INTEGER NOT NULL,
+            first_occurred_at TEXT NOT NULL,
             last_occurred_at TEXT NOT NULL,
             PRIMARY KEY(local_day,provider,model,project_id,native_session_id,
                         threadterm_session_id,scope)
@@ -299,6 +304,10 @@ pub fn initialize(conn: &Connection) -> Result<()> {
         ("exact_tokens", "INTEGER NOT NULL DEFAULT 0"),
         ("derived_tokens", "INTEGER NOT NULL DEFAULT 0"),
         ("estimated_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("timed_output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("generation_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("timed_requests", "INTEGER NOT NULL DEFAULT 0"),
+        ("speed_outlier_requests", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         ensure_column(conn, "usage_daily_rollups", name, definition)?;
     }
@@ -307,11 +316,17 @@ pub fn initialize(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS usage_observations_session ON usage_fact_observations(provider,native_session_id,fact_key);
          CREATE INDEX IF NOT EXISTS usage_observations_threadterm_native ON usage_fact_observations(threadterm_session_id,native_session_id,fact_key);
          CREATE INDEX IF NOT EXISTS usage_observations_turn ON usage_fact_observations(threadterm_session_id,turn_id,source,fact_key);
+         CREATE INDEX IF NOT EXISTS usage_observations_live_request ON usage_fact_observations(fact_key) WHERE source GLOB 'live:*';
          CREATE INDEX IF NOT EXISTS usage_superseded_coordinate ON usage_superseded_facts(provider,native_session_id,fact_key);
          CREATE INDEX IF NOT EXISTS usage_coverage_source ON usage_native_coverage(source,provider,native_session_id);
          CREATE INDEX IF NOT EXISTS usage_facts_session ON usage_facts(provider,native_session_id,occurred_at,fact_key);
          CREATE INDEX IF NOT EXISTS usage_facts_session_day ON usage_facts(provider,native_session_id,local_day,fact_key);
          CREATE INDEX IF NOT EXISTS usage_facts_time ON usage_facts(occurred_at);
+         CREATE INDEX IF NOT EXISTS usage_facts_request_page ON usage_facts(occurred_at DESC,fact_key DESC);
+         CREATE INDEX IF NOT EXISTS usage_facts_request_provider ON usage_facts(provider,occurred_at DESC,fact_key DESC);
+         CREATE INDEX IF NOT EXISTS usage_facts_request_model ON usage_facts(COALESCE(model,''),occurred_at DESC,fact_key DESC);
+         CREATE INDEX IF NOT EXISTS usage_facts_request_project ON usage_facts(project_id,occurred_at DESC,fact_key DESC);
+         CREATE INDEX IF NOT EXISTS usage_facts_request_scope ON usage_facts(scope,occurred_at DESC,fact_key DESC);
          CREATE INDEX IF NOT EXISTS usage_facts_parent ON usage_facts(provider,parent_native_session_id,subagent,native_session_id);
          CREATE INDEX IF NOT EXISTS usage_facts_subagent_parent ON usage_facts(provider,native_session_id,subagent,parent_native_session_id);
          CREATE INDEX IF NOT EXISTS usage_facts_threadterm_source ON usage_facts(threadterm_session_id,source);
@@ -332,6 +347,11 @@ pub fn initialize(conn: &Connection) -> Result<()> {
          SELECT ?, '1' WHERE NOT EXISTS(SELECT 1 FROM usage_facts LIMIT 1)",
         [NATIVE_TIMESTAMP_ORDER_KEY],
     )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO usage_ledger_state(key,value)
+         SELECT ?, '1' WHERE NOT EXISTS(SELECT 1 FROM usage_facts LIMIT 1)",
+        [TIMING_PROJECTION_KEY],
+    )?;
     conn.set_prepared_statement_cache_capacity(128);
     super::live_fallback::initialize(conn)?;
     super::materialized::initialize(conn)?;
@@ -345,6 +365,14 @@ pub fn rebuild_query_cache(conn: &Connection, cancelled: &AtomicBool) -> Result<
     configure_index_connection(conn)?;
     if cancelled.load(Ordering::Relaxed) {
         return Ok(false);
+    }
+    if state(conn, TIMING_PROJECTION_KEY)?.as_deref() != Some("1") {
+        if !rebuild_all_rollups(conn, cancelled)? {
+            return Ok(false);
+        }
+        let tx = super::write_priority::transaction(conn)?;
+        set_state(&tx, TIMING_PROJECTION_KEY, "1")?;
+        tx.commit()?;
     }
     let force_projection = cfg!(test) && std::env::var_os("UA1R_FORCE_QUERY_REBUILD").is_some();
     let projection_marked =
@@ -1959,6 +1987,7 @@ fn refresh_incremental_rollups(conn: &Connection) -> Result<()> {
             reported_cost,estimated_cost,priced_tokens,unpriced_tokens,requests,
             reported_requests,priced_requests,exact_requests,derived_requests,
             estimated_requests,exact_tokens,derived_tokens,estimated_tokens,
+            timed_output_tokens,generation_ms,timed_requests,speed_outlier_requests,
             first_occurred_at,last_occurred_at)
          SELECT f.local_day,f.provider,COALESCE(f.model,''),f.project_id,
             f.native_session_id,COALESCE(f.threadterm_session_id,''),f.scope,
@@ -1992,6 +2021,20 @@ fn refresh_incremental_rollups(conn: &Connection) -> Result<()> {
                 COALESCE(f.input_tokens,0)+COALESCE(f.cache_read_tokens,0)+
                 COALESCE(f.cache_write5m_tokens,0)+COALESCE(f.cache_write1h_tokens,0)+
                 COALESCE(f.cache_write_unknown_tokens,0)+COALESCE(f.output_tokens,0) ELSE 0 END),
+            SUM(CASE WHEN f.output_tokens IS NOT NULL AND f.started_at IS NOT NULL
+                     AND f.ended_at IS NOT NULL AND CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)>0
+                     AND f.output_tokens*1000.0<=10000.0*CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)
+                THEN f.output_tokens ELSE 0 END),
+            SUM(CASE WHEN f.output_tokens IS NOT NULL AND f.started_at IS NOT NULL
+                     AND f.ended_at IS NOT NULL AND CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)>0
+                     AND f.output_tokens*1000.0<=10000.0*CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)
+                THEN CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER) ELSE 0 END),
+            SUM(f.output_tokens IS NOT NULL AND f.started_at IS NOT NULL
+                AND f.ended_at IS NOT NULL AND CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)>0
+                AND f.output_tokens*1000.0<=10000.0*CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)),
+            SUM(f.output_tokens IS NOT NULL AND f.started_at IS NOT NULL
+                AND f.ended_at IS NOT NULL AND CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)>0
+                AND f.output_tokens*1000.0>10000.0*CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)),
             MIN(f.occurred_at),MAX(f.occurred_at)
          FROM temp.usage_incremental_days d
          CROSS JOIN usage_facts f INDEXED BY usage_facts_session_day
@@ -3022,6 +3065,7 @@ fn refresh_session_rollups_inner(
                 reported_cost,estimated_cost,priced_tokens,unpriced_tokens,requests,
                 reported_requests,priced_requests,exact_requests,derived_requests,
                 estimated_requests,exact_tokens,derived_tokens,estimated_tokens,
+                timed_output_tokens,generation_ms,timed_requests,speed_outlier_requests,
                 first_occurred_at,last_occurred_at)
              SELECT f.local_day,f.provider,COALESCE(f.model,''),f.project_id,
                 f.native_session_id,COALESCE(f.threadterm_session_id,''),f.scope,
@@ -3055,6 +3099,20 @@ fn refresh_session_rollups_inner(
                     COALESCE(f.input_tokens,0)+COALESCE(f.cache_read_tokens,0)+
                     COALESCE(f.cache_write5m_tokens,0)+COALESCE(f.cache_write1h_tokens,0)+
                     COALESCE(f.cache_write_unknown_tokens,0)+COALESCE(f.output_tokens,0) ELSE 0 END),
+                SUM(CASE WHEN f.output_tokens IS NOT NULL AND f.started_at IS NOT NULL
+                         AND f.ended_at IS NOT NULL AND CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)>0
+                         AND f.output_tokens*1000.0<=10000.0*CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)
+                    THEN f.output_tokens ELSE 0 END),
+                SUM(CASE WHEN f.output_tokens IS NOT NULL AND f.started_at IS NOT NULL
+                         AND f.ended_at IS NOT NULL AND CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)>0
+                         AND f.output_tokens*1000.0<=10000.0*CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)
+                    THEN CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER) ELSE 0 END),
+                SUM(f.output_tokens IS NOT NULL AND f.started_at IS NOT NULL
+                    AND f.ended_at IS NOT NULL AND CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)>0
+                    AND f.output_tokens*1000.0<=10000.0*CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)),
+                SUM(f.output_tokens IS NOT NULL AND f.started_at IS NOT NULL
+                    AND f.ended_at IS NOT NULL AND CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)>0
+                    AND f.output_tokens*1000.0>10000.0*CAST(ROUND((julianday(f.ended_at)-julianday(f.started_at))*86400000.0) AS INTEGER)),
                 MIN(f.occurred_at),MAX(f.occurred_at)
              FROM usage_facts f
              WHERE f.provider=? AND f.native_session_id=? AND {EFFECTIVE_FACT}
@@ -4179,11 +4237,12 @@ mod tests {
         let (_direct_dir, direct) = db();
         let (_merged_dir, merged) = db();
         for conn in [&direct, &merged] {
-            crate::usage_ledger::ledger_db::fixture_main(conn).execute(
-                "INSERT INTO projects VALUES('project','Project','D:/workspace','0')",
-                [],
-            )
-            .unwrap();
+            crate::usage_ledger::ledger_db::fixture_main(conn)
+                .execute(
+                    "INSERT INTO projects VALUES('project','Project','D:/workspace','0')",
+                    [],
+                )
+                .unwrap();
             set_state(
                 conn,
                 PRICE_OVERRIDES_KEY,
@@ -4626,12 +4685,13 @@ mod tests {
     #[test]
     fn bounded_historical_intervals_match_full_repair_at_day_boundaries() {
         let (_dir, conn) = db();
-        crate::usage_ledger::ledger_db::fixture_main(&conn).execute_batch(
-            "INSERT INTO projects VALUES
+        crate::usage_ledger::ledger_db::fixture_main(&conn)
+            .execute_batch(
+                "INSERT INTO projects VALUES
                 ('one','One','D:/workspace/one','0'),
                 ('two','Two','D:/workspace/two','0');",
-        )
-        .unwrap();
+            )
+            .unwrap();
         let (day_start_text, day_end_text) = time::local_day_range("2026-03-08").unwrap();
         let day_start = time::timestamp_millis(&day_start_text).unwrap();
         let day_end = time::timestamp_millis(&day_end_text).unwrap();
@@ -4898,11 +4958,12 @@ mod tests {
     #[test]
     fn daily_activity_cube_unions_overlapping_sessions_for_each_projection() {
         let (_dir, conn) = db();
-        crate::usage_ledger::ledger_db::fixture_main(&conn).execute(
-            "INSERT INTO projects VALUES('project','Project','D:/workspace','0')",
-            [],
-        )
-        .unwrap();
+        crate::usage_ledger::ledger_db::fixture_main(&conn)
+            .execute(
+                "INSERT INTO projects VALUES('project','Project','D:/workspace','0')",
+                [],
+            )
+            .unwrap();
         let mut facts = Vec::new();
         for (session, cwd, points) in [
             (
@@ -5131,4 +5192,3 @@ mod tests {
         );
     }
 }
-

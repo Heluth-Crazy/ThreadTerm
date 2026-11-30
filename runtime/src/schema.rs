@@ -11,7 +11,7 @@ use std::{
 };
 
 pub(crate) const MAIN_VERSION: u32 = 7;
-pub(crate) const LEDGER_VERSION: u32 = 1;
+pub(crate) const LEDGER_VERSION: u32 = 2;
 const HISTORY_LIMIT: usize = 16;
 
 pub(crate) fn check_reader(conn: &Connection, supported: u32) -> Result<u32> {
@@ -393,17 +393,15 @@ pub(crate) fn migrate_main(conn: &mut Connection, backup: Option<UpgradeBackup>)
     Ok(())
 }
 
-pub(crate) fn stamp_ledger(conn: &Connection) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    if check_reader(&tx, LEDGER_VERSION)? == 0 {
+pub(crate) fn stamp_ledger(tx: &Transaction<'_>) -> Result<()> {
+    if check_reader(tx, LEDGER_VERSION)? < LEDGER_VERSION {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
         // No destructive ledger schema upgrade exists yet. Future destructive
         // versions must rebuild from native history plus the main live-event log.
-        record(&tx, LEDGER_VERSION, LEDGER_VERSION, None)?;
+        record(tx, LEDGER_VERSION, LEDGER_VERSION, None)?;
     }
-    tx.commit()?;
     Ok(())
 }
 

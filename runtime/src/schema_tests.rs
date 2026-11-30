@@ -275,8 +275,9 @@ fn schema_usage_ledger_stamps_and_rejects_future_writer_and_reader() {
     let path = root.path().join("main.sqlite");
     drop(Database::open(&path).unwrap());
     let conn = crate::usage_ledger::ledger_db::test_connection(&path).unwrap();
-    assert_eq!(value(&conn, "schema.version"), "1");
-    assert_eq!(value(&conn, "schema.minReader"), "1");
+    let version = super::schema::LEDGER_VERSION.to_string();
+    assert_eq!(value(&conn, "schema.version"), version);
+    assert_eq!(value(&conn, "schema.minReader"), version);
     conn.execute(
         "UPDATE metadata SET value='999' WHERE key='schema.minReader'",
         [],
@@ -481,8 +482,9 @@ fn schema_first_reader_stamps_an_existing_unversioned_ledger() {
         .unwrap();
     let reader = crate::usage_ledger::ledger_db::reader(&path).unwrap();
     let reader = reader.lock().unwrap();
-    assert_eq!(value(&reader, "schema.version"), "1");
-    assert_eq!(value(&reader, "schema.minReader"), "1");
+    let version = super::schema::LEDGER_VERSION.to_string();
+    assert_eq!(value(&reader, "schema.version"), version);
+    assert_eq!(value(&reader, "schema.minReader"), version);
     assert_eq!(
         reader
             .query_row("SELECT value FROM retained", [], |r| r.get::<_, String>(0))
