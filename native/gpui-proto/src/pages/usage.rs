@@ -6,7 +6,16 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
-use std::{collections::HashMap, rc::Rc, sync::LazyLock};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    fs::OpenOptions,
+    io::Write,
+    path::PathBuf,
+    rc::Rc,
+    sync::LazyLock,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 use crate::palette::Palette;
 use crate::shell::Shell;
@@ -32,6 +41,15 @@ enum Metric {
     Tokens,
     Requests,
     Cost,
+}
+
+impl Metric {
+    fn axis_label(self, amount: f64) -> String {
+        match self {
+            Self::Cost => money(Some(amount)),
+            Self::Tokens | Self::Requests => UsagePage::compact_count(Some(amount as i64)),
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Picker {
@@ -274,6 +292,94 @@ fn quota_text(quota: &Value, zh: bool) -> Option<String> {
     Some(result)
 }
 
+/// The probe enables this explicitly and reads the trace after the present.
+/// Keep file I/O out of the interval being measured.
+pub(crate) struct UsageOpenTrace {
+    path: PathBuf,
+    started: Instant,
+    unix_ns: u128,
+    events: RefCell<Vec<String>>,
+    next_rpc: Cell<usize>,
+    presented: Cell<bool>,
+}
+
+impl UsageOpenTrace {
+    fn record(&self, event: &str, detail: impl std::fmt::Display) {
+        let micros = self.started.elapsed().as_micros();
+        self.events
+            .borrow_mut()
+            .push(format!("{}\t{micros}\t{event}\t{detail}\n", self.unix_ns));
+        if self.presented.get() {
+            self.flush();
+        }
+    }
+
+    fn start_rpc(&self, method: &str, params: &Value) -> usize {
+        let id = self.next_rpc.get();
+        self.next_rpc.set(id + 1);
+        let kind = match method {
+            "usage.ledger.summary" if params["includeTrendRanks"] == true => "ranks",
+            "usage.ledger.series" if params["stack"] == "tokens" => "heatmap",
+            "usage.ledger.series" => "trend",
+            _ => "-",
+        };
+        self.record("rpc_start", format_args!("{id}\t{method}\t{kind}"));
+        id
+    }
+
+    fn flush(&self) {
+        let mut events = self.events.borrow_mut();
+        if !events.is_empty()
+            && let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+        {
+            let _ = file.write_all(events.concat().as_bytes());
+            events.clear();
+        }
+    }
+}
+
+impl Drop for UsageOpenTrace {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+#[derive(Clone)]
+struct TrendTip {
+    tokens: mac::Tokens,
+    date: String,
+    total: String,
+    series: Vec<(Hsla, String)>,
+    label: String,
+}
+
+impl Render for TrendTip {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        mac::tooltip(self.tokens)
+            .id("mac-tooltip")
+            .accessibility_id("mac-tooltip")
+            .role(Role::Tooltip)
+            .aria_label(self.label.clone())
+            .max_w(px(360.).min((window.viewport_size().width - px(12.)).max(px(1.))))
+            .flex()
+            .flex_col()
+            .whitespace_normal()
+            .child(self.date.clone())
+            .child(self.total.clone())
+            .children(self.series.iter().map(|(color, label)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(mac::chart_swatch(*color))
+                    .child(div().min_w_0().child(label.clone()))
+            }))
+    }
+}
+
 pub struct UsagePage {
     store: Entity<Store>,
     shell: WeakEntity<Shell>,
@@ -301,6 +407,7 @@ pub struct UsagePage {
     requests: Value,
     request_cursors: Vec<String>,
     request_loading: bool,
+    initial_details_pending: bool,
     request_detail: Option<Value>,
     quotas: Value,
     loading: bool,
@@ -321,15 +428,34 @@ pub struct UsagePage {
     table_scroll: ScrollHandle,
     issue: Option<String>,
     show_issue: bool,
+    open_trace: Option<Rc<UsageOpenTrace>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl UsagePage {
+    pub(crate) fn trace_open() -> Option<Rc<UsageOpenTrace>> {
+        let path = std::env::var_os("THREADTERM_QA_USAGE_OPEN_TRACE")?;
+        let trace = Rc::new(UsageOpenTrace {
+            path: path.into(),
+            started: Instant::now(),
+            unix_ns: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_nanos(),
+            events: RefCell::new(Vec::new()),
+            next_rpc: Cell::new(0),
+            presented: Cell::new(false),
+        });
+        trace.record("command", "open Usage");
+        Some(trace)
+    }
+
     pub fn new(
         store: Entity<Store>,
         shell: WeakEntity<Shell>,
         p: Palette,
         project_id: Option<String>,
+        open_trace: Option<Rc<UsageOpenTrace>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -410,6 +536,7 @@ impl UsagePage {
             requests: Value::Null,
             request_cursors: Vec::new(),
             request_loading: false,
+            initial_details_pending: true,
             request_detail: None,
             quotas: Value::Null,
             loading: true,
@@ -430,6 +557,7 @@ impl UsagePage {
             table_scroll: ScrollHandle::new(),
             issue: None,
             show_issue: false,
+            open_trace,
             _subscriptions: subscriptions,
         };
         page.load(cx);
@@ -485,10 +613,18 @@ impl UsagePage {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, Value, &mut Context<Self>) + 'static,
     ) {
+        let trace = self.open_trace.clone().map(|trace| {
+            let id = trace.start_rpc(method, &params);
+            (trace, id)
+        });
         let request = self.store.read(cx).request(method, params);
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
             let result = request.await;
+            if let Some((trace, id)) = &trace {
+                let status = if result.is_ok() { "ok" } else { "error" };
+                trace.record("rpc_reply", format_args!("{id}\t{status}"));
+            }
             let _ = this.update(cx, |page, cx| {
                 if page.generation != generation {
                     return;
@@ -508,6 +644,9 @@ impl UsagePage {
                         }
                     }
                 };
+                if let Some((trace, id)) = &trace {
+                    trace.record("rpc_applied", id);
+                }
                 cx.notify();
             });
         })
@@ -546,6 +685,20 @@ impl UsagePage {
             }
         });
         self.load_trend(cx);
+        self.request("usage.ledger.sources", json!({}), cx, |page, value, _| {
+            if value["scan"]["state"] == "running" {
+                page.refreshing = true;
+                page.scan_id = value["scan"]["scanId"].as_str().map(str::to_owned);
+            }
+            page.sources = value;
+        });
+        if !self.initial_details_pending {
+            self.load_details(filters, cx);
+        }
+        cx.notify();
+    }
+
+    fn load_details(&mut self, filters: Value, cx: &mut Context<Self>) {
         let today = Local::now().date_naive();
         let heat_filters = json!({
             "from": (today - Duration::days(364)).format("%F").to_string(),
@@ -562,25 +715,54 @@ impl UsagePage {
             cx,
             |p, v, _| p.heatmap = v,
         );
-        self.request("usage.ledger.sources", json!({}), cx, |page, value, _| {
-            if value["scan"]["state"] == "running" {
-                page.refreshing = true;
-                page.scan_id = value["scan"]["scanId"].as_str().map(str::to_owned);
-            }
-            page.sources = value;
-        });
         self.load_active_table(filters, cx);
-        cx.notify();
+    }
+
+    fn finish_initial_load(&self, cx: &mut Context<Self>) {
+        if !self.initial_details_pending || self.loading || self.has_history == Some(false) {
+            return;
+        }
+        let has_trend = self.series["points"].is_array();
+        if !has_trend && self.issue.is_none() {
+            return;
+        }
+        if has_trend && let Some(trace) = &self.open_trace {
+            trace.record("render_ready", "cards and trend");
+        }
+        // GPUI presents the drawn scene before draining deferred app effects.
+        let page = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = page.update(cx, |page, cx| {
+                if !page.initial_details_pending {
+                    return;
+                }
+                if has_trend && let Some(trace) = &page.open_trace {
+                    trace.presented.set(true);
+                    trace.record("presented", "first cards and trend frame");
+                }
+                page.initial_details_pending = false;
+                let (_, outside) = page.labels(cx);
+                page.load_details(page.filters(outside, cx), cx);
+                page.open_trace.take();
+            });
+        });
     }
 
     fn load_history(&mut self, cx: &mut Context<Self>) {
         let (_, outside) = self.labels(cx);
-        let request = self.store.read(cx).request(
-            "usage.ledger.summary",
-            json!({"filters":self.filters(outside, cx), "includeTrendRanks":true}),
-        );
+        let method = "usage.ledger.summary";
+        let params = json!({"filters":self.filters(outside, cx), "includeTrendRanks":true});
+        let trace = self.open_trace.clone().map(|trace| {
+            let id = trace.start_rpc(method, &params);
+            (trace, id)
+        });
+        let request = self.store.read(cx).request(method, params);
         cx.spawn(async move |this, cx| {
             let result = request.await;
+            if let Some((trace, id)) = &trace {
+                let status = if result.is_ok() { "ok" } else { "error" };
+                trace.record("rpc_reply", format_args!("{id}\t{status}"));
+            }
             let _ = this.update(cx, |page, cx| {
                 match result {
                     Ok(value) => {
@@ -593,6 +775,9 @@ impl UsagePage {
                     }
                 }
                 page.load_trend(cx);
+                if let Some((trace, id)) = &trace {
+                    trace.record("rpc_applied", id);
+                }
                 cx.notify();
             });
         })
@@ -791,6 +976,14 @@ impl UsagePage {
                         .chain(std::iter::once(digit))
                 })
                 .collect()
+        }
+    }
+
+    fn compact_count(amount: Option<i64>) -> String {
+        match amount {
+            Some(n @ 10_000..=999_499) => format!("{:.0}K", n as f64 / 1e3),
+            Some(999_500..=999_999) => "1.0M".into(),
+            _ => Self::fmt(amount),
         }
     }
     fn metric(&self, title: &str, value: String, detail: &str) -> Div {
@@ -1406,14 +1599,28 @@ impl UsagePage {
                         .collect::<Vec<_>>();
                     let mut ordered = segments.clone();
                     ordered.sort_by(|left, right| right.1.total_cmp(&left.1));
-                    let mut tip = format!(
-                        "{date}\n{} · {} {metric_name}",
+                    let total_label = format!(
+                        "{} · {} {metric_name}",
                         localized(zh, "合计", "Total"),
                         numeric(total)
                     );
-                    for (slot, amount) in ordered {
-                        tip.push_str(&format!("\n■ {} {}", labels[slot], numeric(Some(amount))));
-                    }
+                    let mut label = format!("{date}\n{total_label}");
+                    let series = ordered
+                        .into_iter()
+                        .map(|(slot, amount)| {
+                            let line = format!("{} {}", labels[slot], numeric(Some(amount)));
+                            label.push('\n');
+                            label.push_str(&line);
+                            (shades[slot], line)
+                        })
+                        .collect();
+                    let tip = TrendTip {
+                        tokens: p.into(),
+                        date,
+                        total: total_label,
+                        series,
+                        label,
+                    };
                     let count = segments.len() as f64;
                     let gaps = segments.len().saturating_sub(1) as f64;
                     let total = total.unwrap_or(0.);
@@ -1424,7 +1631,7 @@ impl UsagePage {
                         .id(("usage-trend-bar", index))
                         .accessibility_id(format!("usage-trend-bar-{index}"))
                         .role(Role::Group)
-                        .aria_label(tip.clone())
+                        .aria_label(tip.label.clone())
                         .flex()
                         .flex_col()
                         .justify_end()
@@ -1432,7 +1639,7 @@ impl UsagePage {
                         .min_w(px(1.))
                         .h_full()
                         .gap(px(1.))
-                        .tooltip(move |_, cx| mac::tip(tip.clone(), p.into(), cx))
+                        .tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
                         .children(segments.into_iter().enumerate().map(
                             |(index, (slot, amount))| {
                                 div()
@@ -1460,6 +1667,7 @@ impl UsagePage {
                     .unwrap_or_default()
                     .to_owned()
             }));
+        let axis_label = metric.axis_label(peak);
         card.child(
             div().id("usage-trend-plot").overflow_x_scroll().child(
                 div()
@@ -1469,9 +1677,13 @@ impl UsagePage {
                     .min_w(px((points.len() as f32 * 3. - 2.).max(330.)))
                     .child(
                         div()
+                            .id("usage-trend-axis-max")
+                            .accessibility_id("usage-trend-axis-max")
+                            .role(Role::Label)
+                            .aria_label(axis_label.clone())
                             .text_size(px(10.))
                             .text_color(p.muted)
-                            .child(numeric(Some(peak))),
+                            .child(axis_label),
                     )
                     .child(chart)
                     .child(ticks),
@@ -1527,9 +1739,11 @@ impl UsagePage {
         let legend_side = px(9.);
         let label_width = px(if zh { 26. } else { 30. });
         let week_gap = px(3.);
-        let chart_minimum = label_width + (legend_side + week_gap) * 53.;
+        const WEEKS: usize = 53;
+        let weeks = WEEKS as f32;
+        let chart_minimum = label_width + (legend_side + week_gap) * weeks;
         let cell = || div().w_full().aspect_ratio(1.);
-        let columns = (0..53).map(|column| {
+        let columns = (0..WEEKS).map(|column| {
             let mut cells = div()
                 .relative()
                 .flex_1()
@@ -1636,6 +1850,19 @@ impl UsagePage {
         for label in week_labels {
             weekdays = weekdays.child(div().flex_1().min_h_0().flex().items_center().child(label));
         }
+        let grid = div().w_full().min_w(chart_minimum).flex().items_stretch();
+        let grid = if self.heatmap.is_null() {
+            // Reserve the weekday and column gaps, then the height of seven square cells.
+            grid.child(div().flex_none().w(label_width + week_gap * weeks))
+                .child(
+                    div()
+                        .flex_1()
+                        .pt(px(17.) + week_gap * 6.)
+                        .child(div().w_full().aspect_ratio(weeks / 7.)),
+                )
+        } else {
+            grid.gap(week_gap).child(weekdays).children(columns)
+        };
         mac::group(p.into())
             .flex_none()
             .p(px(14.))
@@ -1664,16 +1891,7 @@ impl UsagePage {
                     .w_full()
                     .min_w_0()
                     .overflow_x_scroll()
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w(chart_minimum)
-                            .flex()
-                            .items_stretch()
-                            .gap(week_gap)
-                            .child(weekdays)
-                            .children(columns),
-                    ),
+                    .child(grid),
             )
             .child(
                 div()
@@ -2267,10 +2485,14 @@ impl UsagePage {
             ),
             self.metric(
                 localized(zh, "请求数", "Requests"),
-                Self::fmt(summary["requests"].as_i64()),
+                Self::compact_count(summary["requests"].as_i64()),
                 "",
             ),
-            self.metric("Tokens", Self::fmt(summary["tokens"]["total"].as_i64()), ""),
+            self.metric(
+                "Tokens",
+                Self::compact_count(summary["tokens"]["total"].as_i64()),
+                "",
+            ),
             self.metric(
                 localized(zh, "缓存命中率", "Cache hit rate"),
                 percentage(&summary["cacheHit"]["rate"]),
@@ -2306,13 +2528,13 @@ impl UsagePage {
                 .into_iter()
                 .filter_map(|bucket| tokens[bucket].as_i64())
                 .reduce(|left, right| left + right);
-            let compact = |amount| match amount {
-                Some(n @ 10_000..=999_999) => format!("{:.0}K", n as f64 / 1e3),
-                _ => Self::fmt(amount),
-            };
             let split = |first, second| match (first, second) {
                 (None, None) => "—".into(),
-                _ => format!("{} / {}", compact(first), compact(second)),
+                _ => format!(
+                    "{} / {}",
+                    Self::compact_count(first),
+                    Self::compact_count(second)
+                ),
             };
             Self::metric_row([
                 self.metric(
@@ -2384,7 +2606,7 @@ impl UsagePage {
                 .justify_center()
                 .py(px(14.))
                 .text_color(p.muted)
-                .child(if self.loading || pending {
+                .child(if self.loading || self.initial_details_pending || pending {
                     localized(zh, "正在加载用量…", "Loading usage…")
                 } else {
                     localized(zh, "此范围没有用量记录", "No usage in this range")
@@ -2481,9 +2703,11 @@ impl UsagePage {
         mac::segment(id, label, self.p.into(), active).on_click(cx.listener(
             move |page, _, _, cx| {
                 page.tab = tab;
-                let (_, outside) = page.labels(cx);
-                let filters = page.filters(outside, cx);
-                page.load_active_table(filters, cx);
+                if !page.initial_details_pending {
+                    let (_, outside) = page.labels(cx);
+                    let filters = page.filters(outside, cx);
+                    page.load_active_table(filters, cx);
+                }
                 cx.notify();
             },
         ))
@@ -2492,6 +2716,7 @@ impl UsagePage {
 
 impl Render for UsagePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.finish_initial_load(cx);
         static TABULAR: LazyLock<FontFeatures> =
             LazyLock::new(|| FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])));
         let (zh, outside_allowed) = self.labels(cx);
@@ -2801,9 +3026,18 @@ impl Render for UsagePage {
 
 #[cfg(test)]
 mod tests {
-    use super::{heatmap_calendar, inclusive_days, quota_text};
+    use super::{Metric, heatmap_calendar, inclusive_days, quota_text};
     use chrono::{Datelike, NaiveDate};
     use serde_json::json;
+
+    #[test]
+    fn trend_scale_uses_the_active_metric_format() {
+        assert_eq!(Metric::Tokens.axis_label(364_589.), "365K");
+        assert_eq!(Metric::Tokens.axis_label(2_160_000.), "2.2M");
+        assert_eq!(Metric::Requests.axis_label(31_650.), "32K");
+        assert_eq!(Metric::Requests.axis_label(750.), "750");
+        assert_eq!(Metric::Cost.axis_label(1.126), "$1.13");
+    }
 
     #[test]
     fn heatmap_suppresses_a_two_column_opening_month() {

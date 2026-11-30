@@ -535,6 +535,15 @@ pub fn tooltip(t: Tokens) -> Div {
         .text_color(t.text)
         .bg(t.menu_fill())
 }
+
+pub fn chart_swatch(color: Hsla) -> Div {
+    div()
+        .flex_none()
+        .size(px(8.))
+        .rounded(px(radius::CHART_SWATCH))
+        .bg(color)
+}
+
 /// Wrap the full label within the available viewport.
 pub fn tooltip_label(t: Tokens, label: SharedString, viewport: Pixels) -> Stateful<Div> {
     tooltip(t)

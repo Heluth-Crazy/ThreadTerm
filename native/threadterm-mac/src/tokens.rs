@@ -20,6 +20,7 @@ pub mod radius {
     pub const TAB: f32 = 8.;
     pub const TOOLTIP: f32 = 6.;
     pub const CHART_BAR: f32 = 3.;
+    pub const CHART_SWATCH: f32 = 2.;
 }
 
 pub const MENU_PADDING: f32 = 5.;

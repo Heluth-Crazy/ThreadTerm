@@ -957,6 +957,11 @@ impl Shell {
     }
 
     pub(crate) fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let usage_open_trace = if page == Page::Usage && self.usage_page.is_none() {
+            UsagePage::trace_open()
+        } else {
+            None
+        };
         self.draft_visit += 1; // ux-w3
         let (store, p, shell) = (self.store.clone(), self.p, cx.weak_entity());
         self.picker = None;
@@ -976,7 +981,9 @@ impl Shell {
                 if let Some(page) = &self.usage_page {
                     page.update(cx, |page, cx| page.set_project(project, cx));
                 } else {
-                    self.usage_page = Some(cx.new(|cx| UsagePage::new(store, shell, p, project, window, cx)));
+                    self.usage_page = Some(cx.new(|cx| {
+                        UsagePage::new(store, shell, p, project, usage_open_trace, window, cx)
+                    }));
                 }
             }
             _ => {}

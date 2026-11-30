@@ -51,14 +51,17 @@ if node:
 else:
     print("warning: no node.exe; the Claude agent will need Node on PATH")
 with open(os.path.join(root, "README.txt"), "w", encoding="utf-8") as f:
-    f.write(f"ThreadTerm (native UI) {sha}, built {stamp}.\n\n"
-            "Run ThreadTerm\\ThreadTerm.exe. It connects to the runtime that is running (the desktop app's, if it is\n"
-            "open) and starts the one in ThreadTerm\\runtime when none runs. It uses the same data as the desktop app\n"
-            "(%LOCALAPPDATA%\\ThreadTermV3), so both can be used side by side.\n\n"
-            "The bundled runtime is the desktop package's. Chrome page comments and agent browser tools need the\n"
-            "contract-22 runtime of proto/chrome-bridge (native/chrome-extension and native/chrome-host in the repo);\n"
-            "until that reaches main they can be tried with the isolated fixture described in its notes.\n"
-            "Computers paired in the desktop app must be paired again here (credentials are stored with Windows DPAPI).\n")
+    f.write(
+        f"ThreadTerm 原生界面版\n提交 {sha}，构建日期 {stamp}。\n\n"
+        "运行 ThreadTerm\\ThreadTerm.exe。\n\n"
+        "本版本与桌面版共享 %LOCALAPPDATA%\\ThreadTermV3 中的数据。随附的运行时与此原生界面版配套，"
+        "使用 wire contract 25。\n\n"
+        "首次启动会升级数据。主数据库升级到 schema 8，旧版本仍可打开。用量账本升级到版本 2，旧版本无法"
+        "打开该账本，因此桌面版在包含相同更改前无法使用用量页面。如需回退，请在首次启动前备份 "
+        "%LOCALAPPDATA%\\ThreadTermV3。\n\n"
+        "本构建新增用量页面及其入口，并支持 15 个用量来源。\n\n"
+        "已配对的电脑需要在此版本中重新配对，凭据仍由 Windows DPAPI 保存。\n"
+    )
 archive = root + ".zip"
 with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
     for folder, _, files in os.walk(root):
