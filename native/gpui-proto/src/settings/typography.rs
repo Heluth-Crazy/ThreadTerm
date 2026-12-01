@@ -962,8 +962,9 @@ impl Dialog {
                     })
                 });
                 rows = rows.child(
+                    // A field is one 28 px line; the two-line sample grows it to its text.
                     mac::group_row().child(
-                        mac::field(t).w_full().child(
+                        mac::field(t).w_full().h_auto().py(px(6.)).child(
                             Textarea::new(sample)
                                 .appearance(false)
                                 .bordered(false)
@@ -971,7 +972,7 @@ impl Dialog {
                                 .font(styles.composer_font())
                                 .text_size(styles.composer_size())
                                 .line_height(styles.composer_size() * 1.5)
-                                .px(px(8.)),
+                                .px_0(),
                         ),
                     ),
                 );
@@ -1039,13 +1040,21 @@ impl Dialog {
     fn interface_sample(&mut self, zh: bool, cx: &mut Context<Self>) -> Div {
         let p = self.p;
         div().flex().flex_col().gap(px(6.)).w_full().child(
+            // Not a setting: a list row and a menu at the chosen size, under a muted 预览 label as the accent preview.
             mac::group_row()
                 .px_0()
-                .child(labels(
-                    tr(zh, "会话示例", "Sample session"),
-                    tr(zh, "今天", "Today"),
-                    p,
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(div().text_color(p.muted).child(tr(zh, "预览", "Preview")))
+                        .child(labels(
+                            tr(zh, "会话示例", "Sample session"),
+                            tr(zh, "今天", "Today"),
+                            p,
+                        )),
+                )
                 .child(self.select(
                     "typography-interface-sample",
                     vec![
@@ -1074,6 +1083,7 @@ fn terminal_sample(
     let height = metrics.cell_height * 2.0;
     mac::field(tokens)
         .w_full()
+        .h_auto()
         .p(px(8.))
         .overflow_hidden()
         .child(

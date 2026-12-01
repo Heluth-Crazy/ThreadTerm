@@ -854,6 +854,7 @@ impl Dialog {
         let current = theme::selection(&self.store.read(cx).settings)
             .strip_prefix("custom:")
             .map(str::to_owned);
+        let export_open = self.draft["themePackExportOpen"] == true;
         if self.draft["themePackExportSelected"].is_null() {
             let default = current
                 .filter(|name| themes.contains_key(name))
@@ -885,10 +886,15 @@ impl Dialog {
             mac::button("theme-pack-export", tr(zh, "导出…", "Export…"), t, mac::ButtonKind::Default)
                 .min_w(px(76.))
                 .when(themes.is_empty(), |button| button.opacity(0.45).tab_stop(false))
-                .when(!themes.is_empty(), |button| button.on_click(cx.listener(|s, _, _, cx| s.export_theme_pack(cx)))),
+                .aria_expanded(export_open)
+                .when(!themes.is_empty(), |button| button.on_click(cx.listener(move |s, _, _, cx| {
+                    s.draft["themePackExportOpen"] = json!(!export_open);
+                    cx.notify();
+                }))),
         )));
 
-        if !themes.is_empty() {
+        // The selection only shows while exporting: a page of 导出此主题 switches is noise the rest of the time.
+        if !themes.is_empty() && export_open {
             group = group.child(divider(p));
             for name in themes.keys() {
                 let name_for_click = name.clone();
@@ -954,6 +960,28 @@ impl Dialog {
                             s.draft["themePackIncludeTouched"] = json!(true);
                             cx.notify();
                         })),
+                    ),
+            );
+            group = group.child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .pb(px(12.))
+                    .child(
+                        mac::button("theme-pack-export-cancel", tr(zh, "取消", "Cancel"), t, mac::ButtonKind::Ghost)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.draft["themePackExportOpen"] = json!(false);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        mac::button("theme-pack-export-save", tr(zh, "导出", "Export"), t, mac::ButtonKind::Primary)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.draft["themePackExportOpen"] = json!(false);
+                                s.export_theme_pack(cx);
+                            })),
                     ),
             );
         }
