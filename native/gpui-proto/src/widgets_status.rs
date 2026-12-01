@@ -1,9 +1,8 @@
 //! Compact, textual session state for the sidebar, tabs, and task pages.
 
 use gpui_kit::*;
-use std::time::Duration;
 
-use crate::{icon, palette::Palette};
+use crate::palette::Palette;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatusWord {
@@ -111,19 +110,6 @@ pub fn status_word(kind: StatusWord, zh: bool, p: Palette) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(foreground)
         .child(kind.label(zh))
-}
-
-/// A deliberately low-emphasis progress indicator. Animation pauses whenever
-/// GPUI's reduced-motion preference is enabled.
-pub fn quiet_spinner(id: impl Into<ElementId>, p: Palette) -> Div {
-    div()
-        .size(px(12.))
-        .flex_none()
-        .child(icon("loader-circle", 12., p.muted).with_animation(
-            id,
-            Animation::new(Duration::from_millis(800)).repeat(),
-            |icon, delta| icon.with_transformation(Transformation::rotate(percentage(delta))),
-        ))
 }
 
 #[cfg(test)]

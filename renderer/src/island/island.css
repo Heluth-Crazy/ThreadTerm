@@ -43,13 +43,16 @@ html.task-island-page,
   --shell-ink: var(--island-shell-ink);
 }
 
-.ti-tile { position: relative; display: inline-grid; place-items: center; width: var(--ts); height: var(--ts); flex: none; }
+/* The tile box is the ring's outer size (tile + 1 px gap + 2 px ring a side; large tiles 1.5 + 2.5), so the ring is
+   laid out, not spilled: the compact slot measures it and clips only across (owner 12-01: the ring was cut). */
+.ti-tile { position: relative; display: inline-grid; place-items: center; width: calc(var(--ts) + 6px); height: calc(var(--ts) + 6px); flex: none; }
+.ti-tile-lg { width: calc(var(--ts) + 8px); height: calc(var(--ts) + 8px); }
 .ti-tile .agent-tile { width: var(--ts); height: var(--ts); }
-.ti-ring { position: absolute; inset: -3px; border: 2px solid transparent; border-top-color: var(--island-running); border-right-color: var(--island-running); border-radius: 50%; animation: ti-spin 1.2s linear infinite; }
-.ti-tile-lg .ti-ring { inset: -4px; border-width: 2.5px; }
+.ti-ring { position: absolute; inset: 0; border: 2px solid transparent; border-top-color: var(--island-running); border-right-color: var(--island-running); border-radius: 50%; animation: ti-spin 1.2s linear infinite; }
+.ti-tile-lg .ti-ring { border-width: 2.5px; }
 @keyframes ti-spin { to { transform: rotate(360deg); } }
-.ti-badge { position: absolute; top: -3px; right: -3px; width: 9px; height: 9px; border-radius: 50%; box-shadow: 0 0 0 2px var(--island-black); display: grid; place-items: center; }
-.ti-tile-lg .ti-badge { top: -4px; right: -4px; width: 16px; height: 16px; box-shadow: 0 0 0 2.5px var(--island-black); }
+.ti-badge { position: absolute; top: 0; right: 0; width: 9px; height: 9px; border-radius: 50%; box-shadow: 0 0 0 2px var(--island-black); display: grid; place-items: center; }
+.ti-tile-lg .ti-badge { top: 0; right: 0; width: 16px; height: 16px; box-shadow: 0 0 0 2.5px var(--island-black); }
 .ti-badge-needs { background: var(--island-needs); }
 .ti-badge-done { background: var(--island-running); }
 .ti-badge-failed { background: var(--island-failed-badge); }
@@ -57,7 +60,7 @@ html.task-island-page,
 .ti-tile-lg .ti-badge .ti-glyph { display: block; }
 .ti-glyph { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; flex: none; }
 
-.ti-lead { display: inline-flex; align-items: center; gap: 8px; height: 22px; max-width: 168px; }
+.ti-lead { display: inline-flex; align-items: center; gap: 8px; height: 22px; max-width: 168px; padding-inline: 2px; }
 .ti-label { color: var(--island-ink); font-size: 13px; font-weight: 600; letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .ti-time { color: color-mix(in srgb, var(--island-ink) 62%, transparent); font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; letter-spacing: -.01em; }
 .ti-needs { color: var(--island-needs); }
@@ -72,8 +75,16 @@ html.task-island-page,
 .ti-bars i:nth-child(3) { animation-delay: -.7s; }
 @keyframes ti-bar { 0%, 100% { transform: scaleY(.38); } 50% { transform: scaleY(1); } }
 .ti-stack { display: inline-flex; align-items: center; }
-.ti-stack-item { display: inline-flex; border-radius: 6.5px; box-shadow: 0 0 0 1.5px var(--island-black); }
-.ti-stack-item + .ti-stack-item { margin-left: -5px; }
+/* Tiles overlap by 5 px as before; the black edge separates the tiles themselves, not their ring boxes. */
+.ti-stack-item { display: inline-flex; }
+.task-island-page .ti-stack-item .agent-tile {
+  box-shadow:
+    0 0 0 1.5px var(--island-black),
+    inset 0 0 0 1px var(--tile-edge),
+    inset 0 1px 0 color-mix(in srgb, white 30%, transparent),
+    0 1px 2px var(--tile-drop);
+}
+.ti-stack-item + .ti-stack-item { margin-left: -11px; }
 
 /* Expanded */
 .ti-head { display: inline-flex; align-items: center; gap: 12px; min-height: 40px; min-width: 0; }

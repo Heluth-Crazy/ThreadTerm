@@ -3,7 +3,7 @@ use super::*;
 use crate::icon;
 use super::sidebar_modes::{ModeCursor, SidebarMode};
 use crate::new_session::DraftScope;
-use crate::widgets_status::{StatusWord, quiet_spinner, status_word};
+use crate::widgets_status::{StatusWord, status_word};
 
 pub(super) struct CatalogueState {
     pub(super) mode: SidebarMode,
@@ -164,7 +164,6 @@ impl Shell {
         let active = self.active.as_deref() == Some(session.id.as_str());
         let show_actions = keyboard && self.catalogue_state.selected_row.as_deref() == Some(row_id.as_str());
         let id = session.id.clone();
-        let attention = sidebar::attention(session);
         let ended = sidebar::ended(session);
         let status = self.session_status_word(session, cx);
         let provider = if session.mode == "terminal" {
@@ -273,23 +272,25 @@ impl Shell {
                     this.open_session_menu(&id, event.position, cx);
                 })
             })
+            // The running ring sits 3 px around the mark inside a 22 px box that keeps the old 20 px slot (margin -1),
+            // 2 px clear of the 28 px row's edges.
             .child(
-                div()
-                    .flex_none()
-                    .size(px(20.))
-                    .relative()
-                    .top(px(-2.))
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(ended, |this| this.opacity(0.55))
-                    .child(crate::settings::terminal_icons::mark(
+                mac::status_ring(
+                    SharedString::from(format!("row-ring-{}", session.id)),
+                    crate::settings::terminal_icons::mark(
                         &provider,
                         16.,
                         p,
                         &self.store.read(cx).settings,
-                    )),
+                    ),
+                    16.,
+                    (status.is_none() && crate::sidebar::executing(session))
+                        .then(|| mac::ring_ink(p.dark, p.running)),
+                )
+                .m(px(-1.))
+                .relative()
+                .top(px(-1.))
+                .when(ended, |this| this.opacity(0.55)),
             )
             .child(
                 div()
@@ -309,9 +310,6 @@ impl Shell {
             )
             .when_some(status, |row, status| {
                 row.child(div().flex_none().rounded_full().bg(p.sidebar.alpha(1.)).child(status_word(status, self.zh, p)))
-            })
-            .when(status.is_none() && attention == "running", |row| {
-                row.child(quiet_spinner(format!("running-{}", session.id), p))
             })
             .when(delegate_count > 0, |row| {
                 let key = delegate_key.clone();

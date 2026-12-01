@@ -3,7 +3,7 @@ use crate::{
     icon,
     sidebar::{self, ProjectRow},
     tile,
-    widgets_status::{StatusWord, quiet_spinner, status_word},
+    widgets_status::{StatusWord, status_word},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use settings::{button, state};
@@ -302,12 +302,18 @@ impl RemoteRows<'_> {
             tap(format!("{id}-session-{sid}"), self.p)
                 .pl(px(if nested { 52. } else { 36. }))
                 .pr(px(10.))
-                .child(tile(&s.provider, 16., &self.p))
+                .child(
+                    threadterm_mac::status_ring(
+                        SharedString::from(format!("{id}-ring-{sid}")),
+                        tile(&s.provider, 16., &self.p),
+                        16.,
+                        (status.is_none() && sidebar::executing(s))
+                            .then(|| threadterm_mac::ring_ink(self.p.dark, self.p.running)),
+                    )
+                    .m(px(-3.)),
+                )
                 .child(div().flex_1().truncate().child(s.title.clone()))
                 .when_some(status, |row, status| row.child(status_word(status, self.zh, self.p)))
-                .when(status.is_none() && sidebar::attention(s) == "running", |row| {
-                    row.child(quiet_spinner(format!("{id}-running-{sid}"), self.p))
-                })
                 .on_click(move |_, _, cx| {
                     hub.update(cx, |h, cx| h.show(&id, Action::Session(sid.clone()), cx))
                 })

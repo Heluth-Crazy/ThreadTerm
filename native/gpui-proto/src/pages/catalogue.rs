@@ -1580,12 +1580,21 @@ impl TerminalsPage {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(crate::settings::terminal_icons::mark(
-                                session_agent(session),
-                                20.,
-                                p,
-                                &store.settings,
-                            ))
+                            .child(
+                                threadterm_mac::status_ring(
+                                    SharedString::from(format!("inspector-ring-{}", session.id)),
+                                    crate::settings::terminal_icons::mark(
+                                        session_agent(session),
+                                        20.,
+                                        p,
+                                        &store.settings,
+                                    ),
+                                    20.,
+                                    session_running(Some(store), session)
+                                        .then(|| threadterm_mac::ring_ink(p.dark, p.running)),
+                                )
+                                .m(px(-3.)),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -1787,12 +1796,21 @@ impl TerminalsPage {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(crate::settings::terminal_icons::mark(
-                                    session_agent(session),
-                                    16.,
-                                    p,
-                                    settings,
-                                ))
+                                .child(
+                                    threadterm_mac::status_ring(
+                                        SharedString::from(format!("card-ring-{}", session.id)),
+                                        crate::settings::terminal_icons::mark(
+                                            session_agent(session),
+                                            16.,
+                                            p,
+                                            settings,
+                                        ),
+                                        16.,
+                                        session_running(Some(self.store.read(cx)), session)
+                                            .then(|| threadterm_mac::ring_ink(p.dark, p.running)),
+                                    )
+                                    .m(px(-3.)),
+                                )
                                 .when(session.pinned, |title| {
                                     title.child(icon("bookmark", 13., p.muted))
                                 })
@@ -3371,25 +3389,17 @@ fn session_status_indicator(store: &Store, session: &Session, p: Palette, zh: bo
     if let Some(kind) = session_status_word(store, session) {
         return status_word(kind, zh, p).into_any_element();
     }
-    if !session.read_only && matches!(session.status.as_str(), "starting" | "running") {
-        return div()
-            .id(SharedString::from(format!(
-                "catalogue-running-status-{}",
-                session.id
-            )))
-            .flex_none()
-            .size(px(18.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .tooltip(move |window, cx| {
-                crate::tooltip(if zh { "运行中" } else { "Running" }, window, cx)
-            })
-            .child(running_spinner(&session.id, p))
-            .into_any_element();
-    }
-    // Idle and ended rows intentionally leave this position quiet.
+    // A running session shows the ring around its agent mark (`session_running`); idle and ended rows leave this
+    // position quiet too.
     div().flex_none().w(px(0.)).h(px(18.)).into_any_element()
+}
+
+/// The running ring's condition on this page: executing now, or still starting (no status word in either case).
+fn session_running(store: Option<&Store>, session: &Session) -> bool {
+    let quiet = store.is_none_or(|store| session_status_word(store, session).is_none());
+    quiet
+        && !session.read_only
+        && (crate::sidebar::executing(session) || session.status == "starting")
 }
 
 fn group_status_indicator(

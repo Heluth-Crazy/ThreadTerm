@@ -25,8 +25,36 @@ pub fn ended(session: &Session) -> bool {
     session.read_only || matches!(session.status.as_str(), "exited" | "interrupted" | "error")
 }
 
+/// QA, debug builds only: `THREADTERM_GPUI_QA_RUNNING=<id>[,<id>…]` shows those sessions as running, so captures can
+/// show the running ring without a live agent turn (the runtime marks a stopped turn interrupted at start).
+#[cfg(debug_assertions)]
+pub fn qa_running(id: &str) -> bool {
+    static IDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        std::env::var("THREADTERM_GPUI_QA_RUNNING")
+            .map(|ids| ids.split(',').map(|id| id.trim().to_owned()).collect())
+            .unwrap_or_default()
+    })
+    .iter()
+    .any(|qa| qa == id)
+}
+
+#[cfg(not(debug_assertions))]
+pub fn qa_running(_: &str) -> bool {
+    false
+}
+
+/// The agent is executing a turn now: the running ring's condition. Waiting on a delegate (`awaiting_parent`) counts
+/// as running for the attention dot, not here.
+pub fn executing(session: &Session) -> bool {
+    activity_state(session) == "running"
+}
+
 /// `sessionActivity.ts::sessionActivity`.
 pub fn activity_state(session: &Session) -> &str {
+    if qa_running(&session.id) {
+        return "running";
+    }
     if ended(session) {
         return "unknown";
     }

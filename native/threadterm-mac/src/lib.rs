@@ -26,6 +26,8 @@ mod chat;
 pub use chat::*;
 mod placement;
 pub use placement::*;
+mod status;
+pub use status::*;
 
 use gpui_kit::{base::Button, prelude::FluentBuilder as _, *};
 

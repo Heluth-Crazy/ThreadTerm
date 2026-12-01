@@ -14,7 +14,7 @@ use super::catalogue_checkout::resolve_checkout;
 use super::*;
 use crate::sidebar::ActivationRanks;
 use crate::tile;
-use crate::widgets_status::{StatusWord, quiet_spinner, status_word};
+use crate::widgets_status::{StatusWord, status_word};
 
 /// Ordering state retained while a pointer, keyboard cursor, or menu owns a
 /// card identity.
@@ -749,7 +749,14 @@ impl Shell {
                         &archive_id,
                         false,
                         action_visible,
-                        tile(provider, 16., &p).into_any_element(),
+                        mac::status_ring(
+                            SharedString::from(format!("session-card-ring-{}", session.id)),
+                            tile(provider, 16., &p),
+                            16.,
+                            (status.is_none() && is_running).then(|| mac::ring_ink(p.dark, p.running)),
+                        )
+                        .m(px(-3.))
+                        .into_any_element(),
                         cx,
                     )),
             )
@@ -1001,9 +1008,6 @@ impl Shell {
             })
             .when_some(status, |line, status| {
                 line.child(status_word(status, self.zh, p))
-            })
-            .when(status.is_none() && running, |line| {
-                line.child(quiet_spinner("session-card-running", p))
             })
             .when(status.is_none() && !running, |line| {
                 line.child(

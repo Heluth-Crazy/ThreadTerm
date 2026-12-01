@@ -91,6 +91,9 @@ pub struct Island {
 /// `taskIslandModel.ts::liveState`, without `input` (the Electron island shows it only once it has read a pending
 /// question from the transcript, which this pilot does not).
 fn live_state(session: &Session) -> Option<Live> {
+    if crate::sidebar::qa_running(&session.id) {
+        return Some(Live::Running);
+    }
     if session.read_only || matches!(session.status.as_str(), "exited" | "interrupted" | "error") {
         return None;
     }
@@ -493,23 +496,70 @@ impl Island {
         .detach();
     }
 
-    fn mark(&self, item: &Item, size: f32, cx: &App) -> Div {
+    /// An agent mark in its ring box (rules agreed with Astra, 12-01): a running agent gets the turning ring, the
+    /// others a static dot at the box corner (orange waits for approval, green finished, red failed), as the desktop
+    /// island's `.ti-ring` and `.ti-badge`. Only the front mark of a stack (`front`) carries either. The box reserves
+    /// the ring's room, so the pill's rounded edge never cuts it.
+    fn mark(&self, item: &Item, size: f32, front: bool, place: &str, cx: &App) -> Div {
         let p = self.p;
-        let ring = match item.state {
-            Live::Running | Live::Done => p.running,
-            Live::Approval => rgb(0xff9f0a).into(),
-            Live::Failed => rgb(0xff453a).into(),
+        let icon = match &self._store {
+            Some(store) => crate::settings::terminal_icons::mark(
+                &item.provider,
+                size,
+                p,
+                &store.read(cx).settings,
+            ),
+            None => tile(&item.provider, size, &p),
         };
+        let running = (front && item.state == Live::Running)
+            .then(|| threadterm_mac::ring_ink(true, p.running));
+        let dot: Option<Hsla> = match item.state {
+            _ if !front => None,
+            Live::Running => None,
+            Live::Approval => Some(rgb(0xff9f0a).into()),
+            Live::Done => Some(p.running),
+            Live::Failed => Some(rgb(0xff453a).into()),
+        };
+        let dot_size = if size >= 24. { 12. } else { 9. };
+        threadterm_mac::status_ring(
+            SharedString::from(format!("island-{place}-ring-{}", item.session_id)),
+            icon,
+            size,
+            running,
+        )
+        .when_some(dot, |mark, color| {
+            mark.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .size(px(dot_size))
+                    .rounded_full()
+                    .bg(color)
+                    .border_2()
+                    .border_color(black()),
+            )
+        })
+    }
+
+    /// Up to three marks overlapping by 10 px; the first (the one the pill talks about) is painted last, so nothing
+    /// covers its ring.
+    fn stack(&self, size: f32, cx: &App) -> Div {
+        let outer = threadterm_mac::ring_box(size);
+        let step = outer - 10.;
+        let shown: Vec<&Item> = self.items.iter().take(3).collect();
+        let width = outer + step * shown.len().saturating_sub(1) as f32;
         div()
+            .relative()
             .flex_none()
-            .size(px(size + 4.))
-            .rounded(px((size + 4.) * 0.3))
-            .border_2()
-            .border_color(ring)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(match &self._store { Some(store) => crate::settings::terminal_icons::mark(&item.provider,size,p,&store.read(cx).settings),None => tile(&item.provider,size,&p) })
+            .w(px(width))
+            .h(px(outer))
+            .children(shown.iter().enumerate().rev().map(|(i, item)| {
+                self.mark(item, size, i == 0, "pill", cx)
+                    .absolute()
+                    .top_0()
+                    .left(px(step * i as f32))
+            }))
     }
 
     fn render_pill(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -535,9 +585,7 @@ impl Island {
             .gap(px(8.))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx)))
-            .child(div().flex().children(self.items.iter().take(3).enumerate().map(|(i, item)| {
-                self.mark(item, 18.,cx).when(i > 0, |this| this.ml(px(-8.)))
-            })))
+            .child(self.stack(18., cx))
             .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(SharedString::from(label)))
             .child(
                 div()
@@ -594,7 +642,7 @@ impl Island {
                     .cursor_pointer()
                     .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
                     .on_click(cx.listener(move |this, _, window, cx| this.present(id.clone(), window, cx)))
-                    .child(self.mark(item, 26.,cx))
+                    .child(self.mark(item, 26., true, "panel", cx))
                     .child(
                         div()
                             .flex_1()

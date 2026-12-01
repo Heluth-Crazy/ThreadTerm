@@ -516,8 +516,7 @@ impl Shell {
                 };
                 let status_word =
                     crate::widgets_status::StatusWord::for_tab(session, self.store.read(cx));
-                let running =
-                    status_word.is_none() && crate::sidebar::attention(session) == "running";
+                let running = status_word.is_none() && crate::sidebar::executing(session);
                 Some((
                     id,
                     session.title.clone(),
@@ -652,18 +651,26 @@ impl Shell {
                             this.open_tab_menu(&context, event.position, cx);
                         }),
                     )
-                    .child(provider.map_or_else(
-                        || icon("users", 16., p.muted).into_any_element(),
-                        |p_id| {
-                            crate::settings::terminal_icons::mark(
-                                &p_id,
-                                16.,
-                                p,
-                                &self.store.read(cx).settings,
-                            )
-                            .into_any_element()
-                        },
-                    ))
+                    .child(
+                        mac::status_ring(
+                            SharedString::from(format!("tab-ring-{id}")),
+                            provider.map_or_else(
+                                || icon("users", 16., p.muted).into_any_element(),
+                                |p_id| {
+                                    crate::settings::terminal_icons::mark(
+                                        &p_id,
+                                        16.,
+                                        p,
+                                        &self.store.read(cx).settings,
+                                    )
+                                    .into_any_element()
+                                },
+                            ),
+                            16.,
+                            running.then(|| mac::ring_ink(p.dark, p.running)),
+                        )
+                        .m(px(-3.)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -682,7 +689,6 @@ impl Shell {
                     .when(status_word.is_some() && compact, |tab| {
                         tab.child(div().flex_none().size(px(5.)).rounded_full().bg(p.primary))
                     })
-                    .when(running, |tab| tab.child(crate::widgets_status::quiet_spinner(format!("tab-running-{id}"), p)))
                     .child(
                         mac::icon_button(
                             SharedString::from(format!("close-{id}")),
