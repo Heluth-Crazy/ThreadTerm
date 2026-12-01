@@ -578,6 +578,9 @@ impl WindowsWindow {
 
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, true);
+        if dwexstyle.contains(WS_EX_APPWINDOW) {
+            set_window_icons(hwnd);
+        }
         configure_dwm_dark_mode(hwnd, appearance);
         if let Some(radius) = params.windows_corner_radius {
             this.state
@@ -1469,6 +1472,25 @@ enum WindowOpenState {
 }
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("Zed::Window");
+
+/// ThreadTerm: hands a taskbar window its icons explicitly. With only the class icon set, `WM_GETICON` answers NULL
+/// and Explorer showed the generic application icon on the taskbar button. The handles belong to the window class
+/// (a shared resource icon and the small icon the system derived from it), so the window never destroys them.
+fn set_window_icons(hwnd: HWND) {
+    for (kind, index) in [(ICON_BIG, GCLP_HICON), (ICON_SMALL, GCLP_HICONSM)] {
+        let icon = unsafe { GetClassLongPtrW(hwnd, index) };
+        if icon != 0 {
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(kind as usize)),
+                    Some(LPARAM(icon as isize)),
+                )
+            };
+        }
+    }
+}
 
 fn register_window_class(icon_handle: HICON) {
     static ONCE: Once = Once::new();

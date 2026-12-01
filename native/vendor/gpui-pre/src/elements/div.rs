@@ -2441,7 +2441,16 @@ impl Interactivity {
             }
         }
 
-        if self.report_active_descendant_focus && window.a11y.is_active() {
+        // ThreadTerm: an element that holds focus itself makes no active-descendant claim; assistive technology
+        // already announces it. A highlighted menu row is a focusable button, so a click on it keeps it both
+        // highlighted and focused, and the claim then tripped the debug panic in `A11y::set_active_descendant`
+        // (the native app died with 0xc0000409 in the model menu). This keeps the promise in
+        // `aria_active_descendant`'s docs that the claim is ignored unless a focused ancestor exists.
+        let focused_itself = self
+            .tracked_focus_handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_focused(window));
+        if self.report_active_descendant_focus && !focused_itself && window.a11y.is_active() {
             if let Some(global_id) = global_id {
                 window
                     .a11y
