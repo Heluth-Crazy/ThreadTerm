@@ -427,21 +427,27 @@ impl Shell {
                                             "New worktree"
                                         }),
                                 )
-                                .child(
+                                .child(labelled_field(
+                                    if zh { "分支" } else { "Branch" },
+                                    p,
                                     Input::new(&branch_input)
                                         .accessibility_id("header-worktree-branch")
                                         .aria_label(if zh { "新分支名称" } else { "New branch name" }),
-                                )
-                                .child(
+                                ))
+                                .child(labelled_field(
+                                    if zh { "位置" } else { "Folder" },
+                                    p,
                                     Input::new(&path_input)
                                         .accessibility_id("header-worktree-path")
                                         .aria_label(if zh { "工作树完整路径" } else { "Full worktree path" }),
-                                )
-                                .child(
+                                ))
+                                .child(labelled_field(
+                                    if zh { "起点" } else { "Start" },
+                                    p,
                                     Input::new(&start_input)
                                         .accessibility_id("header-worktree-start")
                                         .aria_label(if zh { "起点" } else { "Starting point" }),
-                                )
+                                ))
                                 .child(
                                     div().px(px(6.)).text_size(px(11.)).text_color(p.muted).child(
                                         if zh {
@@ -638,6 +644,24 @@ impl Shell {
         })
         .detach();
     }
+}
+
+/// A short muted label beside one of the new-worktree inputs.
+fn labelled_field(label: &'static str, p: Palette, input: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex_none()
+                .w(px(34.))
+                .pl(px(6.))
+                .text_size(px(11.))
+                .text_color(p.muted)
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().child(input))
 }
 
 fn worktree_create_params(

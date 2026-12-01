@@ -927,20 +927,7 @@ impl ChatView {
                 .flex_wrap()
                 .justify_end()
                 .gap(px(6.))
-                .when(show_form && card.answerable, |actions| {
-                    actions.child(
-                        self.question_action(
-                            format!("submit-{approval}"),
-                            submit_label,
-                            mac::ButtonKind::Primary,
-                            enabled && complete,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.start_question(&submit_id, false, cx)
-                        })),
-                    )
-                })
+                .pt(px(6.))
                 .when(show_form && card.can_dismiss, |actions| {
                     actions.child(
                         self.question_action(
@@ -952,6 +939,20 @@ impl ChatView {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.start_question(&dismiss_id, true, cx)
+                        })),
+                    )
+                })
+                .when(show_form && card.answerable, |actions| {
+                    actions.child(
+                        self.question_action(
+                            format!("submit-{approval}"),
+                            submit_label,
+                            mac::ButtonKind::Primary,
+                            enabled && complete,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_question(&submit_id, false, cx)
                         })),
                     )
                 })

@@ -115,7 +115,7 @@ impl Dialog {
             .unwrap_or_default();
         let host = self.setting_computer_name(cx);
         let host_help = if zh {
-            format!("用于在 {host} 上新建工作树。")
+            format!("在「{host}」上新建工作树时使用。")
         } else {
             format!("Applies when creating a worktree on {host}.")
         };

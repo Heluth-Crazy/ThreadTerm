@@ -59,20 +59,25 @@ impl Dialog {
                             ),
                             self.p,
                         ))
-                    }),
-            )
-            .child(
-                row()
-                    .child(tr(zh, "终端字体与字号", "Terminal font & size"))
+                    })
+                    .child(divider(self.p))
                     .child(
-                        button(
-                            "terminal-typography-link",
-                            tr(zh, "字体与字号…", "Font & size…"),
-                            self.p,
-                        )
-                        .track_focus(&font_focus)
-                        .anchor_scroll(Some(font_anchor))
-                        .on_click(cx.listener(|s, _, w, cx| s.open_terminal_typography(w, cx))),
+                        row()
+                            .child(labels(
+                                tr(zh, "终端字体与字号", "Terminal font & size"),
+                                tr(zh, "在外观与语言中设置。", "Set in Appearance & language."),
+                                self.p,
+                            ))
+                            .child(
+                                button(
+                                    "terminal-typography-link",
+                                    tr(zh, "字体与字号…", "Font & size…"),
+                                    self.p,
+                                )
+                                .track_focus(&font_focus)
+                                .anchor_scroll(Some(font_anchor))
+                                .on_click(cx.listener(|s, _, w, cx| s.open_terminal_typography(w, cx))),
+                            ),
                     ),
             )
             .child(
