@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use threadterm_mac as mac;
 
-use crate::{MONO_FONT, palette::Palette};
+use crate::palette::Palette;
 
 use super::generated_ui::InsertText;
 
@@ -46,6 +46,23 @@ pub(super) fn parse_extensions(fold_json: bool, surface: Surface) -> MarkdownExt
 }
 
 pub(crate) type Navigation = Arc<dyn Fn(&str, &mut Window, &mut App) + Send + Sync>;
+
+#[derive(IntoElement)]
+pub(crate) struct MarkdownView {
+    view: TextView,
+    palette: Palette,
+    zh: bool,
+    fold_json: bool,
+    surface: Surface,
+    navigate: Option<Navigation>,
+    insert: Option<InsertText>,
+}
+
+impl RenderOnce for MarkdownView {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        configure(self, &mac::Typography::current(cx))
+    }
+}
 
 /// Recognize explicit line locations in rendered text. The runtime owns file
 /// resolution and containment, and receives no request until the link is used.
@@ -108,7 +125,7 @@ pub(crate) fn view(
     zh: bool,
     surface: Surface,
     navigate: Option<Navigation>,
-) -> TextView {
+) -> MarkdownView {
     view_with_insert(state, p, zh, surface, navigate, None)
 }
 
@@ -119,8 +136,8 @@ pub(super) fn view_with_insert(
     surface: Surface,
     navigate: Option<Navigation>,
     insert: Option<InsertText>,
-) -> TextView {
-    configure(TextView::new(state), p, zh, true, surface, navigate, insert)
+) -> MarkdownView {
+    MarkdownView { view: TextView::new(state), palette: p, zh, fold_json: true, surface, navigate, insert }
 }
 
 pub(super) fn transient(
@@ -130,28 +147,22 @@ pub(super) fn transient(
     zh: bool,
     navigate: Option<Navigation>,
     insert: Option<InsertText>,
-) -> TextView {
-    configure(
-        TextView::markdown(id, text),
-        p,
+) -> MarkdownView {
+    MarkdownView {
+        view: TextView::markdown(id, text),
+        palette: p,
         zh,
-        true,
-        Surface::Conversation,
+        fold_json: true,
+        surface: Surface::Conversation,
         navigate,
         insert,
-    )
+    }
 }
 
-fn configure(
-    view: TextView,
-    p: Palette,
-    zh: bool,
-    fold_json: bool,
-    surface: Surface,
-    navigate: Option<Navigation>,
-    insert: Option<InsertText>,
-) -> TextView {
+fn configure(markdown: MarkdownView, typography: &mac::Typography) -> TextView {
+    let MarkdownView { view, palette: p, zh, fold_json, surface, navigate, insert } = markdown;
     let tokens = p.into();
+    let body_size = typography.chat_size();
     let style = TextViewStyle::default()
         .with_dark(p.dark)
         .with_foreground(p.text)
@@ -162,26 +173,26 @@ fn configure(
         .with_border(p.border)
         .with_strikethrough_thickness(px(1.6))
         .with_paragraph_gap(rems(0.55))
-        .with_heading(|level| {
-            let size = match level {
-                1 => 17.55,
-                2 => 15.93,
-                3 => 14.31,
-                4 => 13.5,
-                5 => 12.75,
-                _ => 12.,
+        .with_heading(move |level| {
+            let ratio = match level {
+                1 => 1.30,
+                2 => 1.18,
+                3 => 1.06,
+                4 => 1.0,
+                5 => 0.94,
+                _ => 0.89,
             };
             StyleRefinement::default()
-                .text_size(px(size))
+                .text_size(body_size * ratio)
                 .mt(px(12.))
                 .mb(px(3.))
         })
-        .with_code_block(mac::markdown_code(tokens, MONO_FONT))
+        .with_code_block(mac::markdown_code_with_size(tokens, typography.code_font(), typography.code_size()))
         .with_inline_code(HighlightStyle {
             background_color: Some(p.soft),
             ..Default::default()
         })
-        .with_inline_code_style(mac::markdown_inline_code())
+        .with_inline_code_style(mac::markdown_inline_code().font(typography.code_font()).text_size(typography.code_size()))
         .with_table({
             let mut table = StyleRefinement::default().bg(hsla(0., 0., 0., 0.));
             table.overflow.x = Some(Overflow::Scroll);
@@ -207,7 +218,10 @@ fn configure(
         });
     let extensions = extras::renderers(extensions, p, zh, insert);
 
-    view.selectable(true)
+    Styled::font(view, mac::Typography::font(typography.ui_family.clone()))
+        .text_size(body_size)
+        .line_height(body_size * 1.65)
+        .selectable(true)
         .style(style)
         .markdown_extensions(extensions)
         .link(|link, _| crate::shell::is_chat_link(&link.url).then(|| link.clone()))
@@ -439,26 +453,11 @@ fn render_fold(
         )
         .when(expanded, |this| {
             let id = ("markdown-fold-body", key);
-            let body = match fold {
-                Fold::Details { body, .. } => configure(
-                    TextView::markdown(id, body.clone()),
-                    p,
-                    zh,
-                    true,
-                    surface,
-                    navigate,
-                    insert,
-                ),
-                Fold::Json { .. } => configure(
-                    TextView::markdown(id, node.as_markdown().to_owned()),
-                    p,
-                    zh,
-                    false,
-                    surface,
-                    navigate,
-                    insert,
-                ),
+            let (view, fold_json) = match fold {
+                Fold::Details { body, .. } => (TextView::markdown(id, body.clone()), true),
+                Fold::Json { .. } => (TextView::markdown(id, node.as_markdown().to_owned()), false),
             };
+            let body = MarkdownView { view, palette: p, zh, fold_json, surface, navigate, insert };
             this.child(div().min_w_0().px(px(8.)).pb(px(6.)).child(body))
         })
         .into_any_element()

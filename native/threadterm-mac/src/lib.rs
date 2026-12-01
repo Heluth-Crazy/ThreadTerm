@@ -26,6 +26,8 @@ mod tool_ink;
 pub use tool_ink::*;
 mod chat;
 pub use chat::*;
+mod typography;
+pub use typography::Typography;
 mod placement;
 pub use placement::*;
 mod status;

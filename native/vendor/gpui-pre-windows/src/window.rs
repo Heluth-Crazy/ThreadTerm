@@ -52,6 +52,8 @@ pub struct WindowsWindowState {
     pub background_appearance: Cell<WindowBackgroundAppearance>,
     compositor_corner_radius: Cell<Option<Pixels>>,
     pub scale_factor: Cell<f32>,
+    pub(crate) dpi: Cell<u32>,
+    user_scale: Rc<Cell<f32>>,
     pub restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
     pub callbacks: Callbacks,
@@ -127,22 +129,17 @@ impl WindowsWindowState {
         disable_direct_composition: bool,
         invalidate_devices: Arc<AtomicBool>,
         draw_coordinator: Rc<DrawCoordinator>,
+        user_scale: Rc<Cell<f32>>,
     ) -> Result<Self> {
-        let scale_factor = {
-            let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
-            monitor_dpi / USER_DEFAULT_SCREEN_DPI as f32
-        };
-        let origin = logical_point(window_params.x as f32, window_params.y as f32, scale_factor);
-        let logical_size = {
-            let physical_size = size(
-                DevicePixels(window_params.cx),
-                DevicePixels(window_params.cy),
-            );
-            physical_size.to_pixels(scale_factor)
-        };
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let desktop_scale = dpi_scale(dpi);
+        let scale_factor = content_scale(dpi, user_scale.get());
+        let origin = logical_point(window_params.x as f32, window_params.y as f32, desktop_scale);
+        let physical_size = size(DevicePixels(window_params.cx), DevicePixels(window_params.cy));
+        let logical_size = physical_size.to_pixels(scale_factor);
         let fullscreen_restore_bounds = Bounds {
             origin,
-            size: logical_size,
+            size: physical_size.to_pixels(desktop_scale),
         };
         let border_offset = WindowBorderOffset::default();
         let restore_from_minimized = None;
@@ -171,6 +168,8 @@ impl WindowsWindowState {
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
             compositor_corner_radius: Cell::new(None),
             scale_factor: Cell::new(scale_factor),
+            dpi: Cell::new(dpi),
+            user_scale,
             restore_from_minimized: Cell::new(restore_from_minimized),
             min_size,
             callbacks,
@@ -199,6 +198,20 @@ impl WindowsWindowState {
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
         })
+    }
+
+    pub(crate) fn update_scale(&self, dpi: u32) -> bool {
+        self.dpi.set(dpi);
+        let scale = content_scale(dpi, self.user_scale.get());
+        if self.scale_factor.replace(scale) == scale {
+            return false;
+        }
+        self.direct_manipulation.set_scale_factor(scale);
+        true
+    }
+
+    pub(crate) fn desktop_scale(&self) -> f32 {
+        dpi_scale(self.dpi.get())
     }
 
     #[inline]
@@ -233,7 +246,7 @@ impl WindowsWindowState {
             calculate_client_rect(
                 placement.rcNormalPosition,
                 &self.border_offset,
-                self.scale_factor.get(),
+                self.desktop_scale(),
             ),
             placement.showCmd == SW_SHOWMAXIMIZED.0 as u32,
         )
@@ -287,6 +300,7 @@ impl WindowsWindowInner {
             context.disable_direct_composition,
             context.invalidate_devices.clone(),
             context.draw_coordinator.clone(),
+            context.user_scale.clone(),
         )?;
 
         Ok(Rc::new(Self {
@@ -418,6 +432,7 @@ pub(crate) struct Callbacks {
 }
 
 struct WindowCreateContext {
+    user_scale: Rc<Cell<f32>>,
     inner: Option<Result<Rc<WindowsWindowInner>>>,
     handle: AnyWindowHandle,
     hide_title_bar: bool,
@@ -466,6 +481,7 @@ impl WindowsWindow {
             directx_devices,
             invalidate_devices,
             draw_coordinator,
+            user_scale,
         } = creation_info;
         register_window_class(icon);
         let parent_hwnd = if params.kind == WindowKind::Dialog {
@@ -552,6 +568,7 @@ impl WindowsWindow {
             invalidate_devices,
             draw_coordinator,
             parent_hwnd,
+            user_scale,
         };
         let creation_result = unsafe {
             CreateWindowExW(
@@ -669,8 +686,8 @@ impl PlatformWindow for WindowsWindow {
 
     fn resize(&mut self, size: Size<Pixels>) {
         let hwnd = self.0.hwnd;
-        let bounds = gpui::bounds(self.bounds().origin, size).to_device_pixels(self.scale_factor());
-        let rect = calculate_window_rect(bounds, &self.state.border_offset);
+        let client = gpui::bounds(Point::default(), size).to_device_pixels(self.scale_factor());
+        let rect = calculate_window_rect(client, &self.state.border_offset);
 
         self.0
             .executor
@@ -679,8 +696,8 @@ impl PlatformWindow for WindowsWindow {
                     SetWindowPos(
                         hwnd,
                         None,
-                        bounds.origin.x.0,
-                        bounds.origin.y.0,
+                        0,
+                        0,
                         rect.right - rect.left,
                         rect.bottom - rect.top,
                         SWP_NOMOVE,
@@ -1112,14 +1129,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
-        let scale_factor = self.state.scale_factor.get();
-        let caret_position = POINT {
-            x: (bounds.origin.x.as_f32() * scale_factor) as i32,
-            y: (bounds.origin.y.as_f32() * scale_factor) as i32
-                + ((bounds.size.height.as_f32() * scale_factor) as i32 / 2),
-        };
-
-        self.0.update_ime_position(self.0.hwnd, caret_position);
+        self.0.update_ime_position(self.0.hwnd, bounds);
     }
 
     fn play_system_bell(&self) {

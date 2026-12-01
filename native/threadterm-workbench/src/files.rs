@@ -1137,6 +1137,9 @@ impl Workbench {
     }
 
     pub(super) fn file_workspace_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let typography = mac::Typography::current(cx);
+        let code_font = typography.code_font();
+        let code_size = typography.code_size();
         if self.file_workspace.preview_mode {
             if let Detail::Text(buffer) = &self.detail {
                 let path = self.target.as_ref().map(Target::path).unwrap_or_default();
@@ -1191,9 +1194,9 @@ impl Workbench {
                                                 .border_0()
                                                 .bg(self.theme.hover)
                                                 .p(px(12.))
-                                                .font_family(self.theme.mono_font.clone())
-                                                .text_size(px(13.))
-                                                .line_height(px(21.)),
+                                                .font(code_font)
+                                                .text_size(code_size)
+                                                .line_height(relative(1.6)),
                                         )
                                         .inline_code(HighlightStyle {
                                             background_color: Some(self.theme.hover),

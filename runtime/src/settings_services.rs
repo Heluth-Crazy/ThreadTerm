@@ -26,6 +26,7 @@ const ALLOWED_SETTINGS: &[&str] = &[
     "theme",
     "appearanceAccent",
     "appearanceMotion",
+    "appearanceTypography",
     "terminalIcons",
     "language",
     "shortcuts",
@@ -48,6 +49,7 @@ const RUNTIME_SETTINGS: &[&str] = &[
     "theme",
     "appearanceAccent",
     "appearanceMotion",
+    "appearanceTypography",
     "terminalIcons",
     "language",
     "shortcuts",
@@ -1121,6 +1123,7 @@ fn valid_worktree_ref(text: &str) -> bool {
 fn valid_setting(key: &str, value: &Value) -> Result<()> {
     match key {
         "theme" if matches!(value.as_str(), Some("light" | "dark" | "system")) => Ok(()),
+        "appearanceTypography" if valid_appearance_typography(value) => Ok(()),
         "language" if matches!(value.as_str(), Some("en" | "zh-CN")) => Ok(()),
         "appearanceAccent"
             if value.as_str().is_some_and(|color| {
@@ -1266,6 +1269,37 @@ fn valid_setting(key: &str, value: &Value) -> Result<()> {
             "Settings bundle contains an invalid {key} section."
         )),
     }
+}
+
+/// Font settings are family names, never an installed font file. Keep this
+/// deliberately narrower than a general label so settings bundles cannot
+/// carry machine-local paths across devices.
+fn valid_font_family(value: &Value) -> bool {
+    value.as_str().is_some_and(|family| {
+        !family.is_empty()
+            && family == family.trim()
+            && family.chars().count() <= 128
+            && !family.chars().any(|character| {
+                character.is_control() || matches!(character, '/' | '\\' | ':')
+            })
+    })
+}
+
+fn valid_appearance_typography(value: &Value) -> bool {
+    let Some(typography) = value.as_object() else {
+        return false;
+    };
+    typography.iter().all(|(key, value)| match key.as_str() {
+        "uiFamily" | "composerFamily" | "codeFamily" | "terminalFamily" => {
+            valid_font_family(value)
+        }
+        "uiSize" => value.as_u64().is_some_and(|size| (11..=20).contains(&size)),
+        "chatSize" | "composerSize" => value.as_u64().is_some_and(|size| (12..=24).contains(&size)),
+        "codeSize" => value.as_u64().is_some_and(|size| (10..=20).contains(&size)),
+        "terminalSize" => value.as_u64().is_some_and(|size| (8..=24).contains(&size)),
+        "composerFollowChat" | "terminalFollowCode" => value.is_boolean(),
+        _ => false,
+    })
 }
 fn valid_cache_cleanup(value: &Value) -> bool {
     if value.is_null() {
@@ -1865,12 +1899,41 @@ mod tests {
     }
 
     #[test]
+    fn typography_settings_are_strict_and_portable() {
+        let typography = json!({
+            "uiFamily":"Segoe UI", "uiSize":13, "chatSize":14,
+            "composerFollowChat":true, "composerFamily":"Microsoft YaHei UI", "composerSize":15,
+            "codeFamily":"Cascadia Mono", "codeSize":12,
+            "terminalFollowCode":false, "terminalFamily":"Cascadia Code", "terminalSize":13
+        });
+        assert!(valid_runtime_patch(&json!({"appearanceTypography":typography})).is_ok());
+        assert!(valid_runtime_patch(&json!({"appearanceTypography":{}})).is_ok());
+        for invalid in [
+            json!({"uiSize":10}), json!({"uiSize":21}), json!({"uiSize":13.0}),
+            json!({"chatSize":11}), json!({"composerSize":25}),
+            json!({"codeSize":9}), json!({"codeSize":21}),
+            json!({"terminalSize":7}), json!({"terminalSize":25}),
+            json!({"composerFollowChat":"true"}), json!({"terminalFollowCode":0}),
+            json!({"codeFamily":"C:\\\\Windows\\\\Fonts\\\\font.ttf"}),
+            json!({"terminalFamily":"/usr/share/fonts/font.ttf"}),
+            json!({"uiFamily":"Font:File"}), json!({"uiFamily":"  Segoe UI"}),
+            json!({"future":true}), json!(false),
+        ] {
+            assert!(
+                valid_runtime_patch(&json!({"appearanceTypography":invalid})).is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(ALLOWED_SETTINGS.contains(&"appearanceTypography"));
+    }
+
+    #[test]
     fn settings_import_is_whitelisted_previewed_and_fenced() {
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path());
         let db = Database::open(&config.database_path).unwrap();
         initialize(&db).unwrap();
-        let bundle = json!({"marker":SETTINGS_MARKER,"version":1,"exportedAt":"2026-01-01T00:00:00Z","settings":{"theme":"light","language":"en","terminalCompatibility":{"aiCompletionHints":true},"presets":["must-not-import"],"sessions":["must-not-import"]}}).to_string();
+        let bundle = json!({"marker":SETTINGS_MARKER,"version":1,"exportedAt":"2026-01-01T00:00:00Z","settings":{"theme":"light","language":"en","appearanceTypography":{"uiFamily":"Segoe UI","uiSize":16,"chatSize":20,"composerFollowChat":true,"codeFamily":"Cascadia Mono","codeSize":14,"terminalFollowCode":false,"terminalFamily":"Cascadia Code","terminalSize":16},"terminalCompatibility":{"aiCompletionHints":true},"presets":["must-not-import"],"sessions":["must-not-import"]}}).to_string();
         let preview = dispatch(
             &config,
             &db,
@@ -1880,13 +1943,20 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(preview["valid"].as_bool().unwrap());
-        assert_eq!(preview["changes"].as_array().unwrap().len(), 3);
-        let applied = dispatch(&config, &db, "settings.import.apply", &json!({"bundle":bundle,"selected":["theme","terminalCompatibility"],"expectedRevision":0,"operationId":"apply"})).unwrap().unwrap();
+        assert_eq!(preview["changes"].as_array().unwrap().len(), 4);
+        assert!(preview["changes"].as_array().unwrap().iter().any(|change| change["key"] == "appearanceTypography"));
+        let applied = dispatch(&config, &db, "settings.import.apply", &json!({"bundle":bundle,"selected":["theme","appearanceTypography","terminalCompatibility"],"expectedRevision":0,"operationId":"apply"})).unwrap().unwrap();
         assert_eq!(applied["theme"], "light");
+        assert_eq!(applied["appearanceTypography"]["uiSize"], 16);
         assert_eq!(applied["terminalCompatibility"]["aiCompletionHints"], true);
+        let exported = settings_export(&db).unwrap();
+        assert_eq!(exported["settings"]["appearanceTypography"]["codeFamily"], "Cascadia Mono");
         assert!(applied.get("sessions").is_none());
         assert!(applied.get("presets").is_none());
         assert!(dispatch(&config, &db, "settings.import.apply", &json!({"bundle":bundle,"selected":["theme"],"expectedRevision":0,"operationId":"stale"})).is_err());
+        let invalid_bundle = json!({"marker":SETTINGS_MARKER,"version":1,"exportedAt":"2026-01-01T00:00:00Z","settings":{"appearanceTypography":{"uiSize":10}}}).to_string();
+        let invalid_preview = dispatch(&config, &db, "settings.import.preview", &json!({"bundle":invalid_bundle})).unwrap().unwrap();
+        assert_eq!(invalid_preview["valid"], false);
     }
 
     #[test]

@@ -240,14 +240,18 @@ impl Dialog {
             for v in items(&preview["changes"]) {
                 let k = string(v, "key").to_owned();
                 let on = self.draft["selected"][&k] == true;
+                let (label, detail) = if k == "appearanceTypography" {
+                    (
+                        tr(zh, "字体与字号", "Fonts and sizes").to_owned(),
+                        super::typography::import_preview(&v["current"], &v["incoming"], zh),
+                    )
+                } else {
+                    (k.clone(), format!("{} → {}", v["current"], v["incoming"]))
+                };
                 import = import.child(
                     row()
-                        .child(labels(
-                            k.clone(),
-                            format!("{} → {}", v["current"], v["incoming"]),
-                            p,
-                        ))
-                        .child(toggle(format!("import-{k}"), k.clone(), on, p).on_click(
+                        .child(labels(label.clone(), detail, p))
+                        .child(toggle(format!("import-{k}"), label, on, p).on_click(
                             cx.listener(move |s, _, _, cx| {
                                 s.draft["selected"][&k] = json!(!on);
                                 cx.notify()

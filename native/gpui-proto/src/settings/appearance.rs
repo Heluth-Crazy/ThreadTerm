@@ -391,6 +391,7 @@ impl Dialog {
             .when(gallery_open, |page| {
                 page.child(self.theme_gallery(&settings, dark, if narrow { 2 } else { 4 }, zh, cx))
             })
+            .child(self.typography(zh, w, cx))
             .child(self.backgrounds(zh, narrow, w, cx))
             .child(self.motion(zh, narrow, w, cx))
             .child(self.colors(zh, narrow, w, cx))

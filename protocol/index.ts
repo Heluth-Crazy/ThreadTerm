@@ -7,7 +7,7 @@ export interface BrowserEvalApprovalRead {
 }
 export const PROTOCOL_VERSION = 1 as const;
 /** Semantic contract includes remote-machine peer handshakes and device profiles. Framing/HMAC still use PROTOCOL_VERSION. */
-export const PROTOCOL_CONTRACT = 25 as const;
+export const PROTOCOL_CONTRACT = 26 as const;
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 /** Largest answer the runtime writes for one request. A bigger answer is a typed
  * `response_too_large` error for that request; the connection stays open. */
@@ -247,6 +247,8 @@ export interface TerminalIconRule { id:string; match:string; /** A built-in mark
 /** A user's icon: only ever drawn as an <img> data URL (png, svg+xml, webp, jpeg or gif), at most about 64 KB. */
 export interface TerminalIconImage { id:string; name:string; src:string }
 export interface TerminalIconSettings { rules:TerminalIconRule[]; images:TerminalIconImage[] }
+/** Optional typography overrides. Missing values use the native defaults. */
+export interface AppearanceTypography { uiFamily?:string; uiSize?:number; chatSize?:number; composerFollowChat?:boolean; composerFamily?:string; composerSize?:number; codeFamily?:string; codeSize?:number; terminalFollowCode?:boolean; terminalFamily?:string; terminalSize?:number }
 /** Defaults owned by the host that runs Git. Omitted members use the existing create-worktree behavior. */
 export interface WorktreePreferences {
  parentFolder?:string;
@@ -254,7 +256,7 @@ export interface WorktreePreferences {
  /** A full remote-tracking ref, e.g. refs/remotes/origin/main. */
  startPoint?:string;
 }
-export interface Settings { revision:number; appearanceAccent?:'theme'|`#${string}`; theme?:'light'|'dark'|'system'; language?:'zh-CN'|'en'; /** Motion preference for this computer. Missing values follow the Windows animation setting. */ appearanceMotion?:'system'|'normal'|'reduced'|'off'; 'chatTools.ask'?:boolean; 'chatTools.sessionInfo'?:boolean; 'chatTools.feedback'?:boolean; 'chatTools.run'?:boolean; 'chatTools.delegation'?:boolean; /** Wake the parent agent automatically when a delegate finishes, needs a decision or goes quiet (missing means on). */ 'chatTools.autoWake'?:boolean; /** Minutes before a hidden idle chat worker is released; 0 disables it (default 30). */ 'sessions.idleReleaseMinutes'?:number; /** Days without activity before a session settles (收尾); 0 turns it off. Default 7. */ 'sessions.autoSettleDays'?:0|3|7|14|30; quickMessages?:QuickMessage[]; terminalIcons?:TerminalIconSettings; remoteMachines?:{enabled:boolean};
+export interface Settings { revision:number; appearanceAccent?:'theme'|`#${string}`; theme?:'light'|'dark'|'system'; language?:'zh-CN'|'en'; appearanceTypography?:AppearanceTypography; /** Motion preference for this computer. Missing values follow the Windows animation setting. */ appearanceMotion?:'system'|'normal'|'reduced'|'off'; 'chatTools.ask'?:boolean; 'chatTools.sessionInfo'?:boolean; 'chatTools.feedback'?:boolean; 'chatTools.run'?:boolean; 'chatTools.delegation'?:boolean; /** Wake the parent agent automatically when a delegate finishes, needs a decision or goes quiet (missing means on). */ 'chatTools.autoWake'?:boolean; /** Minutes before a hidden idle chat worker is released; 0 disables it (default 30). */ 'sessions.idleReleaseMinutes'?:number; /** Days without activity before a session settles (收尾); 0 turns it off. Default 7. */ 'sessions.autoSettleDays'?:0|3|7|14|30; quickMessages?:QuickMessage[]; terminalIcons?:TerminalIconSettings; remoteMachines?:{enabled:boolean};
  worktreePreferences?:WorktreePreferences;
  [key:string]:unknown }
 /** A file picked through the desktop's native open dialog. */
@@ -2217,7 +2219,7 @@ export interface DataStatus { root:string;database:{path:string;sizeBytes:number
 export interface ThemeBackgroundLayer { image:string;opacity:number;blur:number;overlay:number;fit:'cover'|'contain'|'tile';focusX:number;focusY:number;scale:number }
 export interface ThemeBackgrounds { window?:ThemeBackgroundLayer;sidebar?:ThemeBackgroundLayer;sidebar2?:ThemeBackgroundLayer;chat?:ThemeBackgroundLayer;editor?:ThemeBackgroundLayer;terminal?:ThemeBackgroundLayer;browser?:ThemeBackgroundLayer }
 export interface ThemeTokens { background:string;surface:string;text:string;muted:string;accent:string;border:string;sidebar?:string;editor?:string;base?:string;backgrounds?:ThemeBackgrounds }
-export interface SettingsBundle { marker:'threadterm-v3-settings';version:1;exportedAt:string;settings:{theme?:'light'|'dark'|'system'; appearanceAccent?:'theme'|`#${string}`;language?:'zh-CN'|'en';appearanceMotion?:'system'|'normal'|'reduced'|'off';shortcuts?:Record<string,string>;notifications?:Record<string,boolean>;customThemes?:Record<string,ThemeTokens>;themeSelection?:string;terminalCompatibility?:{aiCompletionHints:boolean};quickMessages?:QuickMessage[];'chatTools.ask'?:boolean;'chatTools.sessionInfo'?:boolean;'chatTools.feedback'?:boolean;'chatTools.run'?:boolean;'chatTools.delegation'?:boolean;'chatTools.autoWake'?:boolean;'sessions.idleReleaseMinutes'?:number} }
+export interface SettingsBundle { marker:'threadterm-v3-settings';version:1;exportedAt:string;settings:{theme?:'light'|'dark'|'system'; appearanceAccent?:'theme'|`#${string}`;language?:'zh-CN'|'en';appearanceTypography?:AppearanceTypography;appearanceMotion?:'system'|'normal'|'reduced'|'off';shortcuts?:Record<string,string>;notifications?:Record<string,boolean>;customThemes?:Record<string,ThemeTokens>;themeSelection?:string;terminalCompatibility?:{aiCompletionHints:boolean};quickMessages?:QuickMessage[];'chatTools.ask'?:boolean;'chatTools.sessionInfo'?:boolean;'chatTools.feedback'?:boolean;'chatTools.run'?:boolean;'chatTools.delegation'?:boolean;'chatTools.autoWake'?:boolean;'sessions.idleReleaseMinutes'?:number} }
 export interface UsageRecord { source?:UsageSource;status?:SessionStatus;sessionId:string;provider:ProviderId;recordedAt:string;inputTokens?:number;outputTokens?:number;estimatedCost?:number;currency?:string;model?:string }
 export type UsageSource = 'created'|'native-history'|'rerun';
 export interface SessionLifecycleMetric { sessionId:string;projectId?:string;provider:ProviderId;mode:SessionMode;status:SessionStatus;source?:UsageSource;sourceSessionId?:string;startedAt:string;endedAt?:string;sessionLifetimeSeconds?:number;durationKind:'session_lifetime';history:{status:SessionStatus;recordedAt:string}[] }

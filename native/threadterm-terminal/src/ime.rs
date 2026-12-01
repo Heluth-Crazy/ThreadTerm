@@ -103,8 +103,12 @@ impl EntityInputHandler for TerminalView {
         if !c.text.is_empty() {
             let line = w.text_system().shape_line(
                 c.text.clone().into(),
-                px(FONT_SIZE),
-                &[paint::text_run(c.text.len(), self.theme.foreground())],
+                self.metrics.font_size,
+                &[paint::text_run(
+                    c.text.len(),
+                    self.theme.foreground(),
+                    &self.metrics.font,
+                )],
                 None,
             );
             let x = line.x_for_index(c.byte(range.start));
@@ -122,8 +126,12 @@ impl EntityInputHandler for TerminalView {
         let c = &self.composition;
         let shaped = w.text_system().shape_line(
             c.text.clone().into(),
-            px(FONT_SIZE),
-            &[paint::text_run(c.text.len(), self.theme.foreground())],
+            self.metrics.font_size,
+            &[paint::text_run(
+                c.text.len(),
+                self.theme.foreground(),
+                &self.metrics.font,
+            )],
             None,
         );
         let byte = shaped.closest_index_for_x(p.x - self.caret_bounds().origin.x);

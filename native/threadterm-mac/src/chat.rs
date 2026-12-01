@@ -179,6 +179,10 @@ pub fn markdown_fold(
 }
 
 pub fn markdown_code(t: Tokens, family: &'static str) -> StyleRefinement {
+    markdown_code_with_size(t, font(family), px(12.))
+}
+
+pub fn markdown_code_with_size(t: Tokens, font: Font, size: Pixels) -> StyleRefinement {
     StyleRefinement::default()
         .bg(t.raised)
         .rounded(px(radius::CODE))
@@ -186,9 +190,9 @@ pub fn markdown_code(t: Tokens, family: &'static str) -> StyleRefinement {
         .py(px(8.))
         .border_1()
         .border_color(t.border)
-        .font_family(family)
-        .text_size(px(12.))
-        .line_height(px(19.8))
+        .font(font)
+        .text_size(size)
+        .line_height(size * 1.65)
 }
 
 pub fn markdown_inline_code() -> StyleRefinement {
