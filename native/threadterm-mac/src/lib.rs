@@ -24,6 +24,8 @@ pub use chrome::*;
 pub use tokens::*;
 mod chat;
 pub use chat::*;
+mod typography;
+pub use typography::Typography;
 mod placement;
 pub use placement::*;
 mod status;

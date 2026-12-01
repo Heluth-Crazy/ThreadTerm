@@ -29,10 +29,102 @@ pub trait TerminalHost: Send + Sync + 'static {
     fn resize(&self, cols: u16, rows: u16);
 }
 
-const FONT_SIZE: f32 = 13.;
-const HEIGHT: f32 = 20.;
-const FAMILY: &str = "Cascadia Code";
-const CJK_FAMILY: &str = "Microsoft YaHei UI";
+const DEFAULT_CELL_WIDTH: f32 = 8.;
+const DEFAULT_FONT_SIZE: f32 = 13.;
+const DEFAULT_CELL_HEIGHT: f32 = 20.;
+const LINE_HEIGHT_PER_FONT_PIXEL: f32 = DEFAULT_CELL_HEIGHT / DEFAULT_FONT_SIZE;
+
+/// The single typography measurement used by every terminal geometry consumer.
+///
+/// Settings previews can use this type too, so their grid uses the same cell and
+/// baseline calculation as a real terminal instead of maintaining a look-alike.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerminalFontMetrics {
+    pub font: Font,
+    pub font_size: Pixels,
+    pub cell_width: Pixels,
+    pub cell_height: Pixels,
+    pub baseline: Pixels,
+}
+
+impl TerminalFontMetrics {
+    /// Measure a terminal cell from the selected font. Terminal rows retain the
+    /// existing 20/13 line-height rhythm, but grow if a font's metrics require it.
+    pub fn measure(window: &Window, font: Font, font_size: Pixels) -> Self {
+        let line = window.text_system().shape_line(
+            "M".into(),
+            font_size,
+            &[paint::text_run(1, 0, &font)],
+            None,
+        );
+        Self::from_line_metrics(font, font_size, line.width(), line.ascent, line.descent)
+    }
+
+    fn from_line_metrics(
+        font: Font,
+        font_size: Pixels,
+        advance: Pixels,
+        ascent: Pixels,
+        descent: Pixels,
+    ) -> Self {
+        let cell_height = (font_size * LINE_HEIGHT_PER_FONT_PIXEL)
+            .max(ascent + descent)
+            .max(px(1.));
+        Self {
+            font,
+            font_size,
+            cell_width: advance.max(px(1.)),
+            cell_height,
+            baseline: (cell_height - ascent - descent) / 2. + ascent,
+        }
+    }
+
+    fn unmeasured(font: Font, font_size: Pixels) -> Self {
+        let cell_height = (font_size * LINE_HEIGHT_PER_FONT_PIXEL).max(px(1.));
+        Self {
+            font,
+            font_size,
+            cell_width: (px(DEFAULT_CELL_WIDTH) * (font_size / px(DEFAULT_FONT_SIZE)))
+                .max(px(1.)),
+            cell_height,
+            baseline: cell_height * 0.75,
+        }
+    }
+}
+
+fn pty_cell_extent(value: Pixels) -> u16 {
+    f32::from(value).round().clamp(1., u16::MAX as f32) as u16
+}
+
+fn pty_geometry_changed(previous: Option<GridSize>, next: GridSize) -> bool {
+    previous.is_none_or(|previous| previous.cols != next.cols || previous.rows != next.rows)
+}
+
+fn terminal_grid(
+    bounds: Size<Pixels>,
+    metrics: &TerminalFontMetrics,
+    fixed_geometry: Option<(u16, u16)>,
+) -> Option<GridSize> {
+    if fixed_geometry.is_none()
+        && (bounds.width < metrics.cell_width * 2. || bounds.height < metrics.cell_height)
+    {
+        return None;
+    }
+    let (cols, rows) = fixed_geometry.unwrap_or_else(|| {
+        (
+            (bounds.width / metrics.cell_width).floor().clamp(2., 1000.) as u16,
+            (bounds.height / metrics.cell_height)
+                .floor()
+                .clamp(1., 500.) as u16,
+        )
+    });
+    Some(GridSize {
+        cell_width: pty_cell_extent(metrics.cell_width),
+        cell_height: pty_cell_extent(metrics.cell_height),
+        cols,
+        rows,
+    })
+}
 
 fn mac_tokens(theme: TerminalTheme) -> mac::Tokens {
     let chrome = theme.chrome();
@@ -133,7 +225,8 @@ pub struct TerminalView {
     screen: Option<screen::Screen>,
     theme: TerminalTheme,
     bounds: Bounds<Pixels>,
-    width: Pixels,
+    metrics: TerminalFontMetrics,
+    metrics_measured: bool,
     grid: Option<GridSize>,
     /// A saved terminal must retain the grid used for its last live frame.
     frozen_grid: Option<GridSize>,
@@ -154,6 +247,7 @@ pub struct TerminalView {
     rerun_error: Option<String>,
     retry_operation_id: Option<String>,
     context_menu: Option<Point<Pixels>>,
+    _typography_subscription: Subscription,
     _frames: Task<()>,
 }
 
@@ -178,6 +272,10 @@ impl TerminalView {
     ) -> Self {
         let session_id = session_id.into();
         let focus = cx.focus_handle();
+        let typography = mac::Typography::current(cx);
+        let metrics =
+            TerminalFontMetrics::unmeasured(typography.terminal_font(), typography.terminal_size());
+        let typography_subscription = cx.observe_global::<mac::Typography>(|_, cx| cx.notify());
         let (sender, frames) = async_channel::bounded(1);
         let task = cx.spawn(async move |this, cx| {
             while let Ok(frame) = frames.recv().await {
@@ -228,7 +326,8 @@ impl TerminalView {
             screen: None,
             theme,
             bounds: Bounds::default(),
-            width: px(8.),
+            metrics,
+            metrics_measured: false,
             grid: None,
             frozen_grid: None,
             recorded_geometry: None,
@@ -247,6 +346,7 @@ impl TerminalView {
             rerun_error: None,
             retry_operation_id: None,
             context_menu: None,
+            _typography_subscription: typography_subscription,
             _frames: task,
         }
     }
@@ -405,42 +505,33 @@ impl TerminalView {
         }
     }
 
-    fn layout(&mut self, bounds: Bounds<Pixels>, window: &Window) {
+    fn layout(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &App) {
         self.bounds = bounds;
-        if self.frozen_grid.is_some() {
+        let typography = mac::Typography::current(cx);
+        let font = typography.terminal_font();
+        let font_size = typography.terminal_size();
+        if !self.metrics_measured
+            || self.metrics.font != font
+            || self.metrics.font_size != font_size
+        {
+            self.metrics = TerminalFontMetrics::measure(window, font, font_size);
+            self.metrics_measured = true;
+        }
+        let fixed_geometry = self
+            .frozen_grid
+            .map(|grid| (grid.cols, grid.rows))
+            .or(self.recorded_geometry);
+        let Some(grid) = terminal_grid(bounds.size, &self.metrics, fixed_geometry) else {
             return;
-        }
-        if self.grid.is_none() {
-            let system = window.text_system();
-            self.width = system
-                .shape_line(
-                    "M".into(),
-                    px(FONT_SIZE),
-                    &[paint::text_run(1, self.theme.foreground())],
-                    None,
-                )
-                .width()
-                .max(px(1.));
-        }
-        if bounds.size.width < self.width * 2. || bounds.size.height < px(HEIGHT) {
-            return;
-        }
-        let (cols, rows) = self.recorded_geometry.unwrap_or_else(|| {
-            (
-                (bounds.size.width / self.width).floor().clamp(2., 1000.) as u16,
-                (bounds.size.height / px(HEIGHT)).floor().clamp(1., 500.) as u16,
-            )
-        });
-        let grid = GridSize {
-            cell_width: f32::from(self.width).round() as u16,
-            cell_height: HEIGHT.round() as u16,
-            cols,
-            rows,
         };
-        if self.grid == Some(grid) {
+        let previous = self.grid;
+        if previous == Some(grid) {
             return;
         }
         self.grid = Some(grid);
+        if self.frozen_grid.is_some() || (self.ended && self.recorded_geometry.is_some()) {
+            self.frozen_grid = Some(grid);
+        }
         if let Some(session) = self.pending.take() {
             match Worker::start(
                 session,
@@ -459,20 +550,18 @@ impl TerminalView {
         // Archived/read-only output belongs to a recorded PTY; changing that PTY's
         // grid would both reflow the saved byte stream and mutate a session that has
         // no controlling surface.
-        if !self.ended {
+        if !self.ended && pty_geometry_changed(previous, grid) {
             self.host.resize(grid.cols, grid.rows);
-        } else if self.recorded_geometry.is_some() {
-            self.frozen_grid = Some(grid);
         }
     }
 
     fn hit(&self, p: Point<Pixels>) -> (usize, usize, Side) {
         let pos = p - self.bounds.origin;
         let (cols, rows) = self.grid.map_or((2, 1), |g| (g.cols, g.rows));
-        let x = (pos.x / self.width).max(0.);
+        let x = (pos.x / self.metrics.cell_width).max(0.);
         (
             (x as usize).min(cols as usize - 1),
-            ((pos.y / px(HEIGHT)).max(0.) as usize).min(rows as usize - 1),
+            ((pos.y / self.metrics.cell_height).max(0.) as usize).min(rows as usize - 1),
             if x.fract() < 0.5 {
                 Side::Left
             } else {
@@ -559,7 +648,8 @@ impl TerminalView {
         }
     }
     fn wheel(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.wheel_remainder += e.delta.pixel_delta(px(HEIGHT)).y / px(HEIGHT);
+        self.wheel_remainder +=
+            e.delta.pixel_delta(self.metrics.cell_height).y / self.metrics.cell_height;
         let lines = self.wheel_remainder.trunc() as i32;
         self.wheel_remainder -= lines as f32;
         let (x, y, _) = self.hit(e.position);
@@ -684,7 +774,7 @@ impl Render for TerminalView {
             .child(
                 div().flex_1().min_h_0().p(px(10.)).px(px(16.)).child(
                     canvas(
-                        move |bounds, w, cx| pre.update(cx, |v, _| v.layout(bounds, w)),
+                        move |bounds, w, cx| pre.update(cx, |v, cx| v.layout(bounds, w, cx)),
                         move |bounds, (), w, cx| {
                             view.update(cx, |v, cx| {
                                 w.handle_input(
@@ -925,16 +1015,114 @@ impl Render for TerminalView {
 #[cfg(test)]
 mod terminal_surface_tests {
     use super::{
-        FAMILY, FooterAction, HEIGHT, can_continue_session, opens_context_menu, recorded_geometry,
-        retry_operation_id, terminal_surface_state,
+        DEFAULT_CELL_HEIGHT, FooterAction, TerminalFontMetrics, can_continue_session,
+        opens_context_menu, pty_geometry_changed, recorded_geometry, retry_operation_id,
+        terminal_grid, terminal_surface_state,
     };
+    use crate::worker::GridSize;
     use alacritty_terminal::term::TermMode;
-    use gpui_kit::MouseButton;
+    use gpui_kit::{MouseButton, font, px, size};
+    use threadterm_mac::Typography;
 
     #[test]
-    fn matches_the_desktop_terminal_grid_metrics() {
-        assert_eq!(FAMILY, "Cascadia Code");
-        assert_eq!(HEIGHT, 20.);
+    fn terminal_measurement_keeps_font_cell_and_baseline_together() {
+        let defaults = Typography::default();
+        assert_eq!(defaults.terminal_font().family.as_ref(), "Cascadia Code");
+        assert_eq!(defaults.terminal_size(), px(13.));
+
+        let metrics = TerminalFontMetrics::from_line_metrics(
+            font("Test Mono"),
+            px(13.),
+            px(7.5),
+            px(10.),
+            px(3.),
+        );
+        assert_eq!(metrics.font.family.as_ref(), "Test Mono");
+        assert_eq!(metrics.font_size, px(13.));
+        assert_eq!(metrics.cell_width, px(7.5));
+        assert_eq!(metrics.cell_height, px(DEFAULT_CELL_HEIGHT));
+        assert_eq!(metrics.baseline, px(13.5));
+
+        let tall = TerminalFontMetrics::from_line_metrics(
+            font("Tall Mono"),
+            px(13.),
+            px(8.),
+            px(18.),
+            px(7.),
+        );
+        assert_eq!(tall.cell_height, px(25.));
+        assert_eq!(tall.baseline, px(18.));
+    }
+
+    #[test]
+    fn recorded_replay_geometry_survives_typography_changes() {
+        let small = TerminalFontMetrics::from_line_metrics(
+            font("Small Mono"),
+            px(10.),
+            px(6.),
+            px(8.),
+            px(2.),
+        );
+        let large = TerminalFontMetrics::from_line_metrics(
+            font("Large Mono"),
+            px(20.),
+            px(12.),
+            px(16.),
+            px(4.),
+        );
+        let bounds = size(px(800.), px(400.));
+        let recorded = Some((152, 44));
+        let before = terminal_grid(bounds, &small, recorded).unwrap();
+        let after = terminal_grid(bounds, &large, recorded).unwrap();
+        assert_eq!((before.cols, before.rows), (152, 44));
+        assert_eq!((after.cols, after.rows), (152, 44));
+        assert_ne!(before.cell_width, after.cell_width);
+        assert_ne!(before.cell_height, after.cell_height);
+    }
+
+    #[test]
+    fn interface_zoom_does_not_change_terminal_grid_geometry() {
+        let base = TerminalFontMetrics::from_line_metrics(
+            font("Test Mono"),
+            px(13.),
+            px(8.),
+            px(10.),
+            px(3.),
+        );
+        let zoomed = TerminalFontMetrics::from_line_metrics(
+            font("Test Mono"),
+            px(10.4),
+            px(6.4),
+            px(8.),
+            px(2.4),
+        );
+        let before = terminal_grid(size(px(800.), px(400.)), &base, None).unwrap();
+        let after = terminal_grid(size(px(640.), px(320.)), &zoomed, None).unwrap();
+        assert_eq!((before.cols, before.rows), (100, 20));
+        assert_eq!((after.cols, after.rows), (before.cols, before.rows));
+    }
+
+    #[test]
+    fn pty_resize_dedupes_cell_only_changes() {
+        let initial = GridSize {
+            cols: 100,
+            rows: 30,
+            cell_width: 8,
+            cell_height: 20,
+        };
+        let typography_only = GridSize {
+            cell_width: 10,
+            cell_height: 24,
+            ..initial
+        };
+        let new_columns = GridSize {
+            cols: 80,
+            ..typography_only
+        };
+        assert!(pty_geometry_changed(None, initial));
+        assert!(!pty_geometry_changed(Some(initial), initial));
+        assert!(!pty_geometry_changed(Some(initial), typography_only));
+        assert!(pty_geometry_changed(Some(typography_only), new_columns));
     }
 
     #[test]

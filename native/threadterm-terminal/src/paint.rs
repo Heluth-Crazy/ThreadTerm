@@ -1,15 +1,12 @@
 use super::*;
 use alacritty_terminal::{term::cell::Flags, vte::ansi::CursorShape};
 
-pub(crate) fn text_run(len: usize, color: u32) -> TextRun {
+pub(crate) fn text_run(len: usize, color: u32, font: &Font) -> TextRun {
     TextRun {
         len,
-        // Chinese and other wide text: name the fallback (`gpui-proto` `CJK_FONT`), or DirectWrite picks one by
-        // the per-user locale, which can be en-US.
-        font: Font {
-            fallbacks: Some(FontFallbacks::from_fonts(vec![CJK_FAMILY.into()])),
-            ..font(FAMILY)
-        },
+        // `Typography` names the CJK fallback so DirectWrite does not choose one
+        // based on a per-user locale that may differ between machines.
+        font: font.clone(),
         color: rgb(color).into(),
         background_color: None,
         underline: None,
@@ -36,14 +33,21 @@ impl TerminalView {
             })
             .map_or(1, |end| end.saturating_sub(x).clamp(1, 2));
         Bounds::new(
-            self.bounds.origin + point(self.width * x as f32, px(HEIGHT) * y as f32),
-            size(self.width * columns as f32, px(HEIGHT)),
+            self.bounds.origin
+                + point(
+                    self.metrics.cell_width * x as f32,
+                    self.metrics.cell_height * y as f32,
+                ),
+            size(
+                self.metrics.cell_width * columns as f32,
+                self.metrics.cell_height,
+            ),
         )
     }
     pub(crate) fn paint(&self, w: &mut Window, cx: &mut App) {
         let Some(s) = &self.screen else { return };
         let focused = self.focus.is_focused(w) && w.is_window_active();
-        let h = px(HEIGHT);
+        let h = self.metrics.cell_height;
         let color = rgb(s.cursor_color);
         let caret = self.caret_bounds();
         let shape = if self.ended {
@@ -59,15 +63,15 @@ impl TerminalView {
             let mut runs = Vec::with_capacity(row.runs.len());
             let mut start = 0;
             for r in &row.runs {
-                let mut run = text_run(r.byte_end - start, r.style.fg);
+                let mut run = text_run(r.byte_end - start, r.style.fg, &self.metrics.font);
                 if r.style.flags.contains(Flags::BOLD) {
                     run.font.weight = FontWeight::BOLD
                 }
                 if r.style.flags.contains(Flags::ITALIC) {
                     run.font.style = FontStyle::Italic
                 }
-                let pos = origin + point(self.width * r.columns.start as f32, px(0.));
-                let width = self.width * r.columns.len() as f32;
+                let pos = origin + point(self.metrics.cell_width * r.columns.start as f32, px(0.));
+                let width = self.metrics.cell_width * r.columns.len() as f32;
                 let area = Bounds::new(pos, size(width, h));
                 if r.style.bg != s.background {
                     w.paint_quad(fill(area, rgb(r.style.bg)))
@@ -97,10 +101,12 @@ impl TerminalView {
             if row.text.trim().is_empty() {
                 continue;
             }
-            let shaped =
-                w.text_system()
-                    .shape_line(row.text.clone().into(), px(FONT_SIZE), &runs, None);
-            let baseline = (h - shaped.ascent - shaped.descent) / 2. + shaped.ascent;
+            let shaped = w.text_system().shape_line(
+                row.text.clone().into(),
+                self.metrics.font_size,
+                &runs,
+                None,
+            );
             // Font fallback advances differ from terminal wcwidth. Anchor each shaped cluster to
             // the emulator column while preserving relative offsets of marks within the cluster.
             for run in &shaped.runs {
@@ -123,19 +129,24 @@ impl TerminalView {
                         &row.runs[row.runs.partition_point(|r| r.byte_end <= g.index)].style;
                     let pos = origin
                         + point(
-                            self.width * col as f32 + (g.position.x - cluster_x),
-                            baseline + g.position.y,
+                            self.metrics.cell_width * col as f32 + (g.position.x - cluster_x),
+                            self.metrics.baseline + g.position.y,
                         );
                     if g.is_emoji {
-                        let _ = w.paint_emoji(pos, run.font_id, g.id, px(FONT_SIZE));
+                        let _ = w.paint_emoji(pos, run.font_id, g.id, self.metrics.font_size);
                     } else {
                         let fg = if cursor_row && col == s.caret.0 && shape == CursorShape::Block {
                             0xffffff
                         } else {
                             style.fg
                         };
-                        let _ =
-                            w.paint_glyph(pos, run.font_id, g.id, px(FONT_SIZE), rgb(fg).into());
+                        let _ = w.paint_glyph(
+                            pos,
+                            run.font_id,
+                            g.id,
+                            self.metrics.font_size,
+                            rgb(fg).into(),
+                        );
                     }
                 }
             }
@@ -149,7 +160,7 @@ impl TerminalView {
                 CursorShape::Underline => w.paint_quad(fill(
                     Bounds::new(
                         caret.origin + point(px(0.), h - px(2.)),
-                        size(self.width, px(2.)),
+                        size(self.metrics.cell_width, px(2.)),
                     ),
                     color,
                 )),
@@ -159,15 +170,22 @@ impl TerminalView {
                 let text = &self.composition.text;
                 let shaped = w.text_system().shape_line(
                     text.clone().into(),
-                    px(FONT_SIZE),
-                    &[text_run(text.len(), self.theme.foreground())],
+                    self.metrics.font_size,
+                    &[text_run(
+                        text.len(),
+                        self.theme.foreground(),
+                        &self.metrics.font,
+                    )],
                     None,
                 );
                 w.paint_quad(fill(
                     Bounds::new(caret.origin, size(shaped.width(), h)),
                     rgb(s.background),
                 ));
-                let _ = shaped.paint(caret.origin, h, TextAlign::Left, None, w, cx);
+                let shaped_baseline = (h - shaped.ascent - shaped.descent) / 2. + shaped.ascent;
+                let composition_origin =
+                    caret.origin + point(px(0.), self.metrics.baseline - shaped_baseline);
+                let _ = shaped.paint(composition_origin, h, TextAlign::Left, None, w, cx);
                 w.paint_quad(fill(
                     Bounds::new(
                         caret.origin + point(px(0.), h - px(1.)),

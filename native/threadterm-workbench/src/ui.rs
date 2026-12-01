@@ -9,6 +9,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
 };
 use similar::ChangeTag;
+use threadterm_mac as mac;
 
 pub(super) fn glyph(name: Glyph) -> Icon {
     Icon::new(name).with_size(px(15.))
@@ -96,6 +97,13 @@ impl Workbench {
             .child(text.into())
     }
     pub(super) fn detail_ui(&self, cx: &mut Context<Self>) -> AnyElement {
+        // Typography is read while rendering rather than stored on the editor
+        // state. Editor's display map then remeasures in place, preserving the
+        // draft, cursor, and scroll handle when the setting changes.
+        let typography = mac::Typography::current(cx);
+        let code_font = typography.code_font();
+        let code_size = typography.code_size();
+        let diff_row_height = code_size * 1.8;
         match &self.detail {
             Detail::Loading => self
                 .note(self.t("Loading…", "正在加载…"))
@@ -111,7 +119,8 @@ impl Workbench {
                 .bordered(false)
                 .readonly(b.readonly)
                 .h(relative(1.))
-                .font_family(self.theme.mono_font.clone())
+                .font(code_font.clone())
+                .text_size(code_size)
                 .into_any_element(),
             Detail::Page(page, state) => {
                 let prev = page.start.saturating_sub(PAGE_SIZE);
@@ -177,7 +186,9 @@ impl Workbench {
                             Editor::new(state)
                                 .readonly(true)
                                 .appearance(false)
-                                .h(relative(1.)),
+                                .h(relative(1.))
+                                .font(code_font.clone())
+                                .text_size(code_size),
                         ),
                     )
                     .into_any_element()
@@ -205,10 +216,11 @@ impl Workbench {
                             if r.old.is_none() && r.new.is_none() {
                                 return line()
                                     .min_w_full()
-                                    .h(px(22.))
+                                    .h(diff_row_height)
                                     .px(px(8.))
-                                    .font_family(this.theme.mono_font.clone())
-                                    .text_size(px(12.))
+                                    .font(code_font.clone())
+                                    .text_size(code_size)
+                                    .line_height(relative(1.6))
                                     .text_color(this.theme.muted)
                                     .bg(this.theme.hover)
                                     .child(r.text.clone());
@@ -228,9 +240,10 @@ impl Workbench {
                             };
                             line()
                                 .min_w_full()
-                                .h(px(22.))
-                                .font_family(this.theme.mono_font.clone())
-                                .text_size(px(12.))
+                                .h(diff_row_height)
+                                .font(code_font.clone())
+                                .text_size(code_size)
+                                .line_height(relative(1.6))
                                 .whitespace_nowrap()
                                 .when(r.tag != ChangeTag::Equal, |d| d.bg(color.opacity(0.12)))
                                 .child(number(r.old))

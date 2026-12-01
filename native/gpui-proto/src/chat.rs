@@ -2754,6 +2754,8 @@ impl ChatView {
     fn render_composer(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let zh = self.zh;
+        let typography = mac::Typography::current(cx);
+        let composer_size = typography.composer_size();
         let writable = self.writable(cx);
         let running = self.active_turn(cx).is_some();
         let can_send = writable && self.draft_loaded && self.busy.is_none() && self.failed_send.is_none();
@@ -2927,8 +2929,8 @@ impl ChatView {
                 div()
                     .min_h(px(54.))
                     .when_some(chooser_keys, |el, keys| el.key_context(keys))
-                    .text_size(px(13.5))
-                    .line_height(px(20.25))
+                    .text_size(composer_size)
+                    .line_height(composer_size * 1.5)
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if model_menu::key(this, event, window, cx)
                             || (this.composer.read(cx).focus_handle(cx).is_focused(window) && this.menu_key(event, window, cx))
@@ -2947,8 +2949,9 @@ impl ChatView {
                             .px(px(4.))
                             .pt(px(4.))
                             .pb(px(2.))
-                            .line_height(px(20.25))
-                            .text_size(px(13.5)),
+                            .font(typography.composer_font())
+                            .line_height(composer_size * 1.5)
+                            .text_size(composer_size),
                     ),
             )
             .child(

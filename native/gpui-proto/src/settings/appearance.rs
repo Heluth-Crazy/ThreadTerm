@@ -499,6 +499,7 @@ impl Dialog {
                         )),
                 ),
             )
+            .child(self.typography(zh, w, cx))
             .child(self.backgrounds(zh, cx))
             .child(gallery)
             .child(self.colors(zh, w, cx))

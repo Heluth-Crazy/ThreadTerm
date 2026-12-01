@@ -51,10 +51,47 @@ pub const MONO_FONT: &str = "Cascadia Mono";
 /// Chinese looks wrong. The desktop app's `--font` ends with "Microsoft YaHei UI", so name it as the fallback.
 pub const CJK_FONT: &str = "Microsoft YaHei UI";
 
+thread_local! {
+    static UI_FAMILY: std::cell::RefCell<SharedString> = std::cell::RefCell::new(UI_FONT.into());
+}
+
 /// The UI font with the Chinese fallback. Set at each window root (`Shell`, the island) and on tooltips, which GPUI
 /// draws outside the element tree; everything else inherits it.
 pub fn ui_font() -> Font {
-    Font { fallbacks: Some(FontFallbacks::from_fonts(vec![CJK_FONT.into()])), ..font(UI_FONT) }
+    UI_FAMILY.with(|family| threadterm_mac::Typography::font(family.borrow().clone()))
+}
+
+actions!(typography, [IncreaseUiSize, DecreaseUiSize, ResetUiSize]);
+
+#[cfg(windows)]
+struct WindowsUiScale(std::rc::Rc<gpui_windows::WindowsPlatform>, Option<f32>);
+
+#[cfg(windows)]
+impl Global for WindowsUiScale {}
+
+pub(crate) fn apply_typography(typography: threadterm_mac::Typography, cx: &mut App) {
+    #[cfg(windows)]
+    let typography = {
+        let mut typography = typography;
+        if let Some(WindowsUiScale(platform, qa_override)) = cx.try_global::<WindowsUiScale>() {
+            typography.ui_zoom = qa_override.unwrap_or(typography.ui_zoom);
+            platform.set_user_scale(typography.ui_zoom);
+        }
+        typography
+    };
+    #[cfg(not(windows))]
+    let typography = threadterm_mac::Typography { ui_zoom: 1.0, ..typography };
+    if cx.try_global::<threadterm_mac::Typography>() == Some(&typography) {
+        return;
+    }
+    UI_FAMILY.with(|family| family.replace(typography.ui_family.clone()));
+    let theme = Theme::global_mut(cx);
+    theme.font_family = typography.ui_family.clone();
+    theme.mono_font_family = typography.code_family.clone();
+    theme.mono_font_size = typography.code_size();
+    cx.set_global(typography);
+    Theme::sync_base(cx);
+    cx.refresh_windows();
 }
 
 /// Standard menu material, including the UI font's CJK fallback.
@@ -134,11 +171,12 @@ fn load_fixture() -> (Vec<ProjectRow>, Vec<Session>, Vec<ChatItem>) {
 pub fn apply_theme(p: &Palette, cx: &mut App) {
     cx.set_global(*p);
     Theme::change(if p.dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+    let typography = threadterm_mac::Typography::current(cx);
     let theme = Theme::global_mut(cx);
-    theme.font_family = UI_FONT.into();
+    theme.font_family = typography.ui_family.clone();
     theme.font_size = px(13.);
-    theme.mono_font_family = MONO_FONT.into();
-    theme.mono_font_size = px(12.);
+    theme.mono_font_family = typography.code_family.clone();
+    theme.mono_font_size = typography.code_size();
     theme.radius = px(6.);
     theme.colors.background = p.bg;
     theme.colors.foreground = p.text;
@@ -235,6 +273,19 @@ fn main() {
 
     application.with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
+        #[cfg(windows)]
+        cx.set_global(WindowsUiScale(
+            windows_platform.clone(),
+            qa_ui_scale("THREADTERM_QA_UI_SCALE"),
+        ));
+        cx.bind_keys([
+            KeyBinding::new("ctrl-=", IncreaseUiSize, None),
+            KeyBinding::new("ctrl--", DecreaseUiSize, None),
+            KeyBinding::new("ctrl-0", ResetUiSize, None),
+        ]);
+        cx.on_action(|_: &IncreaseUiSize, cx| settings::typography::zoom(Some(1), cx));
+        cx.on_action(|_: &DecreaseUiSize, cx| settings::typography::zoom(Some(-1), cx));
+        cx.on_action(|_: &ResetUiSize, cx| settings::typography::zoom(None, cx));
         chat::bind_menu_keys(cx); // ux2-c: the composer popovers own their navigation keys.
         // The active sheet handles Tab itself, including inputs that have
         // their own bindings. Let these keys reach its capture handler.
@@ -276,6 +327,7 @@ fn main() {
         } else {
             (cx.new(Store::new), Vec::new())
         };
+        settings::typography::init(store.clone(), cx);
         let selection_probe = options.selection_probe;
         open_shell_window(window_options, cx, |window, cx| {
             cx.new(|cx| {
@@ -288,7 +340,8 @@ fn main() {
         .expect("open window");
         #[cfg(windows)]
         if let Some(scale) = qa_ui_scale("THREADTERM_QA_UI_SCALE_AFTER_OPEN") {
-            windows_platform.set_user_scale(scale);
+            cx.global_mut::<WindowsUiScale>().1 = Some(scale);
+            apply_typography(threadterm_mac::Typography::current(cx), cx);
         }
         eprintln!("window opened after {} ms", started.elapsed().as_millis());
     });

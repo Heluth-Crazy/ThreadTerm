@@ -16,6 +16,7 @@ mod terminal;
 pub(crate) mod terminal_icons;
 pub(crate) mod theme;
 mod tools;
+pub(crate) mod typography;
 mod usage;
 pub(crate) mod widgets;
 
@@ -81,6 +82,72 @@ impl From<SettingFieldDef> for SettingField {
 // explains their effect. Provider status/default/advanced fields are derived
 // from provider.list by matching_fields, so plugin agents are searchable too.
 const FIELDS: &[SettingFieldDef] = &[
+    SettingFieldDef {
+        tab: "appearance", target: "typography-ui-font", agent: None,
+        cn: "界面字体", en: "Interface font",
+        description_cn: "选择本机界面字体", description_en: "Choose an installed interface font",
+        aliases: "字体 font UI Segoe",
+    },
+    SettingFieldDef {
+        tab: "appearance", target: "typography-ui-size", agent: None,
+        cn: "界面字号", en: "Interface size",
+        description_cn: "缩放界面文字、间距和图标", description_en: "Scale interface text, spacing, and icons",
+        aliases: "字体大小 字号 放大 缩小 zoom font size UI",
+    },
+    SettingFieldDef {
+        tab: "appearance", target: "typography-chat-size", agent: None,
+        cn: "聊天正文字号", en: "Chat text size",
+        description_cn: "调整聊天正文的大小", description_en: "Change the size of chat messages",
+        aliases: "聊天 字号 字体大小 chat font size",
+    },
+    SettingFieldDef {
+        tab: "appearance", target: "typography-composer-follow", agent: None,
+        cn: "输入框跟随正文", en: "Composer follows chat",
+        description_cn: "为输入框沿用聊天正文设置", description_en: "Use chat typography in the composer",
+        aliases: "输入框 跟随 composer follow chat",
+    },
+    SettingFieldDef {
+        tab: "appearance", target: "typography-composer-font", agent: None,
+        cn: "输入框字体", en: "Composer font",
+        description_cn: "为输入框选择字体", description_en: "Choose a font for the composer",
+        aliases: "输入框 字体 composer font",
+    },
+    SettingFieldDef {
+        tab: "appearance", target: "typography-composer-size", agent: None,
+        cn: "输入框字号", en: "Composer size",
+        description_cn: "单独调整输入框文字大小", description_en: "Change the composer text size",
+        aliases: "输入框 字号 字体大小 composer font size",
+    },
+    SettingFieldDef {
+        tab: "appearance", target: "typography-code-font", agent: None,
+        cn: "代码字体", en: "Code font",
+        description_cn: "选择编辑器和代码块的等宽字体", description_en: "Choose a monospace font for the editor and code blocks",
+        aliases: "代码字体 编辑器 等宽 code monospace",
+    },
+    SettingFieldDef {
+        tab: "appearance", target: "typography-code-size", agent: None,
+        cn: "代码字号", en: "Code size",
+        description_cn: "调整编辑器、差异和代码块", description_en: "Change text size in the editor, diffs, and code blocks",
+        aliases: "代码 字号 code font size diff",
+    },
+    SettingFieldDef {
+        tab: "appearance", target: "typography-terminal-follow", agent: None,
+        cn: "终端跟随代码", en: "Terminal follows code",
+        description_cn: "在终端使用代码字体和字号", description_en: "Use the code font and size in the terminal",
+        aliases: "终端 跟随 terminal follow code",
+    },
+    SettingFieldDef {
+        tab: "appearance", target: "typography-terminal-font", agent: None,
+        cn: "终端字体", en: "Terminal font",
+        description_cn: "选择终端使用的等宽字体", description_en: "Choose a monospace terminal font",
+        aliases: "终端 字体 terminal font",
+    },
+    SettingFieldDef {
+        tab: "appearance", target: "typography-terminal-size", agent: None,
+        cn: "终端字号", en: "Terminal size",
+        description_cn: "调整终端网格的文字大小", description_en: "Change the text size of the terminal grid",
+        aliases: "终端字太小 终端 字号 terminal font size",
+    },
     SettingFieldDef {
         tab: "appearance",
         target: "settings-appearance-mode",
@@ -805,6 +872,7 @@ pub struct Dialog {
     agent_list_offset: Option<Point<Pixels>>,
     usage_detail: bool,
     data_page_offset: Option<Point<Pixels>>,
+    typography_controls: typography::TypographyControls,
 }
 
 impl Dialog {
@@ -843,7 +911,7 @@ impl Dialog {
                 "Search settings, for example “proxy”",
             ))
         });
-        let subs = vec![
+        let mut subs = vec![
             cx.subscribe(&store, |s, store, e: &StoreEvent, cx| {
                 if let StoreEvent::Runtime(event) = e {
                     if let Some((wb, _)) = &s.tool_git {
@@ -884,6 +952,8 @@ impl Dialog {
                 }
             }),
         ];
+        subs.extend(typography::observe(cx));
+        subs.push(cx.on_release(|_, cx| typography::cancel_preview(cx)));
         let revision = store.read(cx).settings.revision;
         let mut s = Self {
             store,
@@ -923,6 +993,7 @@ impl Dialog {
             agent_list_offset: None,
             usage_detail: false,
             data_page_offset: None,
+            typography_controls: Default::default(),
         };
         s.activate(initial, cx);
         // Field search spans every page, including per-agent status/default/
@@ -933,6 +1004,9 @@ impl Dialog {
     fn activate(&mut self, id: &'static str, cx: &mut Context<Self>) {
         if id != self.tab {
             self.end_colors(cx);
+            if self.tab == "appearance" {
+                typography::cancel_preview(cx);
+            }
             self.body_scroll.set_offset(Default::default());
         }
         let id = match id {
