@@ -37,16 +37,6 @@ fn fields(current: Option<&AppearanceTypography>) -> Fields {
         .unwrap_or_default()
 }
 
-fn apply_fields(values: &mut Fields, changes: &Fields) {
-    for (key, value) in changes {
-        if value.is_null() {
-            values.remove(key);
-        } else {
-            values.insert(key.clone(), value.clone());
-        }
-    }
-}
-
 fn replay(before: &Fields, current: &Fields, edits: Fields) -> (Fields, Fields) {
     let mut pending = Fields::new();
     let mut conflicts = Fields::new();
@@ -107,7 +97,7 @@ pub(crate) fn zoom(delta: Option<i8>, cx: &mut App) {
                 (i16::from(current) + i16::from(delta))
                     .clamp(i16::from(UI_SIZE.min), i16::from(UI_SIZE.max)) as u8
             });
-            state.enqueue(UI_SIZE.key, delta.map_or(Value::Null, |_| json!(next)), cx);
+            state.enqueue(UI_SIZE.key, json!(next), cx);
         });
     }
 }
@@ -121,7 +111,7 @@ impl Preferences {
             &self.queued,
             &self.preview,
         ] {
-            apply_fields(&mut current, changes);
+            current.extend(changes.clone());
         }
         current
     }
@@ -137,22 +127,24 @@ impl Preferences {
     }
 
     fn enqueue(&mut self, key: &'static str, value: Value, cx: &mut Context<Self>) {
-        if !value.is_null() {
-            let follows = match key {
-                "composerFamily" | "composerSize" => Some(("composerFollowChat", true)),
-                "terminalFamily" | "terminalSize" => Some(("terminalFollowCode", false)),
-                _ => None,
-            };
-            if let Some((follow, default)) = follows
-                && self
-                    .effective()
-                    .get(follow)
-                    .and_then(Value::as_bool)
-                    .unwrap_or(default)
-            {
-                self.queued.insert(follow.into(), json!(false));
-            }
+        let follows = match key {
+            "composerFamily" | "composerSize" => Some(("composerFollowChat", true)),
+            "terminalFamily" | "terminalSize" => Some(("terminalFollowCode", false)),
+            _ => None,
+        };
+        if let Some((follow, default)) = follows
+            && self
+                .effective()
+                .get(follow)
+                .and_then(Value::as_bool)
+                .unwrap_or(default)
+        {
+            self.queued.insert(follow.into(), json!(false));
         }
+        self.enqueue_change(key, value, cx);
+    }
+
+    fn enqueue_change(&mut self, key: &'static str, value: Value, cx: &mut Context<Self>) {
         self.preview.remove(key);
         self.conflicts.remove(key);
         self.queued.insert(key.into(), value);
@@ -183,11 +175,9 @@ impl Preferences {
         self.writing = true;
         self.in_flight = pending.clone();
         let before = self.saved.clone();
-        let mut request_fields = before.clone();
-        apply_fields(&mut request_fields, &pending);
         let store = self.store.clone();
         let request = store.read(cx).update_settings(
-            json!({"appearanceTypography": request_fields}),
+            json!({"appearanceTypography": pending}),
             self.revision,
         );
         cx.spawn(async move |this, cx| {
@@ -624,7 +614,7 @@ impl Dialog {
             _ => crate::UI_FONT,
         };
         if chosen.is_some_and(|chosen| !chosen.eq_ignore_ascii_case(default)) {
-            control = control.child(self.typography_reset(field.id, field.key, zh, cx));
+            control = control.child(self.typography_reset(field.id, field.key, json!(default), zh, cx));
         }
         if opened {
             let query = search.read(cx).value().to_lowercase();
@@ -657,6 +647,7 @@ impl Dialog {
                             .id(option.clone())
                             .role(Role::ListBoxOption)
                             .aria_label(option.clone())
+                            .focusable()
                             .tab_stop(true),
                         t,
                         mac::ButtonKind::Ghost,
@@ -711,6 +702,7 @@ impl Dialog {
         &self,
         id: &'static str,
         key: &'static str,
+        default: Value,
         zh: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -720,8 +712,11 @@ impl Dialog {
             self.p,
         )
         .flex_none()
+        .focusable()
         .on_click(cx.listener(move |_, _, _, cx| {
-            update(cx, |state, cx| state.enqueue(key, Value::Null, cx));
+            // The runtime merges settings patches recursively. Write the
+            // resolved default to replace the saved value for this field.
+            update(cx, |state, cx| state.enqueue_change(key, default.clone(), cx));
         }))
     }
 
@@ -784,7 +779,7 @@ impl Dialog {
             .child(
                 Slider::new(&state)
                     .w(px(128.))
-                    .max_w_full()
+                    .flex_none()
                     .accessibility_label(title),
             )
             .child(
@@ -794,7 +789,7 @@ impl Dialog {
                     .child(format!("{size} px")),
             )
             .when(size != field.default, |row| {
-                row.child(self.typography_reset(field.id, field.key, zh, cx))
+                row.child(self.typography_reset(field.id, field.key, json!(field.default), zh, cx))
             })
     }
 
@@ -901,6 +896,7 @@ impl Dialog {
                         row(narrow).child(labels(label, "", p)).child(
                             toggle(id, label, hidden, p)
                                 .h(px(26.))
+                                .focusable()
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     update(cx, |state, cx| state.enqueue(key, json!(!hidden), cx));
                                 })),
@@ -1019,6 +1015,7 @@ impl Dialog {
                             tr(zh, "使用已保存值", "Use saved values"),
                             p,
                         )
+                        .focusable()
                         .on_click(cx.listener(|_, _, _, cx| {
                             update(cx, |state, cx| state.resolve_conflicts(false, cx))
                         })),
@@ -1029,6 +1026,7 @@ impl Dialog {
                             tr(zh, "保留我的修改", "Keep my changes"),
                             p,
                         )
+                        .focusable()
                         .on_click(cx.listener(|_, _, _, cx| {
                             update(cx, |state, cx| state.resolve_conflicts(true, cx))
                         })),

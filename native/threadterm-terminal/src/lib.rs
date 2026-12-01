@@ -1015,9 +1015,9 @@ impl Render for TerminalView {
 #[cfg(test)]
 mod terminal_surface_tests {
     use super::{
-        DEFAULT_CELL_HEIGHT, FooterAction, TerminalFontMetrics, can_continue_session,
-        opens_context_menu, pty_geometry_changed, recorded_geometry, retry_operation_id,
-        terminal_grid, terminal_surface_state,
+        FooterAction, TerminalFontMetrics, can_continue_session, opens_context_menu,
+        pty_geometry_changed, recorded_geometry, retry_operation_id, terminal_grid,
+        terminal_surface_state,
     };
     use crate::worker::GridSize;
     use alacritty_terminal::term::TermMode;
@@ -1025,7 +1025,7 @@ mod terminal_surface_tests {
     use threadterm_mac::Typography;
 
     #[test]
-    fn terminal_measurement_keeps_font_cell_and_baseline_together() {
+    fn matches_the_desktop_terminal_grid_metrics() {
         let defaults = Typography::default();
         assert_eq!(defaults.terminal_font().family.as_ref(), "Cascadia Code");
         assert_eq!(defaults.terminal_size(), px(13.));
@@ -1040,7 +1040,7 @@ mod terminal_surface_tests {
         assert_eq!(metrics.font.family.as_ref(), "Test Mono");
         assert_eq!(metrics.font_size, px(13.));
         assert_eq!(metrics.cell_width, px(7.5));
-        assert_eq!(metrics.cell_height, px(DEFAULT_CELL_HEIGHT));
+        assert_eq!(metrics.cell_height, px(20.));
         assert_eq!(metrics.baseline, px(13.5));
 
         let tall = TerminalFontMetrics::from_line_metrics(
