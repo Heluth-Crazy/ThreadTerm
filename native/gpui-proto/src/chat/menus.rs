@@ -27,6 +27,7 @@ pub(crate) fn bind_menu_keys(cx: &mut App) {
     bind(&["up", "down", "enter", "escape"], "ChatSuggestions > Input", cx);
     bind(&["tab"], "ChatCompletion > Input", cx);
     bind(&["enter"], "ChatCompleted > Input", cx);
+    bind(&["ctrl-enter"], "ChatQuestion > Input", cx);
     let navigation = &["up", "down", "home", "end", "enter", "escape", "tab", "shift-tab"];
     bind(navigation, "ChatModelKeys", cx);
     bind(navigation, "ChatModelKeys > Input", cx);

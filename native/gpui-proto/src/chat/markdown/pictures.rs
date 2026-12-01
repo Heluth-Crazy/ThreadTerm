@@ -213,7 +213,7 @@ fn load(state: &Entity<PictureState>, window: &Window, cx: &mut App) {
         .detach();
 }
 
-fn decode_data(url: &str) -> Option<Arc<RenderImage>> {
+pub(in crate::chat) fn decode_data(url: &str) -> Option<Arc<RenderImage>> {
     if url.len() > MAX_DATA_URL {
         return None;
     }
