@@ -1335,7 +1335,20 @@ impl UsagePage {
         let requests = label("请求", "Requests");
         let tokens = "Tokens".to_owned();
         let cost = label("成本", "Cost");
-        let speed = label("速度", "Speed");
+        let p = self.p;
+        // Most rows show — here: Codex and Claude Code logs carry no generation time (owner 11-30 asked why).
+        let speed = |width: f32| {
+            let tip = localized(
+                zh,
+                "按工具日志里的生成耗时计算。Codex 和 Claude Code 的日志不记录生成耗时，显示为 —。",
+                "From the generation time in each tool's log. Codex and Claude Code logs do not record it, so they show —.",
+            );
+            div()
+                .id(SharedString::from(format!("usage-speed-header-{width}")))
+                .flex_none()
+                .child(number_cell(label("速度", "Speed"), width))
+                .tooltip(move |_, cx| mac::tip(tip, p.into(), cx))
+        };
         match self.tab {
             Tab::Requests => head
                 .child(div().w(px(131.)).flex_none().child(label("时间", "Time")))
@@ -1350,7 +1363,7 @@ impl UsagePage {
                 .child(number_cell(label("输出", "Output"), 72.))
                 .child(number_cell(label("缓存读取", "Cache read"), 84.))
                 .child(number_cell(cost, 86.))
-                .child(number_cell(speed, 100.)),
+                .child(speed(100.)),
             Tab::Agents | Tab::Models => head
                 .child(
                     div()
@@ -1374,7 +1387,7 @@ impl UsagePage {
                 .child(number_cell(tokens, 102.))
                 .child(number_cell(label("命中率", "Hit rate"), 90.))
                 .child(number_cell(cost, 92.))
-                .child(number_cell(speed, 108.)),
+                .child(speed(108.)),
             Tab::Sessions => head
                 .child(
                     div()
@@ -2190,7 +2203,7 @@ impl UsagePage {
         let reason = if timing["excludedReason"] == "above_10000_tokens_per_second" {
             Some(localized(zh, "超过 10,000 tok/s", "Over 10,000 tok/s"))
         } else if timing["tokensPerSecond"].is_null() {
-            Some(localized(zh, "没有生成计时", "No generation timing"))
+            Some(localized(zh, "这个工具的日志没有记录生成耗时", "The tool's log has no generation time"))
         } else {
             None
         };

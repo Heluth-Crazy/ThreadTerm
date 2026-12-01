@@ -58,9 +58,13 @@ fn reported_cost(usage: &Value) -> Option<f64> {
     })
 }
 
-fn milliseconds(value: &Value, name: &str) -> Option<i64> {
-    value
-        .get(name)
+/// The scanner's cursor revision for Pi and Oh My Pi journals: requests already read get their timing on a re-read.
+pub const READER_REVISION: &str = "pi-duration-ms-2";
+
+fn milliseconds(value: &Value, names: &[&str]) -> Option<i64> {
+    names
+        .iter()
+        .find_map(|name| value.get(*name))
         .and_then(Value::as_f64)
         .filter(|value| value.is_finite() && *value >= 0.0)
         .map(|value| value.round() as i64)
@@ -143,11 +147,12 @@ pub fn parse(value: &Value, offset: u64, file_id: &str, state: &mut ReaderState)
         }
     }
     fact.source = format!("native:{file_id}@{offset}");
-    // Pi and Oh My Pi record the measured generation duration in milliseconds.
-    // It is the only documented interval available for output-speed reporting.
-    if let Some(duration) = milliseconds(message, "duration") {
+    // Pi and Oh My Pi record the measured generation duration in milliseconds:
+    // `durationMs` today (`duration` in earlier builds, which left every request
+    // without a speed). It is the only documented interval for output speed.
+    if let Some(duration) = milliseconds(message, &["durationMs", "duration"]) {
         fact.ended_at = Some(occurred_at.clone());
-        let generation = milliseconds(message, "ttft")
+        let generation = milliseconds(message, &["ttftMs", "ttft"])
             .map(|ttft| duration.saturating_sub(ttft))
             .unwrap_or(duration);
         fact.started_at = chrono::DateTime::parse_from_rfc3339(&occurred_at)
@@ -248,5 +253,31 @@ mod tests {
         assert_eq!(parsed.facts[0].buckets.cache_write1h, Some(4));
         assert_eq!(parsed.facts[0].buckets.cache_write_unknown, Some(6));
         assert_eq!(parsed.facts[0].buckets.total(), 10);
+    }
+
+    /// 11-30: Pi writes `durationMs`; reading only `duration` left every Pi request without a speed.
+    #[test]
+    fn duration_ms_gives_the_generation_interval() {
+        let mut state = ReaderState::default();
+        parse(
+            &json!({"type":"session","id":"session-a"}),
+            0,
+            "a",
+            &mut state,
+        );
+        let parsed = parse(
+            &json!({
+                "id":"entry-a", "timestamp":"2026-01-02T03:04:05Z",
+                "message":{"role":"assistant","durationMs":3000,"usage":{"input":1,"output":90}}
+            }),
+            1,
+            "a",
+            &mut state,
+        );
+        let fact = &parsed.facts[0];
+        let start =
+            chrono::DateTime::parse_from_rfc3339(fact.started_at.as_deref().unwrap()).unwrap();
+        let end = chrono::DateTime::parse_from_rfc3339(fact.ended_at.as_deref().unwrap()).unwrap();
+        assert_eq!((end - start).num_milliseconds(), 3000);
     }
 }

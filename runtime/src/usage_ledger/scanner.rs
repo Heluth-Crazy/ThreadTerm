@@ -858,6 +858,8 @@ fn scan_candidate(
         revision
     } else if root.provider == "kimi" {
         readers::kimi::STATE_REVISION.to_owned()
+    } else if matches!(root.provider.as_str(), "pi" | "omp") {
+        readers::pi::READER_REVISION.to_owned()
     } else {
         String::new()
     };

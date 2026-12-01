@@ -3,9 +3,9 @@
 use crate::usage_ledger::facts::{number, text, timestamp, Buckets, Fact, Parsed, ReaderState};
 use serde_json::{json, Map, Value};
 
-/// The scanner's cursor revision for Kimi journals. Cursors from the build that crashed on
-/// 11-30 can hold a `null` pairing queue mid-file, so a new revision reads Kimi journals again.
-pub const STATE_REVISION: &str = "kimi-step-pairing-2";
+/// The scanner's cursor revision for Kimi journals; a new one reads them again. 2: cursors from the build that
+/// crashed on 11-30 can hold a `null` pairing queue mid-file. 3: `step.end` carries its generation timing.
+pub const STATE_REVISION: &str = "kimi-step-timing-3";
 
 /// `usage.record`s waiting for their `step.end`.
 const PENDING_RECORDS: &str = "kimiPendingUsage";
@@ -143,6 +143,22 @@ pub fn parse(value: &Value, offset: u64, file_id: &str, state: &mut ReaderState)
         fact.subagent = child;
         fact.cwd = state.cwd.clone();
         fact.buckets = buckets(usage);
+        // Kimi measures the stream after the first token; output speed uses that interval, as Pi's does.
+        if let Some(generation) = ["llmServerDecodeMs", "llmStreamDurationMs"]
+            .iter()
+            .find_map(|name| event.get(*name).and_then(Value::as_f64))
+            .filter(|ms| ms.is_finite() && *ms > 0.)
+        {
+            fact.ended_at = Some(occurred_at.clone());
+            fact.started_at = chrono::DateTime::parse_from_rfc3339(&occurred_at)
+                .ok()
+                .and_then(|end| {
+                    end.checked_sub_signed(
+                        chrono::Duration::milliseconds(generation.round() as i64),
+                    )
+                })
+                .map(|start| start.to_rfc3339());
+        }
         let signature = signature(usage);
         let record = dequeue(state, PENDING_RECORDS, &signature);
         let event_model = event
@@ -485,5 +501,26 @@ mod tests {
             let end = parse(&step_end(2, "m", usage.clone()), 6, "wire", &mut state);
             assert_eq!(end.facts[0].key, "kimi:root:message:m");
         }
+    }
+
+    #[test]
+    fn step_end_carries_its_decode_interval() {
+        let mut state = ReaderState {
+            session_id: "root".into(),
+            ..Default::default()
+        };
+        let parsed = parse(
+            &json!({"type":"context.append_loop_event","time":"2026-01-02T03:04:05Z","event":{
+                "type":"step.end","messageId":"m","llmServerDecodeMs":2000,"llmStreamDurationMs":2010,
+                "llmFirstTokenLatencyMs":900,"usage":{"inputOther":1,"output":150}}}),
+            7,
+            "wire",
+            &mut state,
+        );
+        let fact = &parsed.facts[0];
+        let start =
+            chrono::DateTime::parse_from_rfc3339(fact.started_at.as_deref().unwrap()).unwrap();
+        let end = chrono::DateTime::parse_from_rfc3339(fact.ended_at.as_deref().unwrap()).unwrap();
+        assert_eq!((end - start).num_milliseconds(), 2000);
     }
 }
