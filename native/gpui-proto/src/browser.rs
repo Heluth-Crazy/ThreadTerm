@@ -223,8 +223,8 @@ pub struct Browser {
     tooltip_target: Option<&'static str>,
     tooltip_visible: Option<&'static str>,
     tooltip_task: Option<Task<()>>,
-    /// What the page was last given: its rectangle (window coordinates) and whether it shows.
-    applied: Rc<Cell<(Option<Bounds<Pixels>>, bool)>>,
+    /// The last applied rectangle in device pixels and whether the page is shown.
+    applied: Rc<Cell<(Option<Bounds<DevicePixels>>, bool)>>,
     events: UnboundedSender<PageEvent>,
     /// When making the page started (for the timing lines on stderr).
     started: Option<Instant>,
@@ -1584,12 +1584,13 @@ impl Render for Browser {
                 .relative()
                 .child(
                     canvas(
-                        move |bounds, _, _| {
+                        move |bounds, window, _| {
                             #[cfg(windows)]
                             {
                                 let (last, shown) = applied.get();
                                 let page = page.borrow();
                                 let Some(page) = page.as_ref() else { return };
+                                let bounds = bounds.to_device_pixels(window.scale_factor());
                                 if last != Some(bounds) {
                                     let _ = page.set_bounds(rect(bounds));
                                 }
@@ -1599,7 +1600,7 @@ impl Render for Browser {
                                 applied.set((Some(bounds), shown || show));
                             }
                             #[cfg(not(windows))]
-                            let _ = bounds;
+                            let _ = (bounds, window);
                         },
                         |_, _, _, _| {},
                     )
@@ -1734,17 +1735,15 @@ fn hwnd(window: &Window) -> Option<isize> {
 }
 
 #[cfg(windows)]
-fn rect(bounds: Bounds<Pixels>) -> wry::Rect {
-    use wry::dpi::{LogicalPosition, LogicalSize};
+fn rect(bounds: Bounds<DevicePixels>) -> wry::Rect {
+    use wry::dpi::{PhysicalPosition, PhysicalSize};
+    // GPUI's factor already includes Windows DPI and the user zoom. Logical WRY
+    // coordinates would pick up just Windows DPI when positioning the child HWND.
     wry::Rect {
-        position: LogicalPosition::new(
-            f64::from(f32::from(bounds.origin.x)),
-            f64::from(f32::from(bounds.origin.y)),
-        )
-        .into(),
-        size: LogicalSize::new(
-            f64::from(f32::from(bounds.size.width)),
-            f64::from(f32::from(bounds.size.height)),
+        position: PhysicalPosition::new(bounds.origin.x.0, bounds.origin.y.0).into(),
+        size: PhysicalSize::new(
+            bounds.size.width.0.max(0) as u32,
+            bounds.size.height.0.max(0) as u32,
         )
         .into(),
     }
@@ -1927,6 +1926,25 @@ unsafe extern "system" fn run_jobs(
 #[cfg(test)]
 mod tests {
     use super::{host, normalize};
+
+    #[cfg(windows)]
+    #[test]
+    fn browser_child_bounds_use_gpui_device_pixels() {
+        use super::{Bounds, point, px, rect, size};
+
+        let bounds = Bounds::new(point(px(100.), px(64.)), size(px(320.), px(240.)));
+        for zoom in [0.85, 1.0, 1.25, 1.5] {
+            let display_scale = 1.25;
+            let scale = display_scale * zoom;
+            let page = rect(bounds.to_device_pixels(scale as f32));
+            let position = page.position.to_physical::<i32>(display_scale);
+            let size = page.size.to_physical::<u32>(display_scale);
+            assert_eq!(position.x, (100. * scale).round() as i32);
+            assert_eq!(position.y, (64. * scale).round() as i32);
+            assert_eq!(size.width, (320. * scale).round() as u32);
+            assert_eq!(size.height, (240. * scale).round() as u32);
+        }
+    }
 
     #[test]
     fn service_page_identity_uses_session_local_web_origins() {
