@@ -7,9 +7,27 @@ use crate::turns::tool_details::{
 const PREVIEW_LINES: usize = 12;
 const LINE_HEIGHT: f32 = 17.;
 
-fn project_path(path: &str) -> Option<String> {
-    // Match only project-relative paths. The checkpoint supplies the exact path
-    // to open, including spelling on case-sensitive worktrees.
+fn output_preview(output: String, expanded: bool) -> (String, bool, ClipboardItem) {
+    let lines: Vec<_> = output.lines().take(PREVIEW_LINES + 1).collect();
+    let has_more = lines.len() > PREVIEW_LINES;
+    let visible = if has_more && !expanded {
+        lines[..PREVIEW_LINES].join("\n")
+    } else {
+        output.clone()
+    };
+    (visible, has_more, ClipboardItem::new_string(output))
+}
+
+fn project_path(path: &str, root: Option<&str>) -> Option<String> {
+    // An absolute tool path can only refer to this checkpoint if it is under
+    // the same project or worktree. The checkpoint supplies the spelling to open.
+    let path = std::path::Path::new(path);
+    let path = if path.is_absolute() {
+        path.strip_prefix(root?).ok()?
+    } else {
+        path
+    };
+    let path = path.to_str()?;
     let path = path.replace('\\', "/");
     let path = path.strip_prefix("./").unwrap_or(&path);
     if path.is_empty()
@@ -94,15 +112,9 @@ impl ChatView {
     ) -> Div {
         let zh = self.zh;
         let tokens: mac::Tokens = self.p.into();
-        let preview: Vec<_> = output.lines().take(PREVIEW_LINES + 1).collect();
-        let long = preview.len() > PREVIEW_LINES;
         let disclosure = format!("{id}-output");
         let expanded = self.open_folds.contains(&disclosure);
-        let body = if long && !expanded {
-            preview[..PREVIEW_LINES].join("\n")
-        } else {
-            output.clone()
-        };
+        let (body, long, clipboard) = output_preview(output, expanded);
         div()
             .flex()
             .flex_col()
@@ -140,9 +152,7 @@ impl ChatView {
                             true,
                             cx,
                         )
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(output.clone()))
-                        }),
+                        .on_click(move |_, _, cx| cx.write_to_clipboard(clipboard.clone())),
                     ),
             )
             .child(region(
@@ -175,11 +185,22 @@ impl ChatView {
             let TurnChangesState::Ready(changes) = &entry.state else {
                 return None;
             };
-            let target = project_path(&file.path)?;
+            let store = self.store.read(cx);
+            let root = store.session(&self.session_id).and_then(|session| {
+                session.worktree_path.as_deref().or_else(|| {
+                    let project_id = session.project_id.as_ref()?;
+                    store
+                        .projects
+                        .iter()
+                        .find(|project| &project.id == project_id)
+                        .map(|project| project.path.as_str())
+                })
+            });
+            let target = project_path(&file.path, root)?;
             let path = changes
                 .files
                 .iter()
-                .find(|file| project_path(&file.path).as_ref() == Some(&target))?;
+                .find(|file| project_path(&file.path, None).as_ref() == Some(&target))?;
             Some((review.clone(), path.path.clone()))
         });
         let patch_id = format!("{id}-patch");
@@ -448,19 +469,44 @@ impl ChatView {
 
 #[cfg(test)]
 mod tests {
-    use super::project_path;
+    use super::{output_preview, project_path};
+
+    #[test]
+    fn copy_uses_the_complete_output_even_when_the_preview_is_collapsed() {
+        let output = (1..=19).map(|n| format!("line {n}\n")).collect::<String>();
+        let (preview, has_more, clipboard) = output_preview(output.clone(), false);
+        assert!(has_more);
+        assert_eq!(preview.lines().count(), 12);
+        assert_eq!(clipboard.text().as_deref(), Some(output.as_str()));
+        let (expanded, _, clipboard) = output_preview(output.clone(), true);
+        assert_eq!(expanded, output);
+        assert_eq!(clipboard.text().as_deref(), Some(output.as_str()));
+    }
 
     #[test]
     fn checkpoint_links_only_match_verified_project_paths() {
         assert_eq!(
-            project_path("./src\\same-file.rs").as_deref(),
+            project_path("./src\\same-file.rs", None).as_deref(),
             Some("src/same-file.rs")
         );
-        assert_eq!(project_path("src/a/../same-file.rs"), None);
+        assert_eq!(project_path("src/a/../same-file.rs", None), None);
         assert_eq!(
-            project_path("D:\\different-project\\src\\same-file.rs"),
+            project_path("D:\\different-project\\src\\same-file.rs", None),
             None
         );
-        assert_ne!(project_path("src/Case.rs"), project_path("src/case.rs"));
+        assert_ne!(
+            project_path("src/Case.rs", None),
+            project_path("src/case.rs", None)
+        );
+        let root = std::env::current_dir().unwrap();
+        let inside = root.join("src/same-file.rs");
+        let outside = root
+            .with_file_name("other-project")
+            .join("src/same-file.rs");
+        assert_eq!(
+            project_path(inside.to_str().unwrap(), root.to_str()).as_deref(),
+            Some("src/same-file.rs")
+        );
+        assert_eq!(project_path(outside.to_str().unwrap(), root.to_str()), None);
     }
 }
