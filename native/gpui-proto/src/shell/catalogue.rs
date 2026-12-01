@@ -297,6 +297,13 @@ impl Shell {
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    // Without a pill at the end, the two hover actions (archive at 27 + 22, the menu at 4) would sit on
+                    // the title itself; it ends before them while they show.
+                    .when(status.is_none() && delegate_count == 0, |title| {
+                        title
+                            .when(show_actions, |title| title.pr(px(46.)))
+                            .group_hover("session-row", |s| s.pr(px(46.)))
+                    })
                     .text_color(if ended { p.muted } else { p.text })
                     .child(SharedString::from(if depth > 0 {
                         session
@@ -308,8 +315,17 @@ impl Shell {
                         session.title.clone()
                     })),
             )
+            // The hover actions take the pill's place; the pill keeps its width so the title does not move.
             .when_some(status, |row, status| {
-                row.child(div().flex_none().rounded_full().bg(p.sidebar.alpha(1.)).child(status_word(status, self.zh, p)))
+                row.child(
+                    div()
+                        .flex_none()
+                        .rounded_full()
+                        .bg(p.sidebar.alpha(1.))
+                        .when(show_actions, |pill| pill.invisible())
+                        .group_hover("session-row", |s| s.invisible())
+                        .child(status_word(status, self.zh, p)),
+                )
             })
             .when(delegate_count > 0, |row| {
                 let key = delegate_key.clone();

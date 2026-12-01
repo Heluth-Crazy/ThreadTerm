@@ -688,6 +688,8 @@ impl Render for HandoffDialog {
                     }
                 ))
                 .h(px(32.))
+                // Base Button sets the line box to the font size; a truncated name would lose its descenders.
+                .line_height(px(18.))
                 .flex()
                 .items_center()
                 .gap(px(9.))

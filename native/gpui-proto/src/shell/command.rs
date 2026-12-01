@@ -292,7 +292,8 @@ impl Shell {
                 group: t("Actions", "动作"),
                 label: t("All sessions", "全部会话").into(),
                 detail: t("Browse sessions", "查找会话与记录").into(),
-                glyph: "square-terminal",
+                // The sidebar's 全部会话 glyph: this page lists sessions, not terminals.
+                glyph: "layers",
                 provider: None,
                 tone: None,
                 action: Action::Terminals,
@@ -826,6 +827,9 @@ impl Shell {
                     .aria_label(name)
                     .flex_none()
                     .h(px(34.))
+                    // Base Button sets the line box to the font size; the truncated label and detail would lose
+                    // their descenders (g, p, y).
+                    .line_height(px(18.))
                     .px(px(10.))
                     .rounded(px(8.))
                     .flex()
