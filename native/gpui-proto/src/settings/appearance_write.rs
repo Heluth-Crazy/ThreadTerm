@@ -289,7 +289,7 @@ impl Dialog {
 
     fn appearance_write_failed(&mut self, error: RequestError, cx: &mut Context<Self>) {
         let zh = self.store.read(cx).zh();
-        self.issue = Some(if error.message.contains("invalid_settings_patch") {
+        self.issue = Some(if unsupported_settings_patch(&error) {
             tr(
                 zh,
                 "运行时不支持这项设置，请更新 ThreadTerm。",

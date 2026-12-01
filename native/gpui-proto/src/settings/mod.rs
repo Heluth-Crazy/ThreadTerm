@@ -925,6 +925,11 @@ fn string<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
 }
 
+fn unsupported_settings_patch(error: &threadterm_client::RequestError) -> bool {
+    error.code.as_deref() == Some("invalid_settings_patch")
+        || error.message.contains("invalid_settings_patch")
+}
+
 pub struct Dialog {
     store: Entity<Store>,
     shell: WeakEntity<Shell>,
@@ -1406,6 +1411,20 @@ impl Dialog {
         done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.patch_then_or(
+            patch,
+            done,
+            |s, error| s.issue = Some(error.to_string()),
+            cx,
+        );
+    }
+    fn patch_then_or(
+        &mut self,
+        patch: Value,
+        done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        failed: impl FnOnce(&mut Self, threadterm_client::RequestError) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if self.saving {
             return;
         }
@@ -1436,7 +1455,7 @@ impl Dialog {
                         }
                         done(s, cx);
                     }
-                    Err(e) => s.issue = Some(e.to_string()),
+                    Err(e) => failed(s, e),
                 }
                 cx.notify()
             });
@@ -2172,7 +2191,32 @@ impl Render for Dialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{SettingField, TABS, json, matching_fields, usage_detail_target, visible};
+    use super::{
+        SettingField, TABS, json, matching_fields, unsupported_settings_patch, usage_detail_target,
+        visible,
+    };
+    use threadterm_client::RequestError;
+
+    #[test]
+    fn settings_patch_rejection_accepts_legacy_and_structured_runtime_errors() {
+        let error = |code: &str, message: &str| RequestError {
+            code: Some(code.into()),
+            message: message.into(),
+        };
+        assert!(unsupported_settings_patch(&error(
+            "invalid_request",
+            "invalid_settings_patch"
+        )));
+        assert!(unsupported_settings_patch(&error(
+            "invalid_settings_patch",
+            "Unknown setting"
+        )));
+        assert!(!unsupported_settings_patch(&error(
+            "revision_conflict",
+            "Settings changed"
+        )));
+    }
+
     #[test]
     fn nav_matches_the_active_locale_and_wire_ids() {
         assert!(visible(TABS[1], false, true, true, "  INPUT  "));

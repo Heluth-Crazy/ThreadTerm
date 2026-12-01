@@ -224,10 +224,7 @@ impl Preferences {
                     state.conflicts.extend(pending);
                     state.issue = Some(Issue::SaveFailed);
                 } else {
-                    let unsupported = result.err().is_some_and(|error| {
-                        error.code.as_deref() == Some("invalid_settings_patch")
-                            || error.message.contains("invalid_settings_patch")
-                    });
+                    let unsupported = result.as_ref().err().is_some_and(unsupported_settings_patch);
                     state.issue = Some(if unsupported {
                         Issue::Unsupported
                     } else {

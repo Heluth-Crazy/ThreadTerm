@@ -251,10 +251,27 @@ impl Dialog {
         .filter(|(_, value, was_set)| value.is_some() || *was_set)
         .map(|(key, value, _)| (key.to_owned(), json!(value)))
         .collect();
-        self.patch_then(
+        self.patch_then_or(
             json!({"worktreePreferences": patch}),
             move |s, _| {
                 s.status = Some(tr(zh, "已保存工作树偏好。", "Worktree preferences saved.").into());
+            },
+            move |s, error| {
+                if unsupported_settings_patch(&error) {
+                    for id in [PARENT, PREFIX, START] {
+                        s.fields.remove(id);
+                    }
+                    s.issue = Some(
+                        tr(
+                            zh,
+                            "运行时不支持工作树偏好，请更新 ThreadTerm。",
+                            "A newer runtime is needed to save worktree preferences.",
+                        )
+                        .into(),
+                    );
+                } else {
+                    s.issue = Some(error.to_string());
+                }
             },
             cx,
         );
