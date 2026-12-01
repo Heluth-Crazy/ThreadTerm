@@ -155,8 +155,12 @@ impl Dialog {
     ) -> Stateful<Div> {
         let highlighted = self.target_is(id);
         let anchor = self.scroll_anchor(id);
+        let focus = self.popup_trigger_focus(id, cx);
+        let tokens: mac::Tokens = self.p.into();
         let interactive = enabled && !self.saving;
         toggle(id.to_owned(), label.to_owned(), on, self.p)
+            .track_focus(&focus)
+            .focus_visible(move |d| mac::focus_ring(d, tokens))
             .anchor_scroll(Some(anchor))
             // The desktop switch control is 24 px tall. Together with the
             // card's 12 px rhythm, this preserves its 36 px row cadence.
@@ -343,9 +347,6 @@ impl Dialog {
                 })
             })
             .clone();
-        if self.target_is(id) {
-            field.update(cx, |field, cx| field.focus(w, cx));
-        }
         field
     }
     pub(super) fn value(&self, id: &str, cx: &App) -> String {

@@ -1,5 +1,8 @@
 use super::*;
-use gpui_kit::component::input::{Input, InputState};
+use crate::settings::worktrees::{
+    absolute_worktree_path, remote_start_ref, suggested_worktree_path, worktree_path_parent,
+};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use threadterm_mac as mac;
 
 pub(super) struct HeaderBranchMenu {
@@ -9,6 +12,8 @@ pub(super) struct HeaderBranchMenu {
     loading: bool,
     branch: Entity<InputState>,
     path: Entity<InputState>,
+    start_point: Entity<InputState>,
+    _branch_changes: Subscription,
     issue: Option<String>,
     current: Option<String>,
     creating: bool,
@@ -119,22 +124,93 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let prefs = self
+            .store
+            .read(cx)
+            .settings
+            .worktree_preferences
+            .clone()
+            .unwrap_or_default();
+        let project = self
+            .projects
+            .iter()
+            .find(|p| p.id == scope.project_id)
+            .map(|p| p.path.clone());
+        let initial_branch = prefs.branch_prefix.as_deref().unwrap_or("");
+        let suggestion = project
+            .as_deref()
+            .and_then(|project| {
+                suggested_worktree_path(project, prefs.parent_folder.as_deref(), initial_branch)
+            })
+            .unwrap_or_default();
         let branch = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(if self.zh {
+            let mut input = InputState::new(window, cx).placeholder(if self.zh {
                 "新分支名称"
             } else {
                 "New branch name"
-            })
+            });
+            input.set_value(initial_branch.to_owned(), window, cx);
+            input
         });
         let path = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(if self.zh {
+            let mut input = InputState::new(window, cx).placeholder(if self.zh {
                 "工作树完整路径"
             } else {
                 "Full worktree path"
-            })
+            });
+            input.set_value(suggestion.clone(), window, cx);
+            input
+        });
+        let start_point = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder(if self.zh {
+                "当前起点"
+            } else {
+                "Current starting point"
+            });
+            if let Some(value) = &prefs.start_point {
+                input.set_value(
+                    value.trim_start_matches("refs/remotes/").to_owned(),
+                    window,
+                    cx,
+                );
+            }
+            input
         });
         let list_focus = cx.focus_handle();
         let owner = branch.entity_id();
+        let last_suggestion = std::cell::RefCell::new(suggestion);
+        let parent = prefs.parent_folder;
+        let branch_changes = cx.subscribe_in(
+            &branch,
+            window,
+            move |shell, branch, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let Some(menu) = shell
+                    .header_branch
+                    .as_ref()
+                    .filter(|m| m.branch.entity_id() == owner)
+                else {
+                    return;
+                };
+                let mut last = last_suggestion.borrow_mut();
+                if menu.path.read(cx).value().as_str() != last.as_str() {
+                    return;
+                }
+                if let Some(next) = project.as_deref().and_then(|project| {
+                    suggested_worktree_path(
+                        project,
+                        parent.as_deref(),
+                        branch.read(cx).value().trim(),
+                    )
+                }) {
+                    menu.path
+                        .update(cx, |input, cx| input.set_value(next.clone(), window, cx));
+                    *last = next;
+                }
+            },
+        );
         self.header_branch = Some(HeaderBranchMenu {
             scope: scope.clone(),
             anchor,
@@ -142,6 +218,8 @@ impl Shell {
             loading: true,
             branch,
             path,
+            start_point,
+            _branch_changes: branch_changes,
             issue: None,
             current: None,
             creating: false,
@@ -212,6 +290,7 @@ impl Shell {
         let branches = &menu.branches;
         let branch_input = menu.branch.clone();
         let path_input = menu.path.clone();
+        let start_input = menu.start_point.clone();
         let creating = menu.creating;
         let active = menu.active;
         let branch_count = branches.len();
@@ -350,11 +429,27 @@ impl Shell {
                                 )
                                 .child(
                                     Input::new(&branch_input)
-                                        .accessibility_id("header-worktree-branch"),
+                                        .accessibility_id("header-worktree-branch")
+                                        .aria_label(if zh { "新分支名称" } else { "New branch name" }),
                                 )
                                 .child(
                                     Input::new(&path_input)
-                                        .accessibility_id("header-worktree-path"),
+                                        .accessibility_id("header-worktree-path")
+                                        .aria_label(if zh { "工作树完整路径" } else { "Full worktree path" }),
+                                )
+                                .child(
+                                    Input::new(&start_input)
+                                        .accessibility_id("header-worktree-start")
+                                        .aria_label(if zh { "起点" } else { "Starting point" }),
+                                )
+                                .child(
+                                    div().px(px(6.)).text_size(px(11.)).text_color(p.muted).child(
+                                        if zh {
+                                            "确认路径后创建。起点留空时使用当前分支。"
+                                        } else {
+                                            "Review the path before creating. Leave the starting point blank to use the current branch."
+                                        },
+                                    ),
                                 )
                                 .when_some(menu.issue.clone(), |card, issue| {
                                     card.child(
@@ -421,7 +516,7 @@ impl Shell {
         let path = menu.path.read(cx).value().trim().to_owned();
         let create_existing = menu.branches.iter().any(|(name, _)| name == &branch);
         let owner = menu.branch.entity_id();
-        let base = self
+        let current_base = self
             .header_git
             .as_ref()
             .filter(|g| g.scope == scope)
@@ -441,7 +536,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        if !std::path::Path::new(&path).is_absolute() {
+        if !absolute_worktree_path(&path) {
             if let Some(menu) = self.header_branch.as_mut() {
                 menu.issue = Some(if self.zh {
                     "工作树路径必须是完整路径。".into()
@@ -452,18 +547,52 @@ impl Shell {
             cx.notify();
             return;
         }
+        let start_input = menu.start_point.read(cx).value();
+        let start_point = remote_start_ref(start_input.trim());
+        if !create_existing && !start_input.trim().is_empty() && start_point.is_none() {
+            if let Some(menu) = self.header_branch.as_mut() {
+                menu.issue = Some(if self.zh {
+                    "请输入远端跟踪分支，例如 origin/main。".into()
+                } else {
+                    "Enter a remote-tracking branch such as origin/main.".into()
+                });
+            }
+            cx.notify();
+            return;
+        }
+        let store = self.store.read(cx);
+        let mut preferences = store
+            .settings
+            .worktree_preferences
+            .clone()
+            .unwrap_or_default();
+        let remember_parent = if preferences.parent_folder.is_none() {
+            worktree_path_parent(&path).map(|parent| {
+                preferences.parent_folder = Some(parent.to_owned());
+                store.update_settings(
+                    serde_json::json!({"worktreePreferences":preferences}),
+                    store.settings.revision,
+                )
+            })
+        } else {
+            None
+        };
         if let Some(menu) = self.header_branch.as_mut() {
             menu.creating = true;
             menu.issue = None;
         }
-        let mut params = serde_json::json!({"projectId": scope.project_id, "path": path, "branch": branch, "createBranch": !create_existing, "operationId": crate::store::operation_id()});
-        if !create_existing && let Some(base) = base {
-            params["startPoint"] = base.into();
-        }
+        let params = worktree_create_params(
+            &scope.project_id,
+            &path,
+            &branch,
+            create_existing,
+            start_point.or(current_base),
+        );
         cx.notify();
         let request = self.store.read(cx).request("worktree.create", params);
         cx.spawn(async move |this, cx| {
             let result = request.await;
+            let created = result.is_ok();
             let _ = this.update(cx, |shell, cx| match result {
                 Ok(value) => {
                     if !shell
@@ -497,7 +626,53 @@ impl Shell {
                     }
                 }
             });
+            if created && let Some(save) = remember_parent {
+                // Another window may have saved a setting during creation. Its revision wins.
+                if let Err(error) = save.await {
+                    eprintln!(
+                        "remember worktree parent: {}",
+                        error.code.as_deref().unwrap_or("unavailable")
+                    );
+                }
+            }
         })
         .detach();
+    }
+}
+
+fn worktree_create_params(
+    project: &str,
+    path: &str,
+    branch: &str,
+    existing: bool,
+    start_point: Option<String>,
+) -> serde_json::Value {
+    let mut params = serde_json::json!({
+        "projectId": project, "path": path, "branch": branch,
+        "createBranch": !existing, "operationId": crate::store::operation_id(),
+    });
+    if !existing && let Some(start_point) = start_point {
+        params["startPoint"] = start_point.into();
+    }
+    params
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{remote_start_ref, suggested_worktree_path, worktree_create_params};
+
+    #[test]
+    fn worktree_request_receives_the_prefilled_folder_branch_and_base() {
+        let branch = format!("{}task", "feature/");
+        let path = suggested_worktree_path(r"D:\repo", Some(r"E:\trees"), &branch).unwrap();
+        let base = remote_start_ref("origin/main");
+        let request = worktree_create_params("project", &path, &branch, false, base.clone());
+        assert_eq!(request["path"], r"E:\trees\repo-feature-task");
+        assert_eq!(request["branch"], "feature/task");
+        assert_eq!(request["startPoint"], "refs/remotes/origin/main");
+        assert_eq!(request["createBranch"], true);
+        let existing = worktree_create_params("project", &path, &branch, true, base);
+        assert_eq!(existing["createBranch"], false);
+        assert!(existing.get("startPoint").is_none());
     }
 }

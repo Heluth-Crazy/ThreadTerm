@@ -101,7 +101,13 @@ impl Dialog {
             "Only accept devices on my Tailscale network",
         );
         let ready = !st.is_null() && !self.busy.contains("device.status");
+        let local_scope = tr(
+            zh,
+            "作用于本机及由本机配对的手机。",
+            "Applies to this computer and phones paired from it.",
+        );
         let enable_anchor = self.scroll_anchor("phone-enable");
+        let enable_focus = self.popup_trigger_focus("phone-enable", cx);
         let enable_highlighted = self.target_is("phone-enable");
         let enable_row = row()
             .id("settings-anchor-phone-enable")
@@ -111,11 +117,13 @@ impl Dialog {
                     .border_2()
                     .border_color(p.primary)
             })
-            .child(label)
-            .child(toggle("phone-enable", label, enabled, p).when(ready, |d| {
+            .child(labels(label, local_scope, p))
+            .child(toggle("phone-enable", label, enabled, p).track_focus(&enable_focus)
+                .focus_visible(move |toggle| mac::focus_ring(toggle, p.into())).when(ready, |d| {
                 d.on_click(cx.listener(move |s, _, _, cx| s.phone_enable(!enabled, cx)))
             }));
         let tailscale_anchor = self.scroll_anchor("phone-tailscale");
+        let tailscale_focus = self.popup_trigger_focus("phone-tailscale", cx);
         let tailscale_highlighted = self.target_is("phone-tailscale");
         let tailscale_row = row()
             .id("settings-anchor-phone-tailscale")
@@ -125,8 +133,9 @@ impl Dialog {
                     .border_2()
                     .border_color(p.primary)
             })
-            .child(policy)
-            .child(toggle("phone-tailscale", policy, tail, p).when(ready, |d| {
+            .child(labels(policy, local_scope, p))
+            .child(toggle("phone-tailscale", policy, tail, p).track_focus(&tailscale_focus)
+                .focus_visible(move |toggle| mac::focus_ring(toggle, p.into())).when(ready, |d| {
                 d.on_click(cx.listener(move |s, _, _, cx| {
                     s.call(
                         "device.tailscaleOnly.set",
@@ -144,14 +153,6 @@ impl Dialog {
             ))
             .child(enable_row)
             .child(tailscale_row);
-        c = c.child(hint(
-            tr(
-                zh,
-                "同时适用于电脑和手机。",
-                "Applies to computers and phones.",
-            ),
-            p,
-        ));
         if enabled {
             let offer = self.resource("phone-offer").clone();
             let permission = self.draft["permission"]

@@ -1,6 +1,5 @@
 use super::*;
 use std::path::{Path, PathBuf};
-use threadterm_mac as mac;
 use threadterm_workbench::{Language, Scope, View, Workbench, WorkbenchEvent};
 
 fn runs_file() -> Option<PathBuf> {
@@ -64,10 +63,10 @@ const TOOLS: [(&str, &str, &str, &str, &str); 6] = [
     ),
     (
         "autoWake",
-        "子任务有结果时自动叫醒主智能体",
-        "Wake the main agent when a subtask has news",
-        "子任务完成、需要决定或长时间没动静时，自动叫醒主智能体。",
-        "The main agent is woken when a subtask finishes, needs a decision or goes quiet.",
+        "子任务结束时通知主智能体",
+        "Notify the main agent when a subtask ends",
+        "子任务结束、需要决定或长时间没动静时通知主智能体。",
+        "Notify the main agent when a subtask ends, needs a decision or goes quiet.",
     ),
 ];
 impl Dialog {
@@ -251,19 +250,11 @@ impl Dialog {
             let key = format!("chatTools.{id}");
             let on = settings.extra.get(&key).and_then(Value::as_bool) != Some(false);
             let name = tr(zh, cn, en);
-            chat = chat.child(
-                row()
-                    .min_h(px(42.))
-                    .child(labels(name, tr(zh, hcn, hen), p))
-                    .child(self.settings_toggle(
-                        &key,
-                        name,
-                        on,
-                        json!({(key.clone()):!on}),
-                        true,
-                        cx,
-                    )),
-            )
+            let tool_row = row()
+                .min_h(px(42.))
+                .child(labels(name, tr(zh, hcn, hen), p))
+                .child(self.settings_toggle(&key, name, on, json!({(key.clone()):!on}), true, cx));
+            chat = chat.child(tool_row);
         }
         // Generated UI is deliberately opt-in. Unlike the existing tools it
         // lives in the runtime's nested chatTools object, so keep the patch
@@ -276,27 +267,28 @@ impl Dialog {
             .and_then(Value::as_bool)
             == Some(true);
         let generated_name = tr(zh, "生成式界面", "Generated UI");
-        chat = chat.child(divider(p)).child(
-            row()
-                .min_h(px(42.))
-                .child(labels(
-                    generated_name,
-                    tr(
-                        zh,
-                        "让后续对话生成卡片和图表。已有内容始终可以显示。",
-                        "Enable cards and charts in future chats. Existing blocks always render.",
-                    ),
-                    p,
-                ))
-                .child(self.settings_toggle(
-                    "generated-ui-switch",
-                    generated_name,
-                    generated_ui,
-                    json!({"chatTools":{"generatedUi":!generated_ui}}),
-                    true,
-                    cx,
-                )),
-        );
+        let generated_row = row()
+            .min_h(px(42.))
+            .child(labels(
+                generated_name,
+                tr(
+                    zh,
+                    "在聊天中显示交互内容。开启后，后续对话可以生成卡片和图表。",
+                    "Show interactive content in chat. When enabled, future chats can generate cards and charts.",
+                ),
+                p,
+            ))
+            .child(self.settings_toggle(
+                "generated-ui-switch",
+                generated_name,
+                generated_ui,
+                json!({"chatTools":{"generatedUi":!generated_ui}}),
+                true,
+                cx,
+            ));
+        chat = chat
+            .child(divider(p))
+            .child(generated_row);
         let chat = self.indexed_card("settings-tools", chat);
 
         let selected = projects
@@ -306,22 +298,21 @@ impl Dialog {
         let mut ext=card(p).child(labels(tr(zh,"外部工具连接","External tool connections"),tr(zh,"资源管理器和本地 Git 使用选中的项目；终端只会在你选择的本地目录中创建。","Use the selected project for Explorer and local Git. Terminal creation stays local to the directory you choose."),p));
         if let Some(project) = selected {
             let path = project.path.clone();
-            ext = ext.child(
-                row()
-                    .child(tr(zh, "已登记项目", "Registered project"))
-                    .child(
-                        self.select(
-                            "tool-project",
-                            projects
-                                .iter()
-                                .map(|p| (p.id.clone(), p.name.clone()))
-                                .collect(),
-                            &project.id,
-                            |s, v, _, _| s.draft["toolProject"] = json!(v),
-                            cx,
-                        ),
+            let project_row = row()
+                .child(tr(zh, "已登记项目", "Registered project"))
+                .child(
+                    self.select(
+                        "tool-project",
+                        projects
+                            .iter()
+                            .map(|p| (p.id.clone(), p.name.clone()))
+                            .collect(),
+                        &project.id,
+                        |s, v, _, _| s.draft["toolProject"] = json!(v),
+                        cx,
                     ),
-            );
+                );
+            ext = ext.child(project_row);
             let project_id = project.id.clone();
             let window = w.window_handle();
             let git = row()

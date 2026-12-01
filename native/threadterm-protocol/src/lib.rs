@@ -201,8 +201,21 @@ pub struct Settings {
     pub lightweight_mode: bool,
     #[serde(default)]
     pub remote_machines: Value,
+    /// Preferences for the runtime host that owns this settings snapshot.
+    pub worktree_preferences: Option<WorktreePreferences>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreePreferences {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_folder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_point: Option<String>,
 }
 
 /// One 待处理 entry: a session that needs the user or finished (`kind`: approval, waiting, reply, error, quiet,

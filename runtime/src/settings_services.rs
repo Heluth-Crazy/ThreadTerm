@@ -79,6 +79,8 @@ const RUNTIME_SETTINGS: &[&str] = &[
     "conptyHost",
     // Machine-specific: a new Shell terminal resolves this once and stores the executable in its launch config.
     "defaultShell",
+    // Worktree defaults belong to this runtime host and are excluded from settings bundles.
+    "worktreePreferences",
 ];
 struct RelocationReservation {
     operation_id: String,
@@ -1067,6 +1069,51 @@ fn valid_terminal_icons(value: &Value) -> bool {
     })
 }
 
+fn valid_worktree_preferences(value: &Value) -> bool {
+    let Some(fields) = value.as_object() else {
+        return false;
+    };
+    fields.iter().all(|(key, value)| {
+        if value.is_null() {
+            return matches!(key.as_str(), "parentFolder" | "branchPrefix" | "startPoint");
+        }
+        let Some(text) = value.as_str().filter(|text| {
+            !text.is_empty() && *text == text.trim() && !text.chars().any(char::is_control)
+        }) else {
+            return false;
+        };
+        match key.as_str() {
+            "parentFolder" => text.len() <= 4096 && Path::new(text).is_absolute(),
+            "branchPrefix" => {
+                text.len() <= 100
+                    && !text.starts_with(['-', '/'])
+                    && valid_worktree_ref(&format!("{text}branch"))
+            }
+            "startPoint" => {
+                text.len() <= 255
+                    && text.strip_prefix("refs/remotes/").is_some_and(|name| {
+                        name.split_once('/').is_some() && !name.ends_with("/HEAD")
+                    })
+                    && valid_worktree_ref(text)
+            }
+            _ => false,
+        }
+    })
+}
+
+fn valid_worktree_ref(text: &str) -> bool {
+    !text.is_empty()
+        && !text.contains("..")
+        && !text.contains("@{")
+        && !text.contains([' ', '~', '^', ':', '?', '*', '[', '\\'])
+        && text.split('/').all(|component| {
+            !component.is_empty()
+                && !component.starts_with('.')
+                && !component.ends_with('.')
+                && !component.ends_with(".lock")
+        })
+}
+
 fn valid_setting(key: &str, value: &Value) -> Result<()> {
     match key {
         "theme" if matches!(value.as_str(), Some("light" | "dark" | "system")) => Ok(()),
@@ -1172,6 +1219,7 @@ fn valid_setting(key: &str, value: &Value) -> Result<()> {
         "electronCacheCleanup" if valid_cache_cleanup(value) => Ok(()),
         "conptyHost" if matches!(value.as_str(), Some("system" | "bundled")) => Ok(()),
         "defaultShell" if matches!(value.as_str(), Some("cmd" | "powershell" | "pwsh")) => Ok(()),
+        "worktreePreferences" if valid_worktree_preferences(value) => Ok(()),
         "floatMode" if matches!(value.as_str(), Some("manual" | "tile" | "cycle")) => Ok(()),
         "supervision"
             if value.as_object().is_some_and(|supervision| {
@@ -1709,6 +1757,61 @@ mod tests {
         ] {
             assert!(valid_runtime_patch(&json!({"providerNetwork":value})).is_err());
         }
+    }
+
+    #[test]
+    fn worktree_preferences_are_host_local_and_excluded_from_bundles() {
+        let first_root = tempfile::tempdir().unwrap();
+        let second_root = tempfile::tempdir().unwrap();
+        let first = Database::open(&first_root.path().join("settings.sqlite")).unwrap();
+        let second = Database::open(&second_root.path().join("settings.sqlite")).unwrap();
+        let patch = json!({"worktreePreferences":{
+            "parentFolder":first_root.path(),
+            "branchPrefix":"feature/",
+            "startPoint":"refs/remotes/origin/main"
+        }});
+        valid_runtime_patch(&patch).unwrap();
+        first.update_settings(&patch, 0, "save-worktree-defaults").unwrap();
+        assert_eq!(settings(&first).unwrap().value["worktreePreferences"], patch["worktreePreferences"]);
+        assert!(settings(&second).unwrap().value.get("worktreePreferences").is_none());
+        assert!(settings_export(&first).unwrap()["settings"].get("worktreePreferences").is_none());
+        let clear = json!({"worktreePreferences":{"parentFolder":null}});
+        valid_runtime_patch(&clear).unwrap();
+        first.update_settings(&clear, 1, "clear-worktree-parent").unwrap();
+        let saved = settings(&first).unwrap().value;
+        assert!(saved["worktreePreferences"].get("parentFolder").is_none());
+        assert_eq!(saved["worktreePreferences"]["branchPrefix"], "feature/");
+        for invalid in [
+            json!({"parentFolder":"relative"}),
+            json!({"branchPrefix":"bad..name"}),
+            json!({"startPoint":"main"}),
+            json!({"startPoint":"refs/remotes/origin/HEAD"}),
+            json!({"unknown":true}),
+        ] {
+            assert!(valid_runtime_patch(&json!({"worktreePreferences":invalid})).is_err());
+        }
+    }
+
+    #[test]
+    fn provider_auth_and_key_material_are_excluded_from_bundles() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(&root.path().join("settings.sqlite")).unwrap();
+        // A legacy or corrupt settings row must not leak key material through export.
+        let legacy = json!({
+            "providerAuth":{"antigravity":{"method":"gemini-api-key","apiKey":"test-key"}},
+            "providerNetwork":{"grok":{"proxyUrl":"http://user:test-secret@proxy.example"}},
+            "theme":"dark"
+        });
+        db.transaction(|tx| {
+            tx.execute("UPDATE settings SET value=? WHERE singleton=1", [legacy.to_string()])?;
+            Ok(())
+        }).unwrap();
+        let exported = settings_export(&db).unwrap();
+        assert_eq!(exported["settings"]["theme"], "dark");
+        assert!(exported["settings"].get("providerAuth").is_none());
+        assert!(exported["settings"].get("providerNetwork").is_none());
+        assert!(!exported.to_string().contains("test-key"));
+        assert!(!exported.to_string().contains("test-secret"));
     }
 
     #[test]

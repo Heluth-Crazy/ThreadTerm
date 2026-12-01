@@ -72,6 +72,10 @@ impl Render for Computers {
         let ready = !self.busy && !self.status.is_null();
         let tailscale = self.status["tailscaleOnly"] == true;
         let across = self.status["irohEnabled"] == true && !tailscale;
+        let local_scope = t(
+            "Applies to this computer and devices paired from it.",
+            "作用于本机及由本机配对的设备。",
+        );
         // Blocks sit inside cards, which give the padding (a padding here indented them 14 px past the rows).
         let block = || div().flex_none().flex().flex_col().gap(px(8.));
         let hint = |s: &str| {
@@ -87,7 +91,7 @@ impl Render for Computers {
                 card(p)
                     .child(div().flex().items_center().gap(px(6.)).font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).child(t("Computers","电脑"))
                         .child(div().rounded(px(4.)).bg(p.soft).px(px(5.)).text_size(px(11.)).text_color(p.muted).child(t("Preview","预览"))))
-                    .child(div().flex().items_center().justify_between().child(t("Enable Computers preview","启用电脑连接预览")).child(toggle("machine-preview-setting",t("Enable Computers preview","启用电脑连接预览"),enabled,p)
+                    .child(div().flex().items_center().justify_between().child(labels(t("Enable Computers preview","启用电脑连接预览"), Some(local_scope), p)).child(toggle("machine-preview-setting",t("Enable Computers preview","启用电脑连接预览"),enabled,p)
                         .on_click(cx.listener(move|s,_,_,cx|s.set_enabled(!enabled,cx)))))
                     .when(!enabled,|v|v.child(hint(t("Use this PC from another ThreadTerm computer, or use another computer from here.","让另一台装有 ThreadTerm 的电脑使用本机，或从这里使用另一台电脑。"))))
             );
@@ -99,10 +103,7 @@ impl Render for Computers {
                         "Only accept devices on my Tailscale network",
                         "仅接受我的 Tailscale 网络中的设备",
                     ),
-                    Some(t(
-                        "Applies to computers and phones.",
-                        "同时适用于电脑和手机。",
-                    )),
+                    Some(local_scope),
                     p,
                 ))
                 .child(toggle("machine-tailscale",t("Only accept devices on my Tailscale network","仅接受我的 Tailscale 网络中的设备"),tailscale,p).when(ready, |button| {
@@ -127,7 +128,11 @@ impl Render for Computers {
             };
             let cross_network = row(p)
                 .px_0()
-                .child(labels(t("Connect across networks", "跨网络连接"), Some(across_hint), p))
+                .child(labels(
+                    t("Connect across networks", "跨网络连接"),
+                    Some(&format!("{local_scope} {across_hint}")),
+                    p,
+                ))
                 .child(toggle("machine-across",t("Cross-network connections","跨网络连接"),across,p)
                     .when(tailscale, |button| button.opacity(0.45))
                     .when(!tailscale && ready, |button| button.on_click(cx.listener(move |s, _, _, cx| {

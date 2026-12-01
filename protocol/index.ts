@@ -247,7 +247,16 @@ export interface TerminalIconRule { id:string; match:string; /** A built-in mark
 /** A user's icon: only ever drawn as an <img> data URL (png, svg+xml, webp, jpeg or gif), at most about 64 KB. */
 export interface TerminalIconImage { id:string; name:string; src:string }
 export interface TerminalIconSettings { rules:TerminalIconRule[]; images:TerminalIconImage[] }
-export interface Settings { revision:number; theme?:'light'|'dark'|'system'; language?:'zh-CN'|'en'; 'chatTools.ask'?:boolean; 'chatTools.sessionInfo'?:boolean; 'chatTools.feedback'?:boolean; 'chatTools.run'?:boolean; 'chatTools.delegation'?:boolean; /** Wake the parent agent automatically when a delegate finishes, needs a decision or goes quiet (missing means on). */ 'chatTools.autoWake'?:boolean; /** Minutes before a hidden idle chat worker is released; 0 disables it (default 30). */ 'sessions.idleReleaseMinutes'?:number; /** Days without activity before a session settles (收尾); 0 turns it off. Default 7. */ 'sessions.autoSettleDays'?:0|3|7|14|30; quickMessages?:QuickMessage[]; terminalIcons?:TerminalIconSettings; remoteMachines?:{enabled:boolean}; [key:string]:unknown }
+/** Defaults owned by the host that runs Git. Omitted members use the existing create-worktree behavior. */
+export interface WorktreePreferences {
+ parentFolder?:string;
+ branchPrefix?:string;
+ /** A full remote-tracking ref, e.g. refs/remotes/origin/main. */
+ startPoint?:string;
+}
+export interface Settings { revision:number; theme?:'light'|'dark'|'system'; language?:'zh-CN'|'en'; 'chatTools.ask'?:boolean; 'chatTools.sessionInfo'?:boolean; 'chatTools.feedback'?:boolean; 'chatTools.run'?:boolean; 'chatTools.delegation'?:boolean; /** Wake the parent agent automatically when a delegate finishes, needs a decision or goes quiet (missing means on). */ 'chatTools.autoWake'?:boolean; /** Minutes before a hidden idle chat worker is released; 0 disables it (default 30). */ 'sessions.idleReleaseMinutes'?:number; /** Days without activity before a session settles (收尾); 0 turns it off. Default 7. */ 'sessions.autoSettleDays'?:0|3|7|14|30; quickMessages?:QuickMessage[]; terminalIcons?:TerminalIconSettings; remoteMachines?:{enabled:boolean};
+ worktreePreferences?:WorktreePreferences;
+ [key:string]:unknown }
 /** A file picked through the desktop's native open dialog. */
 export interface AttachedFile { path:string; name:string; dataUrl?:string }
 export type ExternalFileSource = 'dialog'|'drop'|'link'|'recent';

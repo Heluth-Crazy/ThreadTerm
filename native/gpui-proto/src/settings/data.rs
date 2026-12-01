@@ -184,13 +184,13 @@ impl Dialog {
             (
                 "已保存的草稿",
                 "Saved drafts",
-                tr(zh, "计入数据库", "Included in database").into(),
+                tr(zh, "包含在数据库中", "Included in database").into(),
                 status["counts"]["drafts"].to_string(),
             ),
             (
                 "主题和偏好",
                 "Themes & preferences",
-                tr(zh, "计入数据库", "Included in database").into(),
+                tr(zh, "包含在数据库中", "Included in database").into(),
                 self.resource("setting-count")
                     .as_u64()
                     .map_or_else(|| "—".into(), |n| n.to_string()),

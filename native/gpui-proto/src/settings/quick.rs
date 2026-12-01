@@ -96,29 +96,20 @@ impl Dialog {
                         s.patch_then(json!({"quickMessages":list}),|s,_|s.draft["message"]=Value::Null,cx)
                     }))));
         } else {
-            if list.is_empty() {
-                c = c.child(hint(
-                    tr(zh, "还没有快捷消息。", "No quick messages yet."),
-                    p,
-                ))
-            }
             c = c.child(row().child(div().flex_1()).child(
-                button("quick-add", tr(zh, "添加快捷消息", "Add quick message"), p).when(
-                    list.len() < 50,
-                    |v| {
-                        v.on_click(cx.listener(|s, _, w, cx| {
-                            s.edit_message(
-                                &Message {
-                                    id: operation_id(),
-                                    title: String::new(),
-                                    text: String::new(),
-                                },
-                                w,
-                                cx,
-                            )
-                        }))
-                    },
-                ),
+                button("quick-add", tr(zh, "添加", "Add"), p).when(list.len() < 50, |v| {
+                    v.on_click(cx.listener(|s, _, w, cx| {
+                        s.edit_message(
+                            &Message {
+                                id: operation_id(),
+                                title: String::new(),
+                                text: String::new(),
+                            },
+                            w,
+                            cx,
+                        )
+                    }))
+                }),
             ));
         }
         self.indexed_card("quick-add", c)

@@ -1,5 +1,11 @@
 use super::*;
-use threadterm_mac as mac;
+
+fn shortcut_conflicts(parsed: (u32, u32), other: &str) -> bool {
+    [other, "Ctrl+K", "Ctrl+Alt+N", "Ctrl+S"]
+        .iter()
+        .any(|value| crate::desktop::parse_accelerator(value) == Some(parsed))
+}
+
 impl Dialog {
     pub(super) fn controls(&mut self, zh: bool, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = self.p;
@@ -33,17 +39,19 @@ impl Dialog {
             let value = string(&keys, key).replace("CommandOrControl", "Ctrl");
             let capture = self.popup.as_deref() == Some(key);
             let anchor = self.scroll_anchor(key);
+            let trigger = self.popup_trigger_focus(key, cx);
             let highlighted = self.target_is(key);
             let field = button(
                 key,
                 if capture {
-                    tr(zh, "请按组合键…", "Press a shortcut…").into()
+                    tr(zh, "按下组合键", "Press a shortcut").into()
                 } else {
                     value
                 },
                 p,
             )
             .anchor_scroll(Some(anchor))
+            .track_focus(&trigger)
             .when(highlighted, |button| {
                 button.border_2().border_color(p.primary)
             })
@@ -67,7 +75,8 @@ impl Dialog {
             let _ = other;
         }
         let native = note["native"] == true;
-        let test_sent = self.draft["testNotification"] == "sent";
+        let test_focus = self.popup_trigger_focus("test-notification", cx);
+        let test_anchor = self.scroll_anchor("test-notification");
         let notifications_required = tr(
             zh,
             "启用系统通知后可使用以下选项。",
@@ -78,22 +87,28 @@ impl Dialog {
             "启用系统通知后可使用此选项。",
             "Turn on system notifications to use this option.",
         );
-        let mut switch =
-            |id: &str, cn: &str, en: &str, default: bool, enabled: bool, cx: &mut Context<Self>| {
-                let on = note[id].as_bool().unwrap_or(default);
-                let mut next = note.clone();
-                next[id] = json!(!on);
-                let name = tr(zh, cn, en);
-                row()
-                    .min_h(px(42.))
-                    // A row whose switch cannot be used reads as unavailable, not only its switch.
-                    .when(!enabled, |row| row.text_color(p.muted))
-                    .child(name.to_owned())
-                    .child(
-                        self.settings_toggle(id, name, on, json!({"notifications":next}), enabled, cx)
-                            .when(!enabled, |toggle| toggle.aria_description(island_notifications_required)),
-                    )
-            };
+        let mut switch = |id: &str,
+                          cn: &str,
+                          en: &str,
+                          default: bool,
+                          enabled: bool,
+                          cx: &mut Context<Self>| {
+            let on = note[id].as_bool().unwrap_or(default);
+            let mut next = note.clone();
+            next[id] = json!(!on);
+            let name = tr(zh, cn, en);
+            row()
+                .min_h(px(42.))
+                // A row whose switch cannot be used reads as unavailable, not only its switch.
+                .when(!enabled, |row| row.text_color(p.muted))
+                .child(name.to_owned())
+                .child(
+                    self.settings_toggle(id, name, on, json!({"notifications":next}), enabled, cx)
+                        .when(!enabled, |toggle| {
+                            toggle.aria_description(island_notifications_required)
+                        }),
+                )
+        };
         let notifications=card(p).child(labels(tr(zh,"通知","Notifications"),tr(zh,"ThreadTerm 在后台时显示；点击通知会打开对应会话。你在 ThreadTerm 里时，由待处理和应用内提醒告诉你。","Shown while ThreadTerm is in the background; click one to open its session. While you are in ThreadTerm, the inbox and in-app banners tell you instead."),p))
             .child(switch("native","允许系统通知","Allow system notifications",false,true,cx))
             .child(divider(p))
@@ -107,17 +122,29 @@ impl Dialog {
             .child(switch("completed","完成（回复、终端结束）","Finished (replies, ended terminals)",true,native,cx))
             .child(divider(p))
             .child(switch("sound","播放提示音","Play a sound",false,native,cx))
-            // Without system notifications the test cannot send: the button is off, not a click that reports failure. A
-            // sent test says so beside the button; only a failure uses the red feedback line.
-            .child(div().flex().items_center().gap(px(10.))
-                .child(button("test-notification",tr(zh,"发送测试通知","Send test notification"),p)
-                    .when(!native, |b| b.opacity(0.45).cursor_default())
-                    .when(native, |b| b.on_click(cx.listener(move|s,_,_,cx|{
-                        let sent = s.shell.upgrade().is_some_and(|sh| sh.read(cx).test_notification("ThreadTerm",tr(zh,"测试通知","Test notification")));
-                        if sent { s.draft["testNotification"]=json!("sent"); } else { s.issue=Some(tr(zh,"未发送测试通知。","Test notification was not sent.").into()); }
-                        cx.notify()
-                    }))))
-                .when(test_sent, |line| line.child(hint(tr(zh,"已发送","Sent"), p))));
+            // Test results share the normal Settings status line so success and failure
+            // remain in the same predictable location.
+            .child(
+                div().flex().items_center().gap(px(10.)).child(
+                    button("test-notification", tr(zh, "发送测试通知", "Send test notification"), p)
+                        .track_focus(&test_focus)
+                        .anchor_scroll(Some(test_anchor))
+                        .when(!native, |button| button.opacity(0.45).cursor_default().tab_stop(false))
+                        .when(native, |button| {
+                            button.on_click(cx.listener(move |s, _, _, cx| {
+                                let sent = s.shell.upgrade().is_some_and(|shell| {
+                                    shell.read(cx).test_notification(
+                                        "ThreadTerm",
+                                        tr(zh, "测试通知", "Test notification"),
+                                    )
+                                });
+                                s.status = sent.then(|| tr(zh, "已发送测试通知。", "Test notification sent.").into());
+                                s.issue = (!sent).then(|| tr(zh, "未发送测试通知。", "Test notification was not sent.").into());
+                                cx.notify()
+                            }))
+                        }),
+                ),
+            );
         let island=card(p).child(labels(tr(zh,"任务岛","Task island"),tr(zh,"ThreadTerm 在后台时，在屏幕顶部显示运行中和需要你处理的任务。","While ThreadTerm is in the background, the top of the screen shows what is running and what needs you."),p))
             .child(switch("island","任务岛","Task island",true,true,cx)).child(divider(p)).child(switch("islandAlert","需要你处理时展开提醒","Expand when something needs you",true,true,cx))
             .child(divider(p))
@@ -129,19 +156,73 @@ impl Dialog {
             .child(switch("islandToasts","任务岛显示时也弹出系统通知","Also show system notifications while the island is on",false,native,cx))
             .child(divider(p))
             .child(switch("taskbarBadge","任务栏图标显示运行和待处理状态","Show running and needs-you on the taskbar icon",true,true,cx));
+        let supervision_value = settings
+            .extra
+            .get("supervision")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let supervision_enabled = supervision_value["enabled"] == true;
+        let supervision_minutes = supervision_value["rangeMinutes"]
+            .as_i64()
+            .filter(|value| (5..=60).contains(value))
+            .unwrap_or(15);
+        let supervision_threshold = supervision_value["threshold"]
+            .as_i64()
+            .filter(|value| (1..=8).contains(value))
+            .unwrap_or(3);
+        let (supervision_checks, supervision_alerts) = self.store.read(cx).supervision.summary();
+        let supervision_label = tr(zh, "监督运行中的会话", "Supervise running sessions");
+        let supervision_status = if supervision_enabled {
+            tr(zh, "正在检查", "Checking")
+        } else {
+            tr(zh, "已关闭", "Off")
+        };
+        let supervision = card(p)
+            .child(labels(
+                tr(zh, "监督", "Supervision"),
+                tr(
+                    zh,
+                    "只检查当前电脑上正在运行、等待或空闲的会话。",
+                    "Checks running, waiting, and idle sessions on this computer only.",
+                ),
+                p,
+            ))
+            .child(row().child(supervision_label).child(self.settings_toggle(
+                "supervision-enabled",
+                supervision_label,
+                supervision_enabled,
+                json!({"supervision":{"enabled":!supervision_enabled,"rangeMinutes":supervision_minutes,"threshold":supervision_threshold}}),
+                true,
+                cx,
+            )))
+            .child(divider(p))
+            .child(row().child(tr(zh, "观察范围", "Observation range")).child(self.select(
+                "supervision-minutes",
+                (5..=60).step_by(5)
+                    .map(|value| (value.to_string(), format!("{value} {}", tr(zh, "分钟", "minutes"))))
+                    .collect(),
+                &supervision_minutes.to_string(),
+                move |s, value, _, cx| s.patch(json!({"supervision":{"enabled":supervision_enabled,"rangeMinutes":value.parse::<i64>().unwrap_or(15),"threshold":supervision_threshold}}), cx),
+                cx,
+            )))
+            .child(divider(p))
+            .child(row().child(tr(zh, "提醒阈值", "Alert threshold")).child(self.select(
+                "supervision-threshold",
+                (1..=8).map(|value| (value.to_string(), format!("{value}"))).collect(),
+                &supervision_threshold.to_string(),
+                move |s, value, _, cx| s.patch(json!({"supervision":{"enabled":supervision_enabled,"rangeMinutes":supervision_minutes,"threshold":value.parse::<i64>().unwrap_or(3)}}), cx),
+                cx,
+            )))
+            .child(hint(
+                if zh {
+                    format!("{supervision_status}。当前 {supervision_checks} 个检查，{supervision_alerts} 个警示。")
+                } else {
+                    format!("{supervision_status}. {supervision_checks} current checks, {supervision_alerts} warnings.")
+                },
+                p,
+            ));
         let light = settings.lightweight_mode;
         let title = tr(zh, "轻量模式", "Lightweight mode");
-        let compat = settings
-            .extra
-            .get("terminalCompatibility")
-            .is_some_and(|v| v["aiCompletionHints"] == true);
-        let compatibility = tr(
-            zh,
-            "启用补全兼容启发式",
-            "Enable completion compatibility heuristic",
-        );
-        let bundled = settings.extra.get("conptyHost").and_then(Value::as_str) != Some("system");
-        let host = tr(zh, "使用随附的 OpenConsole", "Use the bundled OpenConsole");
         let native_root = self.store.read(cx).browser_profile_root();
         let desktop = crate::desktop_preferences::Preferences::load(native_root.as_deref());
         let login_start = crate::desktop_preferences::login_start_enabled().unwrap_or(false);
@@ -226,15 +307,29 @@ impl Dialog {
             .child(row().child(tr(zh,"登录时启动","Start at sign-in")).child(login_toggle))
             .child(row().child(tr(zh,"启动到托盘","Start in tray")).child(start_toggle))
             .child(row().child(tr(zh,"关闭主窗口后继续在托盘运行","Keep running in the tray after closing the main window")).child(close_toggle));
-        let background = column().child(notifications).child(island).child(card(p).child(row().child(title)
-            .child(self.settings_toggle("lightweight",title,light,json!({"lightweightMode":!light}),true,cx)))
-            .child(hint(format!("{} {}",tr(zh,"浮窗热键","Floating window hotkey"),string(&keys,"floatLastSession").replace("CommandOrControl","Ctrl")),p)))
-            .child(card(p).child(labels(tr(zh,"AI 补全兼容性","AI completion compatibility"),"",p))
-                .child(row().child(compatibility).child(self.settings_toggle("completion-hints",compatibility,compat,json!({"terminalCompatibility":{"aiCompletionHints":!compat}}),true,cx)))
-                .child(hint(tr(zh,"控制终端补全的输入兼容策略，不启用监督或后台检查。","Controls terminal completion input compatibility without enabling supervision or background checks."),p)))
-            .when(cfg!(windows),|d|d.child(card(p).child(labels(tr(zh,"终端控制台主机","Terminal console host"),"",p))
-                .child(row().child(host).child(self.settings_toggle("conpty-host",host,bundled,json!({"conptyHost":if bundled{"system"}else{"bundled"}}),true,cx)))
-                .child(hint(tr(zh,"重新启动 ThreadTerm（包括后台运行时）后生效。","Takes effect after ThreadTerm, including its background runtime, restarts."),p))))
+        let background = column()
+            .child(notifications)
+            .child(island)
+            .child(supervision)
+            .child(
+                card(p)
+                    .child(row().child(title).child(self.settings_toggle(
+                        "lightweight",
+                        title,
+                        light,
+                        json!({"lightweightMode":!light}),
+                        true,
+                        cx,
+                    )))
+                    .child(hint(
+                        format!(
+                            "{} {}",
+                            tr(zh, "浮窗热键", "Floating window hotkey"),
+                            string(&keys, "floatLastSession").replace("CommandOrControl", "Ctrl")
+                        ),
+                        p,
+                    )),
+            )
             .child(startup);
         if self.tab == "background" {
             background
@@ -244,7 +339,13 @@ impl Dialog {
                 .child(self.quick_messages(zh, w, cx))
         }
     }
-    pub(super) fn capture_shortcut(&mut self, key: &str, k: &Keystroke, cx: &mut Context<Self>) {
+    pub(super) fn capture_shortcut(
+        &mut self,
+        key: &str,
+        k: &Keystroke,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut parts = Vec::new();
         if k.modifiers.control || k.modifiers.platform {
             parts.push("CommandOrControl")
@@ -265,10 +366,9 @@ impl Dialog {
         };
         parts.push(&name);
         let value = parts.join("+");
-        let parsed = crate::desktop::parse_accelerator(&value);
-        if parsed.is_none() {
+        let Some(parsed) = crate::desktop::parse_accelerator(&value) else {
             return;
-        }
+        };
         let mut keys = self
             .store
             .read(cx)
@@ -285,10 +385,8 @@ impl Dialog {
                 .as_str()
                 .unwrap_or("CommandOrControl+Shift+Space")
         };
-        if [other, "Ctrl+K", "Ctrl+Alt+N", "Ctrl+S"]
-            .iter()
-            .any(|v| crate::desktop::parse_accelerator(v) == parsed)
-        {
+        if shortcut_conflicts(parsed, other) {
+            self.popup = None;
             self.issue = Some(
                 tr(
                     self.store.read(cx).zh(),
@@ -297,6 +395,9 @@ impl Dialog {
                 )
                 .into(),
             );
+            if let Some(focus) = self.popup_triggers.get(key) {
+                focus.focus(w, cx);
+            }
             cx.notify();
             return;
         }
@@ -305,8 +406,11 @@ impl Dialog {
         } else {
             "CommandOrControl+Shift+O"
         };
-        if crate::desktop::parse_accelerator(keys[key].as_str().unwrap_or(default)) == parsed {
+        if crate::desktop::parse_accelerator(keys[key].as_str().unwrap_or(default)) == Some(parsed) {
             self.popup = None;
+            if let Some(focus) = self.popup_triggers.get(key) {
+                focus.focus(w, cx);
+            }
             cx.notify();
             return;
         }
@@ -316,12 +420,33 @@ impl Dialog {
                 .upgrade()
                 .is_some_and(|sh| sh.read(cx).shortcut_available(&value))
         {
+            self.popup = None;
             self.issue = Some(tr(self.store.read(cx).zh(),"系统无法注册此快捷键，已保留原设置。","The system could not register this shortcut. The previous assignment was kept.").into());
+            if let Some(focus) = self.popup_triggers.get(key) {
+                focus.focus(w, cx);
+            }
             cx.notify();
             return;
         }
         keys[key] = json!(value);
         self.popup = None;
+        if let Some(focus) = self.popup_triggers.get(key) {
+            focus.focus(w, cx);
+        }
         self.patch(json!({"shortcuts":keys}), cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shortcut_conflicts;
+    use crate::desktop::parse_accelerator;
+
+    #[test]
+    fn recording_rejects_the_other_shortcut_and_reserved_combinations() {
+        let existing = "CommandOrControl+Shift+O";
+        assert!(shortcut_conflicts(parse_accelerator("Ctrl+Shift+O").unwrap(), existing));
+        assert!(shortcut_conflicts(parse_accelerator("Ctrl+K").unwrap(), existing));
+        assert!(!shortcut_conflicts(parse_accelerator("Ctrl+Shift+Y").unwrap(), existing));
     }
 }

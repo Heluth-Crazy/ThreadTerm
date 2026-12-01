@@ -949,7 +949,7 @@ impl Shell {
 
     pub(crate) fn test_notification(&self, title:&str, body:&str) -> bool {
         #[cfg(windows)]
-        if let Some(desktop)=&self.desktop { desktop.notify(title,body,false,None); return true; }
+        if let Some(desktop)=&self.desktop { return desktop.notify(title,body,false,None); }
         false
     }
     pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
