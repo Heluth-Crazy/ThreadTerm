@@ -138,6 +138,7 @@ pub(crate) fn resolve(s: &Settings, dark: bool) -> Palette {
 }
 
 pub(super) fn resolve_theme(s: &Settings, dark: bool) -> Palette {
+    use crate::palette::packed;
     let base = concrete(s, dark);
     let mut p = if base.mode == "dark" {
         Palette::dark()
@@ -195,6 +196,15 @@ pub(super) fn resolve_theme(s: &Settings, dark: bool) -> Palette {
     p.tabbar = color("frame", "background", "background", p.tabbar);
     p.sidebar = color("sidebar", "sidebar", "background", p.sidebar);
     p.text = color("text", "text", "text", p.text);
+    // The folder tabs sit on the strip and the active one is drawn in the page colour. A theme whose frame equals its
+    // panel (代码蓝 浅色: both FCFCFC) would lose the tabs' shape, so the strip takes ThreadTerm Light's step from its
+    // page (about 1.18:1) toward the text colour whenever the two are closer than 1.08:1.
+    {
+        let (strip, page) = (luminance(packed(p.tabbar)), luminance(packed(p.bg)));
+        if (strip.max(page) + 0.05) / (strip.min(page) + 0.05) < 1.08 {
+            p.tabbar = p.bg.blend(p.text.opacity(if base.mode == "dark" { 0.06 } else { 0.07 }));
+        }
+    }
     p.muted = color("muted", "muted", "muted", p.muted);
     p.faint = inherited("faint", p.muted);
     p.border = color("border", "border", "border", p.border);
@@ -206,7 +216,6 @@ pub(super) fn resolve_theme(s: &Settings, dark: bool) -> Palette {
     p.editor = color("editor", "editor", "surface", p.bg);
     p.warning = color("warn", "warn", "warn", p.warning);
     p.danger = color("danger", "danger", "danger", p.danger);
-    use crate::palette::packed;
     p.on_accent = if custom.is_some() {
         let lum = luminance(packed(p.primary));
         let ratio = |v: Hsla| {
@@ -294,6 +303,23 @@ mod tests {
         }
         settings.appearance_accent = Some("theme".into());
         assert!(resolve(&settings, true) == saved);
+    }
+
+    #[test]
+    fn every_preset_keeps_a_tab_strip_apart_from_the_page() {
+        let ratio = |a: Hsla, b: Hsla| {
+            let (a, b) = (super::luminance(packed(a)), super::luminance(packed(b)));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for preset in super::PRESETS.iter() {
+            let settings: Settings = serde_json::from_value(json!({
+                "themeSelection": format!("preset:{}", preset.id),
+                "theme": preset.mode,
+            }))
+            .unwrap();
+            let p = resolve(&settings, preset.mode == "dark");
+            assert!(ratio(p.tabbar, p.bg) >= 1.05, "{}: strip and page are the same colour", preset.id);
+        }
     }
 
     #[test]

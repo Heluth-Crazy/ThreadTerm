@@ -985,7 +985,10 @@ impl Shell {
             .duration_ms(cx.reduce_motion());
         if let Some(dialog) = self.settings_dialog.take() {
             if duration > 0 {
-                dialog.update(cx, |dialog, cx| dialog.begin_close(cx));
+                // The close button, Esc and the scrim call this from inside the dialog's own listener, while the
+                // dialog is being updated: a direct update here panics (re-entrant lease). Start the fade after it.
+                let fading = dialog.clone();
+                cx.defer(move |cx| fading.update(cx, |dialog, cx| dialog.begin_close(cx)));
                 let closing_id = dialog.entity_id();
                 self.settings_closing = Some(dialog);
                 cx.spawn(async move |this, cx| {
