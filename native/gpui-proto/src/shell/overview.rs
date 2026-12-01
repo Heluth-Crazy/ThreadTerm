@@ -471,24 +471,30 @@ impl Shell {
         if let Some(project) = projection.as_ref() {
             self.catalogue_sessions(&mut list, project, wide, cx);
             if !target.branch() && target.project.git && !branches.is_empty() {
+                // The sidebar folds empty branches to stay short; this page is where branches are looked at, so
+                // every branch whose folder exists is listed and only deleted folders fold.
                 list.section(tr(self.zh, "Branches", "分支"));
-                for item in &project.branches {
+                let (deleted, live): (Vec<_>, Vec<_>) = project
+                    .other_branches
+                    .iter()
+                    .partition(|item| item.worktree.missing);
+                for item in project.branches.iter().chain(live) {
                     self.catalogue_branch_row(&mut list, &target, item, &branches, cx);
                 }
-                let count = project.other_branches.len();
+                let count = deleted.len();
                 if count > 0
                     && list.fold(
                         "overview-other-branches",
                         if self.zh {
-                            format!("其他 {count} 个分支")
+                            format!("目录已删除的 {count} 个分支")
                         } else {
-                            format!("Other branches ({count})")
+                            format!("Branches with deleted folders ({count})")
                         },
                         p,
                         cx,
                     )
                 {
-                    for item in &project.other_branches {
+                    for item in deleted {
                         self.catalogue_branch_row(&mut list, &target, item, &branches, cx);
                     }
                 }
@@ -1136,6 +1142,8 @@ impl Shell {
         } else {
             format!("{count} sessions")
         };
+        // A row says only what is there: no "0 sessions", no mark for a quiet branch.
+        let shown_count = (count > 0).then(|| count_label.clone());
         let attention = if item.pending_count > 0 {
             "needs"
         } else if item.attention == "ended" {
@@ -1161,13 +1169,15 @@ impl Shell {
             |row| {
                 row.child(tool_icon("git-branch", 16., p, t.surface))
                     .child(div().flex_1().min_w_0().truncate().child(title))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(t.muted)
-                            .text_size(px(12.))
-                            .child(count_label),
-                    )
+                    .when_some(shown_count, |row, count_label| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_color(t.muted)
+                                .text_size(px(12.))
+                                .child(count_label),
+                        )
+                    })
                     .when_some(missing, |row, missing| {
                         row.child(
                             div()
@@ -1177,12 +1187,14 @@ impl Shell {
                                 .child(missing),
                         )
                     })
-                    .child(status_mark(
-                        format!("overview-tree-ring-{}", tree.id).into(),
-                        attention,
-                        status,
-                        p,
-                    ))
+                    .when(attention != "quiet", |row| {
+                        row.child(status_mark(
+                            format!("overview-tree-ring-{}", tree.id).into(),
+                            attention,
+                            status,
+                            p,
+                        ))
+                    })
             },
         );
     }
