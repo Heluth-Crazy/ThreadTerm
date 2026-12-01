@@ -946,7 +946,7 @@ impl Shell {
         self.send("session.organize", params, cx);
     }
 
-    fn begin_rename(
+    pub(super) fn begin_rename(
         &mut self,
         session: Option<String>,
         project: Option<String>,
@@ -1155,7 +1155,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn pin_project(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(super) fn pin_project(&mut self, id: String, cx: &mut Context<Self>) {
         self.menu = None;
         let store = self.store.clone();
         let snapshot = self.store.read(cx).request("runtime.snapshot", json!({}));

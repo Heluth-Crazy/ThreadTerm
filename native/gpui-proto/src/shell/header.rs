@@ -185,16 +185,19 @@ impl Shell {
         }
         let eligible =
             self.page == Page::Session && self.active.is_some() && self.catalogue_scope.is_none();
-        let scope = self.panel_scope(cx);
+        let scope = self.catalogue_scope.clone().or_else(|| self.panel_scope(cx));
         let project = scope
             .as_ref()
             .and_then(|scope| self.projects.iter().find(|p| p.id == scope.project_id));
-        let title = session.map(|s| s.title.clone()).or_else(|| {
+        let branch = self.catalogue_scope.as_ref().and_then(|scope| {
+            scope.worktree_path.as_ref().map(|path| self.catalogue_branch_name(&scope.project_id, path))
+        });
+        let title = self.catalogue_scope.is_none().then(|| session.map(|s| s.title.clone()).or_else(|| {
             self.active
                 .as_ref()
                 .and_then(|id| self.rooms.get(id))
                 .map(|room| room.read(cx).title.clone())
-        });
+        })).flatten();
         let crumb_button = |id: &'static str, name: String| {
             let weak = shell.clone();
             let tip = SharedString::from(name.clone());
@@ -245,11 +248,12 @@ impl Shell {
                             cx.listener(move |s, _, _, cx| s.open_catalogue(target.clone(), cx)),
                         ),
                 )
-                .child(
-                    div()
+                .when(title.is_some() || branch.is_some(), |row| row.child(div()
                         .text_color(self.chrome_muted.unwrap_or(p.faint))
-                        .child("/"),
-                )
+                        .child("/")))
+            })
+            .when_some(branch, |row, name| {
+                row.child(div().min_w_0().truncate().child(name))
             })
             .when_some(title, |row, title| {
                 row.child(
@@ -339,7 +343,17 @@ impl Shell {
                         }
                         HeaderTip { shell: weak.clone(), title: label.into(), toggle: Some((index, chord)), tokens: t }
                     }).into())
-                    .child(crate::icon(glyph, 16., if pressed { p.text } else { p.muted }))
+                    .child(if eligible {
+                        let mark = crate::icons::tool_icon(glyph, 16., p, p.bg);
+                        if picture && mac::ToolCategory::from_glyph(glyph).is_some() {
+                            mac::edge_fill(div().size(px(20.)).flex().items_center().justify_center().bg(p.bg.alpha(1.)),
+                                mac::radius::ROW, 0., mac::Edge::All).child(mark).into_any_element()
+                        } else {
+                            mark
+                        }
+                    } else {
+                        crate::icons::tool_icon_with_ink(glyph, 16., p.muted)
+                    })
                     .on_click(cx.listener(move |s, _, w, cx| match index {
                         0 => s.toggle_overview(w, cx),
                         1 => s.toggle_terminal_drawer(w, cx),

@@ -253,6 +253,7 @@ pub struct Shell {
     browser_key: Option<(scope::BrowserScope,Option<u16>)>,
     parked_browsers: HashMap<(scope::BrowserScope,Option<u16>), (Entity<Browser>, Subscription)>,
     catalogue_scope: Option<WbScope>,
+    catalogue_pages: overview::CataloguePages,
     /// 浏览器 (`browser.rs`): made on first use, and whether the panel shows it.
     browser: Option<(Entity<Browser>, Subscription)>,
     browser_open: bool,
@@ -499,6 +500,7 @@ impl Shell {
             browser_key: None,
             parked_browsers: HashMap::new(),
             catalogue_scope: None,
+            catalogue_pages: Default::default(),
             browser: None,
             browser_open: false,
             recent_sessions,
@@ -994,6 +996,8 @@ impl Shell {
         self.visible_room(None, cx);
         self.header_branch = None;
         self.catalogue_scope = None;
+        self.catalogue_pages.usage_parent = None;
+        self.catalogue_pages.dismiss();
         self.runs.scope_changed();
         self.page = page;
         cx.notify();
@@ -1045,6 +1049,7 @@ impl Shell {
         self.session_picker = None;
         self.remember_session(&id, cx);
         self.catalogue_scope = None;
+        self.catalogue_pages.dismiss();
         self.choosing_folder = false;
         self.visible_room(Some(&id), cx);
         self.page = Page::Session;
@@ -1481,6 +1486,7 @@ impl Shell {
     /// hides meanwhile, or it would cover them.
     fn covered(&self) -> bool {
         self.settings_dialog.is_some() || self.menu.is_some() || self.machine_switcher_open
+            || self.catalogue_pages.covered()
             || self.dialog.is_some()
             || self.notifications_open || self.catalogue_state.scope_open || self.catalogue_state.room_menu.is_some() // ux2-b
             || self.command.is_some()
@@ -1652,8 +1658,12 @@ impl Render for Shell {
             .as_ref()
             .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
             .cloned();
+        let viewport = f32::from(window.viewport_size().width);
+        let height = f32::from(window.viewport_size().height);
+        self.update_sidebar_rail((viewport - 244.).max(1.));
+        let workspace_width = (viewport - self.catalog_sidebar_width()).max(1.);
         let page: Option<AnyElement> =
-            self.render_catalogue_scope(cx).or_else(|| match self.page {
+            self.render_catalogue_scope(workspace_width, window, cx).or_else(|| match self.page {
                 Page::Landing => self.landing.clone().map(IntoElement::into_any_element),
                 Page::Session => self
                     .active
@@ -1674,24 +1684,13 @@ impl Render for Shell {
         let catalog_page = matches!(self.page, Page::Inbox | Page::Terminals | Page::Usage);
         self.begin_terminal_mount_pass();
         if on_session && !self.fullscreen {self.prepare_terminal_drawer(window,cx);}
-        let viewport = f32::from(window.viewport_size().width);
-        let height = f32::from(window.viewport_size().height);
         let settings = self.store.read(cx).settings.clone();
         let picture = self.background.resolve(&settings, p, window.viewport_size(), cx);
         self.chrome_muted = picture.as_ref().map(background::Picture::chrome_muted);
         let show_panel = on_session && !self.fullscreen && self.panel_open();
         let sheet = viewport <= 980.;
-        let expanded = (viewport - 244.).max(1.);
-        self.update_sidebar_rail(expanded);
         let frame_radius = frame::paint_radius(window);
         let modal_panel = show_panel && sheet && !self.session_content().is_some_and(|s| s.maximized);
-        let workspace_width = (viewport
-            - if self.fullscreen {
-                0.
-            } else {
-                self.catalog_sidebar_width()
-            })
-        .max(1.);
         let width = self.panel_width(viewport, workspace_width);
         let maximized = show_panel && self.session_content().is_some_and(|s| s.maximized);
         let chat_width = if show_panel && (!sheet || maximized) {
@@ -1907,9 +1906,18 @@ impl Render for Shell {
             .relative()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.remember_focus(window, cx);
+                if this.catalogue_page_overlay_key(event, window, cx) { return; }
                 if this.room_menu_key(event, window, cx) { return; } // ux2-b
                 if this.panel_layout_shortcut(event,window,cx) {return;}
                 if this.catalogue_menu_key(event, window, cx) { return; } // ux-w1
+                if !this.covered() && event.keystroke.key == "left"
+                    && event.keystroke.modifiers == Modifiers::alt()
+                    && !this.shortcut_belongs_to_control(window, cx)
+                {
+                    this.go_back(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if !this.covered() && this.entry_shortcut(event, window, cx) { return; } // ux-w1
                 let key = event.keystroke.key.as_str();
                 if this.handle_machine_switcher_key(key, window, cx) { cx.stop_propagation(); return; }
@@ -2075,6 +2083,7 @@ impl Render for Shell {
                             .right(px(200.)).w(px(304.)).bottom_0().child(card))),
             )
             .when_some(menu, |this, menu| this.child(menu))
+            .when_some(self.render_catalogue_page_overlay(window, cx), |this, overlay| this.child(overlay))
             .when_some(dialog, |this, dialog| this.child(dialog))
             .when_some(self.render_dirty_panel_close(cx), |root, dialog| root.child(dialog))
             .when_some(self.render_notifications(cx), |this, popover| {

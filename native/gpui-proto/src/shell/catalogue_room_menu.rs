@@ -57,7 +57,11 @@ impl Shell {
             }
             "escape" => {
                 self.catalogue_state.room_menu = None;
-                self.catalogue_state.tree_focus.focus(window, cx);
+                if self.catalogue_scope.is_some() {
+                    self.restore_focus(window, cx);
+                } else {
+                    self.catalogue_state.tree_focus.focus(window, cx);
+                }
             }
             _ => return false,
         }

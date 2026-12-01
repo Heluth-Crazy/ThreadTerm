@@ -330,7 +330,7 @@ impl Shell {
                 .line_height(px(18.))
                 .child(
                     div().size(px(16.)).flex_none().relative().top(px(optical_offset))
-                        .child(crate::icons::tool_icon(glyph, 16., p.muted)),
+                        .child(crate::icons::tool_icon(glyph, 16., p, t.group_fill())),
                 )
                 .child(div().min_w_0().truncate().child(label))
         };

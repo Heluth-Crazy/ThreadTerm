@@ -573,20 +573,9 @@ impl Shell {
             .into_any_element()
     }
 
-    fn tree(&self, window: &Window, cx: &mut Context<Self>) -> (Vec<(Option<String>, AnyElement)>, Option<String>) {
-        let p = self.p;
-        let zh = self.zh;
-        let projects: Vec<_> = self
-            .projects
-            .iter()
-            .filter(|project| {
-                self.catalogue_state
-                    .scope_project
-                    .as_deref()
-                    .is_none_or(|id| id == project.id.as_str())
-            })
-            .cloned()
-            .collect();
+    /// The sidebar and scoped project pages use the same pending-request
+    /// accounting, including unaccepted completed delegation deliveries.
+    pub(super) fn catalogue_pending_requests(&self, cx: &App) -> HashMap<String, usize> {
         let mut pending_requests = HashMap::new();
         let mut seen_requests = HashSet::new();
         let store = self.store.read(cx);
@@ -620,6 +609,24 @@ impl Shell {
                 *pending_requests.entry(session.id.clone()).or_insert(0) += 1;
             }
         }
+        pending_requests
+    }
+
+    fn tree(&self, window: &Window, cx: &mut Context<Self>) -> (Vec<(Option<String>, AnyElement)>, Option<String>) {
+        let p = self.p;
+        let zh = self.zh;
+        let projects: Vec<_> = self
+            .projects
+            .iter()
+            .filter(|project| {
+                self.catalogue_state
+                    .scope_project
+                    .as_deref()
+                    .is_none_or(|id| id == project.id.as_str())
+            })
+            .cloned()
+            .collect();
+        let pending_requests = self.catalogue_pending_requests(cx);
         let tree = sidebar::Tree {
             groups: &self.groups,
             projects: &projects,

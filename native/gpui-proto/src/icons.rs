@@ -7,6 +7,7 @@
 use gpui_kit::{AnyElement, Hsla, IntoElement};
 
 use crate::palette::Palette;
+use threadterm_mac::{ToolCategory, tool_ink};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Duotone {
@@ -33,12 +34,49 @@ pub fn file_type_icon(path: &str, size: f32, palette: &Palette) -> AnyElement {
     threadterm_workbench::icons::file_type_icon(path, size, palette.dark)
 }
 
-pub(crate) fn tool_icon(glyph: &str, size: f32, color: Hsla) -> AnyElement {
+pub(crate) fn tool_icon(glyph: &str, size: f32, palette: Palette, backing: Hsla) -> AnyElement {
+    match ToolCategory::from_glyph(glyph) {
+        Some(category) => tool_icon_with_ink(
+            category.glyph(),
+            size,
+            tool_ink(category, palette.into(), backing),
+        ),
+        None => tool_icon_with_ink(glyph, size, palette.muted),
+    }
+}
+
+pub(crate) fn favicon_first<T, E>(
+    favicon: Option<T>,
+    image: impl FnOnce(T) -> E,
+    fallback: impl FnOnce() -> E,
+) -> E {
+    favicon.map_or_else(fallback, image)
+}
+
+pub(crate) fn tool_icon_with_ink(glyph: &str, size: f32, color: Hsla) -> AnyElement {
     match glyph {
         "globe" => duotone(Duotone::Globe, size, color),
         "file-diff" => duotone(Duotone::Review, size, color),
         "square-menu" => duotone(Duotone::Details, size, color),
-        "square-terminal" => duotone(Duotone::Terminal, size, color),
+        "square-terminal" | "panel-bottom" => duotone(Duotone::Terminal, size, color),
+        "files" => crate::icon("folder-open", size, color).into_any_element(),
         _ => crate::icon(glyph, size, color).into_any_element(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::favicon_first;
+
+    #[test]
+    fn browser_uses_the_favicon_before_building_the_fallback() {
+        assert_eq!(
+            favicon_first(Some("site"), |image| image, || panic!("favicon present")),
+            "site"
+        );
+        assert_eq!(
+            favicon_first(None, |_: &str| panic!("favicon missing"), || "globe"),
+            "globe"
+        );
     }
 }
