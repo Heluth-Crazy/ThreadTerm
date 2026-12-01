@@ -681,6 +681,17 @@ impl Shell {
         cx.notify();
     }
 
+    pub(crate) fn open_archive_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_settings(window, cx);
+        self.show_sidebar_by_user();
+        self.settled_open = true;
+        self.settled_shown = PAGE;
+        self.persist_settled_shelf();
+        self.catalogue_state.tree_scroll.scroll_to_bottom();
+        self.catalogue_state.tree_focus.focus(window, cx);
+        cx.notify();
+    }
+
     /// The 已归档 shelf at the bottom of the sidebar, and the 撤销 notice after archiving.
     pub(super) fn render_settled(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
@@ -694,7 +705,7 @@ impl Shell {
             .flex_none()
             .flex()
             .flex_col()
-            .when(total > 0, |this| {
+            .when(total > 0 || open, |this| {
                 this.child(
                     div()
                         .id("settled-head")
@@ -755,6 +766,11 @@ impl Shell {
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
+                            .when(total == 0, |list| {
+                                list.child(div().ml(px(22.)).text_color(p.muted).child(
+                                    if zh { "没有已归档的会话" } else { "No archived sessions" },
+                                ))
+                            })
                             .children(
                                 rows.iter()
                                     .take(shown)

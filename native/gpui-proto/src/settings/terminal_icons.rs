@@ -171,7 +171,7 @@ impl Dialog {
             )
         }));
         options.push(("upload".into(), tr(zh, "上传图标…", "Upload icon…").into()));
-        let icon_card=card(p).child(labels(tr(zh,"终端图标","Terminal icons"),tr(zh,"终端运行这些程序时显示对应图标。Claude、Codex、Gemini、Kimi、OpenCode、Grok、Pi 已内置图标，无需添加。","A terminal running one of these programs shows its icon. Claude, Codex, Gemini, Kimi, OpenCode, Grok and Pi have built-in icons."),p));
+        let icon_card=card(p).child(labels(tr(zh,"终端图标","Terminal icons"),tr(zh,"用于新终端。运行这些程序时显示对应图标。Claude、Codex、Gemini、Kimi、OpenCode、Grok、Pi 已内置图标，无需添加。","Used for new terminals. A terminal running one of these programs shows its icon. Claude, Codex, Gemini, Kimi, OpenCode, Grok and Pi have built-in icons."),p));
         // The rule rows belong in the card: `indexed_card` wraps it, so wrap only once the rows are in (owner 12-01: the
         // add row hung below the card).
         let mut c = icon_card;

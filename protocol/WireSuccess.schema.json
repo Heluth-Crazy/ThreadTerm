@@ -4422,6 +4422,9 @@
             "enabled"
           ],
           "additionalProperties": false
+        },
+        "worktreePreferences": {
+          "$ref": "#/definitions/WorktreePreferences"
         }
       },
       "required": [
@@ -4492,6 +4495,23 @@
       ],
       "additionalProperties": false,
       "description": "A user's icon: only ever drawn as an <img> data URL (png, svg+xml, webp, jpeg or gif), at most about 64 KB."
+    },
+    "WorktreePreferences": {
+      "type": "object",
+      "properties": {
+        "parentFolder": {
+          "type": "string"
+        },
+        "branchPrefix": {
+          "type": "string"
+        },
+        "startPoint": {
+          "type": "string",
+          "description": "A full remote-tracking ref, e.g. refs/remotes/origin/main."
+        }
+      },
+      "additionalProperties": false,
+      "description": "Defaults owned by the host that runs Git. Omitted members use the existing create-worktree behavior."
     },
     "RequestResult<\"usage.query\">": {
       "$ref": "#/definitions/UsageResult"

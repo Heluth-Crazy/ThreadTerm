@@ -105,6 +105,11 @@ impl SupervisionMonitor {
     fn alert(&self, session_id: &str) -> Option<SupervisionAlert> {
         self.alerts.get(session_id).copied()
     }
+
+    /// Aggregate supervision status for Settings.
+    pub(crate) fn summary(&self) -> (usize, usize) {
+        (self.observations.len(), self.alerts.len())
+    }
 }
 
 #[derive(Debug)]

@@ -18,6 +18,7 @@ pub(crate) mod theme;
 mod tools;
 mod usage;
 pub(crate) mod widgets;
+pub(crate) mod worktrees;
 
 use crate::{
     icon,
@@ -75,6 +76,16 @@ impl From<SettingFieldDef> for SettingField {
             aliases: field.aliases.into(),
         }
     }
+}
+
+const fn indexed_field(
+    tab: &'static str,
+    target: &'static str,
+    cn: &'static str,
+    en: &'static str,
+    aliases: &'static str,
+) -> SettingFieldDef {
+    SettingFieldDef { tab, target, agent: None, cn, en, description_cn: "", description_en: "", aliases }
 }
 
 // User-visible settings fields. Action-only controls point at the card that
@@ -262,24 +273,24 @@ const FIELDS: &[SettingFieldDef] = &[
         aliases: "轻量模式 后台 lightweight background 浮窗",
     },
     SettingFieldDef {
-        tab: "background",
+        tab: "terminal",
         target: "completion-hints",
         agent: None,
         cn: "AI 补全兼容性",
         en: "AI completion compatibility",
         description_cn: "启用终端补全输入兼容启发式",
         description_en: "Enable the terminal completion input compatibility heuristic",
-        aliases: "补全 completion compatibility heuristic 兼容",
+        aliases: "补全 completion compatibility heuristic 兼容 控制 controls",
     },
     SettingFieldDef {
-        tab: "background",
+        tab: "terminal",
         target: "conpty-host",
         agent: None,
         cn: "终端控制台主机",
         en: "Terminal console host",
         description_cn: "选择随附的 OpenConsole 或系统控制台主机",
         description_en: "Choose the bundled OpenConsole or the system console host",
-        aliases: "openconsole conpty 控制台 console host",
+        aliases: "openconsole conpty 控制台 console host 控制 controls",
     },
     SettingFieldDef {
         tab: "agents",
@@ -571,6 +582,24 @@ const FIELDS: &[SettingFieldDef] = &[
         description_en: "Manage, reload or open the installed plugin directory",
         aliases: "插件 plugins",
     },
+    indexed_field("background", "test-notification", "发送测试通知", "Send test notification", "测试通知 notification test toast"),
+    indexed_field("background", "supervision-enabled", "监督", "Supervision", "会话监督 session supervision monitor 警示 warnings"),
+    indexed_field("background", "supervision-minutes", "监督观察范围", "Supervision observation range", "检查范围 检查间隔 observation range supervision minutes"),
+    indexed_field("background", "supervision-threshold", "监督提醒阈值", "Supervision alert threshold", "提醒次数 supervision alert threshold warnings"),
+    indexed_field("terminal", "terminal-typography-link", "终端字体与字号", "Terminal font & size", "终端字太小 terminal font size typography 文字"),
+    indexed_field("agents", "agents-check", "检查智能体", "Check agents", "检查 check refresh 重新检测 provider"),
+    indexed_field("tools", "chatTools.ask", "提问", "Ask", "向用户提问 question ask user"),
+    indexed_field("tools", "chatTools.sessionInfo", "会话信息", "Session info", "上下文 context session information"),
+    indexed_field("tools", "chatTools.feedback", "反馈", "Feedback", "用户反馈 chat feedback"),
+    indexed_field("tools", "chatTools.run", "运行工具", "Run tools", "运行 run terminal command"),
+    indexed_field("tools", "chatTools.delegation", "任务委派", "Task delegation", "委派 子任务 delegation delegate subtask"),
+    indexed_field("tools", "chatTools.autoWake", "子任务结束时通知主智能体", "Notify the main agent when a subtask ends", "自动唤醒 主智能体 subtask notify auto wake"),
+    indexed_field("tools", "generated-ui-switch", "生成式界面", "Generated UI", "交互内容 生成卡片和图表 interactive content generated cards charts"),
+    indexed_field("worktrees", "worktree-parent", "默认父文件夹", "Default parent folder", "工作树 目录 分支目录 worktree directory branch folder parent path"),
+    indexed_field("worktrees", "worktree-prefix", "分支名前缀", "Branch name prefix", "工作树 分支命名 worktree branch naming prefix"),
+    indexed_field("worktrees", "worktree-start", "默认起点", "Default start point", "工作树 远端跟踪分支 worktree remote tracking base branch"),
+    indexed_field("worktrees", "worktree-save", "保存工作树偏好", "Save worktree preferences", "保存工作树设置 save worktree settings"),
+    indexed_field("usage", "settings-archive-shelf", "已归档", "Archived", "已归档的会话 已归档列表 archived sessions archive shelf"),
 ];
 
 fn dynamic_agent_fields(agents: &Value) -> Vec<SettingField> {
@@ -668,7 +697,7 @@ struct Tab {
     /// field finder, so this deliberately includes terms users see in cards.
     aliases: &'static str,
 }
-const TABS: [Tab; 9] = [
+const TABS: [Tab; 10] = [
     Tab {
         id: "appearance",
         en: "Appearance & language",
@@ -715,7 +744,7 @@ const TABS: [Tab; 9] = [
         cn: "终端",
         tint: 0x3a3a3c,
         group: 2,
-        aliases: "终端 terminal shell 图标 icons",
+        aliases: "终端 terminal shell 图标 icons conpty openconsole 补全 completion",
     },
     Tab {
         id: "browser",
@@ -732,6 +761,14 @@ const TABS: [Tab; 9] = [
         tint: 0x0a84ff,
         group: 2,
         aliases: "电脑 computer 手机 phone 网络 network 设备 connection",
+    },
+    Tab {
+        id: "worktrees",
+        en: "Worktrees",
+        cn: "工作树",
+        tint: 0,
+        group: 3,
+        aliases: "工作树 worktrees 分支目录 branch folder",
     },
     Tab {
         id: "usage",
@@ -793,10 +830,13 @@ pub struct Dialog {
     saving: bool,
     revision: i64,
     issue: Option<String>,
+    status: Option<String>,
     detail: Option<String>,
+    agent_check: Option<(Instant, agents::AgentCheck)>,
     confirmation: Option<(String, Value)>,
     draft: Value,
     search_target: Option<String>,
+    search_row_focus: FocusHandle,
     search_flash: Option<Instant>,
     search_index: usize,
     body_scroll: ScrollHandle,
@@ -846,6 +886,7 @@ impl Dialog {
         let subs = vec![
             cx.subscribe(&store, |s, store, e: &StoreEvent, cx| {
                 if let StoreEvent::Runtime(event) = e {
+                    s.agent_check_event(event, cx);
                     if let Some((wb, _)) = &s.tool_git {
                         wb.update(cx, |wb, cx| wb.on_runtime_event(event, cx));
                     }
@@ -867,6 +908,9 @@ impl Dialog {
                         ("tools", "state.changed", Some("plugins")) => s.load("plugin.list", cx),
                         _ => {}
                     }
+                }
+                if matches!(e, StoreEvent::Ready) && s.agent_check.take().is_some() {
+                    cx.notify();
                 }
                 if matches!(e, StoreEvent::Changed) {
                     if s.tab == "agents" {
@@ -911,10 +955,13 @@ impl Dialog {
             saving: false,
             revision,
             issue: None,
+            status: None,
             detail: None,
+            agent_check: None,
             confirmation: None,
             draft: json!({}),
             search_target: None,
+            search_row_focus: cx.focus_handle(),
             search_flash: None,
             search_index: 0,
             body_scroll: ScrollHandle::new(),
@@ -934,6 +981,7 @@ impl Dialog {
         if id != self.tab {
             self.end_colors(cx);
             self.body_scroll.set_offset(Default::default());
+            self.draft["confirmClearBrowser"] = json!(false);
         }
         let id = match id {
             "plugins" => "tools",
@@ -952,6 +1000,7 @@ impl Dialog {
             self.data_page_offset = None;
         }
         self.issue = None;
+        self.status = None;
         self.popup = None;
         self.confirmation = None;
         self.data_poll = (self.tab == "usage").then(|| {
@@ -988,7 +1037,7 @@ impl Dialog {
             );
         }
         for &method in match self.tab {
-            "controls" | "background" | "terminal" => &["terminal.host"][..],
+            "terminal" => &["terminal.host"][..],
             "agents" => &["provider.list"][..],
             "tools" => &["plugin.list"][..],
             "usage" => &[
@@ -1014,10 +1063,13 @@ impl Dialog {
     fn indexed_card(&mut self, target: &str, card: Div) -> Div {
         let anchor = self.scroll_anchor(target);
         let highlighted = self.target_is(target);
+        let selected = self.search_target.as_deref() == Some(target);
         let primary = self.p.primary;
+        let focus = self.search_row_focus.clone();
         div().child(
             card.id(SharedString::from(format!("settings-anchor-{target}")))
                 .anchor_scroll(Some(anchor))
+                .when(selected, |card| card.track_focus(&focus))
                 .when(highlighted, |card| card.border_2().border_color(primary)),
         )
     }
@@ -1057,11 +1109,23 @@ impl Dialog {
         anchor.scroll_to(w, cx);
         let window = w.window_handle();
         let rendered_anchor = anchor.clone();
-        cx.spawn(async move |_, cx| {
+        let target = field.target;
+        cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(16))
                 .await;
-            let _ = window.update(cx, |_, window, cx| rendered_anchor.scroll_to(window, cx));
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |settings, cx| {
+                    if settings.search_target.as_deref() != Some(target.as_str()) {
+                        return;
+                    }
+                    rendered_anchor.scroll_to(window, cx);
+                    let focus = settings.fields.get(&target).map(|field| field.read(cx).focus_handle(cx))
+                        .or_else(|| settings.popup_triggers.get(&target).cloned())
+                        .unwrap_or_else(|| settings.search_row_focus.clone());
+                    focus.focus(window, cx);
+                });
+            });
         })
         .detach();
         cx.spawn(async move |this, cx| {
@@ -1083,6 +1147,23 @@ impl Dialog {
                 .search_flash
                 .is_some_and(|started| started.elapsed() < Duration::from_millis(1400))
     }
+    fn open_terminal_typography(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_field(
+            SettingField {
+                tab: "appearance",
+                target: "terminal-font".into(),
+                agent: None,
+                cn: String::new(),
+                en: String::new(),
+                description_cn: String::new(),
+                description_en: String::new(),
+                aliases: String::new(),
+            },
+            0,
+            w,
+            cx,
+        );
+    }
     fn archive_preferences(&mut self, zh: bool, cx: &mut Context<Self>) -> Div {
         let current = self
             .store
@@ -1093,7 +1174,21 @@ impl Dialog {
             .and_then(Value::as_i64)
             .filter(|days| [0, 3, 7, 14, 30].contains(days))
             .unwrap_or(7);
+        let archive_focus = self.popup_trigger_focus("settings-archive-shelf", cx);
+        let archived = self.indexed_card("settings-archive-shelf",
+            row().child(labels(
+                tr(zh, "已归档", "Archived"),
+                tr(zh, "查看或恢复已归档的会话。", "View or restore archived sessions."),
+                self.p,
+            )).child(button("settings-archive-shelf", tr(zh, "打开", "Open"), self.p)
+                .track_focus(&archive_focus)
+                .on_click(cx.listener(|settings, _, window, cx| {
+                    let _ = settings.shell.update(cx, |shell, cx| shell.open_archive_from_settings(window, cx));
+                }))),
+        );
         let card = card(self.p)
+            .child(archived)
+            .child(divider(self.p))
             .child(row().child(labels(
                 tr(zh, "自动归档", "Automatic archiving"),
                 tr(zh, "会话完成后经过指定天数归档。选择“从不”可关闭。", "Archive completed sessions after the selected number of days. Choose Never to turn it off."),
@@ -1303,6 +1398,7 @@ impl Render for Dialog {
             "background" => self.controls(zh, w, cx),
             "terminal" => self.terminal(zh, w, cx),
             "browser" => self.browser(zh, w, cx),
+            "worktrees" => self.worktree_preferences(zh, w, cx),
             "agents" => self.agents(zh, w, cx),
             "tools" => column()
                 .child(self.tools(zh, w, cx))
@@ -1431,12 +1527,12 @@ impl Render for Dialog {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(name),
                             )
-                            .child(
+                            .when(!description.is_empty(), |result| result.child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(p.muted)
                                     .child(description),
-                            )
+                            ))
                     }))
                 })
                 .when(!field_results.is_empty(), |nav| {
@@ -1449,6 +1545,7 @@ impl Render for Dialog {
                     let id = format!("settings-tab-{}", t.id);
                     let focus_key = id.clone();
                     let tab_focus = self.popup_trigger_focus(&focus_key, cx);
+                    let tint = if t.id == "worktrees" { p.muted } else { rgb(t.tint).into() };
                     div()
                         .id(SharedString::from(id.clone()))
                         .accessibility_id(id)
@@ -1488,23 +1585,27 @@ impl Render for Dialog {
                                 .bg(linear_gradient(
                                     180.,
                                     linear_color_stop(
-                                        rgb(t.tint).blend(white().opacity(0.14).into()),
+                                        tint.blend(white().opacity(0.14).into()),
                                         0.,
                                     ),
-                                    linear_color_stop(rgb(t.tint), 1.),
+                                    linear_color_stop(tint, 1.),
                                 ))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .child(
-                                    svg()
+                                    if t.id == "worktrees" {
+                                        icon("git-branch", 13., white())
+                                    } else {
+                                        svg()
                                         .path(match t.id {
                                             "background" => "settings/controls.svg".into(),
                                             "devices" => "settings/computers.svg".into(),
                                             _ => format!("settings/{}.svg", t.id),
                                         })
                                         .size(px(13.))
-                                        .text_color(white()),
+                                        .text_color(white())
+                                    },
                                 ),
                         )
                         .child(name)
@@ -1691,6 +1792,7 @@ impl Render for Dialog {
                                         focus.focus(w, cx);
                                     }
                                     cx.notify()
+                                } else if s.cancel_browser_clear(w, cx) {
                                 } else if s.tool_git.take().is_some()
                                     || s.confirmation.take().is_some()
                                 {
@@ -1714,7 +1816,7 @@ impl Render for Dialog {
                             if let Some(k) = s.popup.clone().filter(|k| {
                                 matches!(k.as_str(), "showMainWindow" | "floatLastSession")
                             }) {
-                                s.capture_shortcut(&k, &e.keystroke, cx);
+                                s.capture_shortcut(&k, &e.keystroke, w, cx);
                                 cx.stop_propagation();
                                 return;
                             }
@@ -1826,13 +1928,15 @@ impl Render for Dialog {
                                                 .pr(px(39.))
                                                 .pt(px(4.))
                                                 .pb(px(28.))
-                                                .when_some(self.issue.clone(), |d, e| {
+                                                .when_some(self.issue.clone().or_else(|| self.status.clone()), |d, message| {
                                                     d.child(
                                                         div()
                                                             .id("settings-feedback")
-                                                            .role(Role::Alert)
-                                                            .text_color(rgb(0xda4942))
-                                                            .child(e),
+                                                            .accessibility_id("settings-feedback")
+                                                            .role(if self.issue.is_some() { Role::Alert } else { Role::Status })
+                                                            .text_color(if self.issue.is_some() { p.danger } else { p.muted })
+                                                            .aria_label(message.clone())
+                                                            .child(message),
                                                     )
                                                 })
                                                 .child(body),
@@ -1944,6 +2048,22 @@ mod tests {
                 .iter()
                 .all(|field| field.tab != "devices")
         );
+    }
+    #[test]
+    fn worktree_and_moved_terminal_settings_search_both_locales() {
+        for (query, tab, target) in [
+            ("分支目录", "worktrees", "worktree-parent"),
+            ("branch folder", "worktrees", "worktree-parent"),
+            ("分支名前缀", "worktrees", "worktree-prefix"),
+            ("remote tracking base", "worktrees", "worktree-start"),
+            ("OpenConsole", "terminal", "conpty-host"),
+            ("AI 补全兼容性", "terminal", "completion-hints"),
+            ("已归档", "usage", "settings-archive-shelf"),
+            ("supervision observation range", "background", "supervision-minutes"),
+        ] {
+            assert!(matching_fields(query, &json!([]), false, true)
+                .iter().any(|field| field.tab == tab && field.target == target), "{query}");
+        }
     }
     #[test]
     fn usage_controls_route_to_the_usage_subpage() {

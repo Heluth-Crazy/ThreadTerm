@@ -2,6 +2,27 @@ use super::*;
 
 /// The agent rows' action buttons share this width (安装说明 is the longest label).
 const AGENT_ACTION_WIDTH: f32 = 76.;
+const AGENT_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Default)]
+pub(super) struct AgentCheck {
+    requested: Option<u64>,
+    completed: Option<(u64, bool)>,
+}
+
+impl AgentCheck {
+    fn record(&mut self, generation: u64, failed: bool) {
+        if self.completed.is_none_or(|(latest, _)| generation >= latest) {
+            self.completed = Some((generation, failed));
+        }
+    }
+
+    fn outcome(&self) -> Option<bool> {
+        let requested = self.requested?;
+        self.completed
+            .and_then(|(generation, failed)| (generation >= requested).then_some(failed))
+    }
+}
 
 const DEFAULT_MODELS_FILE: &str = "agent-default-models.json";
 const DEFAULT_MODELS_LOCK: &str = "agent-default-models.lock";
@@ -205,6 +226,69 @@ fn display_arguments(agent: &Value) -> String {
     "—".into()
 }
 impl Dialog {
+    fn check_agents(&mut self, cx: &mut Context<Self>) {
+        if self.agent_check.is_some() {
+            return;
+        }
+        let attempt = Instant::now();
+        self.agent_check = Some((attempt, AgentCheck::default()));
+        self.issue = None;
+        let request = self.store.read(cx).request("provider.refresh", json!({}));
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |s, cx| {
+                let Some((_, check)) = s.agent_check.as_mut().filter(|(started, _)| *started == attempt) else {
+                    return;
+                };
+                match result {
+                    Ok(reply) => {
+                        check.requested = reply["refreshId"].as_u64().filter(|id| *id > 0);
+                        if check.requested.is_none() {
+                            s.finish_agent_check(true, cx);
+                        } else if let Some(failed) = check.outcome() {
+                            s.finish_agent_check(failed, cx);
+                        }
+                    }
+                    Err(error) => {
+                        s.agent_check = None;
+                        s.issue = Some(error.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        }).detach();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AGENT_CHECK_TIMEOUT).await;
+            let _ = this.update(cx, |s, cx| {
+                if s.agent_check.as_ref().is_some_and(|(started, _)| *started == attempt) {
+                    s.finish_agent_check(true, cx);
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    pub(super) fn agent_check_event(&mut self, event: &threadterm_client::protocol::RuntimeEvent, cx: &mut Context<Self>) {
+        if event.event != "state.changed" || event.data["kind"] != "providers" {
+            return;
+        }
+        let Some((_, check)) = self.agent_check.as_mut() else { return; };
+        if let Some(generation) = event.data["generation"].as_u64() {
+            check.record(generation, event.data["outcome"] == "failed");
+        }
+        if let Some(failed) = check.outcome() {
+            self.finish_agent_check(failed, cx);
+        }
+    }
+
+    fn finish_agent_check(&mut self, failed: bool, cx: &mut Context<Self>) {
+        self.agent_check = None;
+        if failed && self.tab == "agents" {
+            self.issue = Some(tr(self.store.read(cx).zh(), "未能更新智能体状态。", "Could not update agent status.").into());
+        }
+        cx.notify();
+    }
+
     // ux-w3: use the same provider-supplied sign-in command as the Agents page.
     pub(crate) fn sign_in_to_chat_agent(&mut self, provider: String, cx: &mut Context<Self>) {
         self.run(
@@ -467,26 +551,26 @@ impl Dialog {
                 format!("{missing} not installed")
             })
         }
-        let mut rows =
-            card(p).gap_0().child(
-                row()
-                    .mb(px(12.))
-                    .child(labels(tr(zh, "智能体", "Agents"), summary.join(" · "), p))
-                    .child(button("agents-check", tr(zh, "检查", "Check"), p).on_click(
-                        cx.listener(|s, _, _, cx| {
-                            s.run(
-                                "provider.refresh",
-                                json!({}),
-                                "agents-check",
-                                |s, _, cx| {
-                                    s.load("provider.list", cx);
-                                    s.store.update(cx, |s, cx| s.reload(false, cx));
-                                },
-                                cx,
-                            )
-                        }),
-                    )),
-            );
+        let checking = self.agent_check.is_some();
+        let check_label = if checking {
+            tr(zh, "检查中", "Checking")
+        } else {
+            tr(zh, "检查", "Check")
+        };
+        let check_button = button("agents-check", check_label, p)
+            .track_focus(&self.popup_trigger_focus("agents-check", cx))
+            .when(checking, |button| {
+                button.opacity(0.55).cursor_default().tab_stop(false)
+            })
+            .when(!checking, |button| {
+                button.on_click(cx.listener(|s, _, _, cx| s.check_agents(cx)))
+            });
+        let mut rows = card(p).gap_0().child(
+            row()
+                .mb(px(12.))
+                .child(hint(summary.join(" · "), p))
+                .child(check_button),
+        );
         for agent in agents {
             let id = string(agent, "id");
             let name = string(agent, "name");
@@ -852,7 +936,7 @@ impl Dialog {
                         .child(button("agent-confirm-run",tr(zh,"运行","Run"),p).on_click(cx.listener(move|s,_,_,cx|s.agent_command(a.clone(),&kind,cx))))));
             }
         }
-        column().child(rows)
+        column().child(self.indexed_card("agents-check", rows))
     }
 
     fn agent_settings_page(
@@ -1132,7 +1216,8 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::{
-        default_model, display_arguments, json, model_choices, persist_default_model, run_settled,
+        AgentCheck, default_model, display_arguments, json, model_choices, persist_default_model,
+        run_settled,
     };
     #[test]
     fn failed_updates_remain_actionable_and_installs_follow_detection() {
@@ -1223,5 +1308,21 @@ mod tests {
             display_arguments(&json!({"signIn":{"display":"login"}})),
             "—"
         );
+    }
+    #[test]
+    fn provider_check_waits_for_its_generation_and_handles_early_events() {
+        let mut check = AgentCheck::default();
+        check.record(9, true);
+        check.record(8, false);
+        assert_eq!(check.outcome(), None);
+        check.requested = Some(10);
+        assert_eq!(check.outcome(), None);
+        check.record(11, false);
+        assert_eq!(check.outcome(), Some(false));
+
+        let mut early = AgentCheck::default();
+        early.record(9, true);
+        early.requested = Some(9);
+        assert_eq!(early.outcome(), Some(true));
     }
 }

@@ -233,7 +233,7 @@ mod imp {
         }
 
         /// A notification (`title`, `body`); clicking it reports `session`.
-        pub fn notify(&self, title: &str, body: &str, silent: bool, session: Option<String>) {
+        pub fn notify(&self, title: &str, body: &str, silent: bool, session: Option<String>) -> bool {
             if let Ok(mut last) = LAST_NOTICE.lock() {
                 *last = session;
             }
@@ -246,7 +246,7 @@ mod imp {
                 copy_into(&mut data.szInfoTitle, title);
                 copy_into(&mut data.szInfo, body);
                 data.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME | if silent { NIIF_NOSOUND } else { 0 };
-                Shell_NotifyIconW(NIM_MODIFY, &data);
+                Shell_NotifyIconW(NIM_MODIFY, &data) != 0
             }
         }
 
