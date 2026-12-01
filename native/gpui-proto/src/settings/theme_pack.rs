@@ -492,6 +492,14 @@ fn preview_value(pack: &ParsedPack, existing: &Map<String, Value>) -> Value {
     })
 }
 
+fn dismiss_export(draft: &mut Value) -> bool {
+    if draft["themePackExportOpen"] != true {
+        return false;
+    }
+    draft["themePackExportOpen"] = json!(false);
+    true
+}
+
 impl Dialog {
     fn begin_theme_pack_import(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let note = cx.new(|cx| TextareaState::new(w, cx).auto_grow(4, 10));
@@ -529,11 +537,20 @@ impl Dialog {
 
     pub(super) fn close_theme_pack(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.notes.remove("theme-pack-json").is_none() {
-            return false;
+            return self.close_theme_pack_export(w, cx);
         }
         self.draft["themePackPreview"] = Value::Null;
         self.popup_trigger_focus("theme-pack-import", cx)
             .focus(w, cx);
+        cx.notify();
+        true
+    }
+
+    fn close_theme_pack_export(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !dismiss_export(&mut self.draft) {
+            return false;
+        }
+        self.popup_trigger_focus("theme-pack-export", cx).focus(w, cx);
         cx.notify();
         true
     }
@@ -842,6 +859,7 @@ impl Dialog {
         let p = self.p;
         let t: mac::Tokens = p.into();
         let import_focus = self.popup_trigger_focus("theme-pack-import", cx);
+        let export_focus = self.popup_trigger_focus("theme-pack-export", cx);
         let themes = self
             .store
             .read(cx)
@@ -885,6 +903,7 @@ impl Dialog {
         ).child(
             mac::button("theme-pack-export", tr(zh, "导出…", "Export…"), t, mac::ButtonKind::Default)
                 .min_w(px(76.))
+                .track_focus(&export_focus)
                 .when(themes.is_empty(), |button| button.opacity(0.45).tab_stop(false))
                 .aria_expanded(export_open)
                 .when(!themes.is_empty(), |button| button.on_click(cx.listener(move |s, _, _, cx| {
@@ -971,9 +990,8 @@ impl Dialog {
                     .pb(px(12.))
                     .child(
                         mac::button("theme-pack-export-cancel", tr(zh, "取消", "Cancel"), t, mac::ButtonKind::Ghost)
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.draft["themePackExportOpen"] = json!(false);
-                                cx.notify();
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                s.close_theme_pack_export(w, cx);
                             })),
                     )
                     .child(
@@ -1162,12 +1180,21 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::{
-        backgrounds, build_export, cleanup_imported, legacy_default, parse_pack, plan_import, theme,
+        backgrounds, build_export, cleanup_imported, dismiss_export, legacy_default, parse_pack,
+        plan_import, theme,
     };
     use base64::Engine as _;
     use serde_json::{Map, Value, json};
     use sha2::{Digest as _, Sha256};
     use std::collections::{BTreeSet, HashSet};
+
+    #[test]
+    fn export_dismissal_consumes_only_an_open_export() {
+        let mut draft = json!({"themePackExportOpen": true, "themePackIncludeImages": true});
+        assert!(dismiss_export(&mut draft));
+        assert!(!dismiss_export(&mut draft));
+        assert_eq!(draft["themePackIncludeImages"], true);
+    }
 
     fn color(digit: char) -> String {
         format!("#{}", digit.to_string().repeat(6))
