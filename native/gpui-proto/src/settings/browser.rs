@@ -67,9 +67,21 @@ impl Dialog {
                     ),
                     p,
                 ))
-                .child(div().w(px(85.)).child(
-                    Input::new(&self.fields["unload-minutes"]).accessibility_id("unload-minutes"),
-                )),
+                // The number carries its unit, so "10" is not left to guess.
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div().w(px(64.)).child(
+                                Input::new(&self.fields["unload-minutes"])
+                                    .accessibility_id("unload-minutes"),
+                            ),
+                        )
+                        .child(hint(tr(zh, "分钟", "min"), p)),
+                ),
         );
         behavior = behavior
             .child(mac::inset_separator(p.into()))

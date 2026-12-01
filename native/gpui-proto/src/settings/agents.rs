@@ -1,5 +1,8 @@
 use super::*;
 
+/// The agent rows' action buttons share this width (安装说明 is the longest label).
+const AGENT_ACTION_WIDTH: f32 = 76.;
+
 const DEFAULT_MODELS_FILE: &str = "agent-default-models.json";
 const DEFAULT_MODELS_LOCK: &str = "agent-default-models.lock";
 static DEFAULT_MODELS_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -560,6 +563,8 @@ impl Dialog {
                                         div()
                                             .truncate()
                                             .text_size(px(13.))
+                                            // A truncated name clips to its line: room for p and y.
+                                            .line_height(px(20.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(name.to_owned()),
                                     )
@@ -568,6 +573,7 @@ impl Dialog {
                                             div()
                                                 .truncate()
                                                 .text_size(px(11.))
+                                                .line_height(px(16.))
                                                 .text_color(p.muted)
                                                 .child(string(agent, "version").to_owned()),
                                         )
@@ -615,6 +621,8 @@ impl Dialog {
                         },
                         p,
                     )
+                    // One width for every row action, so the status before it lines up down the list.
+                    .min_w(px(AGENT_ACTION_WIDTH))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if kind == "signIn" {
                             s.agent_command(a.clone(), kind, cx)
@@ -636,6 +644,7 @@ impl Dialog {
                         tr(zh, "安装说明", "How to install"),
                         p,
                     )
+                    .min_w(px(AGENT_ACTION_WIDTH))
                     .on_click(move |_, _, cx| cx.open_url(&url)),
                 )
             }
@@ -647,6 +656,7 @@ impl Dialog {
                         tr(zh, "查看输出", "View output"),
                         p,
                     )
+                    .min_w(px(AGENT_ACTION_WIDTH))
                     .on_click(cx.listener(move |s, _, _, cx| s.present_session(run.clone(), cx))),
                 );
             }
@@ -655,7 +665,7 @@ impl Dialog {
                 if agent[&retry].is_object() {
                     let agent = agent.clone();
                     line = line.child(
-                        button(format!("agent-retry-{id}"), tr(zh, "重试", "Retry"), p).on_click(
+                        button(format!("agent-retry-{id}"), tr(zh, "重试", "Retry"), p).min_w(px(AGENT_ACTION_WIDTH)).on_click(
                             cx.listener(move |s, _, _, cx| {
                                 s.confirmation = Some((retry.clone(), agent.clone()));
                                 cx.notify()

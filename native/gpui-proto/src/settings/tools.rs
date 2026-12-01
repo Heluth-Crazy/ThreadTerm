@@ -246,7 +246,7 @@ impl Dialog {
         ));
         for (id, cn, en, hcn, hen) in TOOLS {
             if id != "ask" {
-                chat = chat.child(mac::inset_separator(p.into()));
+                chat = chat.child(divider(p));
             }
             let key = format!("chatTools.{id}");
             let on = settings.extra.get(&key).and_then(Value::as_bool) != Some(false);
@@ -276,7 +276,7 @@ impl Dialog {
             .and_then(Value::as_bool)
             == Some(true);
         let generated_name = tr(zh, "生成式界面", "Generated UI");
-        chat = chat.child(mac::inset_separator(p.into())).child(
+        chat = chat.child(divider(p)).child(
             row()
                 .min_h(px(42.))
                 .child(labels(

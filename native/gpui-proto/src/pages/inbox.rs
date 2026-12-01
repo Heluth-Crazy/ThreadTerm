@@ -1356,7 +1356,7 @@ impl Render for InboxPage {
                 root.child(self.rules_dialog(zh, cx))
             })
             .when_some(self.send_back.clone(), |root, child| {
-                root.child(self.send_back_dialog(child, zh, cx))
+                root.child(self.send_back_dialog(child, zh, window, cx))
             })
             .when_some(self.notice_detail.clone(), |root, item| {
                 root.child(self.notice_record_dialog(item, zh, cx))
@@ -2841,7 +2841,18 @@ impl InboxPage {
             })
     }
 
-    fn send_back_dialog(&self, child: Session, zh: bool, cx: &mut Context<Self>) -> Deferred {
+    fn send_back_dialog(
+        &self,
+        child: Session,
+        zh: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Deferred {
+        let note_focused = self
+            .send_back_note
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
         let p = self.p;
         let tokens: mac::Tokens = p.into();
         let note = self.send_back_note.read(cx).value().trim().to_owned();
@@ -2885,6 +2896,7 @@ impl InboxPage {
                         .child(
                                     mac::field(tokens)
                                 .h(px(70.))
+                                .when(note_focused, |field| mac::focus_ring(field, tokens))
                                 .child(
                                     Input::new(&self.send_back_note)
                                         .appearance(false)

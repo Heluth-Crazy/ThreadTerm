@@ -171,8 +171,10 @@ impl Dialog {
             )
         }));
         options.push(("upload".into(), tr(zh, "上传图标…", "Upload icon…").into()));
-        let icon_card=card(p).child(labels(tr(zh,"终端图标","Terminal icons"),tr(zh,"终端运行这些程序时显示对应图标。Claude、Codex、Gemini、Kimi、OpenCode、Grok 和 Pi 无需规则。","A terminal running one of these programs shows its icon. Claude, Codex, Gemini, Kimi, OpenCode, Grok and Pi need no rule."),p));
-        let mut c = self.indexed_card("terminal-icons", icon_card);
+        let icon_card=card(p).child(labels(tr(zh,"终端图标","Terminal icons"),tr(zh,"终端运行这些程序时显示对应图标。Claude、Codex、Gemini、Kimi、OpenCode、Grok、Pi 已内置图标，无需添加。","A terminal running one of these programs shows its icon. Claude, Codex, Gemini, Kimi, OpenCode, Grok and Pi have built-in icons."),p));
+        // The rule rows belong in the card: `indexed_card` wraps it, so wrap only once the rows are in (owner 12-01: the
+        // add row hung below the card).
+        let mut c = icon_card;
         for rule in items(&saved["rules"]).chain(std::iter::once(&Value::Null)) {
             let id = string(rule, "id").to_owned();
             let new = rule.is_null();
@@ -185,6 +187,17 @@ impl Dialog {
             .to_owned();
             let first = !self.fields.contains_key(&input_id);
             let input = self.field(&input_id, string(rule, "match"), w, cx);
+            if new && first {
+                input.update(cx, |field, cx| {
+                    field.set_placeholder(
+                        tr(zh, "程序名，例如 mytool", "Program name, e.g. mytool"),
+                        w,
+                        cx,
+                    )
+                });
+            }
+            // A new rule cannot be added empty: the button says so instead of ignoring the click.
+            let empty = new && input.read(cx).value().trim().is_empty();
             if !new && first {
                 let id = id.clone();
                 self._subscriptions.push(cx.subscribe_in(
@@ -227,7 +240,7 @@ impl Dialog {
                     .child(
                         threadterm_mac::edge_fill(
                             div()
-                                .size(px(28.))
+                                .size(px(threadterm_mac::BUTTON_HEIGHT))
                                 .bg(p.soft)
                                 .border_1()
                                 .border_color(p.border)
@@ -241,10 +254,22 @@ impl Dialog {
                             .child(mark(&choice, 18., p, &self.store.read(cx).settings)),
                     )
                     .child(
+                        // One height across the rule row (mark, field, select, button): the select and the
+                        // button are push buttons, so the field takes their height.
                         mac::field(p.into())
+                            .h(px(threadterm_mac::BUTTON_HEIGHT))
+                            .when(input.read(cx).focus_handle(cx).is_focused(w), |field| {
+                                mac::focus_ring(field, p.into())
+                            })
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&input).accessibility_id(input_id.clone())),
+                            // The field draws the border and the focus ring; the input draws neither (owner 12-01: a
+                            // second border and ring showed inside the field).
+                            .child(
+                                Input::new(&input)
+                                    .appearance(false)
+                                    .accessibility_id(input_id.clone()),
+                            ),
                     )
                     .child(self.select(
                         format!("icon-choice-{id}"),
@@ -263,6 +288,7 @@ impl Dialog {
                             },
                             p,
                         )
+                        .when(empty, |button| button.opacity(0.45).cursor_default())
                         .on_click(cx.listener(move |s, _, w, cx| {
                             let mut v = s.icons(cx);
                             if new {
@@ -311,6 +337,6 @@ impl Dialog {
                     ),
             );
         }
-        c
+        self.indexed_card("terminal-icons", c)
     }
 }

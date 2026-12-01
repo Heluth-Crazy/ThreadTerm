@@ -102,6 +102,23 @@ impl Tokens {
         fill
     }
 
+    /// A fill under `on_accent` text, such as a selected navigation row: the accent, darkened (lightened under dark
+    /// ink) in small steps until the text reads at 4.5:1. The stock blues carry white at only 4.0:1 (light) and
+    /// 3.7:1 (dark).
+    pub fn accent_fill(self) -> Hsla {
+        let ink = luminance(self.on_accent);
+        let toward = if ink > 0.5 { black() } else { white() };
+        let mut fill = self.accent.alpha(1.);
+        for _ in 0..60 {
+            let value = luminance(fill);
+            if (ink.max(value) + 0.05) / (ink.min(value) + 0.05) >= 4.5 {
+                break;
+            }
+            fill = fill.blend(toward.opacity(0.04));
+        }
+        fill
+    }
+
     pub fn group_fill(self) -> Hsla {
         if self.dark && self.raised == Self::neutral(true).raised {
             rgb(0x262628).into()
@@ -177,5 +194,23 @@ pub(crate) fn shadow(y: f32, blur: f32, spread: f32, color: Hsla) -> BoxShadow {
         blur_radius: px(blur),
         spread_radius: px(spread),
         inset: false,
+    }
+}
+
+#[cfg(test)]
+mod accent_tests {
+    use super::{Tokens, luminance};
+
+    #[test]
+    fn accent_fill_carries_its_ink_at_four_and_a_half_to_one() {
+        for dark in [false, true] {
+            let t = Tokens::neutral(dark);
+            let (ink, fill) = (luminance(t.on_accent), luminance(t.accent_fill()));
+            let ratio = (ink.max(fill) + 0.05) / (ink.min(fill) + 0.05);
+            assert!(ratio >= 4.5, "dark={dark}: {ratio}");
+            // The plain accent falls short, so the fill must have moved.
+            let plain = luminance(t.accent);
+            assert!((ink.max(plain) + 0.05) / (ink.min(plain) + 0.05) < 4.5);
+        }
     }
 }

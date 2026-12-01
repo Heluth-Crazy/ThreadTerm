@@ -17,27 +17,26 @@ impl Dialog {
         }
         column()
             .child(
-                card(self.p)
-                    .gap(px(6.))
-                    .child(
-                        row()
-                            .child(tr(zh, "默认 Shell", "Default shell"))
-                            .child(self.select(
-                                "default-shell",
-                                shells,
-                                current,
-                                |s, v, _, cx| s.patch(json!({"defaultShell":v}), cx),
-                                cx,
-                            )),
-                    )
-                    .child(hint(
-                        tr(
-                            zh,
-                            "用于新建 Shell 终端。已有终端保留原来的 Shell。",
-                            "Used for new Shell terminals. Existing terminals keep their shell.",
-                        ),
-                        self.p,
-                    ))
+                // Title and description beside the control, as every other single-setting card.
+                card(self.p).child(
+                    row()
+                        .child(labels(
+                            tr(zh, "默认 Shell", "Default shell"),
+                            tr(
+                                zh,
+                                "用于新建 Shell 终端。已有终端保留原来的 Shell。",
+                                "Used for new Shell terminals. Existing terminals keep their shell.",
+                            ),
+                            self.p,
+                        ))
+                        .child(self.select(
+                            "default-shell",
+                            shells,
+                            current,
+                            |s, v, _, cx| s.patch(json!({"defaultShell":v}), cx),
+                            cx,
+                        )),
+                )
                     .when(current == "pwsh" && available == Some(false), |d| {
                         d.child(hint(
                             tr(

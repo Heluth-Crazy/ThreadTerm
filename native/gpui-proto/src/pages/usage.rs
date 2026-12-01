@@ -2260,6 +2260,7 @@ impl UsagePage {
             mac::group_row()
                 .min_h(px(28.))
                 .px_0()
+                .py_0()
                 .child(
                     div()
                         .flex_none()
@@ -2930,7 +2931,15 @@ impl Render for UsagePage {
                 .gap(px(8.))
                 .child(
                     div().w(px(126.)).child(
-                        mac::field(p.into()).child(
+                        mac::field(p.into())
+                            .when(
+                                self.custom_from
+                                    .read(cx)
+                                    .focus_handle(cx)
+                                    .is_focused(window),
+                                |field| mac::focus_ring(field, p.into()),
+                            )
+                            .child(
                             Input::new(&self.custom_from)
                                 .accessibility_id("usage-custom-from")
                                 .appearance(false)
@@ -2941,7 +2950,12 @@ impl Render for UsagePage {
                 .child(div().text_color(p.muted).child("–"))
                 .child(
                     div().w(px(126.)).child(
-                        mac::field(p.into()).child(
+                        mac::field(p.into())
+                            .when(
+                                self.custom_to.read(cx).focus_handle(cx).is_focused(window),
+                                |field| mac::focus_ring(field, p.into()),
+                            )
+                            .child(
                             Input::new(&self.custom_to)
                                 .accessibility_id("usage-custom-to")
                                 .appearance(false)

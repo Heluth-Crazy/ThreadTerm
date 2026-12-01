@@ -1273,7 +1273,11 @@ impl Render for Dialog {
         } else {
             tr(zh, "本机", "This computer")
         };
-        let machine_context = format!("{scope_label} · {computer_name}");
+        let machine_context = if computer_name == scope_label {
+            scope_label.to_owned()
+        } else {
+            format!("{scope_label} · {computer_name}")
+        };
         let query = self.search.read(cx).value();
         let field_results =
             matching_fields(&query, self.resource("provider.list"), peer, cfg!(windows));
@@ -1317,7 +1321,7 @@ impl Render for Dialog {
                                     .id("settings-usage-open")
                                     .accessibility_id("settings-usage-open")
                                     .role(Role::Button)
-                                    .aria_label(tr(zh, "用量", "Usage"))
+                                    .aria_label(tr(zh, "用量设置", "Usage settings"))
                                     .focusable()
                                     .tab_stop(true)
                                     .cursor_pointer()
@@ -1328,8 +1332,10 @@ impl Render for Dialog {
                                     .on_click(cx.listener(|settings, _, _, cx| {
                                         settings.open_usage_page(cx)
                                     }))
+                                    // The two rows go to different places: this one opens a Settings page, the next
+                                    // closes Settings for the statistics page (owner 12-01 detail pass).
                                     .child(labels(
-                                        tr(zh, "用量", "Usage"),
+                                        tr(zh, "用量设置", "Usage settings"),
                                         tr(
                                             zh,
                                             "提供商历史、周汇总和模型单价",
@@ -1345,7 +1351,7 @@ impl Render for Dialog {
                                     .id("settings-usage-statistics")
                                     .accessibility_id("settings-usage-statistics")
                                     .role(Role::Button)
-                                    .aria_label(tr(zh, "查看用量统计", "View usage statistics"))
+                                    .aria_label(tr(zh, "打开用量统计", "Open usage statistics"))
                                     .focusable()
                                     .tab_stop(true)
                                     .cursor_pointer()
@@ -1362,10 +1368,10 @@ impl Render for Dialog {
                                     .child(icon("chart-column", 15., p.muted))
                                     .child(div().flex_1().min_w_0().child(tr(
                                         zh,
-                                        "查看用量统计",
-                                        "View usage statistics",
+                                        "打开用量统计",
+                                        "Open usage statistics",
                                     )))
-                                    .child(icon("chevron-right", 15., p.muted)),
+                                    .child(icon("arrow-up-right", 15., p.muted)),
                             ),
                     )
                     .child(self.archive_preferences(zh, cx))
@@ -1434,7 +1440,7 @@ impl Render for Dialog {
                     }))
                 })
                 .when(!field_results.is_empty(), |nav| {
-                    nav.child(div().h(px(1.)).bg(p.border).my(px(7.)))
+                    nav.child(div().h(px(1.)).bg(mac_tokens.hairline()).my(px(7.)))
                 })
                 .children(tabs.iter().enumerate().map(|(i, t)| {
                     let t = *t;
@@ -1461,7 +1467,9 @@ impl Render for Dialog {
                         .focusable()
                         .focus_visible(move |row| mac::focus_ring(row, mac_tokens))
                         .cursor_pointer()
-                        .when(active, |v| v.bg(p.primary).text_color(p.on_accent))
+                        .when(active, |v| {
+                            v.bg(mac_tokens.accent_fill()).text_color(p.on_accent)
+                        })
                         .when(!active, |v| v.hover(move |s| s.bg(p.fill_hover)))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.popup_trigger_focus(&focus_key, cx).focus(w, cx);
@@ -1578,15 +1586,18 @@ impl Render for Dialog {
                         .text_color(p.muted)
                         .child(div().flex_none().child(icon("monitor", 13., p.muted)))
                         .child(div().flex_none().child(scope_label))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .line_height(px(15.))
-                                .text_color(p.text)
-                                .truncate()
-                                .child(computer_name),
-                        ),
+                        // The local machine is often named 本机 itself: say it once (owner 12-01: 「本机 本机」).
+                        .when(computer_name != scope_label, |context| {
+                            context.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .line_height(px(15.))
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(computer_name),
+                            )
+                        }),
                 )
                 .child(nav),
             mac::radius::WINDOW,
@@ -1783,7 +1794,8 @@ impl Render for Dialog {
                                     div()
                                         .h(px(46.))
                                         .flex_none()
-                                        .pl(px(18.))
+                                        // The title starts where the cards do (the body's 28 px).
+                                        .pl(px(28.))
                                         .flex()
                                         .items_center()
                                         .justify_between()

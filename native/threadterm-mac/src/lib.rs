@@ -512,19 +512,23 @@ pub fn group(t: Tokens) -> Div {
         .border_color(t.hairline())
         .text_color(t.text)
 }
+/// A row of a `group`: 16 px sides like a settings card, so both line up, and 10 px above and below, so a title with a
+/// wrapped description never touches the group's edge (a one-line row keeps its 42 px).
 pub fn group_row() -> Div {
     div()
         .flex_none()
         .flex()
         .min_w_0()
         .min_h(px(42.))
-        .px(px(12.))
+        .px(px(16.))
+        .py(px(10.))
         .gap(px(12.))
         .items_center()
         .justify_between()
 }
+/// The hairline between `group_row`s, starting at their text.
 pub fn inset_separator(t: Tokens) -> Div {
-    div().flex_none().h(px(1.)).mx(px(12.)).bg(t.hairline())
+    div().flex_none().h(px(1.)).mx(px(16.)).bg(t.hairline())
 }
 pub fn tooltip(t: Tokens) -> Div {
     elevated(div(), Elevation::Tooltip, t)

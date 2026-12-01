@@ -1,6 +1,6 @@
 use super::*;
 use crate::pages::{labels, row, section};
-use crate::settings::widgets::{card as settings_card, toggle};
+use crate::settings::widgets::{card as settings_card, divider, toggle};
 fn card(p: Palette) -> Div { settings_card(p).gap(px(8.)) }
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -72,7 +72,8 @@ impl Render for Computers {
         let ready = !self.busy && !self.status.is_null();
         let tailscale = self.status["tailscaleOnly"] == true;
         let across = self.status["irohEnabled"] == true && !tailscale;
-        let block = || div().flex_none().flex().flex_col().gap(px(8.)).p(px(14.));
+        // Blocks sit inside cards, which give the padding (a padding here indented them 14 px past the rows).
+        let block = || div().flex_none().flex().flex_col().gap(px(8.));
         let hint = |s: &str| {
             div()
                 .text_size(px(12.))
@@ -134,7 +135,7 @@ impl Render for Computers {
                             "enabled": !across, "relayUrl": s.status["irohRelayUrl"], "operationId": operation_id()
                         }), cx);
                     }))));
-            let mut network = card(p).child(policy).child(cross_network);
+            let mut network = card(p).child(policy).child(divider(p)).child(cross_network);
             if across {
                 let save = button("save-relay", t("Save relay", "保存中继"), p)
                     .on_click(cx.listener(|s, _, _, cx| {
@@ -193,7 +194,7 @@ impl Render for Computers {
             ));
             let offer_hint = t(
                 "A paired computer can use this PC as you. Share the offer only with a computer you trust.",
-                "已配对电脑可以以你的身份使用本机的全部功能。请仅向你信任的电脑分享配对信息。",
+                "配对的电脑可以用你的身份使用本机全部功能，请只与可信的电脑分享。",
             );
             let create = button("create-offer", t("Create pairing offer", "创建配对信息"), p)
                 .on_click(cx.listener(|s, _, _, cx| s.create_offer(cx)));
@@ -205,7 +206,7 @@ impl Render for Computers {
             if let Some(o) = &self.offer {
                 let active = o.expires > chrono::Local::now();
                 let text = o.payload.clone();
-                host = host.child(
+                host = host.child(divider(p)).child(
                     row(p)
                         .when(active, |r| r.child(img(o.qr.clone()).size(px(172.))))
                         .child(
@@ -233,6 +234,7 @@ impl Render for Computers {
                                         div()
                                             .truncate()
                                             .text_size(px(11.))
+                                            .line_height(px(16.))
                                             .text_color(p.muted)
                                             .child(text.clone()),
                                     )
@@ -257,38 +259,41 @@ impl Render for Computers {
                     continue;
                 };
                 let revoked = !d["revokedAt"].is_null();
+                // A readable local time, not the stored RFC 3339 string.
+                let seen = d["lastSeenAt"].as_str().map(|at| {
+                    chrono::DateTime::parse_from_rfc3339(at)
+                        .map(|at| {
+                            at.with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|_| at.to_owned())
+                });
                 let detail = format!(
                     "{} · {}",
                     t("Last used", "上次访问"),
-                    d["lastSeenAt"].as_str().unwrap_or(t("Never", "尚未使用"))
+                    seen.as_deref().unwrap_or(t("Never", "尚未使用"))
                 );
-                host = host.child(
+                host = host.child(divider(p)).child(
                     row(p)
                         .child(labels(
                             d["name"].as_str().unwrap_or_default(),
                             Some(&detail),
                             p,
                         ))
-                        .child(
-                            button(
-                                format!("revoke-{id}"),
-                                if revoked {
-                                    t("Removed", "已移除")
-                                } else {
-                                    t("Remove", "移除")
-                                },
-                                p,
-                            )
-                            .when(!revoked, |b| {
-                                b.on_click(cx.listener(move |s, _, _, cx| {
+                        // A removed device states it; only a live one offers the action.
+                        .when(revoked, |r| r.child(hint(t("Removed", "已移除"))))
+                        .when(!revoked, |r| {
+                            r.child(button(format!("revoke-{id}"), t("Remove", "移除"), p).on_click(
+                                cx.listener(move |s, _, _, cx| {
                                     s.command(
                                         "device.revoke",
                                         json!({"deviceId":id,"operationId":operation_id()}),
                                         cx,
                                     );
-                                }))
-                            }),
-                        ),
+                                }),
+                            ))
+                        }),
                 );
             }
             content = content
@@ -352,7 +357,7 @@ impl Render for Computers {
                     .watches
                     .get(&id)
                     .map(|w| state(&w.store.read(cx).link, zh));
-                computers = computers.child(
+                computers = computers.child(divider(p)).child(
                     row(p)
                         .child(div().rounded_full().size(px(9.)).bg(m.tint()))
                         .child(labels(&m.name, label, p))

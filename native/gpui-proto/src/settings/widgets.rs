@@ -4,16 +4,20 @@ use threadterm_mac as mac;
 pub(super) fn column() -> Div {
     div().flex().flex_col().gap(px(12.)).min_w_0()
 }
+/// A settings card: a `mac::group` (same fill, radius and hairline as the grouped rows elsewhere in Settings) with
+/// 16 px padding and 12 px between its rows.
 pub(crate) fn card(p: Palette) -> Div {
-    let t: mac::Tokens = p.into();
-    column()
+    mac::group(p.into())
         .flex_none()
         .w_full()
         .p(px(16.))
-        .rounded(px(mac::radius::GROUP))
-        .border_1()
-        .border_color(p.border)
-        .bg(t.group_fill())
+        .gap(px(12.))
+}
+/// The hairline between rows of a `card`: the card's padding is its inset (a `mac::inset_separator` here would add
+/// its own and start right of the text).
+pub(crate) fn divider(p: Palette) -> Div {
+    let t: mac::Tokens = p.into();
+    div().flex_none().h(px(1.)).bg(t.hairline())
 }
 pub(super) fn row() -> Div {
     div()
@@ -92,26 +96,19 @@ pub(super) fn button(
     p: Palette,
 ) -> Stateful<Div> {
     let (id, label) = (id.into(), label.into());
-    div()
-        .id(id.clone())
-        .accessibility_id(id.to_string())
-        .role(Role::Button)
-        .tab_stop(true)
-        .aria_label(label.to_string())
-        .flex_none()
-        .cursor_pointer()
-        .bg(p.control)
-        .border_1()
-        .border_color(p.border)
-        .rounded(px(6.))
-        .px(px(10.))
-        .min_h(px(26.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(12.))
-        .hover(move |s| s.bg(p.fill_hover))
-        .child(label)
+    // The design system's push button, as the selects beside it: same height, edge, hover, press and focus ring
+    // (the hand-made one had a heavier border and no focus ring).
+    mac::style_button(
+        div()
+            .id(id.clone())
+            .accessibility_id(id.to_string())
+            .role(Role::Button)
+            .tab_stop(true)
+            .aria_label(label.to_string()),
+        p.into(),
+        mac::ButtonKind::Default,
+    )
+    .child(label)
 }
 pub(crate) fn toggle(
     id: impl Into<SharedString>,

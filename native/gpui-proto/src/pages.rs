@@ -16,28 +16,26 @@ use crate::store::{LeaseState, Store, StoreEvent, operation_id};
 use crate::turns::Approval;
 use crate::{icon, tile};
 
+// These three serve the Devices & connections settings (machines/settings.rs), so they follow the Settings rhythm
+// (owner 12-01 detail pass): a muted 13 px heading, rows that take the card's padding and no border of their own
+// (dividers go between rows), titles 14 px with 13/19 px descriptions.
 pub(crate) fn section(title: &str, p: Palette) -> Div {
     div()
         .flex_none()
-        .mt(px(26.))
-        .mb(px(8.))
-        .text_size(px(12.))
+        .mt(px(12.))
+        .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.faint)
+        .text_color(p.muted)
         .child(SharedString::from(title.to_owned()))
 }
 
-pub(crate) fn row(p: Palette) -> Div {
+pub(crate) fn row(_: Palette) -> Div {
     div()
         .flex_none()
-        .min_h(px(48.))
-        .px(px(14.))
-        .py(px(8.))
+        .min_h(px(42.))
         .flex()
         .items_center()
         .gap(px(12.))
-        .border_b_1()
-        .border_color(p.border)
 }
 
 pub(crate) fn labels(title: &str, detail: Option<&str>, p: Palette) -> Div {
@@ -46,16 +44,19 @@ pub(crate) fn labels(title: &str, detail: Option<&str>, p: Palette) -> Div {
         .min_w_0()
         .flex()
         .flex_col()
+        .gap(px(2.))
         .child(
             div()
-                .text_size(px(13.))
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
                 .child(SharedString::from(title.to_owned())),
         )
         .when_some(detail.map(str::to_owned), |this, detail| {
             this.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(13.))
+                    .line_height(px(19.))
                     .text_color(p.muted)
                     .child(SharedString::from(detail)),
             )

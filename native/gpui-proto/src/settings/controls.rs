@@ -67,6 +67,7 @@ impl Dialog {
             let _ = other;
         }
         let native = note["native"] == true;
+        let test_sent = self.draft["testNotification"] == "sent";
         let notifications_required = tr(
             zh,
             "启用系统通知后可使用以下选项。",
@@ -85,6 +86,8 @@ impl Dialog {
                 let name = tr(zh, cn, en);
                 row()
                     .min_h(px(42.))
+                    // A row whose switch cannot be used reads as unavailable, not only its switch.
+                    .when(!enabled, |row| row.text_color(p.muted))
                     .child(name.to_owned())
                     .child(
                         self.settings_toggle(id, name, on, json!({"notifications":next}), enabled, cx)
@@ -93,31 +96,38 @@ impl Dialog {
             };
         let notifications=card(p).child(labels(tr(zh,"通知","Notifications"),tr(zh,"ThreadTerm 在后台时显示；点击通知会打开对应会话。你在 ThreadTerm 里时，由待处理和应用内提醒告诉你。","Shown while ThreadTerm is in the background; click one to open its session. While you are in ThreadTerm, the inbox and in-app banners tell you instead."),p))
             .child(switch("native","允许系统通知","Allow system notifications",false,true,cx))
-            .child(mac::inset_separator(p.into()))
+            .child(divider(p))
             .when(!native, |card| card.child(hint(notifications_required, p)
                 .id("notification-prerequisite")
                 .accessibility_id("notification-prerequisite")
                 .role(Role::Label)
                 .aria_label(notifications_required)))
             .child(switch("attention","需要你处理（批准、等待、失败）","Needs your attention (approvals, waiting, failures)",true,native,cx))
-            .child(mac::inset_separator(p.into()))
+            .child(divider(p))
             .child(switch("completed","完成（回复、终端结束）","Finished (replies, ended terminals)",true,native,cx))
-            .child(mac::inset_separator(p.into()))
+            .child(divider(p))
             .child(switch("sound","播放提示音","Play a sound",false,native,cx))
-            .child(div().flex().child(button("test-notification",tr(zh,"发送测试通知","Send test notification"),p).on_click(cx.listener(move|s,_,_,cx|{
-                let sent = native && s.shell.upgrade().is_some_and(|sh| sh.read(cx).test_notification("ThreadTerm",tr(zh,"测试通知","Test notification")));
-                s.issue=Some(tr(zh,if sent{"测试通知已发送。"}else{"未发送测试通知。"},if sent{"Test notification sent."}else{"Test notification was not sent."}).into());cx.notify()
-            }))));
+            // Without system notifications the test cannot send: the button is off, not a click that reports failure. A
+            // sent test says so beside the button; only a failure uses the red feedback line.
+            .child(div().flex().items_center().gap(px(10.))
+                .child(button("test-notification",tr(zh,"发送测试通知","Send test notification"),p)
+                    .when(!native, |b| b.opacity(0.45).cursor_default())
+                    .when(native, |b| b.on_click(cx.listener(move|s,_,_,cx|{
+                        let sent = s.shell.upgrade().is_some_and(|sh| sh.read(cx).test_notification("ThreadTerm",tr(zh,"测试通知","Test notification")));
+                        if sent { s.draft["testNotification"]=json!("sent"); } else { s.issue=Some(tr(zh,"未发送测试通知。","Test notification was not sent.").into()); }
+                        cx.notify()
+                    }))))
+                .when(test_sent, |line| line.child(hint(tr(zh,"已发送","Sent"), p))));
         let island=card(p).child(labels(tr(zh,"任务岛","Task island"),tr(zh,"ThreadTerm 在后台时，在屏幕顶部显示运行中和需要你处理的任务。","While ThreadTerm is in the background, the top of the screen shows what is running and what needs you."),p))
-            .child(switch("island","任务岛","Task island",true,true,cx)).child(mac::inset_separator(p.into())).child(switch("islandAlert","需要你处理时展开提醒","Expand when something needs you",true,true,cx))
-            .child(mac::inset_separator(p.into()))
+            .child(switch("island","任务岛","Task island",true,true,cx)).child(divider(p)).child(switch("islandAlert","需要你处理时展开提醒","Expand when something needs you",true,true,cx))
+            .child(divider(p))
             .when(!native, |card| card.child(hint(island_notifications_required, p)
                 .id("island-notification-prerequisite")
                 .accessibility_id("island-notification-prerequisite")
                 .role(Role::Label)
                 .aria_label(island_notifications_required)))
             .child(switch("islandToasts","任务岛显示时也弹出系统通知","Also show system notifications while the island is on",false,native,cx))
-            .child(mac::inset_separator(p.into()))
+            .child(divider(p))
             .child(switch("taskbarBadge","任务栏图标显示运行和待处理状态","Show running and needs-you on the taskbar icon",true,true,cx));
         let light = settings.lightweight_mode;
         let title = tr(zh, "轻量模式", "Lightweight mode");

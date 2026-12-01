@@ -30,18 +30,7 @@ impl Dialog {
                 Self::background_copy_name(&theme::concrete(settings, self.p.dark).name, &themes)
             });
         if themes.get(&name).is_none() {
-            let p = self.p;
-            themes[&name] = json!({
-                "base": theme::concrete(settings, p.dark).id,
-                "background": format!("#{:06x}", crate::palette::packed(p.tabbar)),
-                "surface": format!("#{:06x}", crate::palette::packed(p.bg)),
-                "sidebar": format!("#{:06x}", crate::palette::packed(p.sidebar)),
-                "editor": format!("#{:06x}", crate::palette::packed(p.editor)),
-                "text": format!("#{:06x}", crate::palette::packed(p.text)),
-                "muted": format!("#{:06x}", crate::palette::packed(p.muted)),
-                "border": format!("#{:06x}", crate::palette::packed(p.border)),
-                "accent": format!("#{:06x}", crate::palette::packed(p.primary)),
-            });
+            themes[&name] = copied_theme(self.p, &theme::concrete(settings, self.p.dark).id);
         }
         let token = &mut themes[&name];
         let mut backgrounds = token["backgrounds"]
@@ -154,19 +143,23 @@ impl Dialog {
                             )
                             .on_click(cx.listener(|s, _, _, cx| s.choose_background(cx))),
                         )
-                        .child(
-                            mac::button(
-                                "background-quick-remove",
-                                tr(zh, "无", "None"),
-                                t,
-                                mac::ButtonKind::Ghost,
+                        // Remove only when there is a picture: an empty "None" read as a state, not an action.
+                        .when(image.is_some(), |buttons| {
+                            buttons.child(
+                                mac::button(
+                                    "background-quick-remove",
+                                    tr(zh, "移除", "Remove"),
+                                    t,
+                                    mac::ButtonKind::Ghost,
+                                )
+                                .on_click(cx.listener(
+                                    |s, _, _, cx| {
+                                        let patch = s.background_patch(None, cx);
+                                        s.patch(patch, cx);
+                                    },
+                                )),
                             )
-                            .disabled(image.is_none())
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                let patch = s.background_patch(None, cx);
-                                s.patch(patch, cx);
-                            })),
-                        ),
+                        }),
                 ),
         )
     }
@@ -419,6 +412,8 @@ impl Dialog {
                                 .items_center()
                                 .gap(px(3.))
                                 .text_size(px(11.))
+                                // A truncated label clips to its line: give it room for g, p and y.
+                                .line_height(px(16.))
                                 .mt(px(4.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(
@@ -532,5 +527,40 @@ impl Dialog {
                         )),
                 ),
             )
+    }
+}
+
+/// The custom copy a window picture makes of a preset: its eight role colours and the base id, as the desktop's
+/// `customThemeFromResolved`. A stock border is translucent ink; packing it alone dropped the alpha and saved pure
+/// black (light) or pure white (dark), so every card, field and button of the copy got a black or white outline
+/// (owner 12-01). The border is laid over the surface first, as the desktop's `opaqueColour` does.
+fn copied_theme(p: Palette, base: &str) -> Value {
+    let hex = |color: Hsla| format!("#{:06x}", crate::palette::packed(color));
+    json!({
+        "base": base,
+        "background": hex(p.tabbar),
+        "surface": hex(p.bg),
+        "sidebar": hex(p.sidebar),
+        "editor": hex(p.editor),
+        "text": hex(p.text),
+        "muted": hex(p.muted),
+        "border": hex(p.bg.alpha(1.).blend(p.border)),
+        "accent": hex(p.primary),
+    })
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::copied_theme;
+    use crate::palette::Palette;
+
+    #[test]
+    fn a_copied_stock_theme_keeps_its_hairline_border() {
+        // Black at 9.4% on white is a light grey, not black; white at 8.6% on the dark surface a dark grey, not white.
+        let light = copied_theme(Palette::light(), "threadterm-light");
+        assert_eq!(light["border"], concat!("#", "e7e7e7"));
+        let dark = copied_theme(Palette::dark(), "threadterm-dark");
+        assert_eq!(dark["border"], concat!("#", "313131"));
+        assert_eq!(light["base"], "threadterm-light");
     }
 }
