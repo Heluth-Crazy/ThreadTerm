@@ -1,7 +1,9 @@
 //! SettingsDialog.tsx, rendered as a GPUI overlay over the current workspace.
 mod agents;
 pub(crate) use agents::default_model;
+mod accent;
 mod appearance;
+mod appearance_write;
 pub(crate) mod backgrounds;
 mod browser;
 mod colors;
@@ -9,12 +11,14 @@ mod computers;
 mod controls;
 mod data;
 mod mobile;
+pub(crate) mod motion;
 mod plugins;
 mod provider;
 pub(crate) mod quick;
 mod terminal;
 pub(crate) mod terminal_icons;
 pub(crate) mod theme;
+mod theme_pack;
 mod tools;
 mod usage;
 pub(crate) mod widgets;
@@ -118,9 +122,59 @@ const FIELDS: &[SettingFieldDef] = &[
         agent: None,
         cn: "主题",
         en: "Theme",
-        description_cn: "选择、调整、导入或导出界面主题",
-        description_en: "Choose, customize, import or export an interface theme",
-        aliases: "外观 theme 颜色 color 配色 preset 主题包 theme pack 导入 export",
+        description_cn: "选择界面主题",
+        description_en: "Choose an interface theme",
+        aliases: "外观 theme 配色 preset 浏览 browse",
+    },
+    SettingFieldDef {
+        tab: "appearance",
+        target: "settings-accent",
+        agent: None,
+        cn: "强调色",
+        en: "Accent colour",
+        description_cn: "随主题或选一个强调色",
+        description_en: "Use the theme accent or choose a colour",
+        aliases: "颜色 accent color 随主题",
+    },
+    SettingFieldDef {
+        tab: "appearance",
+        target: "settings-theme-colors",
+        agent: None,
+        cn: "编辑主题颜色",
+        en: "Edit theme colours",
+        description_cn: "调整颜色及恢复基准边框",
+        description_en: "Edit colours or restore the base border",
+        aliases: "颜色 color hex palette 边框 border",
+    },
+    SettingFieldDef {
+        tab: "appearance",
+        target: "settings-theme-packs",
+        agent: None,
+        cn: "主题包",
+        en: "Theme packs",
+        description_cn: "导入或导出主题和图片",
+        description_en: "Import or export themes and pictures",
+        aliases: "主题包 导入 导出 theme pack import export",
+    },
+    SettingFieldDef {
+        tab: "appearance",
+        target: "settings-background-picture",
+        agent: None,
+        cn: "背景图片",
+        en: "Background picture",
+        description_cn: "选择背景图片，调整适配、焦点、透明度、遮罩、模糊和缩放",
+        description_en: "Choose a picture and adjust fit, focus, opacity, overlay, blur and scale",
+        aliases: "图片 背景 picture wallpaper opacity overlay blur scale",
+    },
+    SettingFieldDef {
+        tab: "appearance",
+        target: "settings-motion",
+        agent: None,
+        cn: "动效",
+        en: "Motion",
+        description_cn: "跟随系统、正常、减少或关闭动画",
+        description_en: "Follow the system, reduce or turn off animations",
+        aliases: "动画 减少动画 animation reduced motion",
     },
     SettingFieldDef {
         tab: "controls",
@@ -825,9 +879,11 @@ pub struct Dialog {
     tool_git: Option<(Entity<threadterm_workbench::Workbench>, Subscription)>,
     browser_prefs: Option<crate::browser::Preferences>,
     fields: HashMap<String, Entity<InputState>>,
+    background_sliders: HashMap<String, Entity<gpui_kit::base::slider::SliderState>>,
     resources: HashMap<&'static str, Value>,
     busy: std::collections::HashSet<&'static str>,
     saving: bool,
+    appearance_writes: appearance_write::AppearanceWrites,
     revision: i64,
     issue: Option<String>,
     status: Option<String>,
@@ -845,6 +901,7 @@ pub struct Dialog {
     agent_list_offset: Option<Point<Pixels>>,
     usage_detail: bool,
     data_page_offset: Option<Point<Pixels>>,
+    closing: bool,
 }
 
 impl Dialog {
@@ -917,6 +974,9 @@ impl Dialog {
                         s.check_installs(cx);
                     }
                     s.revision = s.revision.max(store.read(cx).settings.revision);
+                    if s.tab == "appearance" {
+                        s.update_appearance_preview(cx);
+                    }
                     cx.notify()
                 }
             }),
@@ -945,6 +1005,7 @@ impl Dialog {
             popup_focus: cx.focus_handle(),
             popup_triggers: HashMap::new(),
             fields: HashMap::new(),
+            background_sliders: HashMap::new(),
             browser_prefs: None,
             tool_git: None,
             color_pickers: HashMap::new(),
@@ -953,6 +1014,7 @@ impl Dialog {
             resources: HashMap::new(),
             busy: Default::default(),
             saving: false,
+            appearance_writes: Default::default(),
             revision,
             issue: None,
             status: None,
@@ -970,6 +1032,7 @@ impl Dialog {
             agent_list_offset: None,
             usage_detail: false,
             data_page_offset: None,
+            closing: false,
         };
         s.activate(initial, cx);
         // Field search spans every page, including per-agent status/default/
@@ -1310,6 +1373,10 @@ impl Dialog {
     fn close(&self, w: &mut Window, cx: &mut Context<Self>) {
         let _ = self.shell.update(cx, |s, cx| s.close_settings(w, cx));
     }
+    pub(crate) fn begin_close(&mut self, cx: &mut Context<Self>) {
+        self.closing = true;
+        cx.notify();
+    }
     fn back_to_agent_list(&mut self, cx: &mut Context<Self>) {
         if self.detail.take().is_none() {
             return;
@@ -1358,6 +1425,32 @@ impl Render for Dialog {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let mac_tokens: mac::Tokens = p.into();
+        let motion_duration =
+            motion::preference(&self.appearance_preference_store(cx).read(cx).settings)
+                .duration_ms(cx.reduce_motion());
+        if self.closing {
+            let viewport = w.viewport_size();
+            return crate::fade_overlay_out(
+                "settings-close",
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(black().opacity(0.05))
+                    .child(
+                        div()
+                            .w(px((f32::from(viewport.width) * 0.9).min(880.)))
+                            .h(px((f32::from(viewport.height) * 0.9).min(610.)))
+                            .bg(p.bg)
+                            .border_1()
+                            .border_color(p.border),
+                    ),
+                motion_duration,
+            )
+            .into_any_element();
+        }
         let search_focus_visible =
             self.search.read(cx).focus_handle(cx).is_focused(w) && w.last_input_was_keyboard();
         let zh = self.store.read(cx).zh();
@@ -1673,7 +1766,9 @@ impl Render for Dialog {
                         .accessibility_id("settings-machine-context")
                         .role(Role::Label)
                         .aria_label(machine_context.clone())
-                        .tooltip(move |window, cx| crate::tooltip(machine_context.clone(), window, cx))
+                        .tooltip(move |window, cx| {
+                            crate::tooltip(machine_context.clone(), window, cx)
+                        })
                         .mx(px(10.))
                         .mt(px(2.))
                         .mb(px(8.))
@@ -1762,7 +1857,7 @@ impl Render for Dialog {
             header_title = header_title.child(title);
         }
         let viewport = w.viewport_size();
-        crate::fade_overlay(
+        crate::fade_overlay_with_duration(
             "settings-open",
             div()
                 .id("settings-scrim")
@@ -1797,6 +1892,9 @@ impl Render for Dialog {
                                     || s.confirmation.take().is_some()
                                 {
                                     cx.notify()
+                                } else if s.tab == "appearance"
+                                    && s.dismiss_appearance_editor(w, cx)
+                                {
                                 } else if s.tab == "agents" && s.detail.is_some() {
                                     s.back_to_agent_list(cx)
                                 } else if s.tab == "usage" && s.usage_detail {
@@ -1945,7 +2043,9 @@ impl Render for Dialog {
                                             div().absolute().inset_0().child(
                                                 Scrollbar::vertical(&self.body_scroll)
                                                     .viewport_from_layout()
-                                                    .styles(|s| s.track(|track| track.width(px(11.)))),
+                                                    .styles(|s| {
+                                                        s.track(|track| track.width(px(11.)))
+                                                    }),
                                             ),
                                         ),
                                 ),
@@ -1979,7 +2079,9 @@ impl Render for Dialog {
                             )
                         }),
                 ),
+            motion_duration,
         )
+        .into_any_element()
     }
 }
 

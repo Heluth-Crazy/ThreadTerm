@@ -180,8 +180,10 @@ pub struct Shell {
     taskbar_badge: Option<(u16, bool)>,
     island: Option<AnyWindowHandle>,
     page: Page,
-    preview_palette: Option<Palette>,
+    preview_appearance: Option<threadterm_client::protocol::Settings>,
     settings_dialog: Option<Entity<crate::settings::Dialog>>,
+    settings_closing: Option<Entity<crate::settings::Dialog>>,
+    tool_panel_closing: Option<(std::time::Instant, f32, bool, u64)>,
     inbox_page: Option<Entity<InboxPage>>,
     terminals_page: Option<Entity<TerminalsPage>>,
     usage_page: Option<Entity<UsagePage>>,
@@ -290,6 +292,11 @@ impl Shell {
                 cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| {
                     match event {
                         StoreEvent::Changed | StoreEvent::Ready => {
+                            let motion_store = this.computers.as_ref()
+                                .map(|hub| hub.read(cx).local_settings_store())
+                                .unwrap_or_else(|| this.store.clone());
+                            let motion = crate::settings::motion::preference(&motion_store.read(cx).settings);
+                            crate::settings::motion::apply(motion, cx);
                             if matches!(event, StoreEvent::Ready)
                                 && let Some(client) = this.store.read(cx).client()
                             {
@@ -444,8 +451,10 @@ impl Shell {
             terminal_offers,
             island: None,
             page: Page::Session,
-            preview_palette: None,
+            preview_appearance: None,
             settings_dialog: None,
+            settings_closing: None,
+            tool_panel_closing: None,
             inbox_page: None,
             terminals_page: None,
             usage_page: None,
@@ -770,7 +779,13 @@ impl Shell {
         self.inbox = store.inbox;
         let zh = store.zh();
         if !store.is_peer() { desktop::ZH.store(zh, std::sync::atomic::Ordering::Relaxed); }
-        let palette = crate::settings::theme::resolve(&store.settings, matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark));
+        let palette = crate::settings::theme::resolve(
+            self.preview_appearance.as_ref().unwrap_or(&store.settings),
+            matches!(
+                cx.window_appearance(),
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+        );
         let loaded = store.loaded;
         if loaded && !self.fixture {
             // ux2-b: only a confirmed catalogue can invalidate a saved scope.
@@ -790,7 +805,6 @@ impl Shell {
             if let Some((browser, _)) = &self.browser {
                 browser.update(cx, |browser, cx| browser.set_language(zh, cx));
             }
-            let palette = self.preview_palette.unwrap_or(palette);
             if !self.theme_forced && palette != self.p {
                 self.set_palette(palette, cx);
             }
@@ -926,18 +940,27 @@ impl Shell {
         cx.notify();
     }
 
-    pub(crate) fn preview_settings_palette(&mut self, palette: Option<Palette>, cx: &mut Context<Self>) {
-        if self.settings_dialog.is_some() && self.preview_palette != palette {
-            self.preview_palette = palette;
+    pub(crate) fn preview_appearance_settings(
+        &mut self,
+        settings: Option<threadterm_client::protocol::Settings>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_dialog.is_some()
+            && (settings.is_some() || self.preview_appearance.is_some())
+        {
+            self.preview_appearance = settings;
             self.sync(cx);
+            cx.notify();
         }
     }
 
-    pub(crate) fn present_settings_session(&mut self, id: String, cx:&mut Context<Self>) {
+    pub(crate) fn present_settings_session(&mut self, id: String, cx: &mut Context<Self>) {
         self.settings_dialog = None;
-        if self.preview_palette.take().is_some() { self.sync(cx); }
+        if self.preview_appearance.take().is_some() {
+            self.sync(cx);
+        }
         self.pending_open = Some(id);
-        self.store.update(cx, |s,cx|s.reload(false,cx));
+        self.store.update(cx, |s, cx| s.reload(false, cx));
         cx.notify();
     }
 
@@ -953,8 +976,30 @@ impl Shell {
         false
     }
     pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_dialog = None;
-        if self.preview_palette.take().is_some() { self.sync(cx); }
+        let local_settings = self.computers.as_ref()
+            .map(|hub| hub.read(cx).local_settings_store())
+            .unwrap_or_else(|| self.store.clone());
+        let duration = crate::settings::motion::preference(&local_settings.read(cx).settings)
+            .duration_ms(cx.reduce_motion());
+        if let Some(dialog) = self.settings_dialog.take() {
+            if duration > 0 {
+                dialog.update(cx, |dialog, cx| dialog.begin_close(cx));
+                let closing_id = dialog.entity_id();
+                self.settings_closing = Some(dialog);
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(duration)).await;
+                    let _ = this.update(cx, |shell, cx| {
+                        if shell.settings_closing.as_ref().is_some_and(|dialog| dialog.entity_id() == closing_id) {
+                            shell.settings_closing = None;
+                            cx.notify();
+                        }
+                    });
+                }).detach();
+            }
+        }
+        if self.preview_appearance.take().is_some() {
+            self.sync(cx);
+        }
         self.restore_focus(window, cx);
         cx.notify();
     }
@@ -1676,8 +1721,19 @@ impl Render for Shell {
         if on_session && !self.fullscreen {self.prepare_terminal_drawer(window,cx);}
         let viewport = f32::from(window.viewport_size().width);
         let height = f32::from(window.viewport_size().height);
-        let settings = self.store.read(cx).settings.clone();
-        let picture = self.background.resolve(&settings, p, window.viewport_size(), cx);
+        let settings = self
+            .preview_appearance
+            .clone()
+            .unwrap_or_else(|| self.store.read(cx).settings.clone());
+        let motion_store = self.computers.as_ref()
+            .map(|hub| hub.read(cx).local_settings_store())
+            .unwrap_or_else(|| self.store.clone());
+        let motion_preference = crate::settings::motion::preference(&motion_store.read(cx).settings);
+        let motion_duration = motion_preference.duration_ms(cx.reduce_motion());
+        let motion_travel = motion_preference.has_travel(cx.reduce_motion());
+        let picture = self
+            .background
+            .resolve(&settings, p, window.viewport_size(), cx);
         self.chrome_muted = picture.as_ref().map(background::Picture::chrome_muted);
         let show_panel = on_session && !self.fullscreen && self.panel_open();
         let sheet = viewport <= 980.;
@@ -1889,17 +1945,17 @@ impl Render for Shell {
             .flex()
             .when(!maximized, |row| row.child(chat_column))
             .when_some(side, |row, side| {
-                row.child(
-                    div()
-                        .relative()
-                        .flex_none()
-                        .h_full()
-                        .w(px(width))
-                        .child(side)
-                        .when(!maximized, |panel| {
-                            panel.child(self.content_divider(viewport, workspace_width, cx))
-                        }),
-                )
+                let panel = div()
+                    .relative()
+                    .flex_none()
+                    .h_full()
+                    .w(px(width))
+                    .child(side)
+                    .when(!maximized, |panel| {
+                        panel.child(self.content_divider(viewport, workspace_width, cx))
+                    });
+                row.child(crate::settings::motion::animate("tool-panel-docked-open", panel,
+                    motion_duration, |panel, progress| panel.opacity(progress)))
             });
         let root = self.track_content_drag(div(), viewport, workspace_width, cx);
         self.track_drawer_resize(root,body_height,cx)
@@ -2022,7 +2078,17 @@ impl Render for Shell {
                         } else {
                             self.sidebar(window, cx, picture.as_ref())
                         };
-                        root.child(div().id("workspace-sidebar-area").track_focus(&self.sidebar_area).flex_none().h_full().child(sidebar))
+                        let sidebar = div().id("workspace-sidebar-area")
+                            .track_focus(&self.sidebar_area).flex_none().h_full().child(sidebar);
+                        root.child(crate::settings::motion::animate(
+                            ("workspace-sidebar-motion", usize::from(self.sidebar_is_rail())),
+                            sidebar,
+                            motion_duration,
+                            move |sidebar, progress| {
+                                let x = if motion_travel { -12. * (1. - progress) } else { 0. };
+                                sidebar.opacity(progress).relative().left(px(x))
+                            },
+                        ))
                     })
                     .child(
                         div()
@@ -2036,6 +2102,17 @@ impl Render for Shell {
                             })
                             .child(body),
                     )
+                    .when_some(self.tool_panel_closing.filter(|_| on_session && !show_panel && motion_duration > 0), |root, (_, width, sheet, duration)| {
+                        let tokens: mac::Tokens = p.into();
+                        let panel = div()
+                            .absolute().top(px(if sheet { mac::SHEET_TOP } else { SESSION_HEADER_HEIGHT }))
+                            .right(px(if sheet { 8. } else { 0. }))
+                            .bottom(px(if sheet { 8. } else { 0. }))
+                            .w(px(width))
+                            .bg(p.inspector)
+                            .border_l_1().border_color(tokens.hairline());
+                        root.child(crate::fade_overlay_out("tool-panel-close", panel, duration))
+                    })
                     .when_some(sheet_content, |root, side| {
                         let t = p.into();
                         let title = if self.zh { "右侧面板" } else { "Workspace panel" };
@@ -2055,13 +2132,15 @@ impl Render for Shell {
                                         .right(px(8.))
                                         .bottom(px(8.))
                                         .w(px(width))
-                                        .child(mac::sheet_slide(
+                                        .child(mac::sheet_slide_with_duration(
                                             "right-panel-slide",
                                             mac::dialog("right-panel-sheet", title, t)
                                                 .accessibility_id("right-panel-sheet")
                                                 .size_full()
                                                 .overflow_hidden()
                                                 .child(side),
+                                            motion_duration,
+                                            motion_travel,
                                         )),
                                 ),
                         )
@@ -2126,6 +2205,9 @@ impl Render for Shell {
             }) // parity-p4
             .when_some(self.project_form.clone(), |this, form| {
                 this.child(crate::machines::project_overlay(form, cx))
+            })
+            .when_some(self.settings_closing.clone(), |root, dialog| {
+                root.child(dialog)
             })
             .when_some(self.settings_dialog.clone(), |root, dialog| {
                 root.child(dialog)

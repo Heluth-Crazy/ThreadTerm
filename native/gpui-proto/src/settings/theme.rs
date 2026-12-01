@@ -8,7 +8,6 @@ pub(super) struct Preset {
     pub id: String,
     pub family: String,
     pub name: String,
-    pub description: Option<String>,
     pub mode: String,
     pub colors: Value,
     pub syntax: crate::palette::Syntax,
@@ -123,6 +122,22 @@ fn luminance(v: u32) -> f32 {
     0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
 }
 pub(crate) fn resolve(s: &Settings, dark: bool) -> Palette {
+    let mut p = resolve_theme(s, dark);
+    if let Some(accent) = s.appearance_accent.as_deref().and_then(hex) {
+        p.primary = rgb(accent).into();
+        let score = |ink| mac::contrast_ratio(ink, p.primary);
+        p.on_accent = if score(p.on_accent) >= 4.5 {
+            p.on_accent
+        } else if score(black()) >= score(white()) {
+            black()
+        } else {
+            white()
+        };
+    }
+    p
+}
+
+pub(super) fn resolve_theme(s: &Settings, dark: bool) -> Palette {
     let base = concrete(s, dark);
     let mut p = if base.mode == "dark" {
         Palette::dark()
@@ -144,7 +159,7 @@ pub(crate) fn resolve(s: &Settings, dark: bool) -> Palette {
         });
     let stock = (custom.is_none()
         && matches!(base.id.as_str(), "threadterm-light" | "threadterm-dark"))
-        .then_some(p);
+    .then_some(p);
     let color = |role: &str, key: &str, alt: &str, default: Hsla| {
         custom
             .and_then(|c| c[key].as_str().or(c[alt].as_str()))
@@ -256,6 +271,31 @@ pub(crate) fn resolve(s: &Settings, dark: bool) -> Palette {
 mod tests {
     use super::{Hsla, Settings, family_mode, json, resolve, rgb};
     use crate::palette::packed;
+    #[test]
+    fn quick_accent_overrides_custom_color_and_keeps_the_theme_and_terminal() {
+        let mut settings: Settings = serde_json::from_value(json!({
+            "themeSelection":"custom:Ocean",
+            "customThemes":{"Ocean":{
+                "base":"threadterm-dark", "background":concat!("#","101010"),
+                "surface":concat!("#","202020"), "text":concat!("#","eeeeee"),
+                "muted":concat!("#","aaaaaa"), "accent":concat!("#","228877")
+            }}
+        }))
+        .unwrap();
+        let saved = resolve(&settings, true);
+        assert_eq!(packed(saved.primary), 2_263_159);
+        for accent in threadterm_mac::APPEARANCE_ACCENTS {
+            settings.appearance_accent = Some(format!("#{accent:06x}"));
+            let preview = resolve(&settings, true);
+            assert_eq!(packed(preview.primary), accent);
+            assert!(preview.terminal == saved.terminal);
+            let tokens = threadterm_mac::Tokens::from(preview);
+            assert!(threadterm_mac::contrast_ratio(tokens.on_accent, tokens.accent_fill()) >= 4.5);
+        }
+        settings.appearance_accent = Some("theme".into());
+        assert!(resolve(&settings, true) == saved);
+    }
+
     #[test]
     fn code_blue_selects_each_variant_and_preserves_alpha_and_terminal_roles() {
         let settings: Settings =

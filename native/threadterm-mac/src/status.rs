@@ -2,13 +2,25 @@
 //! checkout): one signal for "this agent is executing" wherever an agent mark appears — session rows, machine rows,
 //! tabs, session cards and the task island.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use gpui_kit::*;
 
 /// The gap between the mark and the ring, and the ring's stroke.
 pub const RING_GAP: f32 = 1.;
 pub const RING_STROKE: f32 = 2.;
+
+static STATUS_RING_TURNS: AtomicBool = AtomicBool::new(true);
+
+/// Updates the process-wide status-ring motion policy when appearance settings
+/// change. Status rings render in several independent surfaces, some without a
+/// direct settings store, so the policy lives at their shared primitive.
+pub fn set_status_ring_turns(turn: bool) {
+    STATUS_RING_TURNS.store(turn, Ordering::Relaxed);
+}
 
 /// The ring's outer size around a mark of `size` px: the box `status_ring` takes.
 pub fn ring_box(size: f32) -> f32 {
@@ -31,6 +43,25 @@ pub fn status_ring(
     size: f32,
     ring: Option<Hsla>,
 ) -> Div {
+    status_ring_with_motion(
+        id,
+        mark,
+        size,
+        ring,
+        STATUS_RING_TURNS.load(Ordering::Relaxed),
+    )
+}
+
+/// Draw a static ring segment when the application's motion policy suppresses
+/// repeated turns. The static segment retains the running affordance without
+/// making reduced-motion users track movement.
+pub fn status_ring_with_motion(
+    id: impl Into<ElementId>,
+    mark: impl IntoElement,
+    size: f32,
+    ring: Option<Hsla>,
+    turn: bool,
+) -> Div {
     let outer = ring_box(size);
     let base = div()
         .relative()
@@ -41,40 +72,41 @@ pub fn status_ring(
         .justify_center()
         .child(mark);
     let Some(color) = ring else { return base };
+    if !turn {
+        return base.child(ring_arc(color, 225.));
+    }
     base.child(div().absolute().inset_0().with_animation(
         id,
         Animation::new(Duration::from_millis(1200)).repeat(),
-        move |layer, turn| {
-            layer.child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let center = bounds.center();
-                        let radius = (f32::from(bounds.size.width) - RING_STROKE) / 2.;
-                        let at = |degrees: f32| {
-                            let angle = degrees.to_radians();
-                            point(
-                                center.x + px(radius * angle.cos()),
-                                center.y + px(radius * angle.sin()),
-                            )
-                        };
-                        // From the upper-left diagonal over the top to the lower-right one, then turning.
-                        let start = 225. + 360. * turn;
-                        let radii = point(px(radius), px(radius));
-                        let mut arc = PathBuilder::stroke(px(RING_STROKE));
-                        arc.move_to(at(start));
-                        arc.arc_to(radii, px(0.), false, true, at(start + 90.));
-                        arc.arc_to(radii, px(0.), false, true, at(start + 180.));
-                        if let Ok(arc) = arc.build() {
-                            window.paint_path(arc, color);
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
-        },
+        move |layer, turn| layer.child(ring_arc(color, 225. + 360. * turn)),
     ))
+}
+
+fn ring_arc(color: Hsla, start: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let center = bounds.center();
+            let radius = (f32::from(bounds.size.width) - RING_STROKE) / 2.;
+            let at = |degrees: f32| {
+                let angle = degrees.to_radians();
+                point(
+                    center.x + px(radius * angle.cos()),
+                    center.y + px(radius * angle.sin()),
+                )
+            };
+            let radii = point(px(radius), px(radius));
+            let mut arc = PathBuilder::stroke(px(RING_STROKE));
+            arc.move_to(at(start));
+            arc.arc_to(radii, px(0.), false, true, at(start + 90.));
+            arc.arc_to(radii, px(0.), false, true, at(start + 180.));
+            if let Ok(arc) = arc.build() {
+                window.paint_path(arc, color);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 #[cfg(test)]

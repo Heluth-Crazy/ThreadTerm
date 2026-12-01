@@ -171,7 +171,9 @@ impl Dialog {
                     .border_2()
                     .border_color(self.p.primary)
             })
-            .when(!interactive, |d| d.opacity(0.45).cursor_default().tab_stop(false))
+            .when(!interactive, |d| {
+                d.opacity(0.45).cursor_default().tab_stop(false)
+            })
             .when(interactive, |d| {
                 d.on_click(cx.listener(move |s, _, _, cx| s.patch(patch.clone(), cx)))
             })
@@ -214,15 +216,16 @@ impl Dialog {
             .role(Role::Button)
             .tab_stop(true)
             .aria_label(active.clone())
-            .child(active);
+            .child(div().min_w_0().truncate().child(active));
         div()
             .relative()
             .flex_none()
             .child(
-                bounds.track(mac::menu_trigger(
-                    mac::style_button(control, tokens, mac::ButtonKind::Default),
-                    opened,
-                ))
+                bounds
+                    .track(mac::menu_trigger(
+                        mac::style_button(control, tokens, mac::ButtonKind::Default),
+                        opened,
+                    ))
                     .border_color(tokens.hairline())
                     .px(px(10.))
                     .text_size(px(12.))
@@ -230,6 +233,9 @@ impl Dialog {
                     .anchor_scroll(Some(anchor))
                     .gap(px(8.))
                     .min_w(px(if id == "default-shell" { 132. } else { 52. }))
+                    .when(id == "settings-theme", |control| {
+                        control.w(px(160.)).h(px(28.))
+                    })
                     .justify_between()
                     .child(icon("chevrons-up-down", 12., p.muted))
                     .when(highlighted, |d| {
@@ -258,71 +264,80 @@ impl Dialog {
                 d.child(
                     deferred(
                         mac::menu_below(position, mac::MenuAlignment::Trailing).child(
-                        mac::menu(p.into())
-                            .id(SharedString::from(format!("{id}-options")))
-                            .track_focus(&self.popup_focus)
-                            .min_w(px(192.))
-                            .max_h(px(244.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.popup_scroll)
-                            .capture_key_down(cx.listener(move |s, event: &KeyDownEvent, w, cx| {
-                                let key = event.keystroke.key.as_str();
-                                let current =
-                                    s.popup_index.min(keyboard_options.len().saturating_sub(1));
-                                let next = match key {
-                                    "escape" => {
-                                        s.popup = None;
-                                        s.popup_trigger_focus(&keyboard_id, cx).focus(w, cx);
-                                        None
-                                    }
-                                    "enter" => {
-                                        let value = keyboard_options[current].0.clone();
-                                        s.popup = None;
-                                        keyboard_pick(s, &value, w, cx);
-                                        s.popup_trigger_focus(&keyboard_id, cx).focus(w, cx);
-                                        None
-                                    }
-                                    _ => popup_next_index(key, current, keyboard_options.len()),
-                                };
-                                if next.is_none() && !matches!(key, "escape" | "enter") {
-                                    return;
-                                }
-                                if let Some(index) = next {
-                                    s.popup_index = index;
-                                    s.popup_scroll.scroll_to_item(index);
-                                }
-                                cx.notify();
-                                cx.stop_propagation();
-                            }))
-                            .children(options.into_iter().enumerate().map(
-                                |(index, (key, label))| {
-                                    let pick = pick.clone();
-                                    let trigger_id = id.clone();
-                                    mac::menu_item(
-                                        format!("{id}-{key}"),
-                                        label.clone(),
-                                        p.into(),
-                                        index == popup_index,
-                                        false,
-                                    )
-                                    .accessibility_id(format!("{id}-option-{key}"))
-                                    .role(Role::ListBoxOption)
-                                    .aria_selected(key == selected_value)
-                                    .focusable(false)
-                                    .w_full()
-                                    .justify_start()
-                                    .child(mac::check(key == selected_value))
-                                    .child(label)
-                                    .on_click(cx.listener(
-                                        move |s, _, w, cx| {
-                                            s.popup = None;
-                                            pick(s, &key, w, cx);
-                                            s.popup_trigger_focus(&trigger_id, cx).focus(w, cx);
-                                            cx.notify()
-                                        },
-                                    ))
-                                },
-                            )),
+                            mac::menu(p.into())
+                                .id(SharedString::from(format!("{id}-options")))
+                                .track_focus(&self.popup_focus)
+                                .min_w(px(192.))
+                                .max_h(px(244.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.popup_scroll)
+                                .capture_key_down(cx.listener(
+                                    move |s, event: &KeyDownEvent, w, cx| {
+                                        let key = event.keystroke.key.as_str();
+                                        let current = s
+                                            .popup_index
+                                            .min(keyboard_options.len().saturating_sub(1));
+                                        let next = match key {
+                                            "escape" => {
+                                                s.popup = None;
+                                                s.popup_trigger_focus(&keyboard_id, cx)
+                                                    .focus(w, cx);
+                                                None
+                                            }
+                                            "enter" => {
+                                                let value = keyboard_options[current].0.clone();
+                                                s.popup = None;
+                                                keyboard_pick(s, &value, w, cx);
+                                                s.popup_trigger_focus(&keyboard_id, cx)
+                                                    .focus(w, cx);
+                                                None
+                                            }
+                                            _ => popup_next_index(
+                                                key,
+                                                current,
+                                                keyboard_options.len(),
+                                            ),
+                                        };
+                                        if next.is_none() && !matches!(key, "escape" | "enter") {
+                                            return;
+                                        }
+                                        if let Some(index) = next {
+                                            s.popup_index = index;
+                                            s.popup_scroll.scroll_to_item(index);
+                                        }
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    },
+                                ))
+                                .children(options.into_iter().enumerate().map(
+                                    |(index, (key, label))| {
+                                        let pick = pick.clone();
+                                        let trigger_id = id.clone();
+                                        mac::menu_item(
+                                            format!("{id}-{key}"),
+                                            label.clone(),
+                                            p.into(),
+                                            index == popup_index,
+                                            false,
+                                        )
+                                        .accessibility_id(format!("{id}-option-{key}"))
+                                        .role(Role::ListBoxOption)
+                                        .aria_selected(key == selected_value)
+                                        .focusable(false)
+                                        .w_full()
+                                        .justify_start()
+                                        .child(mac::check(key == selected_value))
+                                        .child(label)
+                                        .on_click(
+                                            cx.listener(move |s, _, w, cx| {
+                                                s.popup = None;
+                                                pick(s, &key, w, cx);
+                                                s.popup_trigger_focus(&trigger_id, cx).focus(w, cx);
+                                                cx.notify()
+                                            }),
+                                        )
+                                    },
+                                )),
                         ),
                     )
                     .with_priority(2),

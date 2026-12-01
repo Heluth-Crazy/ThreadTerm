@@ -212,6 +212,11 @@ impl Computers {
     pub(crate) fn entries(&self) -> &[Machine] { // ux-w3
         self.registry.as_ref().map_or(&[], |r| &r.entries)
     }
+    /// Appearance preferences belong to the computer running this window.
+    /// Remote shells share this hub, whose store remains the local runtime.
+    pub(crate) fn local_settings_store(&self) -> Entity<Store> {
+        self.store.clone()
+    }
     pub(crate) fn zh(&self, cx: &App) -> bool {
         self.store.read(cx).zh()
     }

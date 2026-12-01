@@ -83,6 +83,30 @@ impl Shell {
             return;
         };
         self.dismiss_overview_popover();
+        if self.panel_open() && !self.fullscreen {
+            let local = self.computers.as_ref().map(|hub| hub.read(cx).local_settings_store())
+                .unwrap_or_else(|| self.store.clone());
+            let motion = crate::settings::motion::preference(&local.read(cx).settings);
+            let duration = motion.duration_ms(cx.reduce_motion());
+            if duration > 0 {
+                let viewport = f32::from(w.viewport_size().width);
+                let width = self.panel_width(viewport, (viewport - self.catalog_sidebar_width()).max(1.));
+                let sheet = viewport <= 980. && !self.session_content().is_some_and(|state| state.maximized);
+                let start = std::time::Instant::now();
+                self.tool_panel_closing = Some((start, width, sheet, duration));
+                cx.spawn(async move |shell, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(duration)).await;
+                    let _ = shell.update(cx, |shell, cx| {
+                        if shell.tool_panel_closing.is_some_and(|(closing, ..)| closing == start) {
+                            shell.tool_panel_closing = None;
+                            cx.notify();
+                        }
+                    });
+                }).detach();
+            }
+        } else {
+            self.tool_panel_closing = None;
+        }
         let state = self.content.sessions.entry(id).or_default();
         state.open = !state.open;
         self.content.menu_open = false;

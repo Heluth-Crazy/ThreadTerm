@@ -65,7 +65,10 @@ impl State {
     ) -> Option<Picture> {
         let wanted = Request::resolve(settings, p, size);
         if wanted != self.wanted && std::env::var_os("THREADTERM_GPUI_DEBUG").is_some() {
-            eprintln!("shell picture request: active={} size={size:?}", wanted.is_some());
+            eprintln!(
+                "shell picture request: active={} size={size:?}",
+                wanted.is_some()
+            );
         }
         self.wanted = wanted;
         let Some(wanted) = self.wanted.as_ref() else {
@@ -131,12 +134,7 @@ impl Request {
         if !valid_id(&layer.image) {
             return None;
         }
-        layer.opacity = layer.opacity.clamp(0., 100.);
-        layer.overlay = layer.overlay.clamp(0., 100.);
-        layer.blur = layer.blur.clamp(0., 100.);
-        layer.focus_x = layer.focus_x.clamp(0., 100.);
-        layer.focus_y = layer.focus_y.clamp(0., 100.);
-        layer.scale = layer.scale.clamp(50., 200.);
+        normalize_layer(&mut layer);
         let profile = crate::settings::backgrounds::profile_root()?;
         Some(Self {
             folder: profile.join("backgrounds"),
@@ -168,7 +166,10 @@ impl Request {
         limits.max_image_height = Some(8192);
         limits.max_alloc = Some(128 * 1024 * 1024);
         reader.limits(limits);
-        let original = reader.decode().context("Decoding the picture")?.into_rgba8();
+        let original = reader
+            .decode()
+            .context("Decoding the picture")?
+            .into_rgba8();
         let width = f32::from(self.size.width).max(1.);
         let height = f32::from(self.size.height).max(1.);
         let sample = (1440. / width.max(height)).min(1.);
@@ -240,6 +241,17 @@ impl Request {
             .into(),
         })
     }
+}
+
+fn normalize_layer(layer: &mut Layer) {
+    layer.opacity = layer.opacity.clamp(0., 100.);
+    layer.overlay = layer.overlay.clamp(0., 100.);
+    // Match the runtime contract. Larger blur radii make rasterisation
+    // expensive and must not become active through an older imported theme.
+    layer.blur = layer.blur.clamp(0., 40.);
+    layer.focus_x = layer.focus_x.clamp(0., 100.);
+    layer.focus_y = layer.focus_y.clamp(0., 100.);
+    layer.scale = layer.scale.clamp(50., 200.);
 }
 
 impl Picture {
@@ -428,7 +440,9 @@ fn to_render_image(mut image: RgbaImage) -> Arc<RenderImage> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fit, Layer, chrome_muted, contrast, luminance, render_layer, valid_id};
+    use super::{
+        Fit, Layer, chrome_muted, contrast, luminance, normalize_layer, render_layer, valid_id,
+    };
     use image::{Rgba, RgbaImage};
 
     #[test]
@@ -494,5 +508,26 @@ mod tests {
         let image = render_layer(&input, 4, 4, 1., &layer, base);
         assert_eq!(image.get_pixel(0, 0), &base);
         assert_eq!(image.get_pixel(0, 2), input.get_pixel(0, 0));
+    }
+
+    #[test]
+    fn older_layers_are_limited_to_the_runtime_background_ranges() {
+        let mut layer = Layer {
+            image: "a".repeat(64),
+            opacity: -1.,
+            overlay: 101.,
+            blur: 100.,
+            fit: Fit::Cover,
+            focus_x: -1.,
+            focus_y: 101.,
+            scale: 300.,
+        };
+        normalize_layer(&mut layer);
+        assert_eq!(layer.opacity, 0.);
+        assert_eq!(layer.overlay, 100.);
+        assert_eq!(layer.blur, 40.);
+        assert_eq!(layer.focus_x, 0.);
+        assert_eq!(layer.focus_y, 100.);
+        assert_eq!(layer.scale, 200.);
     }
 }

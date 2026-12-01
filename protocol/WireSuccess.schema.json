@@ -4088,11 +4088,23 @@
                 "system"
               ]
             },
+            "appearanceAccent": {
+              "type": "string"
+            },
             "language": {
               "type": "string",
               "enum": [
                 "zh-CN",
                 "en"
+              ]
+            },
+            "appearanceMotion": {
+              "type": "string",
+              "enum": [
+                "system",
+                "normal",
+                "reduced",
+                "off"
               ]
             },
             "shortcuts": {
@@ -4356,6 +4368,9 @@
         "revision": {
           "type": "number"
         },
+        "appearanceAccent": {
+          "type": "string"
+        },
         "theme": {
           "type": "string",
           "enum": [
@@ -4369,6 +4384,15 @@
           "enum": [
             "zh-CN",
             "en"
+          ]
+        },
+        "appearanceMotion": {
+          "type": "string",
+          "enum": [
+            "system",
+            "normal",
+            "reduced",
+            "off"
           ]
         },
         "chatTools.ask": {
