@@ -45,6 +45,15 @@ struct Manifest {
     images: Vec<BackgroundImage>,
 }
 
+/// The profile whose `backgrounds/` the window reads (`shell/background.rs`): the desktop app's, so both apps share
+/// pictures. Settings imported into the native data folder before 11-30, where the window never looked, so a picture
+/// chosen here did not show.
+pub(crate) fn profile_root() -> Option<PathBuf> {
+    std::env::var_os("THREADTERM_V3_USER_DATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("ThreadTerm")))
+}
+
 fn folder(root: &Path) -> PathBuf {
     root.join("backgrounds")
 }

@@ -340,7 +340,9 @@ impl Shell {
         self.fullscreen = false;
     }
 
-    pub(super) fn tab_bar(&self, room: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `picture`: a window picture shows through, as in the title bar above and the content below (owner 11-30: the
+    /// opaque strip split the window in three). The active tab is then a glass tab without the curved feet.
+    pub(super) fn tab_bar(&self, room: f32, picture: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let t: mac::Tokens = p.into();
         let count = self.tabs.len().max(1) as f32;
@@ -426,7 +428,7 @@ impl Shell {
                     .pr(px(3.))
                     .map(|tab| mac::edge_fill(tab, mac::radius::TAB, 0., mac::Edge::Top))
                     .relative()
-                    .when(active, |this| this.bg(p.bg))
+                    .when(active, |this| this.bg(if picture { p.bg.opacity(0.6) } else { p.bg }))
                     .when(!active, |this| this.hover(move |s| s.bg(p.fill_hover)))
                     .active(move |s| s.bg(p.fill_selected))
                     .flex()
@@ -541,7 +543,7 @@ impl Shell {
                             this.close_tab(&close, window, cx);
                         })),
                     )
-                    .when(active, |tab| {
+                    .when(active && !picture, |tab| {
                         tab.child(mac::tab_foot(true, p.bg))
                             .child(mac::tab_foot(false, p.bg))
                     })
@@ -563,7 +565,7 @@ impl Shell {
             .id("workspace-tabs")
             .h(px(SESSION_TAB_BAR_HEIGHT))
             .flex_none()
-            .bg(p.tabbar)
+            .when(!picture, |bar| bar.bg(p.tabbar))
             .pl(px(20.))
             .pr(px(8.))
             .flex()
@@ -587,7 +589,8 @@ impl Shell {
                         .flex()
                         .items_end()
                         .children(tabs))
-                    .when(count * tab_width + 2. * mac::TAB_FOOT > available, |strip| {
+                    // The edge fades are painted in the strip colour, which a picture does not have.
+                    .when(!picture && count * tab_width + 2. * mac::TAB_FOOT > available, |strip| {
                         strip.child(canvas(
                             |_, _, _| (),
                             move |bounds, _, window, _| {

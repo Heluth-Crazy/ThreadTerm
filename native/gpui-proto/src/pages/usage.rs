@@ -137,10 +137,30 @@ fn heatmap_value(point: &Value, metric: Metric) -> Option<f64> {
     }
 }
 
+/// The runtime's cost: each request's reported cost, else its API-equivalent estimate. It is null
+/// while prices are recalculated; falling back to `reportedUsd` then showed only the few tools
+/// that report a cost ($250 of about $15,000 on 11-30).
 fn cost(value: &Value) -> Option<f64> {
-    value["apiEquivalentUsd"]
-        .as_f64()
-        .or_else(|| value["reportedUsd"].as_f64())
+    value["apiEquivalentUsd"].as_f64()
+}
+
+/// The cost card's second line: repricing, or how much of the range has no price.
+fn cost_detail(summary: &Value, zh: bool) -> String {
+    if summary["pricingPending"] == true {
+        return localized(zh, "价格更新中…", "Updating prices…").into();
+    }
+    let priced = summary["cost"]["pricedTokens"].as_f64().unwrap_or(0.);
+    let unpriced = summary["cost"]["unpricedTokens"].as_f64().unwrap_or(0.);
+    let share = if priced + unpriced > 0. { unpriced / (priced + unpriced) } else { 0. };
+    if share <= 0. {
+        return localized(zh, "按 API 价格估算", "API-equivalent").into();
+    }
+    let percent = if share < 0.01 { "<1%".to_owned() } else { format!("{:.0}%", share * 100.) };
+    if zh {
+        format!("按 API 价格估算 · {percent} tokens 无价格")
+    } else {
+        format!("API-equivalent · {percent} of tokens unpriced")
+    }
 }
 
 fn money(value: Option<f64>) -> String {
@@ -2481,7 +2501,7 @@ impl UsagePage {
             self.metric(
                 localized(zh, "总成本", "Total cost"),
                 money(cost(&summary["cost"])),
-                localized(zh, "已知模型价格", "Known model prices"),
+                &cost_detail(summary, zh),
             ),
             self.metric(
                 localized(zh, "请求数", "Requests"),

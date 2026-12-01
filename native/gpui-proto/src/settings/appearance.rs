@@ -65,7 +65,7 @@ impl Dialog {
     }
     fn choose_background(&mut self, cx: &mut Context<Self>) {
         let expected_selection = selection(&self.store.read(cx).settings).to_owned();
-        let root = self.store.read(cx).browser_profile_root();
+        let root = backgrounds::profile_root();
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,

@@ -134,11 +134,7 @@ impl Request {
         layer.focus_x = layer.focus_x.clamp(0., 100.);
         layer.focus_y = layer.focus_y.clamp(0., 100.);
         layer.scale = layer.scale.clamp(50., 200.);
-        let profile = std::env::var_os("THREADTERM_V3_USER_DATA")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("ThreadTerm"))
-            })?;
+        let profile = crate::settings::backgrounds::profile_root()?;
         Some(Self {
             folder: profile.join("backgrounds"),
             layer,

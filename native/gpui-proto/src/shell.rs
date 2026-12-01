@@ -1830,7 +1830,7 @@ impl Render for Shell {
             .flex()
             .flex_col()
             .when(!self.fullscreen && on_session && !modal_panel, |column| {
-                column.child(self.tab_bar(tab_room, cx))
+                column.child(self.tab_bar(tab_room, picture.is_some(), cx))
             })
             .when(!modal_panel, |column| column.child(
                 div()
