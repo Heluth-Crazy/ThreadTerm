@@ -320,13 +320,14 @@ impl Dialog {
             };
             modes = modes.child(
                 appearance_choice(format!("theme-{mode}"), label.into(), mode_now == mode, p)
+                    // 4 + 44 sample + 2 + 20 label line + 4: the label never touches the edge.
                     .w(px(74.))
-                    .h(px(68.))
+                    .h(px(74.))
                     .p(px(4.))
                     .gap(px(2.))
                     .flex_col()
                     .justify_start()
-                    .child(theme_sample(sample, 47.))
+                    .child(theme_sample(sample, 44.))
                     .child(label)
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if mode_now != mode {

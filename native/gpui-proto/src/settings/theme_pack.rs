@@ -1011,17 +1011,20 @@ impl Dialog {
                     )
                     .on_click(cx.listener(|s, _, _, cx| s.preview_theme_pack(cx))),
                 );
+            // Plain children of a group get the 16 px sides of its rows themselves.
             group = group.child(divider(p)).child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
+                    .px(px(16.))
+                    .py(px(10.))
                     .child(Textarea::new(&note).accessibility_id("theme-pack-json"))
                     .child(import_controls),
             );
             let preview = self.draft["themePackPreview"].clone();
             if preview.is_object() {
-                group = group.child(hint(
+                group = group.child(div().px(px(16.)).child(hint(
                     format!(
                         "{} {} · {} {} · {} {}",
                         preview["names"].as_array().map_or(0, Vec::len),
@@ -1032,7 +1035,7 @@ impl Dialog {
                         tr(zh, "项资源缺失", "missing resource(s)"),
                     ),
                     p,
-                ));
+                )));
                 if let Some(missing) = preview["missing"].as_array()
                     && !missing.is_empty()
                 {
@@ -1042,10 +1045,10 @@ impl Dialog {
                         .map(|id| id.chars().take(12).collect::<String>())
                         .collect::<Vec<_>>()
                         .join(", ");
-                    group = group.child(hint(
+                    group = group.child(div().px(px(16.)).child(hint(
                         format!("{}: {ids}", tr(zh, "缺失图片", "Missing pictures")),
                         p,
-                    ));
+                    )));
                 }
                 for name in preview["clashes"]
                     .as_array()
@@ -1087,6 +1090,8 @@ impl Dialog {
                         .flex()
                         .justify_end()
                         .gap(px(8.))
+                        .px(px(16.))
+                        .pb(px(12.))
                         .child(
                             mac::button(
                                 "theme-pack-cancel",

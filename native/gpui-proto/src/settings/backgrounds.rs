@@ -784,7 +784,7 @@ impl Dialog {
                 "contain" => ObjectFit::Contain,
                 _ => ObjectFit::Cover,
             };
-            group = group.child(
+            group = group.child(mac::inset_separator(tokens)).child(
                 mac::group_row()
                     .child(labels(
                         tr(zh, "预览", "Preview"),
@@ -842,14 +842,14 @@ impl Dialog {
                 })),
             );
         }
-        group = group.child(
+        group = group.child(mac::inset_separator(tokens)).child(
             mac::group_row()
                 .child(labels(tr(zh, "适配", "Fit"), "", p))
                 .child(fit_options),
         );
-        let mut focus = div().flex().flex_col().gap(px(2.)).w(px(84.));
+        let mut focus = div().flex().flex_col().gap(px(3.));
         for y in [0, 50, 100] {
-            let mut row = div().flex().gap(px(2.));
+            let mut row = div().flex().gap(px(3.));
             for x in [0, 50, 100] {
                 let selected = layer_number(&layer, "focusX", 50) == x
                     && layer_number(&layer, "focusY", 50) == y;
@@ -865,17 +865,20 @@ impl Dialog {
                     (100, 100) => tr(zh, "右下", "bottom right"),
                     _ => unreachable!(),
                 };
+                // A 3×3 map of the window: the chosen cell is filled with the accent.
                 row = row.child(
                     mac::button(
                         format!("background-focus-{x}-{y}"),
-                        if selected { "●" } else { "·" },
+                        "",
                         tokens,
-                        if selected {
-                            mac::ButtonKind::Default
-                        } else {
-                            mac::ButtonKind::Ghost
-                        },
+                        mac::ButtonKind::Default,
                     )
+                    .w(px(26.))
+                    .h(px(18.))
+                    .min_w(px(26.))
+                    .px_0()
+                    .when(selected, |cell| cell.bg(p.primary).border_color(p.primary))
+                    .aria_selected(selected)
                     .aria_label(format!("{} {position}", tr(zh, "焦点", "Focus")))
                     .on_click(cx.listener(move |dialog, _, _, cx| {
                         let settings = dialog.store.read(cx).settings.clone();
@@ -889,7 +892,7 @@ impl Dialog {
             }
             focus = focus.child(row);
         }
-        group = group.child(
+        group = group.child(mac::inset_separator(tokens)).child(
             mac::group_row()
                 .child(labels(
                     tr(zh, "焦点", "Focus"),
@@ -925,7 +928,7 @@ impl Dialog {
                             .aria_label(format!("{en} {low}–{high}{suffix}")),
                     ),
                 );
-            group = group.child(
+            group = group.child(mac::inset_separator(tokens)).child(
                 mac::group_row()
                     .child(labels(tr(zh, cn, en), format!("{low}–{high}{suffix}"), p))
                     .child(controls),
