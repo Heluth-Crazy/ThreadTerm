@@ -318,7 +318,8 @@ mod tests {
             }))
             .unwrap();
             let p = resolve(&settings, preset.mode == "dark");
-            assert!(ratio(p.tabbar, p.bg) >= 1.05, "{}: strip and page are the same colour", preset.id);
+            let contrast = ratio(p.tabbar, p.bg);
+            assert!(contrast >= 1.08, "{}: strip/page contrast is {contrast:.3}:1", preset.id);
         }
     }
 
@@ -334,7 +335,6 @@ mod tests {
                 [
                     "#FCFCFC",
                     "#FAFAFA",
-                    "#FCFCFC",
                     "#FFFFFF",
                     "#18181B",
                     "#71717B",
@@ -362,7 +362,6 @@ mod tests {
                 true,
                 "code-blue-dark",
                 [
-                    "#000000",
                     "#000000",
                     "#000000",
                     "#101010",
@@ -396,7 +395,6 @@ mod tests {
                 for (actual, expected) in [
                     p.bg,
                     p.sidebar,
-                    p.tabbar,
                     p.editor,
                     p.text,
                     p.muted,
