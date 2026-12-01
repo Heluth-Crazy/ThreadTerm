@@ -55,6 +55,7 @@ pub struct WindowsPlatform {
     raw_window_handles: Arc<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     /// The windowing mode to start in, applied when `run` starts. Windowed when unset.
     initial_windowing: RefCell<Option<WindowingRequest>>,
+    user_scale: Rc<Cell<f32>>,
     /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
     vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
     // The below members will never change throughout the entire lifecycle of the app.
@@ -272,6 +273,7 @@ impl WindowsPlatform {
             handle,
             raw_window_handles,
             initial_windowing: RefCell::new(None),
+            user_scale: Rc::new(Cell::new(1.0)),
             vsync_stop: RefCell::new(None),
             headless,
             icon,
@@ -291,6 +293,15 @@ impl WindowsPlatform {
 
     pub(crate) fn window_from_hwnd(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
         self.inner.window_from_hwnd(hwnd)
+    }
+
+    /// Scales GPUI content in existing windows and any windows opened later.
+    /// Window placement and system-drawn decorations retain their native DPI.
+    pub fn set_user_scale(&self, scale: f32) {
+        if scale.is_finite() && scale > 0.0 && self.user_scale.replace(scale) != scale {
+            // Relayout outside the current GPUI event, which may hold a window borrow.
+            self.post_message(WM_GPUI_USER_SCALE_CHANGED, WPARAM(0), LPARAM(0));
+        }
     }
 
     #[inline]
@@ -317,6 +328,7 @@ impl WindowsPlatform {
             directx_devices: self.inner.state.directx_devices.borrow().clone().unwrap(),
             invalidate_devices: self.invalidate_devices.clone(),
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
+            user_scale: self.user_scale.clone(),
         }
     }
 
@@ -1474,6 +1486,7 @@ impl Drop for WindowsPlatform {
 }
 
 pub(crate) struct WindowCreationInfo {
+    pub(crate) user_scale: Rc<Cell<f32>>,
     pub(crate) icon: HICON,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) current_cursor: Option<HCURSOR>,

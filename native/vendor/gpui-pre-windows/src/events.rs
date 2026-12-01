@@ -28,6 +28,7 @@ pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_USER + 5;
 pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
 pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
+pub(crate) const WM_GPUI_USER_SCALE_CHANGED: u32 = WM_USER + 11;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -103,6 +104,7 @@ impl WindowsWindowInner {
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
+            WM_GPUI_USER_SCALE_CHANGED => self.handle_user_scale_changed(handle),
             WM_DISPLAYCHANGE => self.handle_display_change_msg(handle),
             WM_NCHITTEST => self.handle_hit_test_msg(handle, lparam),
             WM_PAINT => self.handle_paint_msg(handle),
@@ -173,12 +175,13 @@ impl WindowsWindowInner {
         let origin = logical_point(
             lparam.signed_loword() as f32,
             lparam.signed_hiword() as f32,
-            self.state.scale_factor.get(),
+            self.state.desktop_scale(),
         );
         self.state.origin.set(origin);
         let size = self.state.logical_size.get();
-        let center_x = origin.x.as_f32() + size.width.as_f32() / 2.;
-        let center_y = origin.y.as_f32() + size.height.as_f32() / 2.;
+        let user_scale = self.state.scale_factor.get() / self.state.desktop_scale();
+        let center_x = origin.x.as_f32() + size.width.as_f32() * user_scale / 2.;
+        let center_y = origin.y.as_f32() + size.height.as_f32() * user_scale / 2.;
         let monitor_bounds = self.state.display.get().bounds();
         if center_x < monitor_bounds.left().as_f32()
             || center_x > monitor_bounds.right().as_f32()
@@ -260,6 +263,19 @@ impl WindowsWindowInner {
         let new_logical_size = device_size.to_pixels(scale_factor);
 
         self.state.logical_size.set(new_logical_size);
+        if std::env::var_os("THREADTERM_QA_SCALE_TRACE").is_some() {
+            let dpi_scale = self.state.desktop_scale();
+            qa_scale_trace(format_args!(
+                r#"{{"event":"scale_applied","userFactor":{},"dpiScale":{dpi_scale},"effectiveScale":{scale_factor},"logicalWindowBounds":[{},{},{},{}],"physicalClientBounds":[0,0,{},{}]}}"#,
+                scale_factor / dpi_scale,
+                self.state.origin.get().x.as_f32(),
+                self.state.origin.get().y.as_f32(),
+                new_logical_size.width.as_f32(),
+                new_logical_size.height.as_f32(),
+                device_size.width.0,
+                device_size.height.0,
+            ));
+        }
         if should_resize_renderer
             && let Err(e) = self.state.renderer.borrow_mut().resize(device_size)
         {
@@ -272,6 +288,25 @@ impl WindowsWindowInner {
             callback(new_logical_size, scale_factor);
             self.state.callbacks.resize.set(Some(callback));
         }
+    }
+
+    fn client_device_size(&self, handle: HWND) -> Option<Size<DevicePixels>> {
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(handle, &mut rect) }.log_err()?;
+        Some(size(
+            DevicePixels(rect.right.max(1)),
+            DevicePixels(rect.bottom.max(1)),
+        ))
+    }
+
+    fn handle_user_scale_changed(&self, handle: HWND) -> Option<isize> {
+        if self.state.update_scale(self.state.dpi.get())
+            && let Some(device_size) = self.client_device_size(handle)
+        {
+            // The swap chain is still the same size. Relayout within the existing client rect.
+            self.handle_size_change(device_size, self.state.scale_factor.get(), false);
+        }
+        Some(0)
     }
 
     fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
@@ -642,29 +677,27 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn retrieve_caret_position(&self) -> Option<POINT> {
-        self.with_input_handler_and_scale_factor(|input_handler, scale_factor| {
-            let caret_range = input_handler.selected_text_range(false)?;
-            let caret_position = input_handler.bounds_for_range(caret_range.range)?;
-            Some(POINT {
-                // logical to physical
-                x: (caret_position.origin.x.as_f32() * scale_factor) as i32,
-                y: (caret_position.origin.y.as_f32() * scale_factor) as i32
-                    + ((caret_position.size.height.as_f32() * scale_factor) as i32 / 2),
-            })
-        })
-    }
-
     fn handle_ime_position(&self, handle: HWND) -> Option<isize> {
-        if let Some(caret_position) = self.retrieve_caret_position() {
-            self.update_ime_position(handle, caret_position);
+        let bounds = self.with_input_handler(|input_handler| {
+            let caret_range = input_handler.selected_text_range(false)?;
+            input_handler.bounds_for_range(caret_range.range)
+        });
+        if let Some(Some(bounds)) = bounds {
+            self.update_ime_position(handle, bounds);
         }
         Some(0)
     }
 
-    pub(crate) fn update_ime_position(&self, handle: HWND, caret_position: POINT) {
+    pub(crate) fn update_ime_position(&self, handle: HWND, bounds: Bounds<Pixels>) {
         let Some(ctx) = ImeContext::get(handle) else {
             return;
+        };
+        let scale = self.state.scale_factor.get();
+        let x = bounds.origin.x.as_f32();
+        let y = bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0;
+        let caret_position = POINT {
+            x: (x * scale).round() as i32,
+            y: (y * scale).round() as i32,
         };
         unsafe {
             ImmSetCompositionWindow(
@@ -688,6 +721,19 @@ impl WindowsWindowInner {
             )
             .ok()
             .log_err();
+
+            if std::env::var_os("THREADTERM_QA_SCALE_TRACE").is_some() {
+                let mut candidate = CANDIDATEFORM::default();
+                let found = ImmGetCandidateWindow(*ctx, 0, &mut candidate).as_bool();
+                qa_scale_trace(format_args!(
+                    r#"{{"event":"ime_candidate","effectiveScale":{scale},"caretLogical":[{x},{y}],"caretPhysical":[{},{}],"candidatePosition":[{},{}],"candidateReadback":{found}}}"#,
+                    caret_position.x,
+                    caret_position.y,
+                    candidate.ptCurrentPos.x,
+                    candidate.ptCurrentPos.y,
+                ));
+            }
+
         }
     }
 
@@ -876,18 +922,11 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        let new_dpi = wparam.loword() as f32;
-
-        let is_maximized = self.state.is_maximized();
-        let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
-        self.state.scale_factor.set(new_scale_factor);
+        let new_dpi = u32::from(wparam.loword());
+        self.state.update_scale(new_dpi);
         self.state.border_offset.update(handle).log_err();
 
-        self.state
-            .direct_manipulation
-            .set_scale_factor(new_scale_factor);
-
-        if is_maximized {
+        if self.state.is_maximized() {
             // Get the monitor and its work area at the new DPI
             let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
             let mut monitor_info: MONITORINFO = unsafe { std::mem::zeroed() };
@@ -912,11 +951,6 @@ impl WindowsWindowInner {
                     .context("unable to set maximized window position after dpi has changed")
                     .log_err();
                 }
-
-                // SetWindowPos may not send WM_SIZE for maximized windows in some cases,
-                // so we manually update the size to ensure proper rendering
-                let device_size = size(DevicePixels(width), DevicePixels(height));
-                self.handle_size_change(device_size, new_scale_factor, true);
             }
         } else {
             // For non-maximized windows, use the suggested RECT from the system
@@ -939,6 +973,14 @@ impl WindowsWindowInner {
                 .context("unable to set window position after dpi has changed")
                 .log_err();
             }
+        }
+
+        // Windows may omit WM_SIZE if the suggested position leaves the client area unchanged.
+        let scale = self.state.scale_factor.get();
+        if let Some(device_size) = self.client_device_size(handle)
+            && self.state.logical_size.get() != device_size.to_pixels(scale)
+        {
+            self.handle_size_change(device_size, scale, true);
         }
 
         Some(0)
@@ -1491,17 +1533,6 @@ impl WindowsWindowInner {
         Some(result)
     }
 
-    fn with_input_handler_and_scale_factor<F, R>(&self, f: F) -> Option<R>
-    where
-        F: FnOnce(&mut PlatformInputHandler, f32) -> Option<R>,
-    {
-        let mut input_handler = self.state.input_handler.take()?;
-        let scale_factor = self.state.scale_factor.get();
-
-        let result = f(&mut input_handler, scale_factor);
-        self.state.input_handler.set(Some(input_handler));
-        result
-    }
 }
 
 struct ImeContext {

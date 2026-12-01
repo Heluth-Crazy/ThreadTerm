@@ -1661,6 +1661,16 @@ impl Render for Dialog {
             header_title = header_title.child(title);
         }
         let viewport = w.viewport_size();
+        let viewport_height = f32::from(viewport.height);
+        let preferred_height = (viewport_height * 0.9).min(610.);
+        // The native caption controls sit above the scrim. Leave them their
+        // own strip when a short viewport would put them over the close button.
+        let caption_inset = if (viewport_height - preferred_height) / 2. < mac::CAPTION_SIZE {
+            mac::CAPTION_SIZE
+        } else {
+            0.
+        };
+        let dialog_height = preferred_height.min((viewport_height * 0.95 - caption_inset).max(0.));
         crate::fade_overlay(
             "settings-open",
             div()
@@ -1671,6 +1681,7 @@ impl Render for Dialog {
                 .flex()
                 .items_center()
                 .justify_center()
+                .pt(px(caption_inset))
                 .bg(black().opacity(0.05))
                 .on_click(cx.listener(|s, _, w, cx| s.close(w, cx)))
                 .child(
@@ -1776,7 +1787,7 @@ impl Render for Dialog {
                             cx.stop_propagation();
                         }))
                         .w(px((f32::from(viewport.width) * 0.9).min(880.)))
-                        .h(px((f32::from(viewport.height) * 0.9).min(610.)))
+                        .h(px(dialog_height))
                         .overflow_hidden()
                         .flex()
                         .bg(p.bg)

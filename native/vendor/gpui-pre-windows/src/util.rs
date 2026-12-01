@@ -17,6 +17,24 @@ use windows::{
 use crate::*;
 use gpui::*;
 
+pub(crate) fn dpi_scale(dpi: u32) -> f32 {
+    dpi as f32 / USER_DEFAULT_SCREEN_DPI as f32
+}
+
+pub(crate) fn content_scale(dpi: u32, user_scale: f32) -> f32 {
+    dpi_scale(dpi) * user_scale
+}
+
+pub(crate) fn qa_scale_trace(event: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+
+    if let Some(path) = std::env::var_os("THREADTERM_QA_SCALE_TRACE")
+        && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        let _ = writeln!(file, "{event}");
+    }
+}
+
 pub(crate) trait HiLoWord {
     fn hiword(&self) -> u16;
     fn loword(&self) -> u16;

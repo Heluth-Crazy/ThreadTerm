@@ -218,7 +218,22 @@ fn main() {
         }
     }
 
-    gpui_kit::application().with_assets(assets::Assets).run(move |cx| {
+    #[cfg(windows)]
+    let windows_platform = {
+        let platform = std::rc::Rc::new(
+            gpui_windows::WindowsPlatform::new(false).expect("initialize Windows platform"),
+        );
+        if let Some(scale) = qa_ui_scale("THREADTERM_QA_UI_SCALE") {
+            platform.set_user_scale(scale);
+        }
+        platform
+    };
+    #[cfg(windows)]
+    let application = Application::with_platform(windows_platform.clone());
+    #[cfg(not(windows))]
+    let application = gpui_kit::application();
+
+    application.with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         chat::bind_menu_keys(cx); // ux2-c: the composer popovers own their navigation keys.
         // The active sheet handles Tab itself, including inputs that have
@@ -271,6 +286,16 @@ fn main() {
             })
         })
         .expect("open window");
+        #[cfg(windows)]
+        if let Some(scale) = qa_ui_scale("THREADTERM_QA_UI_SCALE_AFTER_OPEN") {
+            windows_platform.set_user_scale(scale);
+        }
         eprintln!("window opened after {} ms", started.elapsed().as_millis());
     });
+}
+
+#[cfg(windows)]
+fn qa_ui_scale(name: &str) -> Option<f32> {
+    let scale: f32 = std::env::var(name).ok()?.parse().ok()?;
+    (0.8..=1.6).contains(&scale).then_some(scale)
 }

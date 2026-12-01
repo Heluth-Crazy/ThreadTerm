@@ -7089,6 +7089,7 @@ dependencies = [
  "embed-resource",
  "futures",
  "gpui-kit",
+ "gpui-pre-windows",
  "image",
  "percent-encoding",
  "qrcode",
