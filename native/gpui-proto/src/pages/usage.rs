@@ -151,11 +151,19 @@ fn cost_detail(summary: &Value, zh: bool) -> String {
     }
     let priced = summary["cost"]["pricedTokens"].as_f64().unwrap_or(0.);
     let unpriced = summary["cost"]["unpricedTokens"].as_f64().unwrap_or(0.);
-    let share = if priced + unpriced > 0. { unpriced / (priced + unpriced) } else { 0. };
+    let share = if priced + unpriced > 0. {
+        unpriced / (priced + unpriced)
+    } else {
+        0.
+    };
     if share <= 0. {
         return localized(zh, "按 API 价格估算", "API-equivalent").into();
     }
-    let percent = if share < 0.01 { "<1%".to_owned() } else { format!("{:.0}%", share * 100.) };
+    let percent = if share < 0.01 {
+        "<1%".to_owned()
+    } else {
+        format!("{:.0}%", share * 100.)
+    };
     if zh {
         format!("按 API 价格估算 · {percent} tokens 无价格")
     } else {
@@ -2203,7 +2211,11 @@ impl UsagePage {
         let reason = if timing["excludedReason"] == "above_10000_tokens_per_second" {
             Some(localized(zh, "超过 10,000 tok/s", "Over 10,000 tok/s"))
         } else if timing["tokensPerSecond"].is_null() {
-            Some(localized(zh, "这个工具的日志没有记录生成耗时", "The tool's log has no generation time"))
+            Some(localized(
+                zh,
+                "这个工具的日志没有记录生成耗时",
+                "The tool's log has no generation time",
+            ))
         } else {
             None
         };
@@ -2772,6 +2784,9 @@ impl Render for UsagePage {
             .flex()
             .items_center()
             .gap(px(10.))
+            // The page replaces the session header, so its title row moves the window; the
+            // buttons in it keep their clicks (an interactive child owns its own hit area).
+            .window_control_area(WindowControlArea::Drag)
             .child(
                 div().flex_1().child(
                     div()
