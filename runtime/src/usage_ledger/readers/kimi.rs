@@ -1,7 +1,78 @@
 //! Kimi Desktop step-end compatibility is adapted from cc-switch, MIT.
 
 use crate::usage_ledger::facts::{number, text, timestamp, Buckets, Fact, Parsed, ReaderState};
-use serde_json::Value;
+use serde_json::{json, Map, Value};
+
+/// The scanner's cursor revision for Kimi journals. Cursors from the build that crashed on
+/// 11-30 can hold a `null` pairing queue mid-file, so a new revision reads Kimi journals again.
+pub const STATE_REVISION: &str = "kimi-step-pairing-2";
+
+/// `usage.record`s waiting for their `step.end`.
+const PENDING_RECORDS: &str = "kimiPendingUsage";
+/// `step.end`s that came before their `usage.record` (about a fifth of them in real journals).
+const PENDING_ENDS: &str = "kimiPendingEnds";
+
+/// A call's counters; same-sized calls pair first in, first out.
+fn signature(usage: &Value) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        number(usage, &["inputOther", "input_other"]).unwrap_or(-1),
+        number(usage, &["inputCacheRead", "input_cache_read"]).unwrap_or(-1),
+        number(usage, &["inputCacheCreation", "input_cache_creation"]).unwrap_or(-1),
+        number(usage, &["output"]).unwrap_or(-1)
+    )
+}
+
+fn buckets(usage: &Value) -> Buckets {
+    Buckets {
+        input: number(usage, &["inputOther", "input_other"]),
+        cache_read: number(usage, &["inputCacheRead", "input_cache_read"]),
+        cache_write_unknown: number(usage, &["inputCacheCreation", "input_cache_creation"]),
+        output: number(usage, &["output"]),
+        ..Default::default()
+    }
+}
+
+/// The value as an object; any other shape (a cursor written by an earlier build) starts empty.
+fn object(value: &mut Value) -> &mut Map<String, Value> {
+    if !value.is_object() {
+        *value = Value::Object(Map::new());
+    }
+    match value {
+        Value::Object(map) => map,
+        _ => unreachable!("replaced by an object above"),
+    }
+}
+
+/// Queues an entry under a signature: at most 64 signatures of 8 entries.
+fn enqueue(state: &mut ReaderState, queue: &str, signature: &str, entry: Value) {
+    let queues = object(object(&mut state.data).entry(queue).or_insert(Value::Null));
+    if queues.len() >= 64 && !queues.contains_key(signature) {
+        queues.clear();
+    }
+    let entries = queues.entry(signature).or_insert(Value::Null);
+    if !entries.is_array() {
+        *entries = Value::Array(Vec::new());
+    }
+    let Value::Array(entries) = entries else {
+        unreachable!("replaced by an array above")
+    };
+    if entries.len() >= 8 {
+        entries.remove(0);
+    }
+    entries.push(entry);
+}
+
+/// Takes the oldest entry queued under a signature. A lookup never creates a queue: indexing a
+/// `Value` mutably inserts `null`, which is what crashed the 11-30 sync.
+fn dequeue(state: &mut ReaderState, queue: &str, signature: &str) -> Option<Value> {
+    let entries = state
+        .data
+        .get_mut(queue)?
+        .get_mut(signature)?
+        .as_array_mut()?;
+    (!entries.is_empty()).then(|| entries.remove(0))
+}
 
 fn journal_session(state: &ReaderState) -> (String, bool) {
     let child = state.data["kimiSubagent"].as_bool() == Some(true);
@@ -34,7 +105,8 @@ pub fn parse(value: &Value, offset: u64, file_id: &str, state: &mut ReaderState)
         && value.pointer("/event/type").and_then(Value::as_str) == Some("step.begin"))
     {
         if let Some(object) = state.data.as_object_mut() {
-            object.remove("kimiPendingUsage");
+            object.remove(PENDING_RECORDS);
+            object.remove(PENDING_ENDS);
         }
     }
     // Kimi Desktop v4.0.40 writes a step-end wire record instead of the
@@ -65,50 +137,43 @@ pub fn parse(value: &Value, offset: u64, file_id: &str, state: &mut ReaderState)
             parsed.covered_sessions.push(session);
             return parsed;
         }
-        let mut fact = Fact::new(
-            "kimi",
-            &session,
-            &format!("{session}:message:{id}"),
-            &occurred_at,
-        );
+        let key = format!("{session}:message:{id}");
+        let mut fact = Fact::new("kimi", &session, &key, &occurred_at);
         fact.parent_native_session_id = child.then_some(parent);
         fact.subagent = child;
         fact.cwd = state.cwd.clone();
-        let signature = format!(
-            "{}:{}:{}:{}",
-            number(usage, &["inputOther"]).unwrap_or(-1),
-            number(usage, &["inputCacheRead"]).unwrap_or(-1),
-            number(usage, &["inputCacheCreation"]).unwrap_or(-1),
-            number(usage, &["output"]).unwrap_or(-1)
-        );
-        let pending = state.data["kimiPendingUsage"][signature.as_str()]
-            .as_array_mut()
-            .and_then(|entries| (!entries.is_empty()).then(|| entries.remove(0)));
-        fact.model = event
+        fact.buckets = buckets(usage);
+        let signature = signature(usage);
+        let record = dequeue(state, PENDING_RECORDS, &signature);
+        let event_model = event
             .get("model")
             .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| {
-                pending
-                    .as_ref()
-                    .and_then(|entry| entry.get("model"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .or_else(|| state.model.clone());
-        fact.buckets = Buckets {
-            input: number(usage, &["inputOther"]),
-            cache_read: number(usage, &["inputCacheRead"]),
-            cache_write_unknown: number(usage, &["inputCacheCreation"]),
-            output: number(usage, &["output"]),
-            ..Default::default()
-        };
-        if let Some(key) = pending
-            .as_ref()
-            .and_then(|entry| entry.get("key"))
-            .and_then(Value::as_str)
-        {
-            parsed.replaced_keys.push(key.to_owned());
+            .map(str::to_owned);
+        match record {
+            // The record came first and was counted under its journal offset: this replaces it.
+            Some(record) => {
+                fact.model = event_model
+                    .or_else(|| {
+                        record
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| state.model.clone());
+                if let Some(record_key) = record.get("key").and_then(Value::as_str) {
+                    parsed.replaced_keys.push(record_key.to_owned());
+                }
+            }
+            // The record comes later and adds its model to this key, so no model is guessed here.
+            None => {
+                fact.model = event_model;
+                enqueue(
+                    state,
+                    PENDING_ENDS,
+                    &signature,
+                    json!({"session": session.as_str(), "key": key, "at": occurred_at.as_str()}),
+                );
+            }
         }
         fact.source = format!("native:{file_id}@{offset}");
         parsed.covered_sessions.push(session);
@@ -166,6 +231,30 @@ pub fn parse(value: &Value, offset: u64, file_id: &str, state: &mut ReaderState)
         parsed.covered_sessions.push(session);
         return parsed;
     }
+    let signature = signature(usage);
+    let model = text(value, &["model"])
+        .map(str::to_owned)
+        .or_else(|| state.model.clone());
+    // Its step.end came first and is already counted under the message id. This is a second
+    // observation of that key that adds the model; observations merge by bucket maximum.
+    if let Some(end) = dequeue(state, PENDING_ENDS, &signature) {
+        if let (Some(end_session), Some(key), Some(at)) = (
+            end["session"].as_str(),
+            end["key"].as_str(),
+            end["at"].as_str(),
+        ) {
+            let mut fact = Fact::new("kimi", end_session, key, at);
+            fact.parent_native_session_id = child.then_some(parent);
+            fact.subagent = child;
+            fact.model = model;
+            fact.cwd = state.cwd.clone();
+            fact.source = format!("native:{file_id}@{offset}");
+            fact.buckets = buckets(usage);
+            parsed.covered_sessions.push(end_session.to_owned());
+            parsed.facts.push(fact);
+            return parsed;
+        }
+    }
     let mut fact = Fact::new(
         "kimi",
         &session,
@@ -174,53 +263,19 @@ pub fn parse(value: &Value, offset: u64, file_id: &str, state: &mut ReaderState)
     );
     // A v4 wire can retain several legacy projections before their step-end
     // events. Queue every exact key by counters so same-sized calls pair FIFO.
-    if !state.data.is_object() {
-        state.data = serde_json::json!({});
-    }
-    let signature = format!(
-        "{}:{}:{}:{}",
-        number(usage, &["inputOther"]).unwrap_or(-1),
-        number(usage, &["inputCacheRead"]).unwrap_or(-1),
-        number(usage, &["inputCacheCreation"]).unwrap_or(-1),
-        number(usage, &["output"]).unwrap_or(-1)
-    );
-    let pending = state
-        .data
-        .as_object_mut()
-        .expect("reader state object")
-        .entry("kimiPendingUsage")
-        .or_insert_with(|| serde_json::json!({}));
-    let pending = pending.as_object_mut().expect("pending usage object");
-    if pending.len() >= 64 && !pending.contains_key(&signature) {
-        pending.clear();
-    }
-    let entries = pending
-        .entry(signature)
-        .or_insert_with(|| serde_json::json!([]))
-        .as_array_mut()
-        .expect("pending usage array");
-    if entries.len() >= 8 {
-        entries.remove(0);
-    }
     let pending_model = text(value, &["model"]).filter(|model| model.len() <= 1024);
-    entries.push(serde_json::json!({"model":pending_model,"key":fact.key}));
+    enqueue(
+        state,
+        PENDING_RECORDS,
+        &signature,
+        json!({"model": pending_model, "key": fact.key}),
+    );
     fact.parent_native_session_id = child.then_some(parent);
     fact.subagent = child;
-    fact.model = text(value, &["model"])
-        .map(str::to_owned)
-        .or_else(|| state.model.clone());
+    fact.model = model;
     fact.cwd = state.cwd.clone();
     fact.source = format!("native:{file_id}@{offset}");
-    fact.buckets = Buckets {
-        input: number(usage, &["inputOther", "input_other"]),
-        cache_read: number(usage, &["inputCacheRead", "input_cache_read"]),
-        cache_write5m: None,
-        cache_write1h: None,
-        cache_write_unknown: number(usage, &["inputCacheCreation", "input_cache_creation"]),
-        output: number(usage, &["output"]),
-        reasoning: None,
-        ..Default::default()
-    };
+    fact.buckets = buckets(usage);
     if fact.buckets.total() == 0
         && [
             fact.buckets.input,
@@ -342,5 +397,93 @@ mod tests {
             &mut state,
         );
         assert_eq!(step.replaced_keys, vec![legacy.facts[0].key.clone()]);
+    }
+
+    fn step_end(time: i64, id: &str, usage: Value) -> Value {
+        json!({"type":"context.append_loop_event","time":time,"event":{"type":"step.end","messageId":id,"usage":usage}})
+    }
+
+    fn record(time: i64, model: &str, usage: Value) -> Value {
+        json!({"type":"usage.record","time":time,"model":model,"usage":usage})
+    }
+
+    #[test]
+    fn step_end_before_its_record_counts_once_and_takes_the_record_model() {
+        let mut state = ReaderState {
+            session_id: "root".into(),
+            ..Default::default()
+        };
+        let usage = json!({"inputOther":1,"inputCacheRead":5,"output":2});
+        let end = parse(&step_end(1, "m", usage.clone()), 10, "wire", &mut state);
+        assert_eq!(end.facts[0].key, "kimi:root:message:m");
+        assert_eq!(end.facts[0].model, None);
+        // The 11-30 crash: the next record with the same counters met a `null` queue.
+        let later = parse(&record(2, "kimi-k3", usage.clone()), 20, "wire", &mut state);
+        assert_eq!(later.facts.len(), 1);
+        assert_eq!(later.facts[0].key, "kimi:root:message:m");
+        assert_eq!(later.facts[0].occurred_at, end.facts[0].occurred_at);
+        assert_eq!(later.facts[0].model.as_deref(), Some("kimi-k3"));
+        assert_eq!(later.facts[0].buckets.total(), end.facts[0].buckets.total());
+        assert!(later.replaced_keys.is_empty());
+        // The pair is consumed: a later call of the same size is a request of its own.
+        let next = parse(&record(3, "kimi-k3", usage), 30, "wire", &mut state);
+        assert_eq!(next.facts[0].key, "kimi:root:journal:30");
+    }
+
+    #[test]
+    fn mixed_orders_pair_first_in_first_out() {
+        let mut state = ReaderState {
+            session_id: "root".into(),
+            ..Default::default()
+        };
+        let usage = json!({"inputOther":4,"output":4});
+        let first = parse(&record(1, "a", usage.clone()), 1, "wire", &mut state);
+        let first_end = parse(&step_end(2, "m1", usage.clone()), 2, "wire", &mut state);
+        assert_eq!(first_end.replaced_keys, vec![first.facts[0].key.clone()]);
+        assert_eq!(first_end.facts[0].model.as_deref(), Some("a"));
+        let second_end = parse(&step_end(3, "m2", usage.clone()), 3, "wire", &mut state);
+        let second = parse(&record(4, "b", usage), 4, "wire", &mut state);
+        assert_eq!(second.facts[0].key, second_end.facts[0].key);
+        assert_eq!(second.facts[0].model.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn step_reset_drops_an_unpaired_end() {
+        let mut state = ReaderState {
+            session_id: "root".into(),
+            ..Default::default()
+        };
+        let usage = json!({"inputOther":1,"output":2});
+        parse(&step_end(1, "m", usage.clone()), 1, "wire", &mut state);
+        parse(
+            &json!({"type":"context.append_loop_event","time":2,"event":{"type":"step.begin"}}),
+            2,
+            "wire",
+            &mut state,
+        );
+        let later = parse(&record(3, "k", usage), 3, "wire", &mut state);
+        assert_eq!(later.facts[0].key, "kimi:root:journal:3");
+    }
+
+    #[test]
+    fn queues_saved_in_another_shape_do_not_panic() {
+        let usage = json!({"inputOther":1,"output":2});
+        let signature = signature(&usage);
+        for saved in [
+            json!({ PENDING_RECORDS: { signature.as_str(): null } }),
+            json!({ PENDING_RECORDS: [], PENDING_ENDS: { signature.as_str(): "end" } }),
+            json!({ PENDING_RECORDS: { signature.as_str(): [1] }, PENDING_ENDS: [] }),
+            json!([]),
+        ] {
+            let mut state = ReaderState {
+                session_id: "root".into(),
+                data: saved,
+                ..Default::default()
+            };
+            let journal = parse(&record(1, "k", usage.clone()), 5, "wire", &mut state);
+            assert_eq!(journal.facts[0].key, "kimi:root:journal:5");
+            let end = parse(&step_end(2, "m", usage.clone()), 6, "wire", &mut state);
+            assert_eq!(end.facts[0].key, "kimi:root:message:m");
+        }
     }
 }

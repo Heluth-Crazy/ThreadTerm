@@ -43,6 +43,10 @@ pub fn parse(
     file_id: &str,
     state: &mut ReaderState,
 ) -> Parsed {
+    #[cfg(test)]
+    if value.get("usageReaderTestPanic").is_some() {
+        panic!("fixture reader panic");
+    }
     let explicit = value
         .get("schema_version")
         .or_else(|| value.get("formatVersion"))

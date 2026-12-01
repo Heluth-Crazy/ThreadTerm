@@ -561,7 +561,7 @@ pub fn scan(
             continue;
         }
         if meta.is_file() {
-            if let Err(error) = scan_candidate(
+            if let Err(error) = scan_contained(
                 root,
                 tree,
                 conn,
@@ -612,7 +612,7 @@ pub fn scan(
                             Err(_) => problem(&mut stats, "unreadable"),
                         }
                     } else if kind.is_file() {
-                        if let Err(error) = scan_candidate(
+                        if let Err(error) = scan_contained(
                             root,
                             &entry.path(),
                             conn,
@@ -734,6 +734,39 @@ fn save_provider(conn: &Connection, root: &Root, status: &str, stats: &ScanStats
     Ok(())
 }
 
+/// One file's reader must not end the whole sync (11-30: a Kimi panic skipped every later
+/// provider). Readers run between commits and a store panic drops its open transaction, which
+/// rolls back, so the file keeps its last committed batch and cursor and the next sync resumes
+/// there. The file is already in `seen_sources`, so it is not reported missing.
+#[allow(clippy::too_many_arguments)]
+fn scan_contained(
+    root: &Root,
+    path: &Path,
+    conn: &Connection,
+    cancelled: &AtomicBool,
+    stats: &mut ScanStats,
+    progress: &mut dyn FnMut(&str, &ScanStats),
+    seen_sources: &mut BTreeSet<String>,
+    inputs: &mut ScanInputs,
+) -> Result<()> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scan_candidate(
+            root,
+            path,
+            conn,
+            cancelled,
+            stats,
+            progress,
+            seen_sources,
+            inputs,
+        )
+    }));
+    outcome.unwrap_or_else(|_| {
+        problem(stats, "reader_panicked");
+        Ok(())
+    })
+}
+
 fn scan_candidate(
     root: &Root,
     path: &Path,
@@ -823,6 +856,8 @@ fn scan_candidate(
         );
         agy_state = Some(state);
         revision
+    } else if root.provider == "kimi" {
+        readers::kimi::STATE_REVISION.to_owned()
     } else {
         String::new()
     };
@@ -1904,6 +1939,82 @@ mod scanner_revision_tests {
         let rejected = scan(&root, &conn, &cancelled, &mut |_, _| {}).unwrap();
         assert_eq!(rejected.problems.get("unsupported_zstd_window"), Some(&1));
         assert!(!rejected.problems.keys().any(|kind| kind.contains("frame")));
+    }
+
+    #[test]
+    fn a_reader_panic_skips_only_its_own_file() {
+        let (dir, conn) = scratch();
+        let history = dir.path().join("history");
+        fs::create_dir(&history).unwrap();
+        let fact = |id: &str| json!({"sessionId":id,"requestId":id,"timestamp":"2026-01-02T03:04:05Z","message":{"id":id,"usage":{"input_tokens":1}}});
+        fs::write(
+            history.join("a.jsonl"),
+            format!("{}\n{}\n", fact("a"), json!({"usageReaderTestPanic":true})),
+        )
+        .unwrap();
+        fs::write(history.join("b.jsonl"), format!("{}\n", fact("b"))).unwrap();
+        let root = Root {
+            provider: "claude".into(),
+            path: history.clone(),
+            trees: vec![history],
+        };
+        let cancelled = AtomicBool::new(false);
+        for _ in 0..2 {
+            let stats = scan(&root, &conn, &cancelled, &mut |_, _| {}).unwrap();
+            assert_eq!(stats.problems.get("reader_panicked"), Some(&1));
+            // `a` is retried from its last commit (none here), `b` is read, nothing is missing.
+            let sessions: Vec<String> = conn
+                .prepare("SELECT native_session_id FROM usage_facts")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(sessions, ["b"]);
+            assert_eq!(sources(&conn).unwrap()["providers"][0]["missingSources"], 0);
+        }
+    }
+
+    #[test]
+    fn kimi_step_end_before_its_record_is_one_request_with_the_record_model() {
+        let (dir, conn) = scratch();
+        let sessions = dir.path().join("sessions");
+        let journal = sessions.join("handler/session-a/wire.jsonl");
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        let usage = json!({"inputOther":3,"inputCacheRead":40,"output":5});
+        let lines = [
+            json!({"type":"context.append_loop_event","time":1_767_323_045,"event":{"type":"step.begin"}}),
+            json!({"type":"context.append_loop_event","time":1_767_323_046,"event":{"type":"step.end","messageId":"m1","usage":usage}}),
+            json!({"type":"usage.record","time":1_767_323_047,"model":"kimi-k3","usage":usage}),
+        ];
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        fs::write(&journal, text).unwrap();
+        let root = Root {
+            provider: "kimi".into(),
+            path: dir.path().to_owned(),
+            trees: vec![sessions],
+        };
+        let cancelled = AtomicBool::new(false);
+        let stats = scan(&root, &conn, &cancelled, &mut |_, _| {}).unwrap();
+        assert!(stats.problems.is_empty(), "{:?}", stats.problems);
+        let rows: Vec<(String, Option<String>, i64)> = conn
+            .prepare(
+                "SELECT fact_key, model, input_tokens + cache_read_tokens + output_tokens
+                 FROM usage_facts",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [(
+                "kimi:session-a:message:m1".to_owned(),
+                Some("kimi-k3".to_owned()),
+                48
+            )]
+        );
     }
 
     #[test]
