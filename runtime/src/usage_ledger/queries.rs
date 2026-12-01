@@ -1363,11 +1363,8 @@ fn series(conn: &Connection, f: &Filter, params: &Value) -> Result<Value> {
                         .unwrap_or((0, false))
                         .0
                 };
-                let cost_usd = if ranked_keys.is_some() && (pending || a.priced_requests == 0) {
-                    (p.reported_requests > 0).then_some(p.reported_usd)
-                } else {
-                    (!pending && p.priced_requests > 0).then_some(p.estimated_usd)
-                };
+                // Rollup cost already prefers a reported cost over the estimate per request.
+                let cost_usd = (!pending && p.priced_requests > 0).then_some(p.estimated_usd);
                 values.push(json!({"key":key,"tokens":p.total(),"costUsd":cost_usd,"requests":p.requests,"activeTimeMs":active_ms}));
             } else {
                 let i = BUCKETS.iter().position(|b| b == key).unwrap();

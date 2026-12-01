@@ -173,7 +173,11 @@ pub fn dispatch(db: &Arc<Database>, method: &str, params: &Value) -> Result<Opti
                 query["weekStart"] = setting["value"]["weekStart"].clone();
             }
             query["priceOverrides"] = setting["value"]["priceOverrides"].clone();
-            with_ledger_reader(db.path(), |conn| queries::query(conn, method, &query))?
+            let value = with_ledger_reader(db.path(), |conn| queries::query(conn, method, &query))?;
+            if method == "usage.ledger.summary" && value["pricingPending"] == true {
+                start_pending_pricing_when_idle(db);
+            }
+            value
         }
         _ => return Err(anyhow!("unknown_usage_method")),
     };
@@ -367,6 +371,21 @@ pub fn schedule_pricing(db: &Arc<Database>) -> Result<()> {
     schedule_pricing_with_operation(db, format!("usage-pricing:{revision}"))
 }
 
+/// Repricing runs at the end of a job, and queries hide costs until it has. A sync that failed or
+/// was cancelled used to leave it pending until another sync completed, so every cost stayed
+/// hidden (11-30). The page's summary starts it when no job runs.
+fn start_pending_pricing_when_idle(db: &Arc<Database>) {
+    let idle = jobs()
+        .lock()
+        .map(|guard| !guard.get(db.path()).is_some_and(|job| job.running))
+        .unwrap_or(false);
+    if idle {
+        if let Err(error) = schedule_pending_pricing(db) {
+            eprintln!("usage pricing could not start: {error:#}");
+        }
+    }
+}
+
 fn schedule_pending_pricing(db: &Arc<Database>) -> Result<()> {
     schedule_pricing_with_operation(
         db,
@@ -480,7 +499,15 @@ fn start(db: &Arc<Database>, params: &Value, rebuild: bool, scan_history: bool) 
             job.pending_reprice = false;
             Some(pending)
         }).unwrap_or(false);
-        if pending_reprice {
+        // A sync that did not finish never reached repricing; run it on its own. A pricing job
+        // that fails does not reschedule itself.
+        let pricing_left = scan_history
+            && state != "completed"
+            && ledger_db::open_worker(worker_db.path())
+                .ok()
+                .and_then(|conn| store::pricing_state(&conn).ok())
+                .is_some_and(|(_, pending)| pending.is_some());
+        if pending_reprice || pricing_left {
             let _ = schedule_pending_pricing(&worker_db);
         }
         let _ = progress(&worker_db,&json!({"scanId":worker_id,"state":state,"error":error}));
@@ -564,6 +591,50 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// 11-30: a sync that crashed left repricing pending, and every cost stayed hidden.
+    #[test]
+    fn summary_starts_pending_pricing_when_no_job_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("settings.sqlite")).unwrap());
+        {
+            let ledger = ledger_db::open_worker(db.path()).unwrap();
+            assert!(store::request_reprice(&ledger, &json!({"fixture/x":{"input":1}})).unwrap());
+        }
+        let summary = dispatch(
+            &db,
+            "usage.ledger.summary",
+            &json!({"filters":{"scope":"all"}}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(summary["pricingPending"], true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let running = jobs()
+                .lock()
+                .unwrap()
+                .get(db.path())
+                .is_some_and(|j| j.running);
+            let ledger = ledger_db::open_worker(db.path()).unwrap();
+            if !running && store::pricing_state(&ledger).unwrap().1.is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pending pricing never ran"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let summary = dispatch(
+            &db,
+            "usage.ledger.summary",
+            &json!({"filters":{"scope":"all"}}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(summary["pricingPending"], false);
     }
 
     #[test]

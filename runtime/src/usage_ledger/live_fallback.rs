@@ -114,16 +114,16 @@ pub fn refresh(conn: &Connection, provider: &str, native_session_id: &str) -> Re
             SUM(live.cache_read_tokens IS NOT NULL),SUM(live.cache_write5m_tokens IS NOT NULL),
             SUM(live.cache_write1h_tokens IS NOT NULL),SUM(live.cache_write_unknown_tokens IS NOT NULL),
             SUM(live.output_tokens IS NOT NULL),SUM(live.reasoning_tokens IS NOT NULL),
-            SUM(COALESCE(live.reported_cost,0)),SUM(COALESCE(live.estimated_cost,0)),
-            SUM(CASE WHEN live.estimated_cost IS NOT NULL THEN
+            SUM(COALESCE(live.reported_cost,0)),SUM(COALESCE(live.reported_cost,live.estimated_cost,0)),
+            SUM(CASE WHEN COALESCE(live.reported_cost,live.estimated_cost) IS NOT NULL THEN
                 COALESCE(live.input_tokens,0)+COALESCE(live.cache_read_tokens,0)+
                 COALESCE(live.cache_write5m_tokens,0)+COALESCE(live.cache_write1h_tokens,0)+
                 COALESCE(live.cache_write_unknown_tokens,0)+COALESCE(live.output_tokens,0) ELSE 0 END),
-            SUM(CASE WHEN live.estimated_cost IS NULL THEN
+            SUM(CASE WHEN COALESCE(live.reported_cost,live.estimated_cost) IS NULL THEN
                 COALESCE(live.input_tokens,0)+COALESCE(live.cache_read_tokens,0)+
                 COALESCE(live.cache_write5m_tokens,0)+COALESCE(live.cache_write1h_tokens,0)+
                 COALESCE(live.cache_write_unknown_tokens,0)+COALESCE(live.output_tokens,0) ELSE 0 END),
-            COUNT(*),SUM(live.reported_cost IS NOT NULL),SUM(live.estimated_cost IS NOT NULL),
+            COUNT(*),SUM(live.reported_cost IS NOT NULL),SUM(COALESCE(live.reported_cost,live.estimated_cost) IS NOT NULL),
             SUM(live.quality='exact'),SUM(live.quality='derived'),SUM(live.quality='estimated'),
             SUM(CASE WHEN live.quality='exact' THEN
                 COALESCE(live.input_tokens,0)+COALESCE(live.cache_read_tokens,0)+

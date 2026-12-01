@@ -499,15 +499,15 @@
             "number",
             "null"
           ],
-          "description": "Known-priced subtotal; null while repricing or when no selected fact can be priced."
+          "description": "Cost of the selected requests: each request's provider-recorded cost, else its API-equivalent estimate. Null while repricing or when no selected request has either."
         },
         "pricedTokens": {
           "type": "number",
-          "description": "Tokens from fully priced facts."
+          "description": "Tokens from requests with a recorded cost or a complete safe price."
         },
         "unpricedTokens": {
           "type": "number",
-          "description": "Tokens from facts lacking a complete safe price."
+          "description": "Tokens from requests with neither."
         },
         "reportedRequests": {
           "type": "number",
@@ -515,7 +515,7 @@
         },
         "pricedRequests": {
           "type": "number",
-          "description": "Requests whose reported buckets all have safe prices."
+          "description": "Requests with a recorded cost or whose reported buckets all have safe prices."
         },
         "coverage": {
           "type": "number",

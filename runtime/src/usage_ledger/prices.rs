@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use super::facts::Fact;
 
 const SNAPSHOT: &str = include_str!("prices.snapshot.json");
-const ALIAS_NORMALIZATION_VERSION: &str = "alias-normalization-v4";
+const ALIAS_NORMALIZATION_VERSION: &str = "alias-normalization-v5";
 
 /// Stable input to the ledger's pricing revision. A snapshot or safe alias
 /// normalization change must reprice existing facts even when user overrides
@@ -242,6 +242,9 @@ fn kimi_code_alias(model: &str) -> Option<String> {
         "k2.6" => Some("kimi-k2.6".into()),
         "k2.7-code" => Some("kimi-k2.7-code".into()),
         "k3" => Some("kimi-k3".into()),
+        "k3.1-pro" => Some("kimi-k3.1-pro".into()),
+        // Moonshot lists the highspeed service under its own name and rates.
+        "k3.1-pro-highspeed" => Some("kimi-k3.1-pro-highspeed".into()),
         _ => None,
     }
 }
@@ -610,5 +613,41 @@ mod tests {
             ),
             Some(0.000011)
         );
+    }
+    #[test]
+    fn models_from_the_11_30_catalog_update_are_priced() {
+        for (provider, model, key) in [
+            ("codex", "gpt-6.2-sol", "gpt-6.2-sol"),
+            ("codex", "gpt-6.2-astra", "gpt-6.2-astra"),
+            ("codex", "gpt-6.1-terra", "gpt-6.1-terra"),
+            ("claude", "claude-fable-5-2", "claude-fable-5-2"),
+            ("kimi", "kimi-code/k3.1-pro", "moonshot/kimi-k3.1-pro"),
+            (
+                "kimi",
+                "kimi-code/k3.1-pro-highspeed",
+                "moonshot/kimi-k3.1-pro-highspeed",
+            ),
+        ] {
+            assert_eq!(
+                catalog_model_id(provider, model).as_deref(),
+                Some(key),
+                "{model}"
+            );
+        }
+        // A gateway's `-fast` variant has no published price and stays unpriced.
+        assert_eq!(
+            catalog_model_id("pi", "deepseek/deepseek-v4.1-flash-fast"),
+            None
+        );
+        let mut fact = Fact::new("codex", "s", "r", "2026-11-30T00:00:00Z");
+        fact.model = Some("gpt-6.2-sol".into());
+        fact.buckets = Buckets {
+            input: Some(1000),
+            cache_read: Some(1000),
+            output: Some(1000),
+            ..Default::default()
+        };
+        let cost = estimate(&fact, &Value::Null).unwrap();
+        assert!((cost - 0.0121).abs() < 1e-12, "unexpected cost {cost}");
     }
 }

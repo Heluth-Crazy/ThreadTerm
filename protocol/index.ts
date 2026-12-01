@@ -674,11 +674,11 @@ export interface UsageLedgerBucketCoverage {
 }
 export interface UsageLedgerCost {
   /** Provider-recorded subtotal, or null if no selected request reports cost. */ reportedUsd: number|null;
-  /** Known-priced subtotal; null while repricing or when no selected fact can be priced. */ apiEquivalentUsd: number|null;
-  /** Tokens from fully priced facts. */ pricedTokens: number;
-  /** Tokens from facts lacking a complete safe price. */ unpricedTokens: number;
+  /** Cost of the selected requests: each request's provider-recorded cost, else its API-equivalent estimate. Null while repricing or when no selected request has either. */ apiEquivalentUsd: number|null;
+  /** Tokens from requests with a recorded cost or a complete safe price. */ pricedTokens: number;
+  /** Tokens from requests with neither. */ unpricedTokens: number;
   /** Requests with a provider-recorded cost. */ reportedRequests: number;
-  /** Requests whose reported buckets all have safe prices. */ pricedRequests: number;
+  /** Requests with a recorded cost or whose reported buckets all have safe prices. */ pricedRequests: number;
   /** pricedTokens / known token total. */ coverage: number;
 }
 export interface UsageLedgerQuality {

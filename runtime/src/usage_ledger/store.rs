@@ -216,6 +216,8 @@ pub fn initialize(conn: &Connection) -> Result<()> {
             cache_write1h_reported INTEGER NOT NULL,
             cache_write_unknown_reported INTEGER NOT NULL,
             output_reported INTEGER NOT NULL, reasoning_reported INTEGER NOT NULL,
+            -- estimated_cost is each request's cost: its reported cost, else its API-equivalent
+            -- estimate. priced_* count requests with either; usage_facts keeps the pure estimate.
             reported_cost REAL NOT NULL, estimated_cost REAL NOT NULL,
             priced_tokens INTEGER NOT NULL, unpriced_tokens INTEGER NOT NULL,
             requests INTEGER NOT NULL, reported_requests INTEGER NOT NULL,
@@ -1998,16 +2000,16 @@ fn refresh_incremental_rollups(conn: &Connection) -> Result<()> {
             SUM(f.cache_read_tokens IS NOT NULL),SUM(f.cache_write5m_tokens IS NOT NULL),
             SUM(f.cache_write1h_tokens IS NOT NULL),SUM(f.cache_write_unknown_tokens IS NOT NULL),
             SUM(f.output_tokens IS NOT NULL),SUM(f.reasoning_tokens IS NOT NULL),
-            SUM(COALESCE(f.reported_cost,0)),SUM(COALESCE(f.estimated_cost,0)),
-            SUM(CASE WHEN f.estimated_cost IS NOT NULL THEN
+            SUM(COALESCE(f.reported_cost,0)),SUM(COALESCE(f.reported_cost,f.estimated_cost,0)),
+            SUM(CASE WHEN COALESCE(f.reported_cost,f.estimated_cost) IS NOT NULL THEN
                 COALESCE(f.input_tokens,0)+COALESCE(f.cache_read_tokens,0)+
                 COALESCE(f.cache_write5m_tokens,0)+COALESCE(f.cache_write1h_tokens,0)+
                 COALESCE(f.cache_write_unknown_tokens,0)+COALESCE(f.output_tokens,0) ELSE 0 END),
-            SUM(CASE WHEN f.estimated_cost IS NULL THEN
+            SUM(CASE WHEN COALESCE(f.reported_cost,f.estimated_cost) IS NULL THEN
                 COALESCE(f.input_tokens,0)+COALESCE(f.cache_read_tokens,0)+
                 COALESCE(f.cache_write5m_tokens,0)+COALESCE(f.cache_write1h_tokens,0)+
                 COALESCE(f.cache_write_unknown_tokens,0)+COALESCE(f.output_tokens,0) ELSE 0 END),
-            COUNT(*),SUM(f.reported_cost IS NOT NULL),SUM(f.estimated_cost IS NOT NULL),
+            COUNT(*),SUM(f.reported_cost IS NOT NULL),SUM(COALESCE(f.reported_cost,f.estimated_cost) IS NOT NULL),
             SUM(f.quality='exact'),SUM(f.quality='derived'),SUM(f.quality='estimated'),
             SUM(CASE WHEN f.quality='exact' THEN
                 COALESCE(f.input_tokens,0)+COALESCE(f.cache_read_tokens,0)+
@@ -3076,16 +3078,16 @@ fn refresh_session_rollups_inner(
                 SUM(f.cache_read_tokens IS NOT NULL),SUM(f.cache_write5m_tokens IS NOT NULL),
                 SUM(f.cache_write1h_tokens IS NOT NULL),SUM(f.cache_write_unknown_tokens IS NOT NULL),
                 SUM(f.output_tokens IS NOT NULL),SUM(f.reasoning_tokens IS NOT NULL),
-                SUM(COALESCE(f.reported_cost,0)),SUM(COALESCE(f.estimated_cost,0)),
-                SUM(CASE WHEN f.estimated_cost IS NOT NULL THEN
+                SUM(COALESCE(f.reported_cost,0)),SUM(COALESCE(f.reported_cost,f.estimated_cost,0)),
+                SUM(CASE WHEN COALESCE(f.reported_cost,f.estimated_cost) IS NOT NULL THEN
                     COALESCE(f.input_tokens,0)+COALESCE(f.cache_read_tokens,0)+
                     COALESCE(f.cache_write5m_tokens,0)+COALESCE(f.cache_write1h_tokens,0)+
                     COALESCE(f.cache_write_unknown_tokens,0)+COALESCE(f.output_tokens,0) ELSE 0 END),
-                SUM(CASE WHEN f.estimated_cost IS NULL THEN
+                SUM(CASE WHEN COALESCE(f.reported_cost,f.estimated_cost) IS NULL THEN
                     COALESCE(f.input_tokens,0)+COALESCE(f.cache_read_tokens,0)+
                     COALESCE(f.cache_write5m_tokens,0)+COALESCE(f.cache_write1h_tokens,0)+
                     COALESCE(f.cache_write_unknown_tokens,0)+COALESCE(f.output_tokens,0) ELSE 0 END),
-                COUNT(*),SUM(f.reported_cost IS NOT NULL),SUM(f.estimated_cost IS NOT NULL),
+                COUNT(*),SUM(f.reported_cost IS NOT NULL),SUM(COALESCE(f.reported_cost,f.estimated_cost) IS NOT NULL),
                 SUM(f.quality='exact'),SUM(f.quality='derived'),SUM(f.quality='estimated'),
                 SUM(CASE WHEN f.quality='exact' THEN
                     COALESCE(f.input_tokens,0)+COALESCE(f.cache_read_tokens,0)+

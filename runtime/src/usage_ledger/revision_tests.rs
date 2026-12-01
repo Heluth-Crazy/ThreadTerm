@@ -857,3 +857,89 @@ fn native_filtered_unknown_grok_model_uses_fallback_label() {
     assert_eq!(unknown["label"], "Grok — model not reported");
     assert_eq!(unknown["labelKey"], "grokModelNotReported");
 }
+
+/// 11-30: a total showed only the tools that report a cost. Each request now costs its reported
+/// cost, else its estimate, in every aggregate.
+#[test]
+fn cost_prefers_a_reported_cost_and_keeps_reported_requests_without_a_price() {
+    let (_dir, conn) = scratch();
+    let estimated = fact(
+        "fixture",
+        "s",
+        "estimated",
+        "2026-02-03T10:00:00Z",
+        "priced-model",
+        10,
+        "native:a:1",
+    );
+    let mut both = fact(
+        "fixture",
+        "s",
+        "both",
+        "2026-02-03T11:00:00Z",
+        "priced-model",
+        5,
+        "native:a:2",
+    );
+    both.reported_cost = Some(0.1);
+    let mut reported = fact(
+        "fixture",
+        "s",
+        "reported",
+        "2026-02-03T12:00:00Z",
+        "unlisted-model",
+        7,
+        "native:a:3",
+    );
+    reported.reported_cost = Some(0.5);
+    let neither = fact(
+        "fixture",
+        "s",
+        "neither",
+        "2026-02-03T13:00:00Z",
+        "unlisted-model",
+        3,
+        "native:a:4",
+    );
+    store::upsert_facts(&conn, &[estimated, both, reported, neither]).unwrap();
+    assert!(store::rebuild_query_cache(&conn, &AtomicBool::new(false)).unwrap());
+    let overrides = json!({"fixture/priced-model":{"input":2.0,"output":3.0}});
+    assert!(store::reprice_all(&conn, &overrides, &AtomicBool::new(false)).unwrap());
+
+    let filters = json!({"from":"2026-02-01","to":"2026-03-01","scope":"all"});
+    let summary = query(&conn, "usage.ledger.summary", json!({"filters":filters}));
+    let cost = summary["cost"]["apiEquivalentUsd"].as_f64().unwrap();
+    assert!((cost - 0.60002).abs() < 1e-9, "unexpected cost {cost}");
+    assert!((summary["cost"]["reportedUsd"].as_f64().unwrap() - 0.6).abs() < 1e-9);
+    assert_eq!(summary["cost"]["pricedTokens"], 22);
+    assert_eq!(summary["cost"]["unpricedTokens"], 3);
+    assert_eq!(summary["cost"]["pricedRequests"], 3);
+
+    let models = query(
+        &conn,
+        "usage.ledger.breakdown",
+        json!({"filters":filters,"dimension":"model"}),
+    );
+    let unlisted = breakdown_item(&models, "unlisted-model")["cost"]["apiEquivalentUsd"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (unlisted - 0.5).abs() < 1e-9,
+        "unexpected unlisted cost {unlisted}"
+    );
+    let series = query(
+        &conn,
+        "usage.ledger.series",
+        json!({"filters":filters,"granularity":"day","stack":"model"}),
+    );
+    let day_cost: f64 = series["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|point| point["cost"]["apiEquivalentUsd"].as_f64())
+        .sum();
+    assert!(
+        (day_cost - 0.60002).abs() < 1e-9,
+        "unexpected series cost {day_cost}"
+    );
+}
