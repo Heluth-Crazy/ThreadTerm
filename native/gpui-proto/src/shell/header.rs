@@ -239,7 +239,7 @@ impl Shell {
                 };
                 row.child(
                     crumb_button("project-crumb", project.name.clone())
-                        .text_color(p.muted)
+                        .text_color(self.chrome_muted.unwrap_or(p.muted))
                         .child(div().min_w_0().truncate().line_height(px(21.)).child(project.name.clone()))
                         .on_click(
                             cx.listener(move |s, _, _, cx| s.open_catalogue(target.clone(), cx)),
@@ -348,9 +348,11 @@ impl Shell {
             .flex_none()
             .h(px(SESSION_HEADER_HEIGHT))
             .relative()
-            .when(!picture, |header| header.bg(p.bg))
-            .border_b_1()
-            .border_color(p.border)
+            // Over a window picture the header sits on the shell's frosted top band, which it shares with the tab
+            // row and the sidebar: no fill and no divider of its own.
+            .when(!picture, |header| {
+                header.bg(p.bg).border_b_1().border_color(p.border)
+            })
             .pr(px(138.))
             .flex()
             .items_center()

@@ -1155,13 +1155,15 @@ impl Shell {
             .relative()
             .when(picture.is_none(), |sidebar| sidebar.bg(p.sidebar))
             .when_some(picture, |sidebar, picture| sidebar.child(picture.frost(Pixels::ZERO)))
-            .border_r_1()
-            .border_color(p.border)
+            // Over a picture the frost meets the top band's frost seamlessly and the clear picture by its material.
+            .when(picture.is_none(), |sidebar| {
+                sidebar.border_r_1().border_color(p.border)
+            })
             .flex()
             .flex_col()
             .text_size(px(13.))
             .child(self.render_sidebar_top(cx))
-            .child(self.sidebar_jump(cx))
+            .child(self.sidebar_jump(picture.is_some(), cx))
             .child(self.sidebar_segments(cx))
             .child(needs_me_row)
             .child(all_sessions_row)

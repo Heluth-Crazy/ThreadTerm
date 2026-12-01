@@ -350,6 +350,28 @@ impl Shell {
         let tab_width = ((available - 2. * mac::TAB_FOOT) / count).clamp(128., 200.);
         let scroll_width = (count * tab_width + 2. * mac::TAB_FOOT).min(available);
         let compact = tab_width < 176.;
+        // Over a window picture the tabs are pills on the shell's frosted top band (owner 12-01, agreed with
+        // Astra): the active one filled, the others clear until hovered. Without a picture they stay folder tabs
+        // whose feet run into the page.
+        // The pill takes the control colour of the selected segment in the sidebar's segmented control, so in
+        // dark it is lighter than the frost rather than a darker hole in it.
+        let (pill, pill_hover, pill_pressed, ink_hover, ink_pressed) = if p.dark {
+            (
+                t.control.opacity(0.9),
+                t.control.blend(white().opacity(0.06)).opacity(0.9),
+                t.control.blend(white().opacity(0.1)).opacity(0.9),
+                white().opacity(0.08),
+                white().opacity(0.14),
+            )
+        } else {
+            (
+                t.control.opacity(0.85),
+                t.control.opacity(0.92),
+                t.control.blend(black().opacity(0.06)).opacity(0.85),
+                black().opacity(0.06),
+                black().opacity(0.10),
+            )
+        };
         let close_label = if self.zh {
             "关闭标签（会话继续运行）"
         } else {
@@ -420,17 +442,39 @@ impl Shell {
                     });
                 tab_trigger.track(mac::menu_trigger(tab, context_open))
                     .group("tab")
-                    .h(px(if active { 33. } else { 32. }))
-                    .when(!active, |tab| tab.mb(px(1.)))
+                    .h(px(if active && !picture { 33. } else { 32. }))
+                    .when(!active && !picture, |tab| tab.mb(px(1.)))
                     .w(px(tab_width))
                     .flex_none()
                     .pl(px(8.))
                     .pr(px(3.))
-                    .map(|tab| mac::edge_fill(tab, mac::radius::TAB, 0., mac::Edge::Top))
+                    .map(|tab| {
+                        if picture {
+                            mac::edge_fill(tab, mac::radius::TAB, 0., mac::Edge::All)
+                        } else {
+                            mac::edge_fill(tab, mac::radius::TAB, 0., mac::Edge::Top)
+                        }
+                    })
                     .relative()
-                    .when(active, |this| this.bg(if picture { p.bg.opacity(0.6) } else { p.bg }))
-                    .when(!active, |this| this.hover(move |s| s.bg(p.fill_hover)))
-                    .active(move |s| s.bg(p.fill_selected))
+                    .when(active, |this| this.bg(if picture { pill } else { p.bg }))
+                    // The selected segment's hairline and lift, so the pill reads like the sidebar's segmented control.
+                    .when(active && picture, |this| mac::selected_lift(this, t))
+                    .when(!active && picture, |this| {
+                        this.border_1().border_color(transparent_black())
+                    })
+                    .when(active && picture, |this| {
+                        this.hover(move |s| s.bg(pill_hover))
+                    })
+                    .when(!active, |this| {
+                        this.hover(move |s| s.bg(if picture { ink_hover } else { p.fill_hover }))
+                    })
+                    .active(move |s| {
+                        s.bg(match (picture, active) {
+                            (true, true) => pill_pressed,
+                            (true, false) => ink_pressed,
+                            (false, _) => p.fill_selected,
+                        })
+                    })
                     .flex()
                     .items_center()
                     .gap(px(5.))
@@ -517,7 +561,11 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(if active { p.text } else { p.muted })
+                            .text_color(if active {
+                                p.text
+                            } else {
+                                self.chrome_muted.unwrap_or(p.muted)
+                            })
                             .child(SharedString::from(title)),
                     )
                     .when_some(status_word.filter(|_| !compact), |tab, kind| {
@@ -547,7 +595,7 @@ impl Shell {
                         tab.child(mac::tab_foot(true, p.bg))
                             .child(mac::tab_foot(false, p.bg))
                     })
-                    .when(divider, |tab| {
+                    .when(divider && !picture, |tab| {
                         tab.child(
                             div()
                                 .absolute()
@@ -569,7 +617,13 @@ impl Shell {
             .pl(px(20.))
             .pr(px(8.))
             .flex()
-            .items_end()
+            .map(|bar| {
+                if picture {
+                    bar.items_center()
+                } else {
+                    bar.items_end()
+                }
+            })
             .gap(px(0.))
             .child(
                 div()
@@ -587,7 +641,7 @@ impl Shell {
                         .overflow_x_scroll()
                         .track_scroll(&self.panes.tab_scroll)
                         .flex()
-                        .items_end()
+                        .map(|row| if picture { row.items_center() } else { row.items_end() })
                         .children(tabs))
                     // The edge fades are painted in the strip colour, which a picture does not have.
                     .when(!picture && count * tab_width + 2. * mac::TAB_FOOT > available, |strip| {
@@ -621,7 +675,7 @@ impl Shell {
                     .accessibility_id("new-tab")
                     .size(px(28.))
                     .ml(px(6.))
-                    .mb(px(3.))
+                    .when(!picture, |button| button.mb(px(3.)))
                     .on_click(cx.listener(|this, _, window, cx| this.new_session_in_scope(window, cx))),
             )
             .child(div().flex_1())
@@ -635,7 +689,7 @@ impl Shell {
                         "Pane actions"
                     },
                 )
-                .mb(px(3.))
+                .when(!picture, |button| button.mb(px(3.)))
                 .accessibility_id("workspace-actions")
                 .role(Role::Button)
                 .aria_label(if self.zh {

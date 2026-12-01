@@ -93,9 +93,14 @@ impl Shell {
         }
     }
 
-    pub(super) fn sidebar_jump(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn sidebar_jump(&self, picture: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let t = p.into();
+        let muted = if picture {
+            self.chrome_muted.unwrap_or(p.muted)
+        } else {
+            p.muted
+        };
         let label = if self.zh {
             "搜索会话和命令"
         } else {
@@ -115,15 +120,34 @@ impl Shell {
             .mb(px(8.))
             .px(px(8.))
             .border_0()
-            .bg(p.sidebar.blend(p.fill_selected))
+            // Over a window picture the sidebar is frost of varying tone, so the field keeps the translucent fill
+            // (as the segment track does) instead of one pre-blended with the plain sidebar colour.
+            .bg(if picture {
+                p.fill_selected
+            } else {
+                p.sidebar.blend(p.fill_selected)
+            })
             .flex()
             .items_center()
             .gap(px(7.))
             .cursor_pointer()
-            .hover(move |s| s.bg(p.fill_hover))
-            .active(move |s| s.bg(p.fill_selected))
+            // Over a picture hover and press deepen the translucent fill instead of lightening it.
+            .hover(move |s| {
+                s.bg(if picture {
+                    p.fill_selected.opacity(1.5)
+                } else {
+                    p.fill_hover
+                })
+            })
+            .active(move |s| {
+                s.bg(if picture {
+                    p.fill_selected.opacity(2.)
+                } else {
+                    p.fill_selected
+                })
+            })
             .on_click(cx.listener(|shell, _, window, cx| shell.open_command(window, cx)))
-            .child(crate::icon("search", 14., p.muted))
+            .child(crate::icon("search", 14., muted))
             .child(
                 div()
                     .flex_1()
@@ -133,7 +157,7 @@ impl Shell {
                     .text_color(p.text)
                     .child(label),
             )
-            .child(div().text_size(px(11.)).text_color(p.muted).child("Ctrl K"))
+            .child(div().text_size(px(11.)).text_color(muted).child("Ctrl K"))
     }
 
     /// The two equal 24 px segments replace the legacy left-side surface

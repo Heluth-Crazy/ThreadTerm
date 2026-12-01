@@ -267,6 +267,8 @@ pub struct Shell {
     /// The window was closed to the tray (the browser's page counts as closed meanwhile).
     window_hidden: bool,
     background: background::State,
+    /// Secondary text on the frame while a window picture shows (see `background::Picture::chrome_muted`).
+    chrome_muted: Option<Hsla>,
     /// Where 运行 was last drawn (window coordinates): its menu opens under it.
     preview_servers: preview_servers::PreviewServers,
     run_list_focus: FocusHandle,
@@ -510,6 +512,7 @@ impl Shell {
             area_history: Default::default(),
             window_hidden: false,
             background: background::State::default(),
+            chrome_muted: None,
             preview_servers: Default::default(),
             run_list_focus: cx.focus_handle(),
             run_anchor: Default::default(),
@@ -1675,6 +1678,7 @@ impl Render for Shell {
         let height = f32::from(window.viewport_size().height);
         let settings = self.store.read(cx).settings.clone();
         let picture = self.background.resolve(&settings, p, window.viewport_size(), cx);
+        self.chrome_muted = picture.as_ref().map(background::Picture::chrome_muted);
         let show_panel = on_session && !self.fullscreen && self.panel_open();
         let sheet = viewport <= 980.;
         let expanded = (viewport - 244.).max(1.);
@@ -1994,9 +1998,39 @@ impl Render for Shell {
                     .flex()
                     .bg(p.bg)
                     .when_some(picture.as_ref(), |root, picture| root.child(picture.window()))
+                    // One chrome material over a picture (owner 12-01, agreed with Astra): the header and the tab row
+                    // stand on the sidebar's frost, cut from the same window-sized image, so the sidebar, the top band
+                    // and a docked right panel read as one frame and only the content shows the clear picture.
+                    .when_some(
+                        picture
+                            .as_ref()
+                            .filter(|_| !self.fullscreen && !catalog_page),
+                        |root, picture| {
+                            let tab_row = on_session && !modal_panel;
+                            let band = SESSION_HEADER_HEIGHT
+                                + if tab_row { SESSION_TAB_BAR_HEIGHT } else { 0. };
+                            root.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(band))
+                                    .child(picture.frost(Pixels::ZERO)),
+                            )
+                        },
+                    )
                     .when(!self.fullscreen, |root| {
                         let sidebar = if modal_panel {
-                            div().w(px(self.catalog_sidebar_width())).h_full().bg(p.sidebar)
+                            // The placeholder beside a panel sheet keeps the frame's frost over a picture.
+                            div()
+                                .w(px(self.catalog_sidebar_width()))
+                                .h_full()
+                                .relative()
+                                .when(picture.is_none(), |column| column.bg(p.sidebar))
+                                .when_some(picture.as_ref(), |column, picture| {
+                                    column.child(picture.frost(Pixels::ZERO))
+                                })
                                 .when(!self.sidebar_is_rail(), |column| {
                                     column.child(self.render_sidebar_top(cx))
                                 }).into_any_element()

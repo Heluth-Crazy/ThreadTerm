@@ -272,6 +272,15 @@ pub fn segment(
         })
 }
 
+/// The selected segment's lift (its shadow plus a hairline) for a selected pill outside a segment track, such as
+/// the active tab over a window picture. The caller fills the pill with `t.control`.
+pub fn selected_lift<E: Styled>(element: E, t: Tokens) -> E {
+    element
+        .border_1()
+        .border_color(t.hairline())
+        .shadow(vec![tokens::shadow(1., 2., 0., black().opacity(0.14))])
+}
+
 /// Frame an appearance(false) input; track its existing focus handle on this frame.
 pub fn field(t: Tokens) -> Div {
     div()

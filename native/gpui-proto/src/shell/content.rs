@@ -1206,7 +1206,10 @@ impl Shell {
                     let corner_radius = if sheet { mac::radius::SHEET - 1. } else { 0. };
                     panel.child(picture.frost(px(corner_radius)))
                 })
-                .when(!sheet, |panel| panel.border_l_1().border_color(self.p.border))
+                // Docked over a picture, the panel's frost continues the top band's; no line between them.
+                .when(!sheet && picture.is_none(), |panel| {
+                    panel.border_l_1().border_color(self.p.border)
+                })
                 // The Browser is a native child window outside the GPUI compositor clip.
                 .when(!sheet && matches!(item, Some(Content::Browser { .. })), |panel| {
                     panel.pb(w.client_corner_radius())

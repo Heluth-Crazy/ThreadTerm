@@ -15,6 +15,8 @@ struct Request {
     base: Hsla,
     sidebar: Hsla,
     text: Hsla,
+    muted: Hsla,
+    fill: Hsla,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -43,6 +45,7 @@ pub(super) struct Picture {
     window: Arc<RenderImage>,
     frost: Arc<RenderImage>,
     size: Size<Pixels>,
+    chrome_muted: Hsla,
 }
 
 #[derive(Default)]
@@ -142,6 +145,8 @@ impl Request {
             base: p.bg,
             sidebar: p.sidebar,
             text: p.text,
+            muted: p.muted,
+            fill: p.fill_selected,
         })
     }
 
@@ -176,18 +181,6 @@ impl Request {
             backdrop = imageops::fast_blur(&backdrop, self.layer.blur * sample);
         }
 
-        // As in the web shell, inherited navigation uses its own single tint.
-        let mut frosted = imageops::fast_blur(&backdrop, 24. * sample);
-        let sidebar = rgb8(self.sidebar);
-        for pixel in frosted.pixels_mut() {
-            let [r, g, b, _] = pixel.0.map(f32::from);
-            let gray = 0.213 * r + 0.715 * g + 0.072 * b;
-            for (channel, &tint) in pixel.0.iter_mut().take(3).zip(&sidebar.0) {
-                let saturated = (gray + 1.6 * (f32::from(*channel) - gray)).clamp(0., 255.);
-                *channel = (0.72 * f32::from(tint) + 0.28 * saturated).round() as u8;
-            }
-        }
-
         let base = rgb8(self.base);
         let ink = luminance(rgb8(self.text));
         let extremes = backdrop.pixels().fold((255, 0), |(low, high), pixel| {
@@ -210,15 +203,50 @@ impl Request {
                 *pixel = blend(*pixel, base, overlay);
             }
         }
+
+        // As in the web shell, inherited navigation uses its own single tint. The frost is cut from the backdrop
+        // after its overlay, so the frame (sidebar, top band, docked panel) and the content fade together as the
+        // overlay rises; at 100 neither keeps any picture colour.
+        let mut frosted = imageops::fast_blur(&backdrop, 24. * sample);
+        let sidebar = rgb8(self.sidebar);
+        for pixel in frosted.pixels_mut() {
+            let [r, g, b, _] = pixel.0.map(f32::from);
+            let gray = 0.213 * r + 0.715 * g + 0.072 * b;
+            for (channel, &tint) in pixel.0.iter_mut().take(3).zip(&sidebar.0) {
+                let saturated = (gray + 1.6 * (f32::from(*channel) - gray)).clamp(0., 255.);
+                *channel = (0.72 * f32::from(tint) + 0.28 * saturated).round() as u8;
+            }
+        }
+        // Controls on the frame deepen it on hover with one and a half times the selected fill (search box); text
+        // there reads at 4.5:1 at rest and on hover. The momentary pressed state (twice the fill) is not counted.
+        let veil = (rgb8(self.fill), (self.fill.a * 1.5).min(1.));
+        // Only the top band carries this text (header, tabs, the sidebar's search box), so only its rows count.
+        let band =
+            (((SESSION_HEADER_HEIGHT + SESSION_TAB_BAR_HEIGHT) * sample).ceil() as u32).clamp(1, h);
+        let band = imageops::crop_imm(&frosted, 0, 0, w, band).to_image();
+        let muted = chrome_muted(&band, rgb8(self.muted), rgb8(self.text), veil);
         Ok(Picture {
             window: to_render_image(backdrop),
             frost: to_render_image(frosted),
             size: self.size,
+            chrome_muted: gpui_kit::Rgba {
+                r: f32::from(muted.0[0]) / 255.,
+                g: f32::from(muted.0[1]) / 255.,
+                b: f32::from(muted.0[2]) / 255.,
+                a: 1.,
+            }
+            .into(),
         })
     }
 }
 
 impl Picture {
+    /// Secondary text on the frame (breadcrumb project, inactive tabs, shortcut hints): the theme's muted colour,
+    /// moved toward the text colour until it reads at 4.5:1 on this frost.
+    pub(super) fn chrome_muted(&self) -> Hsla {
+        self.chrome_muted
+    }
+
     pub(super) fn window(&self) -> impl IntoElement {
         self.paint(false, Pixels::ZERO)
     }
@@ -362,6 +390,32 @@ fn contrast(a: f32, b: f32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// The muted colour moved toward the text colour in twentieths until it reaches 4.5:1 against the frost pixel worst
+/// for it (the darkest under dark ink, the lightest under light ink) under the deepest control fill `veil`; the text
+/// colour if no step does.
+fn chrome_muted(
+    frost: &RgbaImage,
+    muted: Rgba<u8>,
+    text: Rgba<u8>,
+    (veil, alpha): (Rgba<u8>, f32),
+) -> Rgba<u8> {
+    let dark_ink = luminance(text) < 0.5;
+    let worst = frost
+        .pixels()
+        .map(|pixel| luminance(blend(*pixel, veil, alpha)))
+        .fold(if dark_ink { 1f32 } else { 0f32 }, |worst, value| {
+            if dark_ink {
+                worst.min(value)
+            } else {
+                worst.max(value)
+            }
+        });
+    (0..=20)
+        .map(|step| blend(muted, text, step as f32 / 20.))
+        .find(|color| contrast(luminance(*color), worst) >= 4.5)
+        .unwrap_or(text)
+}
+
 fn to_render_image(mut image: RgbaImage) -> Arc<RenderImage> {
     for pixel in image.pixels_mut() {
         pixel.0.swap(0, 2);
@@ -371,8 +425,42 @@ fn to_render_image(mut image: RgbaImage) -> Arc<RenderImage> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fit, Layer, render_layer, valid_id};
+    use super::{Fit, Layer, chrome_muted, contrast, luminance, render_layer, valid_id};
     use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn chrome_muted_keeps_a_readable_colour_and_tightens_only_when_needed() {
+        let (muted, text) = (Rgba([0x6e, 0x6e, 0x73, 255]), Rgba([0x1d, 0x1d, 0x1f, 255]));
+        // On near-white frost the theme's muted grey already reads; it stays as it is.
+        let clear = (Rgba([0, 0, 0, 255]), 0.);
+        let light = RgbaImage::from_pixel(4, 4, Rgba([250, 250, 250, 255]));
+        assert_eq!(chrome_muted(&light, muted, text, clear), muted);
+        // On a mid-grey frost it moves toward the text colour, just far enough for 4.5:1.
+        let mut grey = RgbaImage::from_pixel(4, 4, Rgba([214, 214, 216, 255]));
+        grey.put_pixel(0, 0, Rgba([200, 200, 202, 255]));
+        let tightened = chrome_muted(&grey, muted, text, clear);
+        assert_ne!(tightened, muted);
+        assert!(contrast(luminance(tightened), luminance(Rgba([200, 200, 202, 255]))) >= 4.5);
+        // A pressed control's fill (here 16% black) deepens the worst pixel, so the colour tightens further.
+        let pressed = chrome_muted(&grey, muted, text, (Rgba([0, 0, 0, 255]), 0.16));
+        let under = super::blend(Rgba([200, 200, 202, 255]), Rgba([0, 0, 0, 255]), 0.16);
+        assert!(contrast(luminance(pressed), luminance(under)) >= 4.5);
+        assert!(luminance(pressed) < luminance(tightened));
+        // Light ink on dark frost works the same way.
+        let (muted, text) = (Rgba([0x98, 0x98, 0x9d, 255]), Rgba([0xec, 0xec, 0xec, 255]));
+        let veil = (Rgba([255, 255, 255, 255]), 0.2);
+        let dark = RgbaImage::from_pixel(4, 4, Rgba([50, 50, 54, 255]));
+        let under = super::blend(Rgba([50, 50, 54, 255]), Rgba([255, 255, 255, 255]), 0.2);
+        assert!(
+            contrast(
+                luminance(chrome_muted(&dark, muted, text, veil)),
+                luminance(under)
+            ) >= 4.5
+        );
+        // Where even the text colour cannot reach 4.5:1, the text colour is the best there is.
+        let pale = RgbaImage::from_pixel(4, 4, Rgba([70, 70, 74, 255]));
+        assert_eq!(chrome_muted(&pale, muted, text, veil), text);
+    }
 
     #[test]
     fn picture_lookup_accepts_only_content_hash_names() {
