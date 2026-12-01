@@ -3,7 +3,7 @@
 
 pub mod group;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The wire protocol version used in the HMAC handshake (`PROTOCOL_VERSION` in `runtime/src/lib.rs`).
@@ -182,6 +182,33 @@ pub struct ProviderCapability {
     pub homepage: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearanceTypography {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_size: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_size: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composer_follow_chat: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composer_family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composer_size: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_size: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_follow_code: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_size: Option<u8>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -191,6 +218,8 @@ pub struct Settings {
     pub theme: Option<String>,
     /// `zh-CN` or `en`.
     pub language: Option<String>,
+    #[serde(default)]
+    pub appearance_typography: Option<AppearanceTypography>,
     /// Notification switches (`native`, `attention`, `completed`, `sound`, `island`, `islandAlert`, `islandToasts`, …).
     #[serde(default)]
     pub notifications: Option<Value>,
@@ -354,5 +383,27 @@ mod tests {
         let data: ChatItemEvent = serde_json::from_value(event.data).unwrap();
         assert_eq!(data.item.parts[0].tool_name.as_deref(), Some("Read"));
         assert_eq!(event.seq, 7);
+    }
+
+    #[test]
+    fn appearance_typography_is_optional_and_omits_absent_fields() {
+        let legacy: Settings = serde_json::from_value(serde_json::json!({"revision": 4})).unwrap();
+        assert_eq!(legacy.appearance_typography, None);
+
+        let typography: AppearanceTypography = serde_json::from_value(serde_json::json!({
+            "uiFamily": "Segoe UI", "uiSize": 13, "composerFollowChat": true,
+            "codeSize": 12, "terminalSize": 13
+        }))
+        .unwrap();
+        assert_eq!(typography.ui_family.as_deref(), Some("Segoe UI"));
+        assert_eq!(typography.ui_size, Some(13));
+        assert_eq!(typography.composer_follow_chat, Some(true));
+        assert_eq!(
+            serde_json::to_value(&typography).unwrap(),
+            serde_json::json!({
+                "uiFamily": "Segoe UI", "uiSize": 13, "composerFollowChat": true,
+                "codeSize": 12, "terminalSize": 13
+            })
+        );
     }
 }

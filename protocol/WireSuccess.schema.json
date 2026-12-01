@@ -4095,6 +4095,9 @@
                 "en"
               ]
             },
+            "appearanceTypography": {
+              "$ref": "#/definitions/AppearanceTypography"
+            },
             "shortcuts": {
               "type": "object",
               "additionalProperties": {
@@ -4166,6 +4169,46 @@
         "settings"
       ],
       "additionalProperties": false
+    },
+    "AppearanceTypography": {
+      "type": "object",
+      "properties": {
+        "uiFamily": {
+          "type": "string"
+        },
+        "uiSize": {
+          "type": "number"
+        },
+        "chatSize": {
+          "type": "number"
+        },
+        "composerFollowChat": {
+          "type": "boolean"
+        },
+        "composerFamily": {
+          "type": "string"
+        },
+        "composerSize": {
+          "type": "number"
+        },
+        "codeFamily": {
+          "type": "string"
+        },
+        "codeSize": {
+          "type": "number"
+        },
+        "terminalFollowCode": {
+          "type": "boolean"
+        },
+        "terminalFamily": {
+          "type": "string"
+        },
+        "terminalSize": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Optional typography overrides. Missing values use the native defaults."
     },
     "ThemeTokens": {
       "type": "object",
@@ -4370,6 +4413,9 @@
             "zh-CN",
             "en"
           ]
+        },
+        "appearanceTypography": {
+          "$ref": "#/definitions/AppearanceTypography"
         },
         "chatTools.ask": {
           "type": "boolean"
