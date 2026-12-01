@@ -1826,6 +1826,7 @@ impl Render for Shell {
             None
         };
         let popover = if !inline_overview { card.take() } else { None };
+        let tab_row = !self.fullscreen && on_session && !modal_panel;
         let chat_column = div()
             .relative()
             .flex_1()
@@ -1833,7 +1834,11 @@ impl Render for Shell {
             .min_h_0()
             .flex()
             .flex_col()
-            .when(!self.fullscreen && on_session && !modal_panel, |column| {
+            // Over a window picture the chat page and its active tab are one translucent sheet, painted under them.
+            .when(picture.is_some() && on_session && !modal_panel, |column| {
+                column.child(self.picture_sheet(tab_room, tab_row))
+            })
+            .when(tab_row, |column| {
                 column.child(self.tab_bar(tab_room, picture.is_some(), cx))
             })
             .when(!modal_panel, |column| column.child(
@@ -1998,28 +2003,6 @@ impl Render for Shell {
                     .flex()
                     .bg(p.bg)
                     .when_some(picture.as_ref(), |root, picture| root.child(picture.window()))
-                    // One chrome material over a picture (owner 12-01, agreed with Astra): the header and the tab row
-                    // stand on the sidebar's frost, cut from the same window-sized image, so the sidebar, the top band
-                    // and a docked right panel read as one frame and only the content shows the clear picture.
-                    .when_some(
-                        picture
-                            .as_ref()
-                            .filter(|_| !self.fullscreen && !catalog_page),
-                        |root, picture| {
-                            let tab_row = on_session && !modal_panel;
-                            let band = SESSION_HEADER_HEIGHT
-                                + if tab_row { SESSION_TAB_BAR_HEIGHT } else { 0. };
-                            root.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .right_0()
-                                    .h(px(band))
-                                    .child(picture.frost(Pixels::ZERO)),
-                            )
-                        },
-                    )
                     .when(!self.fullscreen, |root| {
                         let sidebar = if modal_panel {
                             // The placeholder beside a panel sheet keeps the frame's frost over a picture.

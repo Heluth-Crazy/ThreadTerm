@@ -220,11 +220,13 @@ impl Request {
         // Controls on the frame deepen it on hover with one and a half times the selected fill (search box); text
         // there reads at 4.5:1 at rest and on hover. The momentary pressed state (twice the fill) is not counted.
         let veil = (rgb8(self.fill), (self.fill.a * 1.5).min(1.));
-        // Only the top band carries this text (header, tabs, the sidebar's search box), so only its rows count.
+        // Only the top band carries this text: the header and the tabs on the picture itself, the sidebar's search
+        // box on the frost. Both count.
         let band =
             (((SESSION_HEADER_HEIGHT + SESSION_TAB_BAR_HEIGHT) * sample).ceil() as u32).clamp(1, h);
-        let band = imageops::crop_imm(&frosted, 0, 0, w, band).to_image();
-        let muted = chrome_muted(&band, rgb8(self.muted), rgb8(self.text), veil);
+        let clear = imageops::crop_imm(&backdrop, 0, 0, w, band).to_image();
+        let frost = imageops::crop_imm(&frosted, 0, 0, w, band).to_image();
+        let muted = chrome_muted(&[&clear, &frost], rgb8(self.muted), rgb8(self.text), veil);
         Ok(Picture {
             window: to_render_image(backdrop),
             frost: to_render_image(frosted),
@@ -390,18 +392,19 @@ fn contrast(a: f32, b: f32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// The muted colour moved toward the text colour in twentieths until it reaches 4.5:1 against the frost pixel worst
-/// for it (the darkest under dark ink, the lightest under light ink) under the deepest control fill `veil`; the text
+/// The muted colour moved toward the text colour in twentieths until it reaches 4.5:1 against the pixel of `under`
+/// worst for it (the darkest under dark ink, the lightest under light ink) beneath the control fill `veil`; the text
 /// colour if no step does.
 fn chrome_muted(
-    frost: &RgbaImage,
+    under: &[&RgbaImage],
     muted: Rgba<u8>,
     text: Rgba<u8>,
     (veil, alpha): (Rgba<u8>, f32),
 ) -> Rgba<u8> {
     let dark_ink = luminance(text) < 0.5;
-    let worst = frost
-        .pixels()
+    let worst = under
+        .iter()
+        .flat_map(|image| image.pixels())
         .map(|pixel| luminance(blend(*pixel, veil, alpha)))
         .fold(if dark_ink { 1f32 } else { 0f32 }, |worst, value| {
             if dark_ink {
@@ -434,15 +437,15 @@ mod tests {
         // On near-white frost the theme's muted grey already reads; it stays as it is.
         let clear = (Rgba([0, 0, 0, 255]), 0.);
         let light = RgbaImage::from_pixel(4, 4, Rgba([250, 250, 250, 255]));
-        assert_eq!(chrome_muted(&light, muted, text, clear), muted);
+        assert_eq!(chrome_muted(&[&light], muted, text, clear), muted);
         // On a mid-grey frost it moves toward the text colour, just far enough for 4.5:1.
         let mut grey = RgbaImage::from_pixel(4, 4, Rgba([214, 214, 216, 255]));
         grey.put_pixel(0, 0, Rgba([200, 200, 202, 255]));
-        let tightened = chrome_muted(&grey, muted, text, clear);
+        let tightened = chrome_muted(&[&grey], muted, text, clear);
         assert_ne!(tightened, muted);
         assert!(contrast(luminance(tightened), luminance(Rgba([200, 200, 202, 255]))) >= 4.5);
         // A pressed control's fill (here 16% black) deepens the worst pixel, so the colour tightens further.
-        let pressed = chrome_muted(&grey, muted, text, (Rgba([0, 0, 0, 255]), 0.16));
+        let pressed = chrome_muted(&[&grey], muted, text, (Rgba([0, 0, 0, 255]), 0.16));
         let under = super::blend(Rgba([200, 200, 202, 255]), Rgba([0, 0, 0, 255]), 0.16);
         assert!(contrast(luminance(pressed), luminance(under)) >= 4.5);
         assert!(luminance(pressed) < luminance(tightened));
@@ -453,13 +456,18 @@ mod tests {
         let under = super::blend(Rgba([50, 50, 54, 255]), Rgba([255, 255, 255, 255]), 0.2);
         assert!(
             contrast(
-                luminance(chrome_muted(&dark, muted, text, veil)),
+                luminance(chrome_muted(&[&dark], muted, text, veil)),
                 luminance(under)
             ) >= 4.5
         );
         // Where even the text colour cannot reach 4.5:1, the text colour is the best there is.
         let pale = RgbaImage::from_pixel(4, 4, Rgba([70, 70, 74, 255]));
-        assert_eq!(chrome_muted(&pale, muted, text, veil), text);
+        assert_eq!(chrome_muted(&[&pale], muted, text, veil), text);
+        // Every image counts: a light frost next to a darker picture tightens as the picture alone does.
+        assert_eq!(
+            chrome_muted(&[&light, &grey], muted, text, clear),
+            chrome_muted(&[&grey], muted, text, clear)
+        );
     }
 
     #[test]

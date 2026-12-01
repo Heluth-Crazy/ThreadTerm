@@ -245,7 +245,11 @@ impl Shell {
                             cx.listener(move |s, _, _, cx| s.open_catalogue(target.clone(), cx)),
                         ),
                 )
-                .child(div().text_color(p.faint).child("/"))
+                .child(
+                    div()
+                        .text_color(self.chrome_muted.unwrap_or(p.faint))
+                        .child("/"),
+                )
             })
             .when_some(title, |row, title| {
                 row.child(

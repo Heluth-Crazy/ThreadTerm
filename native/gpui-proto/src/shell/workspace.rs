@@ -340,37 +340,157 @@ impl Shell {
         self.fullscreen = false;
     }
 
-    /// `picture`: a window picture shows through, as in the title bar above and the content below (owner 11-30: the
-    /// opaque strip split the window in three). The active tab is then a glass tab without the curved feet.
-    pub(super) fn tab_bar(&self, room: f32, picture: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.p;
-        let t: mac::Tokens = p.into();
+    /// Tab width, the tab scroller's width and the active tab's index among the drawn tabs, for a tab row `room`
+    /// wide. The tab row and the picture sheet under it share this geometry.
+    fn tab_metrics(&self, room: f32) -> (f32, f32, Option<usize>) {
         let count = self.tabs.len().max(1) as f32;
         let available = (room - 84.).max(0.);
         let tab_width = ((available - 2. * mac::TAB_FOOT) / count).clamp(128., 200.);
         let scroll_width = (count * tab_width + 2. * mac::TAB_FOOT).min(available);
+        let active = self
+            .tabs
+            .iter()
+            .filter(|id| self.rooms.contains_key(*id) || self.sessions.iter().any(|s| &s.id == *id))
+            .position(|id| self.active.as_deref() == Some(id.as_str()));
+        (tab_width, scroll_width, active)
+    }
+
+    /// Over a window picture (owner 12-01, Chrome's model; designed with Astra): the chat page, the active tab and its
+    /// shoulders are one translucent shape, filled once so no seam doubles the alpha, and a 1 px line just outside it
+    /// traces the tab top and both shoulders, fading over 24 px along the page edge — Chrome strokes its active tab
+    /// when the tab and the frame are close in contrast. `tab_row` false (no tab row shown): the page alone.
+    pub(super) fn picture_sheet(&self, room: f32, tab_row: bool) -> impl IntoElement {
+        let (tab_width, scroll_width, active) = self.tab_metrics(room);
+        let scroll = self.panes.tab_scroll.clone();
+        let (sheet, outline) = picture_sheet_colors(self.p);
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let k = 0.552_284_75;
+                let foot = mac::TAB_FOOT;
+                let r = mac::radius::TAB;
+                let (left_edge, right_edge) = (f32::from(bounds.left()), f32::from(bounds.right()));
+                let page_top = f32::from(bounds.top())
+                    + if tab_row {
+                        super::SESSION_TAB_BAR_HEIGHT
+                    } else {
+                        0.
+                    };
+                let bottom = f32::from(bounds.bottom());
+                let at = |x: f32, y: f32| point(px(x), px(y));
+                // The tab row's scroller starts 20 px in; a tab scrolled out of it leaves the page edge plain.
+                let scroll_left = left_edge + 20.;
+                let scroll_right = scroll_left + scroll_width;
+                let tab = active.filter(|_| tab_row).and_then(|index| {
+                    let left = scroll_left
+                        + foot
+                        + index as f32 * tab_width
+                        + f32::from(scroll.offset().x);
+                    let right = left + tab_width;
+                    (left - foot >= scroll_left - 0.5 && right + foot <= scroll_right + 0.5)
+                        .then_some((left, right))
+                });
+                let tab_top = page_top - 33.;
+                let mut shape = PathBuilder::fill();
+                shape.move_to(at(left_edge, page_top));
+                if let Some((left, right)) = tab {
+                    shape.line_to(at(left - foot, page_top));
+                    shape.cubic_bezier_to(
+                        at(left, page_top - foot),
+                        at(left - foot + foot * k, page_top),
+                        at(left, page_top - foot + foot * k),
+                    );
+                    shape.line_to(at(left, tab_top + r));
+                    shape.cubic_bezier_to(
+                        at(left + r, tab_top),
+                        at(left, tab_top + r - r * k),
+                        at(left + r - r * k, tab_top),
+                    );
+                    shape.line_to(at(right - r, tab_top));
+                    shape.cubic_bezier_to(
+                        at(right, tab_top + r),
+                        at(right - r + r * k, tab_top),
+                        at(right, tab_top + r - r * k),
+                    );
+                    shape.line_to(at(right, page_top - foot));
+                    shape.cubic_bezier_to(
+                        at(right + foot, page_top),
+                        at(right, page_top - foot + foot * k),
+                        at(right + foot - foot * k, page_top),
+                    );
+                }
+                shape.line_to(at(right_edge, page_top));
+                shape.line_to(at(right_edge, bottom));
+                shape.line_to(at(left_edge, bottom));
+                shape.close();
+                if let Ok(shape) = shape.build() {
+                    window.paint_path(shape, sheet);
+                }
+                let Some((left, right)) = tab else { return };
+                // The outline sits just outside the shape: half a pixel above and beside the silhouette.
+                let (y, top, l, rr) = (page_top - 0.5, tab_top - 0.5, left - 0.5, right + 0.5);
+                let mut line = PathBuilder::stroke(px(1.));
+                line.move_to(at(left - foot, y));
+                line.cubic_bezier_to(
+                    at(l, page_top - foot),
+                    at(left - foot + foot * k, y),
+                    at(l, page_top - foot + foot * k),
+                );
+                line.line_to(at(l, top + r));
+                line.cubic_bezier_to(
+                    at(l + r, top),
+                    at(l, top + r - r * k),
+                    at(l + r - r * k, top),
+                );
+                line.line_to(at(rr - r, top));
+                line.cubic_bezier_to(
+                    at(rr, top + r),
+                    at(rr - r + r * k, top),
+                    at(rr, top + r - r * k),
+                );
+                line.line_to(at(rr, page_top - foot));
+                line.cubic_bezier_to(
+                    at(right + foot, y),
+                    at(rr, page_top - foot + foot * k),
+                    at(right + foot - foot * k, y),
+                );
+                if let Ok(line) = line.build() {
+                    window.paint_path(line, outline);
+                }
+                let fade = 24.;
+                let tail = |x: f32, angle: f32| {
+                    fill(
+                        Bounds::new(point(px(x), px(page_top - 1.)), size(px(fade), px(1.))),
+                        linear_gradient(
+                            angle,
+                            linear_color_stop(outline, 0.),
+                            linear_color_stop(outline.alpha(0.), 1.),
+                        ),
+                    )
+                };
+                window.paint_quad(tail(left - foot - fade, 270.));
+                window.paint_quad(tail(right + foot, 90.));
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    /// `picture`: a window picture shows through the strip (owner 11-30: the opaque strip split the window in three);
+    /// the active tab is drawn with its page by `picture_sheet`.
+    pub(super) fn tab_bar(&self, room: f32, picture: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.p;
+        let t: mac::Tokens = p.into();
+        let count = self.tabs.len().max(1) as f32;
+        let (tab_width, scroll_width, _) = self.tab_metrics(room);
+        let available = (room - 84.).max(0.);
         let compact = tab_width < 176.;
-        // Over a window picture the tabs are pills on the shell's frosted top band (owner 12-01, agreed with
-        // Astra): the active one filled, the others clear until hovered. Without a picture they stay folder tabs
-        // whose feet run into the page.
-        // The pill takes the control colour of the selected segment in the sidebar's segmented control, so in
-        // dark it is lighter than the frost rather than a darker hole in it.
-        let (pill, pill_hover, pill_pressed, ink_hover, ink_pressed) = if p.dark {
-            (
-                t.control.opacity(0.9),
-                t.control.blend(white().opacity(0.06)).opacity(0.9),
-                t.control.blend(white().opacity(0.1)).opacity(0.9),
-                white().opacity(0.08),
-                white().opacity(0.14),
-            )
+        // Over a window picture the folder tabs keep their shape; `picture_sheet` paints the active one with its
+        // page, and the others stay clear until hovered.
+        let (ink_hover, ink_pressed) = if p.dark {
+            (white().opacity(0.08), white().opacity(0.14))
         } else {
-            (
-                t.control.opacity(0.85),
-                t.control.opacity(0.92),
-                t.control.blend(black().opacity(0.06)).opacity(0.85),
-                black().opacity(0.06),
-                black().opacity(0.10),
-            )
+            (black().opacity(0.06), black().opacity(0.10))
         };
         let close_label = if self.zh {
             "关闭标签（会话继续运行）"
@@ -442,37 +562,25 @@ impl Shell {
                     });
                 tab_trigger.track(mac::menu_trigger(tab, context_open))
                     .group("tab")
-                    .h(px(if active && !picture { 33. } else { 32. }))
-                    .when(!active && !picture, |tab| tab.mb(px(1.)))
+                    .h(px(if active { 33. } else { 32. }))
+                    .when(!active, |tab| tab.mb(px(1.)))
                     .w(px(tab_width))
                     .flex_none()
                     .pl(px(8.))
                     .pr(px(3.))
-                    .map(|tab| {
-                        if picture {
-                            mac::edge_fill(tab, mac::radius::TAB, 0., mac::Edge::All)
-                        } else {
-                            mac::edge_fill(tab, mac::radius::TAB, 0., mac::Edge::Top)
-                        }
-                    })
+                    .map(|tab| mac::edge_fill(tab, mac::radius::TAB, 0., mac::Edge::Top))
                     .relative()
-                    .when(active, |this| this.bg(if picture { pill } else { p.bg }))
-                    // The selected segment's hairline and lift, so the pill reads like the sidebar's segmented control.
-                    .when(active && picture, |this| mac::selected_lift(this, t))
-                    .when(!active && picture, |this| {
-                        this.border_1().border_color(transparent_black())
-                    })
-                    .when(active && picture, |this| {
-                        this.hover(move |s| s.bg(pill_hover))
-                    })
+                    .when(active && !picture, |this| this.bg(p.bg))
                     .when(!active, |this| {
                         this.hover(move |s| s.bg(if picture { ink_hover } else { p.fill_hover }))
                     })
-                    .active(move |s| {
-                        s.bg(match (picture, active) {
-                            (true, true) => pill_pressed,
-                            (true, false) => ink_pressed,
-                            (false, _) => p.fill_selected,
+                    .when(!(active && picture), |this| {
+                        this.active(move |s| {
+                            s.bg(if picture {
+                                ink_pressed
+                            } else {
+                                p.fill_selected
+                            })
                         })
                     })
                     .flex()
@@ -617,13 +725,7 @@ impl Shell {
             .pl(px(20.))
             .pr(px(8.))
             .flex()
-            .map(|bar| {
-                if picture {
-                    bar.items_center()
-                } else {
-                    bar.items_end()
-                }
-            })
+            .items_end()
             .gap(px(0.))
             .child(
                 div()
@@ -641,7 +743,7 @@ impl Shell {
                         .overflow_x_scroll()
                         .track_scroll(&self.panes.tab_scroll)
                         .flex()
-                        .map(|row| if picture { row.items_center() } else { row.items_end() })
+                        .items_end()
                         .children(tabs))
                     // The edge fades are painted in the strip colour, which a picture does not have.
                     .when(!picture && count * tab_width + 2. * mac::TAB_FOOT > available, |strip| {
@@ -675,7 +777,7 @@ impl Shell {
                     .accessibility_id("new-tab")
                     .size(px(28.))
                     .ml(px(6.))
-                    .when(!picture, |button| button.mb(px(3.)))
+                    .mb(px(3.))
                     .on_click(cx.listener(|this, _, window, cx| this.new_session_in_scope(window, cx))),
             )
             .child(div().flex_1())
@@ -689,7 +791,7 @@ impl Shell {
                         "Pane actions"
                     },
                 )
-                .when(!picture, |button| button.mb(px(3.)))
+                .mb(px(3.))
                 .accessibility_id("workspace-actions")
                 .role(Role::Button)
                 .aria_label(if self.zh {
@@ -1378,5 +1480,15 @@ impl Shell {
             )
             .child(secondary)
             .into_any_element()
+    }
+}
+
+/// The sheet over a window picture and its outline: page colour 60% light / 50% dark, so the picture still shows in
+/// the chat; the outline 22% ink (black in light, white in dark).
+fn picture_sheet_colors(p: Palette) -> (Hsla, Hsla) {
+    if p.dark {
+        (p.bg.opacity(0.5), white().opacity(0.22))
+    } else {
+        (p.bg.opacity(0.6), black().opacity(0.22))
     }
 }
