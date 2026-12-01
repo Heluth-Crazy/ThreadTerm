@@ -22,7 +22,7 @@ use super::generated_ui::InsertText;
 
 mod extras;
 mod extras_renderer;
-mod pictures;
+pub(super) mod pictures;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Surface {

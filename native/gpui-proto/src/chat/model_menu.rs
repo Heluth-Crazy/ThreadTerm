@@ -46,7 +46,7 @@ struct Section {
     rows: Vec<Row>,
 }
 
-fn tr(zh: bool, chinese: &'static str, english: &'static str) -> &'static str {
+pub(super) fn tr(zh: bool, chinese: &'static str, english: &'static str) -> &'static str {
     if zh { chinese } else { english }
 }
 

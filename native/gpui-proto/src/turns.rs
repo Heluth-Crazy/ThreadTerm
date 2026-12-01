@@ -6,25 +6,19 @@
 //! phases, the text after the last process part is the answer; when all prose precedes the tools (one growing item,
 //! as Claude, pi and Grok record it), the last assistant text item is the answer and is shown after the fold.
 
+pub(crate) mod questions;
+pub(crate) mod tool_details;
+
 use std::collections::HashSet;
 
 use threadterm_client::protocol::{ChatItem, ChatPart, ChatTurnReview, FileReference};
 
 /// An image attached to a user message: inline (`data.images`) or kept by the runtime (`data.imageRefs`, read with
 /// `chat.image.read`), as `chatImages.ts` describes.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum ImageRef {
     Inline(String),
     Stored { item_id: String, part: usize, index: usize },
-}
-
-impl ImageRef {
-    pub fn key(&self) -> String {
-        match self {
-            ImageRef::Inline(url) => format!("inline:{}:{}", url.len(), &url[url.len().saturating_sub(48)..]),
-            ImageRef::Stored { item_id, part, index } => format!("{item_id}:{part}:{index}"),
-        }
-    }
 }
 
 fn images_of(item: &ChatItem) -> Vec<ImageRef> {
@@ -62,7 +56,7 @@ pub struct Step {
     pub tool_source: Option<(String, usize)>,
 }
 
-/// A request for the user (`ChatApprovalCard.tsx`): a permission with choices, or a question this client cannot answer.
+/// A request for the user (`ChatApprovalCard.tsx`): a permission, a question, or a plan decision.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Approval {
     pub approval_id: String,
@@ -76,12 +70,11 @@ pub struct Approval {
     /// The persisted answer for a resolved question. The renderer keeps the
     /// title and the user's choice together in history.
     pub answer_summary: Option<String>,
-    /// A form this client does not render yet (free-form fields, an external URL).
+    /// A request with no supported approval choices or answer control.
     pub unsupported: bool,
     /// `permission`, `question`, `plan`, `userInput`, `elicitation` or empty.
     pub interaction: String,
-    /// A `questions` form (`ChatQuestionCard.tsx`): pick one or several options per question.
-    pub questions: Vec<Question>,
+    pub question: Option<questions::QuestionCard>,
     /// The plan text of a plan approval (`PlanApprovalCard.tsx`).
     pub plan: Option<String>,
 }
@@ -132,15 +125,6 @@ impl TurnChanges {
             removed,
         })
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Question {
-    pub id: String,
-    pub header: String,
-    pub question: String,
-    pub options: Vec<String>,
-    pub multi: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -275,37 +259,22 @@ fn approval(item: &ChatItem, part: &ChatPart, zh: bool) -> Option<Approval> {
         .and_then(|d| d.get("command").or_else(|| d.get("cmd")))
         .or_else(|| data.get("command"))
         .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))));
-    let form = data.get("form");
-    let questions: Vec<Question> = form
-        .filter(|form| form.get("kind").and_then(|v| v.as_str()) == Some("questions"))
-        .and_then(|form| form.get("questions"))
-        .and_then(|v| v.as_array())
-        .map(|questions| {
-            questions
-                .iter()
-                .filter_map(|q| {
-                    Some(Question {
-                        id: q.get("id")?.as_str()?.to_owned(),
-                        header: q.get("header").and_then(|v| v.as_str()).unwrap_or_default().to_owned(),
-                        question: q.get("question").and_then(|v| v.as_str()).unwrap_or_default().to_owned(),
-                        options: q
-                            .get("options")
-                            .and_then(|v| v.as_array())
-                            .map(|o| o.iter().filter_map(|o| o.get("label").and_then(|l| l.as_str()).map(str::to_owned)).collect())
-                            .unwrap_or_default(),
-                        multi: q.get("multiSelect").and_then(|v| v.as_bool()).unwrap_or(false),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let form_kind = form.and_then(|f| f.get("kind")).and_then(|v| v.as_str()).unwrap_or_default();
+    let asks = matches!(interaction.as_str(), "question" | "userInput" | "elicitation");
+    let mut question = asks.then(|| questions::project(data, zh)).flatten();
+    if interaction == "question" && question.is_none() {
+        question = Some(questions::unsupported_card(zh, true));
+    } else if interaction != "question" && let Some(card) = question.as_mut() {
+        // Older history can record a raw interaction name. It still carries
+        // labels and secret metadata, but only canonical questions can answer.
+        card.answerable = false;
+        card.can_dismiss = false;
+    }
     let unsupported = match interaction.as_str() {
         "plan" => false,
-        "question" => form_kind != "questions" || questions.iter().any(|q| q.options.is_empty()),
-        "userInput" | "elicitation" => true,
+        "question" | "userInput" | "elicitation" => question.as_ref().is_none_or(|card| !card.answerable),
         _ => data.get("submittable").and_then(|v| v.as_bool()) == Some(false),
     };
+    let answer_summary = questions::summary(data, question.as_ref());
     Some(Approval {
         approval_id,
         turn_id: item.turn_id.clone().or_else(|| text("turnId")),
@@ -314,115 +283,12 @@ fn approval(item: &ChatItem, part: &ChatPart, zh: bool) -> Option<Approval> {
         command,
         unsupported,
         plan: data.get("plan").and_then(|v| v.as_str()).map(str::to_owned),
-        questions,
+        question,
         interaction,
         choices,
         status: part.status.clone().unwrap_or_else(|| "pending".into()),
-        answer_summary: data.get("answerSummary").and_then(|summary| {
-            summary
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| {
-                    summary.as_object().map(|values| {
-                        values
-                            .values()
-                            .filter_map(|value| value.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" · ")
-                    })
-                })
-                .filter(|summary| !summary.is_empty())
-        }),
+        answer_summary,
     })
-}
-
-/// The two blocks behind a tool disclosure, read from the original persisted part.
-pub fn tool_blocks(part: &ChatPart, zh: bool) -> Vec<(&'static str, String)> {
-    let null = serde_json::Value::Null;
-    let data = part.data.as_ref().unwrap_or(&null);
-    if data["resultRedacted"].as_bool() == Some(true)
-        || part.tool_name.as_deref().is_some_and(|name| name.starts_with("mcp__threadterm__browser_"))
-        || (data["server"] == "threadterm" && data["tool"].as_str().is_some_and(|tool| tool.starts_with("browser_")))
-    {
-        return vec![(if zh { "页面数据" } else { "Page data" },
-            data["browserActivity"]["outcome"].as_str().unwrap_or(if zh { "不可用" } else { "Unavailable" }).to_owned())];
-    }
-    let first = |keys: &[&str]| keys.iter().find_map(|key| data.get(*key).filter(|v| !v.is_null()));
-    let output_keys = ["result", "aggregatedOutput", "output", "rawOutput", "content"];
-    let args = first(&["input", "arguments", "rawInput", "args"]).cloned().or_else(|| {
-        let mut map = data.as_object()?.clone();
-        for key in output_keys.iter().chain(["status", "partialResult", "exitCode", "resultRedacted"].iter()) {
-            map.remove(*key);
-        }
-        (!map.is_empty()).then(|| serde_json::Value::Object(map))
-    });
-    // Main strips control codes from plain transcript output. Use the same
-    // policy for every provider's arguments and results, including JSON strings.
-    let display = |value: &serde_json::Value| {
-        if let Some(text) = value.as_str() {
-            return strip_ansi(text);
-        }
-        fn clean(value: &mut serde_json::Value) {
-            match value {
-                serde_json::Value::String(text) => *text = strip_ansi(text),
-                serde_json::Value::Array(values) => values.iter_mut().for_each(clean),
-                serde_json::Value::Object(values) => values.values_mut().for_each(clean),
-                _ => {}
-            }
-        }
-        let mut value = value.clone();
-        clean(&mut value);
-        serde_json::to_string_pretty(&value).unwrap_or_default()
-    };
-    let mut blocks = Vec::new();
-    if let Some(args) = args { blocks.push((if zh { "参数" } else { "Arguments" }, display(&args))); }
-    let result = first(&output_keys).or_else(|| data.get("partialResult")).map(display)
-        .or_else(|| part.text.as_deref().filter(|v| !v.trim().is_empty()).map(strip_ansi));
-    if let Some(result) = result { blocks.push((if zh { "结果" } else { "Result" }, result)); }
-    blocks
-}
-
-/// Strip CSI, control strings and escape sequences from plain tool output.
-fn strip_ansi(text: &str) -> String {
-    let mut clean = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        let control = match ch {
-            '\u{1b}' => chars.next(),
-            '\u{9b}' => Some('['),
-            '\u{9d}' => Some(']'),
-            '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => Some('P'),
-            _ => {
-                clean.push(ch);
-                continue;
-            }
-        };
-        match control {
-            Some('[') => {
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            Some(']' | 'P' | 'X' | '^' | '_') => {
-                while let Some(next) = chars.next() {
-                    if matches!(next, '\u{7}' | '\u{9c}') {
-                        break;
-                    }
-                    if next == '\u{1b}' && chars.next_if_eq(&'\\').is_some() {
-                        break;
-                    }
-                }
-            }
-            Some(' '..='/') => {
-                while chars.next_if(|next| (' '..='/').contains(next)).is_some() {}
-                chars.next_if(|next| ('0'..='~').contains(next));
-            }
-            Some(_) | None => {}
-        }
-    }
-    clean
 }
 
 /// The fold row for a tool call: what it did and on what, as `toolActivity.ts::toolEntry` words it (a subset).
@@ -456,8 +322,19 @@ fn tool_step(part: &ChatPart, item_id: &str, part_index: usize, zh: bool) -> Ste
         "error" | "failed" => "failed".to_owned(),
         other => other.to_owned(),
     });
+    if tool_details::is_redacted(part) {
+        return Step {
+            kind: "mcp",
+            title: say("Page data", "页面数据"),
+            detail: None,
+            status,
+            tool_name: None,
+            tool_source: Some((item_id.to_owned(), part_index)),
+        };
+    }
     let short = |text: String| {
-        let line = text.lines().next().unwrap_or_default().trim().to_owned();
+        let clean = tool_details::strip_ansi(&text);
+        let line = clean.lines().next().unwrap_or_default().trim().to_owned();
         if line.chars().count() > 120 { format!("{}…", line.chars().take(120).collect::<String>()) } else { line }
     };
     let delegation = data
@@ -727,13 +604,17 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
     let mut prose: Vec<(usize, &str, Option<&str>)> = Vec::new();
     let mut last_process: Option<usize> = None;
     for (index, item) in body.iter().enumerate() {
+        let mut tool_indices = tool_details::folded_tool_part_indices(&item.parts).into_iter().peekable();
         for (part_index, part) in item.parts.iter().enumerate() {
             match part.kind.as_str() {
                 "tool" => {
                     process = true;
                     last_process = Some(index);
-                    count_tool(part, &mut fold, &mut read, &mut edited);
-                    steps.push(tool_step(part, &item.id, part_index, zh));
+                    if let Some((_, latest)) = tool_indices.next_if(|(row, _)| *row == part_index) {
+                        let updated = &item.parts[latest];
+                        count_tool(updated, &mut fold, &mut read, &mut edited);
+                        steps.push(tool_step(updated, &item.id, latest, zh));
+                    }
                 }
                 "thinking" => {
                     process = true;
@@ -848,6 +729,10 @@ fn count_tool(part: &ChatPart, fold: &mut Fold, read: &mut HashSet<String>, edit
     }
     if matches!(part.status.as_deref(), Some("running" | "inProgress" | "pending" | "started")) {
         fold.running = true;
+    }
+    if tool_details::is_redacted(part) {
+        fold.other += 1;
+        return;
     }
     let name = part.tool_name.as_deref().unwrap_or_default().to_ascii_lowercase();
     let data = part.data.as_ref();
@@ -1042,12 +927,16 @@ mod tests {
     fn tool_disclosures_keep_arguments_and_results_and_respect_redaction() {
         let saved = item(json!({"id":"a","role":"assistant","parts":[{"type":"tool","toolName":"read_file","data":{"arguments":{"path":"README.md"},"result":"contents"}}]}));
         let mut part = saved.parts[0].clone();
-        let blocks = super::tool_blocks(&part, false);
-        assert_eq!(blocks.len(), 2);
-        assert!(blocks[0].1.contains("README.md"));
-        assert_eq!(blocks[1], ("Result", "contents".to_owned()));
+        let details = super::tool_details::project_tool_details(&part);
+        assert!(details.arguments.unwrap().contains("README.md"));
+        assert_eq!(details.output.as_deref(), Some("contents"));
         part.data.as_mut().unwrap()["resultRedacted"] = json!(true);
-        assert_eq!(super::tool_blocks(&part, false)[0], ("Page data", "Unavailable".to_owned()));
+        let details = super::tool_details::project_tool_details(&part);
+        assert!(details.redacted);
+        assert!(details.arguments.is_none() && details.output.is_none());
+        let step = super::tool_step(&part, "a", 0, false);
+        assert_eq!(step.title, "Page data");
+        assert!(step.detail.is_none());
     }
 
     #[test]
@@ -1056,11 +945,12 @@ mod tests {
             {"type":"tool","toolName":"command","data":{"arguments":"\u{1b}[1mrun\u{1b}[0m","result":"\u{1b}[32mok\u{1b}[0m\n\u{1b}]0;title\u{7}done"}},
             {"type":"tool","toolName":"command","text":"\u{1b}[31mfailed\u{1b}[0m"}
         ]}));
-        let first = super::tool_blocks(&saved.parts[0], false);
-        assert_eq!(first[0].1, "run");
-        assert_eq!(first[1].1, "ok\ndone");
-        assert_eq!(super::tool_blocks(&saved.parts[1], false)[0].1, "failed");
-        assert_eq!(super::strip_ansi("before\u{1b}["), "before");
+        let first = super::tool_details::project_tool_details(&saved.parts[0]);
+        assert_eq!(first.arguments.as_deref(), Some("run"));
+        assert_eq!(first.output.as_deref(), Some("ok\ndone"));
+        let second = super::tool_details::project_tool_details(&saved.parts[1]);
+        assert_eq!(second.output.as_deref(), Some("failed"));
+        assert_eq!(super::tool_details::strip_ansi("before\u{1b}["), "before");
     }
 
     #[test]
@@ -1132,9 +1022,16 @@ mod tests {
         let turn = &segment(&items, true)[0];
         let question = &turn.approvals[0];
         assert!(!question.unsupported);
-        assert_eq!(question.questions[0].options, ["Red", "Blue"]);
+        let Some(super::questions::QuestionForm::Questions(questions)) =
+            question.question.as_ref().map(|card| &card.form)
+        else {
+            panic!("expected preset questions");
+        };
+        assert_eq!(questions[0].options, ["Red", "Blue"]);
         assert_eq!(turn.approvals[1].plan.as_deref(), Some("1. Do it"));
-        assert!(turn.approvals[2].unsupported);
+        let url = turn.approvals[2].question.as_ref().expect("URL question");
+        assert!(url.answerable);
+        assert!(matches!(&url.form, super::questions::QuestionForm::Url { url, .. } if url == "https://x"));
     }
 
     #[test]

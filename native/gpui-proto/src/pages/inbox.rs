@@ -2181,12 +2181,23 @@ impl InboxPage {
                 approval,
                 runtime_owned,
             } => {
+                // The Inbox keeps its quick preset choices. Other inputs are
+                // answered in the session's transcript card.
+                let questions = approval
+                    .question
+                    .as_ref()
+                    .and_then(|card| match &card.form {
+                        crate::turns::questions::QuestionForm::Questions(questions)
+                            if card.answerable => Some(questions.as_slice()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
                 let simple_question = approval.interaction == "question"
-                    && approval.questions.len() == 1
-                    && !approval.questions[0].multi
-                    && !approval.questions[0].options.is_empty();
+                    && questions.len() == 1
+                    && !questions[0].multi
+                    && !questions[0].options.is_empty();
                 let prompt_title = if simple_question {
-                    let question = &approval.questions[0];
+                    let question = &questions[0];
                     if question.question.trim().is_empty() {
                         question.header.clone()
                     } else {
@@ -2214,6 +2225,9 @@ impl InboxPage {
                     );
                 }
                 if approval.unsupported
+                    || matches!(approval.interaction.as_str(), "userInput" | "elicitation")
+                    || (approval.interaction == "question"
+                        && (questions.is_empty() || questions.iter().any(|q| q.options.is_empty())))
                     || approval.request_type.as_deref() == Some("threadterm.browser_eval")
                 {
                     card = card.child(self.open_button(
@@ -2294,7 +2308,7 @@ impl InboxPage {
                     }
                     card = card.child(actions);
                 } else if approval.interaction == "question" {
-                    for q in approval.questions.clone() {
+                    for q in questions.iter().cloned() {
                         let multi = q.multi;
                         let picks = self
                             .question_picks
@@ -2427,14 +2441,14 @@ impl InboxPage {
                         }
                     }
                     let mut values = serde_json::Map::new();
-                    for q in &approval.questions {
+                    for q in questions {
                         if let Some(picks) =
                             self.question_picks.get(&(item.id.clone(), q.id.clone()))
                         {
                             values.insert(q.id.clone(), json!(picks));
                         }
                     }
-                    let ready = approval.questions.iter().all(|q| {
+                    let ready = questions.iter().all(|q| {
                         self.question_picks
                             .get(&(item.id.clone(), q.id.clone()))
                             .is_some_and(|picks| !picks.is_empty())
