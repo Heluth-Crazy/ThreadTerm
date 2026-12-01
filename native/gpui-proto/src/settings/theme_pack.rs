@@ -878,10 +878,12 @@ impl Dialog {
             p,
         )).child(div().flex().gap(px(8.)).child(
             mac::button("theme-pack-import", tr(zh, "导入…", "Import…"), t, mac::ButtonKind::Default)
+                .min_w(px(76.))
                 .on_click(cx.listener(|s, _, w, cx| s.begin_theme_pack_import(w, cx)))
                 .track_focus(&import_focus),
         ).child(
             mac::button("theme-pack-export", tr(zh, "导出…", "Export…"), t, mac::ButtonKind::Default)
+                .min_w(px(76.))
                 .when(themes.is_empty(), |button| button.opacity(0.45).tab_stop(false))
                 .when(!themes.is_empty(), |button| button.on_click(cx.listener(|s, _, _, cx| s.export_theme_pack(cx)))),
         )));
@@ -1021,8 +1023,9 @@ impl Dialog {
             if preview.is_object() {
                 group = group.child(hint(
                     format!(
-                        "{} · {} {} · {} {}",
+                        "{} {} · {} {} · {} {}",
                         preview["names"].as_array().map_or(0, Vec::len),
+                        tr(zh, "个主题", "theme(s)"),
                         preview["pictureCount"].as_u64().unwrap_or(0),
                         tr(zh, "张图片", "picture(s)"),
                         preview["missing"].as_array().map_or(0, Vec::len),

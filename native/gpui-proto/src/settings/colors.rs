@@ -504,14 +504,21 @@ impl Dialog {
                 appearance::appearance_row(narrow)
                     .child(labels(tr(zh, "主题名称", "Theme name"), "", p))
                     .child(
-                        Input::new(&name)
-                            .accessibility_id("color-name")
-                            .aria_label(tr(zh, "主题名称", "Theme name")),
+                        div()
+                            .w(px(240.))
+                            .max_w_full()
+                            .when(narrow, |input| input.w_full())
+                            .child(
+                                Input::new(&name)
+                                    .accessibility_id("color-name")
+                                    .aria_label(tr(zh, "主题名称", "Theme name")),
+                            ),
                     ),
             )
             .child(
                 div()
                     .flex()
+                    .items_start()
                     .gap(px(12.))
                     .when(narrow, |d| d.flex_col())
                     .child(roles)
