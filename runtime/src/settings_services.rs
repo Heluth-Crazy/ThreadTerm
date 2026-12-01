@@ -24,6 +24,8 @@ const SETTINGS_MARKER: &str = "threadterm-v3-settings";
 const SETTINGS_VERSION: i64 = 1;
 const ALLOWED_SETTINGS: &[&str] = &[
     "theme",
+    "appearanceAccent",
+    "appearanceMotion",
     "terminalIcons",
     "language",
     "shortcuts",
@@ -44,6 +46,8 @@ const ALLOWED_SETTINGS: &[&str] = &[
 ];
 const RUNTIME_SETTINGS: &[&str] = &[
     "theme",
+    "appearanceAccent",
+    "appearanceMotion",
     "terminalIcons",
     "language",
     "shortcuts",
@@ -1071,6 +1075,27 @@ fn valid_setting(key: &str, value: &Value) -> Result<()> {
     match key {
         "theme" if matches!(value.as_str(), Some("light" | "dark" | "system")) => Ok(()),
         "language" if matches!(value.as_str(), Some("en" | "zh-CN")) => Ok(()),
+        "appearanceAccent"
+            if value.as_str().is_some_and(|color| {
+                color == "theme"
+                    || color.strip_prefix('#').is_some_and(|hex| {
+                        hex.len() == 6
+                            && hex
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    })
+            }) =>
+        {
+            Ok(())
+        }
+        "appearanceMotion"
+            if matches!(
+                value.as_str(),
+                Some("system" | "normal" | "reduced" | "off")
+            ) =>
+        {
+            Ok(())
+        }
         "shortcuts"
             if value
                 .as_object()
@@ -1553,6 +1578,31 @@ mod tests {
         );
         assert_eq!(result["sourceRoot"], r"C:\source");
         assert_eq!(result["targetRoot"], r"\\server\share\target");
+    }
+
+    #[test]
+    fn appearance_accent_is_normalized_and_portable() {
+        for value in ["theme", "#abcdef"] {
+            assert!(valid_runtime_patch(&json!({"appearanceAccent":value})).is_ok());
+        }
+        for value in ["auto", "#abc", "#ABCDEF", "#abcdeg"] {
+            assert!(valid_runtime_patch(&json!({"appearanceAccent":value})).is_err());
+        }
+        assert!(ALLOWED_SETTINGS.contains(&"appearanceAccent"));
+    }
+
+    #[test]
+    fn appearance_motion_is_validated_and_portable() {
+        for value in ["system", "normal", "reduced", "off"] {
+            assert!(
+                valid_runtime_patch(&json!({"appearanceMotion":value})).is_ok(),
+                "{value}"
+            );
+        }
+        for invalid in [json!("fast"), json!(true), json!(null)] {
+            assert!(valid_runtime_patch(&json!({"appearanceMotion":invalid})).is_err());
+        }
+        assert!(ALLOWED_SETTINGS.contains(&"appearanceMotion"));
     }
 
     #[test]

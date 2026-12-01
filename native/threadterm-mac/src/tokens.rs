@@ -107,7 +107,7 @@ impl Tokens {
     /// 3.7:1 (dark).
     pub fn accent_fill(self) -> Hsla {
         let ink = luminance(self.on_accent);
-        let toward = if ink > 0.5 { black() } else { white() };
+        let toward = if ink > 0.179 { black() } else { white() };
         let mut fill = self.accent.alpha(1.);
         for _ in 0..60 {
             let value = luminance(fill);
@@ -139,6 +139,17 @@ pub(crate) fn luminance(color: Hsla) -> f32 {
     let rgb = color.to_rgb();
     0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
 }
+
+pub fn contrast_ratio(ink: Hsla, background: Hsla) -> f32 {
+    let background = luminance(background);
+    let ink = luminance(ink);
+    (ink.max(background) + 0.05) / (ink.min(background) + 0.05)
+}
+
+/// Quick-accent swatches in the order shown in Appearance settings.
+pub const APPEARANCE_ACCENTS: [u32; 9] = [
+    0x3478f6, 0x8856dc, 0xd44585, 0xcc414d, 0xc65e1b, 0xb18710, 0x33844b, 0x168385, 0x737780,
+];
 
 /// Keep a semantic label's hue where possible on its actual, opaque backing.
 pub fn label_ink(ink: Hsla, background: Hsla) -> Hsla {

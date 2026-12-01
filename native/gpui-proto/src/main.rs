@@ -83,9 +83,37 @@ pub(crate) fn fade_overlay<E: IntoElement + Styled + 'static>(
     id: &'static str,
     overlay: E,
 ) -> impl IntoElement {
-    overlay.with_animation(id, Animation::new(std::time::Duration::from_millis(120)), |element, progress| {
-        element.opacity(progress)
-    })
+    fade_overlay_with_duration(id, overlay, 120)
+}
+
+/// Appearance settings use the same policy for sheet and scrim entry. A
+/// zero-duration policy still produces the complete, interactive overlay.
+pub(crate) fn fade_overlay_with_duration<E: IntoElement + Styled + 'static>(
+    id: &'static str,
+    overlay: E,
+    duration_ms: u64,
+) -> AnyElement {
+    if duration_ms == 0 {
+        return overlay.into_any_element();
+    }
+    overlay.with_animation(
+        id,
+        Animation::new(std::time::Duration::from_millis(duration_ms)),
+        |element, progress| element.opacity(progress),
+    ).into_any_element()
+}
+
+/// Passive exit transition for an already-dismissed overlay.
+pub(crate) fn fade_overlay_out<E: IntoElement + Styled + 'static>(
+    id: &'static str,
+    overlay: E,
+    duration_ms: u64,
+) -> impl IntoElement {
+    overlay.with_animation(
+        id,
+        Animation::new(std::time::Duration::from_millis(duration_ms)),
+        |element, progress| element.opacity(1. - progress),
+    )
 }
 
 pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {

@@ -111,7 +111,7 @@ pub fn style_button<E: IntoElement + StatefulInteractiveElement + Styled>(
             .active(move |s| s.bg(t.selected));
     }
     let fill = match kind {
-        ButtonKind::Primary => t.accent.alpha(1.),
+        ButtonKind::Primary => t.accent_fill(),
         ButtonKind::Destructive => t.danger_fill(),
         _ => t.control.alpha(1.),
     };
@@ -135,10 +135,17 @@ pub fn style_button<E: IntoElement + StatefulInteractiveElement + Styled>(
             ..tokens::shadow(0.5, 0., 0., white().opacity(0.1))
         });
     }
+    let contrast_fill = |accent| Tokens { accent, ..t }.accent_fill();
     let hover = if neutral && t.dark {
         fill.blend(white().opacity(0.08))
     } else {
         fill.blend(black().opacity(0.055))
+    };
+    let active = fill.blend(black().opacity(0.12));
+    let (hover, active) = if kind == ButtonKind::Primary {
+        (contrast_fill(hover), contrast_fill(active))
+    } else {
+        (hover, active)
     };
     base.bg(fill)
         .border_1()
@@ -147,7 +154,7 @@ pub fn style_button<E: IntoElement + StatefulInteractiveElement + Styled>(
         .when(kind == ButtonKind::Primary, |e| {
             e.bg(linear_gradient(
                 180.,
-                linear_color_stop(fill.blend(white().opacity(0.18)), 0.),
+                linear_color_stop(contrast_fill(fill.blend(white().opacity(0.18))), 0.),
                 linear_color_stop(fill, 1.),
             ))
         })
@@ -157,7 +164,7 @@ pub fn style_button<E: IntoElement + StatefulInteractiveElement + Styled>(
             _ => t.text,
         })
         .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(fill.blend(black().opacity(0.12))))
+        .active(move |s| s.bg(active))
 }
 
 // GPUI's layout ID and its accessibility author ID are independent. Publish a
@@ -202,7 +209,11 @@ impl Render for Tip {
 }
 
 pub fn tip(label: impl Into<SharedString>, tokens: Tokens, cx: &mut App) -> AnyView {
-    cx.new(|_| Tip { label: label.into(), tokens }).into()
+    cx.new(|_| Tip {
+        label: label.into(),
+        tokens,
+    })
+    .into()
 }
 
 pub fn icon_button(
@@ -492,14 +503,31 @@ pub fn sheet_slide<E: IntoElement + Styled + 'static>(
     id: impl Into<ElementId>,
     sheet: E,
 ) -> impl IntoElement {
+    sheet_slide_with_duration(id, sheet, 200, true)
+}
+
+/// Sheet transition used by the global appearance-motion policy. A zero
+/// duration resolves synchronously, which preserves focus and hit targets.
+pub fn sheet_slide_with_duration<E: IntoElement + Styled + 'static>(
+    id: impl Into<ElementId>,
+    sheet: E,
+    duration_ms: u64,
+    travel: bool,
+) -> AnyElement {
+    if duration_ms == 0 {
+        return sheet.into_any_element();
+    }
     sheet.with_animation(
         id,
-        Animation::new(std::time::Duration::from_millis(200)),
-        |e, progress| {
+        Animation::new(std::time::Duration::from_millis(duration_ms)),
+        move |e, progress| {
+            if !travel {
+                return e.opacity(progress);
+            }
             let remaining = (1. - progress).powi(3);
             e.relative().top(px(-14. * remaining))
         },
-    )
+    ).into_any_element()
 }
 pub fn group(t: Tokens) -> Div {
     div()

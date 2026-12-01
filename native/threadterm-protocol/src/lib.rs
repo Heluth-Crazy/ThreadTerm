@@ -189,6 +189,10 @@ pub struct Settings {
     pub revision: i64,
     /// `light`, `dark` or `system`.
     pub theme: Option<String>,
+    /// `theme` or a normalized hex color. Missing uses the theme's accent.
+    pub appearance_accent: Option<String>,
+    /// `system`, `normal`, `reduced` or `off`. Missing follows the system setting.
+    pub appearance_motion: Option<String>,
     /// `zh-CN` or `en`.
     pub language: Option<String>,
     /// Notification switches (`native`, `attention`, `completed`, `sound`, `island`, `islandAlert`, `islandToasts`, …).
