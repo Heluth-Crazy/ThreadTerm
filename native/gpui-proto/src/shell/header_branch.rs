@@ -21,6 +21,8 @@ pub(super) struct HeaderBranchMenu {
     scroll: ScrollHandle,
     list_focus: FocusHandle,
     opener: FocusHandle,
+    catalogue: bool,
+    create_only: bool,
 }
 
 impl Shell {
@@ -41,12 +43,17 @@ impl Shell {
             return;
         }
         if menu.current.as_ref() == Some(&branch) {
+            let opener = menu.opener.clone();
             self.header_branch = None;
-            self.branch_crumb_focus.focus(window, cx);
+            opener.focus(window, cx);
             cx.notify();
             return;
         }
         if let Some(path) = worktree {
+            if menu.catalogue {
+                self.open_catalogue(WbScope { project_id: scope.project_id, worktree_path: Some(path) }, cx);
+                return;
+            }
             let project_root = self
                 .projects
                 .iter()
@@ -101,9 +108,13 @@ impl Shell {
                 };
                 match result {
                     Ok(_) => {
+                        let opener = menu.opener.clone();
+                        if menu.catalogue {
+                            shell.runs.scope_changed();
+                        }
                         shell.header_branch = None;
                         shell.header_git = None;
-                        shell.branch_crumb_focus.focus(window, cx);
+                        opener.focus(window, cx);
                         shell.store.update(cx, |store, cx| store.reload_soon(cx));
                     }
                     Err(error) => {
@@ -121,6 +132,18 @@ impl Shell {
         &mut self,
         scope: WbScope,
         anchor: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_branch_picker(scope, anchor, None, false, window, cx);
+    }
+
+    pub(super) fn open_branch_picker(
+        &mut self,
+        scope: WbScope,
+        anchor: Bounds<Pixels>,
+        catalogue_opener: Option<FocusHandle>,
+        create_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -211,6 +234,10 @@ impl Shell {
                 }
             },
         );
+        let catalogue = catalogue_opener.is_some();
+        if create_only {
+            branch.update(cx, |input, cx| input.focus(window, cx));
+        }
         self.header_branch = Some(HeaderBranchMenu {
             scope: scope.clone(),
             anchor,
@@ -226,9 +253,13 @@ impl Shell {
             active: 0,
             scroll: ScrollHandle::new(),
             list_focus: list_focus.clone(),
-            opener: self.branch_crumb_focus.clone(),
+            opener: catalogue_opener.unwrap_or_else(|| self.branch_crumb_focus.clone()),
+            catalogue,
+            create_only,
         });
-        list_focus.focus(window, cx);
+        if !create_only {
+            list_focus.focus(window, cx);
+        }
         let request = self
             .store
             .read(cx)
@@ -287,7 +318,7 @@ impl Shell {
         let row = |id: SharedString, label: SharedString, active: bool| {
             mac::menu_item(id, label, p.into(), active, false)
         };
-        let branches = &menu.branches;
+        let branches = if menu.create_only { &[][..] } else { menu.branches.as_slice() };
         let branch_input = menu.branch.clone();
         let path_input = menu.path.clone();
         let start_input = menu.start_point.clone();
@@ -370,13 +401,13 @@ impl Shell {
                                     },
                                 ))
                                 .gap(px(4.))
-                                .child(
+                                .when(!menu.create_only, |card| card.child(
                                     div()
                                         .px(px(6.))
                                         .text_size(px(11.))
                                         .text_color(p.muted)
                                         .child(if zh { "切换分支" } else { "Switch branch" }),
-                                )
+                                ))
                                 .when(menu.loading, |card| {
                                     card.child(
                                         div().px(px(8.)).py(px(6.)).text_color(p.muted).child(
@@ -415,7 +446,7 @@ impl Shell {
                                     ))
                                     .child(name.clone())
                                 }))
-                                .child(mac::separator(p.into()))
+                                .when(!menu.create_only, |card| card.child(mac::separator(p.into())))
                                 .child(
                                     div()
                                         .px(px(6.))

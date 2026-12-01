@@ -184,7 +184,9 @@ impl ActivationRanks {
     }
 
     pub(crate) fn live(&self, session: &Session) -> bool {
-        self.0.get(&session.id).map_or_else(|| live(session), |rank| rank.live)
+        self.0
+            .get(&session.id)
+            .map_or_else(|| live(session), |rank| rank.live)
     }
 }
 
@@ -232,7 +234,7 @@ pub(crate) fn canonical(path: &str) -> String {
 mod tests {
     use std::collections::{HashMap, HashSet};
 
-    use super::{ActivationRanks, ProjectRow, Row, Tree, canonical};
+    use super::{ActivationRanks, ProjectRecent, ProjectRow, Row, Tree, canonical};
     use threadterm_client::protocol::{Session, SessionActivity, Worktree};
 
     fn session(id: &str, mode: &str, parent: Option<(&str, &str)>) -> Session {
@@ -792,6 +794,257 @@ mod tests {
         assert!(matches!(rows[1], Row::Session { session, depth: 0 } if session.id == "parent"));
         assert!(matches!(rows[2], Row::Session { session, depth: 1 } if session.id == "child"));
     }
+
+    #[test]
+    fn project_projection_matches_the_sidebar_fixture_and_keeps_same_named_folders() {
+        let mut root = session("root", "chat", None);
+        root.worktree_path = None;
+        let mut duplicate = session("duplicate", "chat", None);
+        duplicate.worktree_path = Some("D:/p/feature-a".into());
+        duplicate.created_at = "2026-02-02T00:00:00Z".into();
+        let mut other_folder = session("other-folder", "chat", None);
+        other_folder.worktree_path = Some("D:/p/feature-b".into());
+        other_folder.created_at = "2026-02-03T00:00:00Z".into();
+        let sessions = vec![root, duplicate, other_folder];
+        let projects = vec![ProjectRow {
+            id: "p".into(),
+            name: "Project".into(),
+            path: "D:/p".into(),
+            git: true,
+            pinned: false,
+        }];
+        let trees = HashMap::from([(
+            "p".to_owned(),
+            vec![
+                Worktree {
+                    id: "main".into(),
+                    path: "D:/p".into(),
+                    branch: Some("main".into()),
+                    is_main: true,
+                    missing: false,
+                },
+                Worktree {
+                    id: "stale-feature-a".into(),
+                    path: r"\\?\D:\p\feature-a".into(),
+                    branch: Some("feature".into()),
+                    is_main: false,
+                    missing: true,
+                },
+                Worktree {
+                    id: "feature-a".into(),
+                    path: "D:/p/feature-a".into(),
+                    branch: Some("feature".into()),
+                    is_main: false,
+                    missing: false,
+                },
+                Worktree {
+                    id: "feature-b".into(),
+                    path: "D:/p/feature-b".into(),
+                    branch: Some("feature".into()),
+                    is_main: false,
+                    missing: false,
+                },
+            ],
+        )]);
+        let folds = HashSet::new();
+        let visibility = HashMap::new();
+        let closed = HashSet::new();
+        let pending = HashMap::new();
+        let groups = Vec::new();
+        let ranks = ActivationRanks::default();
+        let projection = Tree {
+            groups: &groups,
+            projects: &projects,
+            sessions: &sessions,
+            trees: &trees,
+            visibility: &visibility,
+            closed_projects: &closed,
+            closed_branches: &closed,
+            open_folds: &folds,
+            pending_requests: &pending,
+            activation_ranks: &ranks,
+            active: None,
+            zh: false,
+        };
+        let sidebar_branch_paths: Vec<_> = projection
+            .rows()
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Branch { path, .. } => Some(path),
+                _ => None,
+            })
+            .collect();
+        let page = projection
+            .project_projection("p", None)
+            .expect("active project");
+        let page_branch_paths: Vec<_> = page
+            .branches
+            .iter()
+            .map(|branch| branch.worktree.path.clone())
+            .collect();
+        assert_eq!(sidebar_branch_paths, page_branch_paths);
+        assert_eq!(page_branch_paths.len(), 3);
+        assert_eq!(page.branches[1].worktree.id, "feature-b");
+        assert_eq!(page.branches[2].worktree.id, "feature-a");
+        assert_eq!(
+            page.recent
+                .iter()
+                .filter_map(|row| match row {
+                    ProjectRecent::Session(session) => Some(session.id.as_str()),
+                    ProjectRecent::Group(_) => None,
+                })
+                .collect::<Vec<_>>(),
+            vec!["other-folder", "duplicate", "root"]
+        );
+    }
+
+    #[test]
+    fn archived_parent_keeps_its_delegate_out_of_project_top_level_rows() {
+        let mut parent = session("parent", "chat", None);
+        parent.archived = true;
+        let child = session("child", "chat", Some(("parent", "running")));
+        let sessions = vec![parent, child];
+        let folds = HashSet::new();
+        let projection = tree(&sessions, &folds);
+
+        let project = projection
+            .project_projection("p", None)
+            .expect("active project");
+        assert!(project.recent.is_empty());
+        assert!(project.older_sessions.is_empty());
+        assert_eq!(
+            project.delegates["parent"]
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["child"]
+        );
+    }
+
+    #[test]
+    fn pages_keep_missing_live_and_detached_folders_and_hide_archived_scope() {
+        let mut live = session("working", "chat", None);
+        live.worktree_path = Some("D:/p/moved".into());
+        live.activity = Some(threadterm_client::protocol::SessionActivity {
+            state: "running".into(),
+            revision: 1,
+            turn_id: None,
+        });
+        let mut hidden = session("hidden", "chat", None);
+        hidden.worktree_path = Some(r"\\?\D:\p\hidden".into());
+        let mut archived = session("archived", "chat", None);
+        archived.archived = true;
+        let mut member = session("member", "chat", None);
+        member.worktree_path = live.worktree_path.clone();
+        let sessions = [live, hidden, archived, member];
+        let folds = HashSet::new();
+        let mut catalogue = tree(&sessions, &folds);
+        let worktree = |id: &str, missing| Worktree {
+            id: id.into(),
+            path: format!("D:/p/{id}"),
+            branch: None,
+            is_main: false,
+            missing,
+        };
+        let trees = HashMap::from([(
+            "p".into(),
+            vec![
+                worktree("moved", true),
+                worktree("detached-one", false),
+                worktree("detached-two", false),
+                worktree("hidden", false),
+            ],
+        )]);
+        let visibility = HashMap::from([(("worktree".into(), "hidden".into()), "archived".into())]);
+        let group = serde_json::from_value(serde_json::json!({
+            "id":"room","title":"Room","projectId":"p","worktreePath":"D:/p/moved",
+            "updatedAt":"2026-03-01T00:00:00Z","members":[
+                {"sessionId":"member","provider":"codex","handle":"member","state":"idle"}
+            ]
+        }))
+        .unwrap();
+        let groups = [group];
+        catalogue.trees = &trees;
+        catalogue.visibility = &visibility;
+        catalogue.groups = &groups;
+
+        let project = catalogue.project_projection("p", None).unwrap();
+        assert_eq!(project.branches.len(), 1);
+        let moved = &project.branches[0];
+        assert!(moved.worktree.missing);
+        assert_eq!(moved.attention, "running");
+        assert_eq!(moved.active_session_count, 1);
+        assert_eq!(
+            project
+                .other_branches
+                .iter()
+                .map(|branch| branch.worktree.id.as_str())
+                .collect::<Vec<_>>(),
+            ["detached-one", "detached-two"]
+        );
+        assert_eq!(project.recent.len(), 2);
+        assert!(
+            project
+                .recent
+                .iter()
+                .any(|item| matches!(item, ProjectRecent::Group(group) if group.id == "room"))
+        );
+        let branch = catalogue
+            .project_projection("p", Some(r"\\?\D:\P\moved\"))
+            .unwrap();
+        assert_eq!(branch.recent.len(), 2);
+        let hidden = catalogue
+            .project_projection("p", Some("D:/p/hidden"))
+            .unwrap();
+        assert!(hidden.recent.is_empty());
+    }
+
+    #[test]
+    fn an_empty_project_has_no_session_or_worktree_sections() {
+        let folds = HashSet::new();
+        let projection = tree(&[], &folds).project_projection("p", None).unwrap();
+        assert!(projection.recent.is_empty());
+        assert!(projection.older_sessions.is_empty());
+        assert!(projection.branches.is_empty());
+        assert!(projection.other_branches.is_empty());
+    }
+
+    #[test]
+    fn the_page_fold_keeps_three_quiet_rows_and_pinned_or_pending_items() {
+        let mut quiet: Vec<_> = (1..=4)
+            .map(|day| {
+                let mut row = session(&format!("quiet-{day}"), "chat", None);
+                row.created_at = format!("2026-01-0{day}T00:00:00Z");
+                row
+            })
+            .collect();
+        let mut pinned = session("pinned", "chat", None);
+        pinned.pinned = true;
+        quiet.push(pinned);
+        quiet.push(session("pending", "chat", None));
+        let pending = HashMap::from([("pending".into(), 1)]);
+        let groups = [serde_json::from_value(serde_json::json!({
+            "id":"room","title":"Room","projectId":"p","updatedAt":"2026-01-05T00:00:00Z","members":[]
+        })).unwrap()];
+        let folds = HashSet::new();
+        let mut catalogue = tree(&quiet, &folds);
+        catalogue.groups = &groups;
+        catalogue.pending_requests = &pending;
+        let page = catalogue.project_projection("p", None).unwrap();
+        let ids = |rows: &[ProjectRecent<'_>]| {
+            rows.iter()
+                .map(|row| match row {
+                    ProjectRecent::Group(group) => group.id.clone(),
+                    ProjectRecent::Session(session) => session.id.clone(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&page.recent),
+            ["pinned", "room", "quiet-4", "quiet-3", "pending"]
+        );
+        assert_eq!(ids(&page.older_sessions), ["quiet-2", "quiet-1"]);
+    }
 }
 
 pub enum Row<'a> {
@@ -841,6 +1094,31 @@ pub enum Row<'a> {
     },
 }
 
+/// View-free data for the project and worktree pages.  This deliberately keeps
+/// the protocol records alongside the derived values so page actions always use
+/// the stored path and id, rather than a display label.
+pub struct ProjectProjection<'a> {
+    pub recent: Vec<ProjectRecent<'a>>,
+    pub older_sessions: Vec<ProjectRecent<'a>>,
+    pub branches: Vec<WorktreeProjection<'a>>,
+    pub other_branches: Vec<WorktreeProjection<'a>>,
+    pub delegates: HashMap<&'a str, Vec<&'a Session>>,
+}
+
+pub enum ProjectRecent<'a> {
+    Group(&'a threadterm_client::protocol::group::GroupSummary),
+    Session(&'a Session),
+}
+
+/// One deduplicated worktree with scoped counts and the aggregate status.
+pub struct WorktreeProjection<'a> {
+    pub worktree: &'a Worktree,
+    pub session_count: usize,
+    pub attention: &'static str,
+    pub pending_count: usize,
+    pub active_session_count: usize,
+}
+
 pub struct Tree<'a> {
     pub groups: &'a [threadterm_client::protocol::group::GroupSummary],
     pub projects: &'a [ProjectRow],
@@ -873,17 +1151,12 @@ impl<'a> Tree<'a> {
             .map_or("active", String::as_str)
     }
 
-    pub fn rows(&self) -> Vec<Row<'a>> {
+    /// The canonical catalogue projection consumed by the sidebar.  Pages use
+    /// `project_projection` below, which shares the same path, visibility,
+    /// activity and ordering rules without inheriting sidebar disclosure UI.
+    pub fn projection(&self) -> Vec<Row<'a>> {
         let ids: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
-        let visible: Vec<&'a Session> = self
-            .sessions
-            .iter()
-            .filter(|s| {
-                !s.archived
-                    && s.code_review.is_none()
-                    && self.visibility("session", &s.id) == "active"
-            })
-            .collect();
+        let visible = self.visible_sessions();
         let active_session = visible
             .iter()
             .copied()
@@ -920,22 +1193,7 @@ impl<'a> Tree<'a> {
                 .is_none_or(|d| !ids.contains(d.parent_session_id.as_str()))
         };
         // `activeDelegateParents`: a parent whose delegate still works stays shown.
-        let working_parents: HashSet<&str> = visible
-            .iter()
-            .filter_map(|s| s.delegation.as_ref())
-            .filter(|d| {
-                matches!(
-                    d.state.as_str(),
-                    "starting"
-                        | "running"
-                        | "awaiting_parent"
-                        | "awaiting_user"
-                        | "cancelling"
-                        | "cancel_failed"
-                )
-            })
-            .map(|d| d.parent_session_id.as_str())
-            .collect();
+        let working_parents = working_parents(&visible);
         // The selected session is presentation state. It must never alter the
         // catalogue projection because switching sessions would otherwise move
         // quiet rows into view and change the disclosure counts beneath a
@@ -958,10 +1216,7 @@ impl<'a> Tree<'a> {
             let mut folded_needs = 0;
             let mut older_contains_active = false;
             for session in sessions {
-                let shown = pinned(session) || others < 3;
-                if !pinned(session) && others < 3 {
-                    others += 1;
-                }
+                let shown = fits_compact(pinned(session), &mut others);
                 if !shown {
                     older += 1;
                     older_contains_active |= !open && contains_session(session);
@@ -978,17 +1233,7 @@ impl<'a> Tree<'a> {
                     let key = format!("delegate:{}", session.id);
                     let open = self.open_folds.contains(&key);
                     let (finished, active): (Vec<_>, Vec<_>) =
-                        kids.into_iter().partition(|child| {
-                            !matches!(
-                                activity_state(child),
-                                "awaiting_approval" | "awaiting_input"
-                            ) && child.delegation.as_ref().is_some_and(|delegate| {
-                                matches!(
-                                    delegate.state.as_str(),
-                                    "completed" | "failed" | "cancelled" | "interrupted"
-                                )
-                            })
-                        });
+                        kids.into_iter().partition(|child| finished_delegate(child));
                     rows.extend(
                         active
                             .into_iter()
@@ -1094,23 +1339,7 @@ impl<'a> Tree<'a> {
                 continue;
             }
             // `uniqueWorktrees`: one row per path, preferring an entry that still exists.
-            let mut trees: Vec<&Worktree> = Vec::new();
-            for tree in self
-                .trees
-                .get(&project.id)
-                .into_iter()
-                .flatten()
-                .filter(|t| self.visibility("worktree", &t.id) == "active")
-            {
-                match trees
-                    .iter()
-                    .position(|kept| canonical(&kept.path) == canonical(&tree.path))
-                {
-                    Some(at) if trees[at].missing && !tree.missing => trees[at] = tree,
-                    Some(_) => {}
-                    None => trees.push(tree),
-                }
-            }
+            let trees = self.visible_worktrees(project);
             if !project.git || trees.is_empty() {
                 scope_rows(
                     &mut rows,
@@ -1120,37 +1349,11 @@ impl<'a> Tree<'a> {
                 );
                 continue;
             }
-            let sessions_of = |tree: &Worktree| -> Vec<&'a Session> {
-                let path = canonical(&tree.path);
-                project_sessions
-                    .iter()
-                    .copied()
-                    .filter(|s| {
-                        canonical(s.worktree_path.as_deref().unwrap_or(&project.path)) == path
-                    })
-                    .collect()
-            };
-            // `orderBranches`: main first, then the branch with the newest session, then the name.
-            let mut ordered: Vec<(&Worktree, Vec<&'a Session>)> =
-                trees.into_iter().map(|t| (t, sessions_of(t))).collect();
-            let newest = |sessions: &[&Session]| {
-                sessions
-                    .iter()
-                    .map(|s| s.created_at.clone())
-                    .max()
-                    .unwrap_or_default()
-            };
-            ordered.sort_by(|(a, sa), (b, sb)| {
-                b.is_main
-                    .cmp(&a.is_main)
-                    .then_with(|| newest(sb).cmp(&newest(sa)))
-                    .then_with(|| label(a, self.zh).cmp(&label(b, self.zh)))
-            });
-            // `foldableBranches`: a branch with no session, or a deleted one nobody works in, goes under "other".
+            let ordered = ordered_worktrees(project, trees, &project_sessions, self.zh);
             let (listed, other): (Vec<_>, Vec<_>) =
                 ordered.into_iter().partition(|(tree, sessions)| {
                     let working = sessions.iter().any(|s| self.activation_ranks.live(s));
-                    working || !(sessions.is_empty() || tree.missing)
+                    listed_worktree(tree, sessions, working)
                 });
             let branch_contains_active = |path: &str, sessions: &[&Session]| {
                 sessions.iter().any(|s| contains_session(s))
@@ -1162,17 +1365,7 @@ impl<'a> Tree<'a> {
             };
             let branch = |rows: &mut Vec<Row<'a>>, tree: &Worktree, sessions: Vec<&'a Session>| {
                 let key = canonical(&tree.path);
-                let rank = |state: &str| match state {
-                    "needs" => 4,
-                    "failed" => 3,
-                    "running" => 2,
-                    _ => 0,
-                };
-                let attention = sessions
-                    .iter()
-                    .map(|s| attention(s))
-                    .max_by_key(|state| rank(state))
-                    .unwrap_or("ended");
+                let attention = aggregate_attention(&sessions);
                 rows.push(Row::Branch {
                     project_id: project.id.clone(),
                     path: tree.path.clone(),
@@ -1217,6 +1410,328 @@ impl<'a> Tree<'a> {
         }
         rows
     }
+
+    pub fn rows(&self) -> Vec<Row<'a>> {
+        self.projection()
+    }
+
+    fn visible_sessions(&self) -> Vec<&'a Session> {
+        self.sessions
+            .iter()
+            .filter(|session| {
+                !session.archived
+                    && session.code_review.is_none()
+                    && self.visibility("session", &session.id) == "active"
+            })
+            .collect()
+    }
+
+    fn visible_worktrees(&self, project: &ProjectRow) -> Vec<&'a Worktree> {
+        let mut indices = HashMap::new();
+        let mut trees: Vec<&Worktree> = Vec::new();
+        for tree in self
+            .trees
+            .get(&project.id)
+            .into_iter()
+            .flatten()
+            .filter(|tree| self.visibility("worktree", &tree.id) == "active")
+        {
+            let key = canonical(&tree.path);
+            if let Some(&index) = indices.get(&key) {
+                let kept: &mut &Worktree = &mut trees[index];
+                if kept.missing && !tree.missing {
+                    *kept = tree;
+                }
+            } else {
+                indices.insert(key, trees.len());
+                trees.push(tree);
+            }
+        }
+        trees
+    }
+
+    /// Projects a single page's sessions independently of the sidebar's folds.
+    /// Both surfaces use the same canonical worktrees, ordering and compact rules.
+    pub fn project_projection(
+        &self,
+        project_id: &str,
+        folder: Option<&str>,
+    ) -> Option<ProjectProjection<'a>> {
+        let project = self
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)?;
+        if self.visibility("project", &project.id) != "active" {
+            return None;
+        }
+        let trees = self.visible_worktrees(project);
+        let shown_paths: HashSet<_> = trees.iter().map(|tree| canonical(&tree.path)).collect();
+        let hidden_paths: HashSet<_> = self
+            .trees
+            .get(&project.id)
+            .into_iter()
+            .flatten()
+            .map(|tree| canonical(&tree.path))
+            .filter(|path| !shown_paths.contains(path))
+            .collect();
+        let visible = self.visible_sessions();
+        let project_sessions: Vec<_> = visible
+            .iter()
+            .copied()
+            .filter(|session| {
+                session.project_id.as_deref() == Some(project_id)
+                    && !hidden_paths.contains(&canonical(
+                        session.worktree_path.as_deref().unwrap_or(&project.path),
+                    ))
+            })
+            .collect();
+        let ordered = ordered_worktrees(project, trees, &project_sessions, self.zh);
+        let (mut branches, mut other_branches) = (Vec::new(), Vec::new());
+        for (worktree, sessions) in ordered {
+            let active_session_count = sessions
+                .iter()
+                .filter(|s| self.activation_ranks.live(s))
+                .count();
+            let destination = if listed_worktree(worktree, &sessions, active_session_count > 0) {
+                &mut branches
+            } else {
+                &mut other_branches
+            };
+            destination.push(WorktreeProjection {
+                worktree,
+                session_count: sessions.len(),
+                pending_count: sessions
+                    .iter()
+                    .map(|session| self.pending_requests(session))
+                    .sum(),
+                attention: aggregate_attention(&sessions),
+                active_session_count,
+            });
+        }
+
+        let folder = folder.map(canonical);
+        let matches_folder = |path: Option<&str>| {
+            let path = canonical(path.unwrap_or(&project.path));
+            folder.as_ref().is_none_or(|folder| folder == &path) && !hidden_paths.contains(&path)
+        };
+        let groups = crate::group::model::ordered_groups(self.groups, project_id);
+        let members: HashSet<_> = groups
+            .iter()
+            .flat_map(|group| {
+                group
+                    .members
+                    .iter()
+                    .map(|member| member.session_id.as_str())
+            })
+            .collect();
+        let ids: HashSet<_> = self
+            .sessions
+            .iter()
+            .map(|session| session.id.as_str())
+            .collect();
+        let parents = working_parents(&visible);
+        let mut candidates: Vec<_> = groups
+            .iter()
+            .copied()
+            .filter(|group| matches_folder(group.worktree_path.as_deref()))
+            .map(ProjectRecent::Group)
+            .collect();
+        candidates.extend(
+            project_sessions
+                .iter()
+                .copied()
+                .filter(|session| {
+                    matches_folder(session.worktree_path.as_deref())
+                        && !members.contains(session.id.as_str())
+                        && session.group.is_none()
+                        && session
+                            .delegation
+                            .as_ref()
+                            .is_none_or(|d| !ids.contains(d.parent_session_id.as_str()))
+                })
+                .map(ProjectRecent::Session),
+        );
+        candidates.sort_by(|left, right| project_recent_order(left, right, self.activation_ranks));
+
+        let active_members: HashSet<_> = project_sessions
+            .iter()
+            .filter(|session| {
+                self.activation_ranks.live(session) || self.pending_requests(session) > 0
+            })
+            .map(|session| session.id.as_str())
+            .collect();
+        let (mut quiet, mut recent, mut older_sessions) = (0, Vec::new(), Vec::new());
+        for item in candidates {
+            let pinned = match &item {
+                ProjectRecent::Session(session) => {
+                    session.pinned
+                        || self.activation_ranks.live(session)
+                        || self.pending_requests(session) > 0
+                        || parents.contains(session.id.as_str())
+                }
+                ProjectRecent::Group(group) => group
+                    .members
+                    .iter()
+                    .any(|member| active_members.contains(member.session_id.as_str())),
+            };
+            if fits_compact(pinned, &mut quiet) {
+                recent.push(item);
+            } else {
+                older_sessions.push(item);
+            }
+        }
+
+        let mut delegates: HashMap<&str, Vec<&Session>> = HashMap::new();
+        for session in visible {
+            if let Some(delegate) = &session.delegation
+                && !members.contains(session.id.as_str())
+                && session.group.is_none()
+                && (session.project_id.as_deref() != Some(project_id)
+                    || !hidden_paths.contains(&canonical(
+                        session.worktree_path.as_deref().unwrap_or(&project.path),
+                    )))
+            {
+                delegates
+                    .entry(&delegate.parent_session_id)
+                    .or_default()
+                    .push(session);
+            }
+        }
+        for children in delegates.values_mut() {
+            order_by_attention(children, |session| {
+                self.activation_ranks.needs_attention(session)
+            });
+        }
+        Some(ProjectProjection {
+            recent,
+            older_sessions,
+            branches,
+            other_branches,
+            delegates,
+        })
+    }
+}
+
+fn ordered_worktrees<'a>(
+    project: &ProjectRow,
+    trees: Vec<&'a Worktree>,
+    sessions: &[&'a Session],
+    zh: bool,
+) -> Vec<(&'a Worktree, Vec<&'a Session>)> {
+    let mut by_path: HashMap<String, Vec<&Session>> = HashMap::new();
+    for &session in sessions {
+        let path = canonical(session.worktree_path.as_deref().unwrap_or(&project.path));
+        by_path.entry(path).or_default().push(session);
+    }
+    let mut branches: Vec<_> = trees
+        .into_iter()
+        .map(|tree| {
+            let rows = by_path.remove(&canonical(&tree.path)).unwrap_or_default();
+            (tree, rows)
+        })
+        .collect();
+    branches.sort_by(|(a, sa), (b, sb)| {
+        b.is_main
+            .cmp(&a.is_main)
+            .then_with(|| newest_created(sb).cmp(&newest_created(sa)))
+            .then_with(|| label(a, zh).cmp(&label(b, zh)))
+    });
+    branches
+}
+
+fn listed_worktree(worktree: &Worktree, sessions: &[&Session], working: bool) -> bool {
+    working || !(sessions.is_empty() || worktree.missing)
+}
+
+pub(crate) fn aggregate_attention(sessions: &[&Session]) -> &'static str {
+    sessions
+        .iter()
+        .map(|session| attention(session))
+        .max_by_key(|state| match *state {
+            "needs" => 4,
+            "failed" => 3,
+            "running" => 2,
+            _ => 0,
+        })
+        .unwrap_or("ended")
+}
+
+fn fits_compact(pinned: bool, quiet: &mut usize) -> bool {
+    if pinned {
+        true
+    } else if *quiet < 3 {
+        *quiet += 1;
+        true
+    } else {
+        false
+    }
+}
+
+fn working_parents<'a>(visible: &[&'a Session]) -> HashSet<&'a str> {
+    visible
+        .iter()
+        .filter_map(|session| session.delegation.as_ref())
+        .filter(|d| {
+            matches!(
+                d.state.as_str(),
+                "starting"
+                    | "running"
+                    | "awaiting_parent"
+                    | "awaiting_user"
+                    | "cancelling"
+                    | "cancel_failed"
+            )
+        })
+        .map(|d| d.parent_session_id.as_str())
+        .collect()
+}
+
+pub(crate) fn finished_delegate(session: &Session) -> bool {
+    !matches!(
+        activity_state(session),
+        "awaiting_approval" | "awaiting_input"
+    ) && session.delegation.as_ref().is_some_and(|delegate| {
+        matches!(
+            delegate.state.as_str(),
+            "completed" | "failed" | "cancelled" | "interrupted"
+        )
+    })
+}
+
+fn project_recent_order(
+    left: &ProjectRecent<'_>,
+    right: &ProjectRecent<'_>,
+    ranks: &ActivationRanks,
+) -> std::cmp::Ordering {
+    let pinned = |item: &ProjectRecent<'_>| matches!(item, ProjectRecent::Session(session) if session.pinned);
+    let priority = |item: &ProjectRecent<'_>| match item {
+        ProjectRecent::Session(session) => usize::from(ranks.needs_attention(session)),
+        ProjectRecent::Group(_) => 0,
+    };
+    fn timestamp<'a>(item: &ProjectRecent<'a>) -> &'a str {
+        match item {
+            ProjectRecent::Session(session) => session.created_at.as_str(),
+            ProjectRecent::Group(group) => group.updated_at.as_str(),
+        }
+    }
+    pinned(right)
+        .cmp(&pinned(left))
+        .then_with(|| priority(right).cmp(&priority(left)))
+        .then_with(|| timestamp(right).cmp(timestamp(left)))
+        .then_with(|| match (left, right) {
+            (ProjectRecent::Group(left), ProjectRecent::Group(right)) => left.id.cmp(&right.id),
+            (ProjectRecent::Session(left), ProjectRecent::Session(right)) => left.id.cmp(&right.id),
+            (ProjectRecent::Group(_), ProjectRecent::Session(_)) => std::cmp::Ordering::Less,
+            (ProjectRecent::Session(_), ProjectRecent::Group(_)) => std::cmp::Ordering::Greater,
+        })
+}
+
+fn newest_created<'a>(sessions: &[&'a Session]) -> &'a str {
+    sessions
+        .iter()
+        .map(|session| session.created_at.as_str())
+        .max()
+        .unwrap_or_default()
 }
 
 fn label(tree: &Worktree, zh: bool) -> String {

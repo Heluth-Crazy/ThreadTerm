@@ -825,20 +825,21 @@ impl Shell {
         }
     }
 
-    fn panel_tab_icon(&self, tab: &Content, cx: &App) -> AnyElement {
-        use crate::icons::{Duotone, duotone, file_type_icon};
-        let color = self.p.muted;
+    fn panel_tab_icon(&self, tab: &Content, backing: Hsla, cx: &App) -> AnyElement {
+        use crate::icons::{favicon_first, file_type_icon, tool_icon};
+        let icon = |glyph| tool_icon(glyph, 14., self.p, backing);
         match tab {
-            Content::Browser { service } => self.browser_for_service(*service, cx)
-                .and_then(|browser| browser.read(cx).tab_favicon())
-                .map(|favicon| img(favicon).size(px(14.)).into_any_element())
-                .unwrap_or_else(|| duotone(Duotone::Globe, 14., color)),
+            Content::Browser { service } => favicon_first(
+                self.browser_for_service(*service, cx).and_then(|browser| browser.read(cx).tab_favicon()),
+                |favicon| img(favicon).size(px(14.)).into_any_element(),
+                || icon("globe"),
+            ),
             Content::File { path } | Content::Diff { path, .. } => file_type_icon(path, 14., &self.p),
-            Content::Details => duotone(Duotone::Details, 14., color),
-            Content::Review => duotone(Duotone::Review, 14., color),
-            Content::Terminal { .. } => duotone(Duotone::Terminal, 14., color),
-            Content::Files => crate::icon("files", 14., color).into_any_element(),
-            Content::Search => crate::icon("search", 14., color).into_any_element(),
+            Content::Details => icon("square-menu"),
+            Content::Review => icon("file-diff"),
+            Content::Terminal { .. } => icon("square-terminal"),
+            Content::Files => icon("folder-open"),
+            Content::Search => icon("search"),
         }
     }
 
@@ -904,6 +905,7 @@ impl Shell {
             }));
         for (index, (entry, label)) in state.items.iter().zip(&layout.labels).enumerate() {
             let active = state.current == Some(index);
+            let backing = if active { active_fill } else { p.tabbar };
             let (select, close, middle, target) =
                 (entry.clone(), entry.clone(), entry.clone(), entry.clone());
             let menu_target = target.clone();
@@ -958,8 +960,11 @@ impl Shell {
                         .relative()
                         .top(px(0.5))
                         .flex_none()
-                        .when(!active, |el| el.opacity(0.85))
-                        .child(self.panel_tab_icon(entry, cx)),
+                        .when(picture && !active, |mark| mark.child(
+                            mac::edge_fill(div().absolute().top(px(-2.)).right(px(-2.)).bottom(px(-2.)).left(px(-2.)).bg(backing.alpha(1.)),
+                                mac::radius::ROW, 0., mac::Edge::All),
+                        ))
+                        .child(div().relative().child(self.panel_tab_icon(entry, backing, cx))),
                 )
                 .child(div().min_w_0().truncate().text_size(px(12.)).line_height(px(18.)).when(preview, |text| text.italic()).child(label))
                 .on_mouse_down(

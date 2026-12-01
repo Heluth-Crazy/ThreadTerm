@@ -140,6 +140,16 @@ fn editor_candidates(id: EditorId) -> Vec<PathBuf> {
 }
 
 impl Shell {
+    pub(super) fn has_local_editor(&self) -> bool {
+        self.editor_launcher.selected().is_some()
+    }
+
+    pub(super) fn open_preferred_editor(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor_launcher.selected().cloned() {
+            self.launch_editor(editor, path, cx);
+        }
+    }
+
     /// Opens Explorer at the local worktree. Peer windows cannot make a local
     /// reveal claim because their path belongs to the remote machine.
     pub(super) fn reveal_local_folder(&mut self, path: String, cx: &mut Context<Self>) {

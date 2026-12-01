@@ -199,6 +199,12 @@ impl Shell {
     pub(super) fn tool_chooser(&self, popup: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
+        let tokens: mac::Tokens = p.into();
+        let tool_backing = if popup {
+            tokens.menu_fill()
+        } else {
+            p.bg
+        };
         let mut rows = div()
             .id("tool-chooser")
             .role(Role::Menu)
@@ -252,6 +258,12 @@ impl Shell {
         for (i, (key, glyph, cn, en)) in TOOLS.iter().enumerate() {
             let label = if zh { *cn } else { *en };
             let reason = self.tool_reason(i, cx);
+            let selected = i == self.content.tool_index && reason.is_none();
+            let optical_offset = match (zh, *glyph) {
+                (true, "globe" | "square-terminal" | "search") => 0.5,
+                (true, "file-diff") => -0.5,
+                _ => 0.,
+            };
             let description = if zh {
                 [
                     "打开本会话的网页",
@@ -270,19 +282,26 @@ impl Shell {
                 ][i]
             };
             rows = rows.child(
-                threadterm_mac::menu_item(("choose-tool", i), label, p.into(), i == self.content.tool_index, reason.is_some())
+                threadterm_mac::menu_item(("choose-tool", i), label, tokens, selected, reason.is_some())
                     .accessibility_id(format!("choose-tool-{key}"))
-                    .aria_description(description).aria_keyshortcuts(key.to_uppercase())
+                    .aria_description(reason.unwrap_or(description)).aria_keyshortcuts(key.to_uppercase())
                     .focusable(false)
+                    .when(selected, |row| row.bg(tokens.selected).text_color(tokens.text).font_weight(FontWeight::SEMIBOLD))
+                    .hover(move |row| row.bg(if selected { tokens.selected } else { tokens.hover }).text_color(tokens.text))
+                    .active(move |row| row.bg(tokens.selected).text_color(tokens.text))
                     .when(!popup, |row| row.h(px(32.)))
                     .tooltip(move |w, cx| crate::tooltip(reason.unwrap_or(description), w, cx))
                     .on_click(cx.listener(move |s, _, w, cx| s.choose_tool(i, w, cx)))
                     .child(
-                        threadterm_mac::menu_ink(crate::icon(glyph, 16., p.muted), p.muted, i == self.content.tool_index),
+                        div().size(px(16.)).flex_none().relative().top(px(optical_offset)).child(if reason.is_some() {
+                            crate::icons::tool_icon_with_ink(glyph, 16., p.muted)
+                        } else {
+                            crate::icons::tool_icon(glyph, 16., p, tool_backing)
+                        }),
                     )
                     .child(div().flex_1().text_size(px(13.)).child(label))
                     .child(
-                        threadterm_mac::shortcut(key.to_uppercase(), p.into(), i == self.content.tool_index),
+                        div().ml_auto().text_size(px(12.)).text_color(tokens.muted).child(key.to_uppercase()),
                     ),
             );
         }

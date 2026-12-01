@@ -40,6 +40,40 @@ pub enum Link {
     },
 }
 
+/// Metadata already sent by worktree.list, used by the catalogue pages.
+#[derive(Clone, Default, serde::Deserialize)]
+pub(crate) struct WorktreeDetails {
+    pub head: Option<String>,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct CatalogWorktree {
+    #[serde(flatten)]
+    record: Worktree,
+    #[serde(flatten)]
+    details: WorktreeDetails,
+}
+
+#[cfg(test)]
+mod worktree_details_tests {
+    use super::CatalogWorktree;
+    use serde_json::json;
+
+    #[test]
+    fn worktree_metadata_is_optional_and_preserved() {
+        let record = |value| serde_json::from_value::<CatalogWorktree>(value).unwrap();
+        let modern = record(json!({"id":"modern","path":"D:/modern","head":"abcd1234","locked":true}));
+        assert_eq!(modern.record.id, "modern");
+        assert_eq!(modern.details.head.as_deref(), Some("abcd1234"));
+        assert!(modern.details.locked);
+        let older = record(json!({"id":"older","path":"D:/older"}));
+        assert!(older.details.head.is_none());
+        assert!(!older.details.locked);
+    }
+}
+
 #[derive(Clone)]
 pub enum StoreEvent {
     /// Connected (again) and the first snapshot is in: views re-read what they show.
@@ -85,6 +119,7 @@ pub struct Store {
     pub inbox_items: Vec<threadterm_client::protocol::InboxItem>,
     pub(crate) supervision: crate::pages::SupervisionMonitor, // parity-p4
     pub trees: HashMap<String, Vec<Worktree>>,
+    pub(crate) worktree_details: HashMap<String, WorktreeDetails>,
     /// `(kind, id)` → `archived` / `removed` for catalog entries that are not active.
     pub visibility: HashMap<(String, String), String>,
     pub(crate) worktree_visibility: HashMap<(String, String), String>, // parity-p4
@@ -231,6 +266,7 @@ impl Store {
             inbox_items: Vec::new(),
             supervision: Default::default(), // parity-p4
             trees: HashMap::new(),
+            worktree_details: HashMap::new(),
             visibility: HashMap::new(),
             worktree_visibility: HashMap::new(), // parity-p4
             leases: HashMap::new(),
@@ -555,14 +591,17 @@ impl Store {
                 .unwrap_or_default();
             let lists =
                 futures::future::join_all(git.iter().map(|id| {
-                    client.call::<Vec<Worktree>>("worktree.list", json!({"projectId": id}))
+                    client.call::<Vec<CatalogWorktree>>("worktree.list", json!({"projectId": id}))
                 }))
                 .await;
-            let trees: HashMap<String, Vec<Worktree>> = git
-                .into_iter()
-                .zip(lists)
-                .filter_map(|(id, list)| list.ok().map(|list| (id, list)))
-                .collect();
+            let mut worktree_details = HashMap::new();
+            let trees = git.into_iter().zip(lists).filter_map(|(id, list)| {
+                let records = list.ok()?.into_iter().map(|tree| {
+                    worktree_details.insert(tree.record.id.clone(), tree.details);
+                    tree.record
+                }).collect();
+                Some((id, records))
+            }).collect();
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -578,6 +617,7 @@ impl Store {
                         // retired after the read started always win the merge.
                         receipts.merge_live(&this.inbox_receipts);
                         this.inbox_receipts = receipts;
+                        this.worktree_details = worktree_details;
                         this.apply(snapshot, catalog.ok(), visibility.ok(), trees);
                         crate::pages::sync_supervision(this, cx);
                     }

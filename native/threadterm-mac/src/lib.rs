@@ -22,6 +22,8 @@ mod chrome;
 mod tokens;
 pub use chrome::*;
 pub use tokens::*;
+mod tool_ink;
+pub use tool_ink::*;
 mod chat;
 pub use chat::*;
 mod placement;

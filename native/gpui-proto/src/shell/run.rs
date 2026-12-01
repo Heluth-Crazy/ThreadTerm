@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -96,6 +96,7 @@ pub struct RunState {
     menu: Option<RunMenu>,
     last_entries: BTreeMap<RunScope, RunEntry>,
     default_entries: BTreeMap<RunScope, RunEntry>,
+    available_catalogues: BTreeSet<RunScope>,
     default_lookup: Option<RunScope>,
     default_generation: u64,
     next_ticket: u64,
@@ -303,6 +304,7 @@ impl RunState {
         self.default_generation = self.default_generation.wrapping_add(1);
         self.default_lookup = None;
         self.default_entries.clear();
+        self.available_catalogues.clear();
         self.next_ticket += 1;
         self.start_ticket += 1;
         self.control_ticket += 1;
@@ -310,6 +312,19 @@ impl RunState {
         self.control = None;
         self.dismiss();
         self.editor = None;
+    }
+
+    fn remember_catalogue(&mut self, scope: &RunScope, entries: &[RunEntry]) {
+        if entries.is_empty() {
+            self.available_catalogues.remove(scope);
+        } else {
+            self.available_catalogues.insert(scope.clone());
+        }
+        if let Some(default) = default_dev_entry(entries) {
+            self.default_entries.insert(scope.clone(), default);
+        } else {
+            self.default_entries.remove(scope);
+        }
     }
     fn open(&mut self, scope: RunScope) -> bool {
         if self.menu.is_some() {
@@ -442,7 +457,11 @@ impl Shell {
         } else {
             "Choose run command"
         };
-        let run_icon = crate::icons::tool_icon(glyph, 16., if failure.is_some() && !starting { p.danger } else { p.muted });
+        let run_icon = if failure.is_some() && !starting {
+            crate::icons::tool_icon_with_ink(glyph, 16., p.danger)
+        } else {
+            crate::icons::tool_icon(glyph, 16., p, p.bg)
+        };
         let separator = div().absolute().left_0().h(px(16.)).w(px(1.)).bg(t.hairline())
             .invisible().group_hover("overview-run-menu", |style| style.visible());
         let run_anchor = &self.run_anchor;
@@ -483,6 +502,10 @@ impl Shell {
                 )
                 .into_any_element(),
         )
+    }
+
+    pub(super) fn catalogue_has_run(&self) -> bool {
+        RunScope::current(self).is_some_and(|scope| self.runs.available_catalogues.contains(&scope))
     }
 
     pub(super) fn open_run_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -686,9 +709,10 @@ impl Shell {
         let Some(scope) = RunScope::current(self) else {
             return;
         };
+        let known_session_command = self.catalogue_scope.is_none()
+            && (self.runs.last_entries.contains_key(&scope) || self.last_run_from_sessions(&scope).is_some());
         if self.runs.default_lookup.as_ref() == Some(&scope)
-            || self.runs.last_entries.contains_key(&scope)
-            || self.last_run_from_sessions(&scope).is_some()
+            || known_session_command
             || self.store.read(cx).client().is_none()
         {
             return;
@@ -749,11 +773,7 @@ impl Shell {
                     return;
                 }
                 if let Ok(entries) = &result {
-                    if let Some(default) = default_dev_entry(entries) {
-                        this.runs.default_entries.insert(scope.clone(), default);
-                    } else {
-                        this.runs.default_entries.remove(&scope);
-                    }
+                    this.runs.remember_catalogue(&scope, entries);
                     if menu_ticket.is_some() && this.runs.default_lookup.as_ref() == Some(&scope) {
                         this.runs.default_generation = this.runs.default_generation.wrapping_add(1);
                     }
@@ -2025,6 +2045,23 @@ mod tests {
             super::default_dev_entry(&[build, dev]).unwrap().command_id,
             "dev"
         );
+    }
+
+    #[test]
+    fn branch_run_is_available_for_a_catalogue_without_a_default_dev_command() {
+        let mut runs = RunState::default();
+        let folder = scope("project", "D:/build");
+        let command = super::RunEntry {
+            command_id: "build".into(),
+            name: "Build".into(),
+            command: "npm run build".into(),
+            group: "Pinned".into(),
+        };
+        runs.remember_catalogue(&folder, &[command]);
+        assert!(runs.available_catalogues.contains(&folder));
+        assert!(!runs.default_entries.contains_key(&folder));
+        runs.scope_changed();
+        assert!(!runs.available_catalogues.contains(&folder));
     }
 
     #[test]

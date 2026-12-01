@@ -11,7 +11,7 @@ use super::{
     right_panel::{ReviewScope, Surface},
     sidebar_modes::SidebarMode,
 };
-use crate::icons::tool_icon;
+use crate::icons::{tool_icon, tool_icon_with_ink};
 use crate::new_session::DraftScope;
 use crate::session_link::{SessionLink, parse_session_link};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -765,6 +765,10 @@ impl Shell {
         let active = command.active.min(rows.len().saturating_sub(1));
         let selection_bg = p.primary;
         let selection_fg = p.on_accent;
+        let palette_backing = {
+            let tokens: mac::Tokens = p.into();
+            tokens.menu_fill()
+        };
         let mut list = div()
             .id("command-results")
             .accessibility_id("command-results")
@@ -853,8 +857,13 @@ impl Shell {
                             &self.store.read(cx).settings,
                         )),
                         None => this.child({
-                            let color = if selected { selection_fg } else { p.muted };
-                            let glyph = tool_icon(entry.glyph, 18., color);
+                            let glyph = if disabled {
+                                tool_icon_with_ink(entry.glyph, 16., p.muted)
+                            } else if selected {
+                                tool_icon_with_ink(entry.glyph, 16., selection_fg)
+                            } else {
+                                tool_icon(entry.glyph, 16., p, palette_backing)
+                            };
                             // In these 13 px Chinese tool labels, the ink centre sits
                             // one pixel above the midpoint of the 34 px menu row.
                             if zh
