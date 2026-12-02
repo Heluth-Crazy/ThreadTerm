@@ -6,6 +6,7 @@
 //! JSON, an HMAC challenge/response keyed by `runtime.credential`, then `{v,id,method,params}` requests whose replies
 //! carry the same `id`, interleaved with `{v,event,epoch,seq,data}` events.
 
+pub mod browser;
 pub mod output;
 pub mod peer;
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -18,7 +19,7 @@ use std::{
     collections::HashMap,
     future::Future,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}},
     time::Duration,
 };
 pub use threadterm_protocol as protocol;
@@ -223,6 +224,35 @@ struct Command {
     reply: oneshot::Sender<Result<Value, RequestError>>,
 }
 
+enum ConnectionEvents {
+    Control(mpsc::UnboundedSender<Incoming>),
+    Browser(mpsc::UnboundedSender<browser::Incoming>),
+}
+
+impl ConnectionEvents {
+    fn frame(&self, value: Value) -> Result<()> {
+        match self {
+            Self::Control(events) if value.get("event").is_some() => {
+                let event = serde_json::from_value(value).context("runtime sent an invalid event")?;
+                let _ = events.unbounded_send(Incoming::Event(event));
+            }
+            Self::Browser(events) => {
+                let message = browser::Incoming::notification(value)?;
+                let _ = events.unbounded_send(message);
+            }
+            Self::Control(_) => {}
+        }
+        Ok(())
+    }
+
+    fn closed(&self, reason: String) {
+        match self {
+            Self::Control(events) => { let _ = events.unbounded_send(Incoming::Closed(reason)); }
+            Self::Browser(events) => { let _ = events.unbounded_send(browser::Incoming::Closed(reason)); }
+        }
+    }
+}
+
 /// A connected, authenticated control connection. Cheap to clone; the connection closes when every clone is dropped.
 #[derive(Clone)]
 pub struct Client {
@@ -230,6 +260,7 @@ pub struct Client {
     pub epoch: String,
     pub principal: String,
     peer_output: Option<peer::OutputGroup>,
+    alive: Arc<AtomicBool>,
 }
 
 static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
@@ -241,14 +272,14 @@ impl Client {
     pub fn connect(endpoint: &Endpoint, client_name: &str, events: mpsc::UnboundedSender<Incoming>) -> Result<Self> {
         let pipe = endpoint.control_pipe();
         let credential = endpoint.credential()?;
-        Self::start(client_name, events, move |id| async move {
+        Self::start(client_name, ConnectionEvents::Control(events), move |id| async move {
             let (stream, epoch) = open_and_authenticate(&pipe, &credential, &id).await?;
             Ok((Box::new(stream) as peer::Stream, epoch, id, None))
         })
     }
 
     pub fn connect_peer(profile: peer::Profile, client_name: &str, events: mpsc::UnboundedSender<Incoming>) -> Result<Self> {
-        Self::start(client_name, events, move |_| async move {
+        Self::start(client_name, ConnectionEvents::Control(events), move |_| async move {
             let id = uuid::Uuid::new_v4().to_string();
             let (stream, epoch, principal) = profile.authenticate("control", &id, None).await?;
             let group = peer::OutputGroup { profile, id, epoch: epoch.clone() };
@@ -256,7 +287,7 @@ impl Client {
         })
     }
 
-    fn start<F, Fut>(client_name: &str, events: mpsc::UnboundedSender<Incoming>, connect: F) -> Result<Self>
+    fn start<F, Fut>(client_name: &str, events: ConnectionEvents, connect: F) -> Result<Self>
     where
         F: FnOnce(String) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(peer::Stream, String, String, Option<peer::OutputGroup>)>>,
@@ -286,6 +317,10 @@ impl Client {
                 });
             })?;
         ready_rx.recv().context("runtime client thread ended during the handshake")?
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 
     /// Sends one request. The future resolves with the reply's `result`, or the runtime's error.
@@ -318,7 +353,7 @@ async fn serve(
     epoch: String,
     principal: String,
     peer_output: Option<peer::OutputGroup>,
-    events: mpsc::UnboundedSender<Incoming>,
+    events: ConnectionEvents,
     ready: std::sync::mpsc::Sender<Result<Client>>,
 ) {
     let peer = peer_output.is_some();
@@ -326,7 +361,8 @@ async fn serve(
     heartbeat.tick().await;
     let mut last_frame = tokio::time::Instant::now();
     let (commands_tx, mut commands) = tokio::sync::mpsc::unbounded_channel::<Command>();
-    let _ = ready.send(Ok(Client { commands: commands_tx, epoch, principal, peer_output }));
+    let alive = Arc::new(AtomicBool::new(true));
+    let _ = ready.send(Ok(Client { commands: commands_tx, epoch, principal, peer_output, alive: alive.clone() }));
     let (mut reader, mut writer) = tokio::io::split(stream);
     // Frames are read in their own task: a partial read must never be cancelled by the select below.
     let (frames_tx, mut frames) = tokio::sync::mpsc::channel::<Result<Vec<u8>>>(256);
@@ -369,15 +405,12 @@ async fn serve(
                         None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
                     };
                     let _ = reply.send(outcome);
-                } else if value.get("event").is_some() {
-                    match serde_json::from_value::<RuntimeEvent>(value) {
-                        Ok(event) => { let _ = events.unbounded_send(Incoming::Event(event)); }
-                        Err(error) => break format!("runtime sent an invalid event: {error}"),
-                    }
+                } else if let Err(error) = events.frame(value) {
+                    break format!("{error:#}");
                 }
             }
             command = commands.recv() => {
-                let Some(command) = command else { return };
+                let Some(command) = command else { break "runtime connection closed".into() };
                 next_id += 1;
                 let id = format!("n{next_id}");
                 let frame = json!({"v": PROTOCOL_VERSION, "id": id, "method": command.method, "params": command.params});
@@ -389,10 +422,11 @@ async fn serve(
             }
         }
     };
+    alive.store(false, Ordering::Release);
     for (_, reply) in pending.drain() {
         let _ = reply.send(Err(RequestError { code: None, message: reason.clone() }));
     }
-    let _ = events.unbounded_send(Incoming::Closed(reason));
+    events.closed(reason);
 }
 
 #[cfg(windows)]

@@ -25,6 +25,8 @@ use threadterm_mac as mac;
 
 use crate::palette::Palette;
 
+mod agent; // bd-j wiring
+
 #[cfg(windows)]
 mod capture;
 
@@ -122,6 +124,8 @@ enum PageEvent {
     IssueCancelled,
     FocusAddress,
     SourceChanged,
+    AgentLife(agent::PageLife), // bd-j wiring
+    AgentChildFocus, // bd-j wiring
 }
 
 /// The ✕ in the toolbar.
@@ -170,6 +174,7 @@ struct Recent {
 }
 
 pub struct Browser {
+    agent: agent::BrowserAgent, // bd-j wiring
     p: Palette,
     profile_root: Option<PathBuf>,
     #[cfg(windows)]
@@ -275,6 +280,7 @@ impl Browser {
             }
         });
         Self {
+            agent: agent::BrowserAgent::new(cx), // bd-j wiring
             p,
             zh,
             address,
@@ -418,6 +424,11 @@ impl Browser {
         }
         let was_open = self.open;
         (self.open, self.covered) = (open, covered);
+        if was_open && !open {
+            self.on_page_life(agent::PageLife::Hidden, cx); // bd-j wiring
+        } else if covered && self.agent.overlays_page() {
+            self.on_page_life(agent::PageLife::Hidden, cx); // bd-j wiring
+        }
         if !open {
             self.clear_tooltip(cx);
         }
@@ -601,6 +612,8 @@ impl Browser {
         if self.open {
             return;
         }
+        self.agent.clock().replace_view(); // bd-j wiring
+        self.on_page_life(agent::PageLife::Closed, cx); // bd-j wiring
         #[cfg(windows)]
         {
             let page = self.page.borrow_mut().take();
@@ -629,8 +642,10 @@ impl Browser {
         let (slot, events) = (self.page.clone(), self.events.clone());
         let profile = self.profile_root.as_ref().map(|root| root.join("browser"));
         let dark = self.p.dark;
+        let clock = self.agent.clock(); // bd-j wiring
+        let instance = clock.replace_view(); // bd-j wiring
         outside_app(
-            move || match make_page(parent, &url, profile, dark, events.clone()) {
+            move || match make_page(parent, &url, profile, dark, events.clone(), clock, instance) { // bd-j wiring
                 Ok(page) => {
                     *slot.borrow_mut() = Some(page);
                     let _ = events.unbounded_send(PageEvent::Ready);
@@ -644,6 +659,8 @@ impl Browser {
 
     fn on_page(&mut self, event: PageEvent, cx: &mut Context<Self>) {
         match event {
+            PageEvent::AgentLife(event) => self.on_page_life(event, cx), // bd-j wiring
+            PageEvent::AgentChildFocus => self.agent_child_focus(cx), // bd-j wiring
             PageEvent::Ready => {
                 self.building = false;
                 #[cfg(windows)]
@@ -1159,6 +1176,7 @@ enum Step {
 
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.agent.restore_focus(window, cx); // bd-j wiring
         if std::mem::take(&mut self.relabel) {
             let text = placeholder(self.zh);
             self.address
@@ -1280,6 +1298,8 @@ impl Render for Browser {
                         )
                     }),
             );
+        let agent_slot = Some(self.render_agent_slot(self.current_page_key(), window, cx)); // bd-j wiring
+        let agent_layer = self.render_agent_layer(cx); // bd-j wiring
         let toolbar = div()
             .h(px(40.))
             .flex_none()
@@ -1331,6 +1351,7 @@ impl Render for Browser {
                 )
             })
             .child(address)
+            .children(agent_slot) // bd-j wiring
             .when(has_page, |this| {
                 this.when(self.feedback_enabled, |this| {
                     let armed = self.issue_picker_armed;
@@ -1628,6 +1649,10 @@ impl Render for Browser {
             .bg(p.bg)
             .text_color(p.text)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.agent_escape(window, cx) { // bd-j wiring
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape"
                     && this.address.read(cx).focus_handle(cx).is_focused(window)
                 {
@@ -1639,6 +1664,7 @@ impl Render for Browser {
                 }
             }))
             .child(toolbar)
+            .children(agent_layer) // bd-j wiring
             .child(progress)
             .when_some(source, |this, source| this.child(source))
             .when_some(tooltip, |this, tooltip| this.child(tooltip))
@@ -1822,13 +1848,14 @@ fn make_page(
     profile: Option<PathBuf>,
     dark: bool,
     events: UnboundedSender<PageEvent>,
+    clock: Rc<agent::PageClock>, // bd-j wiring
+    instance: u64, // bd-j wiring
 ) -> wry::Result<wry::WebView> {
     use wry::WebViewBuilderExtWindows as _;
     let mut context = wry::WebContext::new(profile);
     let (title, load, open, ipc) = (events.clone(), events.clone(), events.clone(), events.clone());
     let page = wry::WebViewBuilder::new_with_web_context(&mut context)
         .with_initialization_script(ADDRESS_SHORTCUT_SCRIPT)
-        .with_url(url)
         .with_bounds(rect(Bounds::default()))
         .with_visible(false)
         // Pages that follow `prefers-color-scheme` match the app's theme.
@@ -1885,12 +1912,18 @@ fn make_page(
         let mut token = 0;
         let _ = unsafe { core.add_FaviconChanged(&changed, &mut token) };
     }
+    let source_events = events.clone(); // bd-j wiring
     let changed = webview2_com::SourceChangedEventHandler::create(Box::new(move |_, _| {
-        let _ = events.unbounded_send(PageEvent::SourceChanged);
+        let _ = source_events.unbounded_send(PageEvent::SourceChanged);
         Ok(())
     }));
     let mut token = 0;
     let _ = unsafe { page.webview().add_SourceChanged(&changed, &mut token) };
+    // bd-j wiring: install the synchronous authorization fence before navigating.
+    if let Err(error) = agent::install_page_life(&page, clock, instance, events) {
+        eprintln!("browser agent navigation fence unavailable: {error}");
+    }
+    page.load_url(url)?;
     Ok(page)
 }
 

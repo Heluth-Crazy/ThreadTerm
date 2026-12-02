@@ -283,6 +283,16 @@ impl Store {
         self.client.clone()
     }
 
+    pub(crate) fn browser_control(&self, session_id: &str) -> Option<(Endpoint, Client, i64)> {
+        let session = self.session(session_id)?;
+        if self.is_peer() || session.mode != "chat" || session.read_only {
+            return None;
+        }
+        let LeaseState::Held(lease) = *self.lease(session_id)? else { return None };
+        let client = self.client.as_ref().filter(|client| client.is_connected())?;
+        Some((self.endpoint.clone()?, client.clone(), lease))
+    }
+
     /// Where the runtime listens (the output pipe of terminals connects there too).
     pub fn endpoint(&self) -> Option<Endpoint> {
         self.endpoint.clone()

@@ -22,6 +22,7 @@ mod workbench_landing;
 
 mod background;
 mod browser_feedback;
+mod browser_agent; // bd-j wiring
 mod catalogue;
 mod catalogue_room_menu; // ux2-b
 mod catalogue_cards; // ux2-b
@@ -1479,6 +1480,7 @@ impl Shell {
         let (p, zh) = (self.p, self.zh);
         let root = self.store.read(cx).browser_profile_root();
         let browser = cx.new(|cx| Browser::new(p, zh, root, window, cx));
+        self.bind_local_browser_agent(&browser, cx); // bd-j wiring
         browser.update(cx,|b,cx|b.set_retained(true,cx));
         let source = self.browser_source_line(cx);
         let feedback = self.active_chat().is_some();
@@ -1783,6 +1785,7 @@ impl Render for Shell {
 
             let feedback_enabled = self.active_chat().is_some();
             browser.update(cx, |browser, cx| {
+                browser.set_browser_agent_width(width); // bd-j wiring
                 browser.set_source(source, cx);
                 browser.set_project_preview_urls(servers, cx);
                 browser.set_standalone_toolbar(false, cx);
