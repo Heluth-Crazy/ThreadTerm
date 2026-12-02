@@ -14,6 +14,7 @@ use super::Shell;
 use super::menus::display_path;
 use crate::icon;
 use crate::store::operation_id;
+use crate::widgets_status::{StatusWord, status_word};
 
 pub struct ConfigForm {
     session_id: String,
@@ -281,29 +282,14 @@ impl Shell {
                 .when(!glyph.is_empty(), |b| b.child(icon(glyph, 13., if on { p.on_accent } else { p.text })))
                 .child(label)
         };
-        let (state, ink) = match crate::sidebar::attention(&session) {
-            "needs" => (t("Needs you", "等待你处理"), p.warning),
-            "running" => (t("Working", "工作中"), p.running),
-            "failed" => (t("Failed", "失败"), p.danger),
-            _ if crate::sidebar::ended(&session) => (t("Ended", "已结束"), p.muted),
-            _ => (t("Idle", "空闲"), p.muted),
-        };
+        let status = StatusWord::display_for_session(&session, self.store.read(cx));
         let information = block()
             .child(heading(t("Session information", "会话信息")))
             .child(
-                div().mt(px(9.)).h(px(20.)).flex().child(
-                    div()
-                        .px(px(7.))
-                        .rounded_full()
-                        .bg(panel.blend(ink.opacity(0.11)))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .text_size(px(11.5))
-                        .text_color(mac::label_ink(ink, panel.blend(ink.opacity(0.11))))
-                        .child(div().size(px(6.)).rounded_full().bg(ink))
-                        .child(state),
-                ),
+                div().id("details-status").accessibility_id("details-status")
+                    .role(Role::Label).aria_label(status.label(zh))
+                    .mt(px(9.)).h(px(20.)).flex().items_center()
+                    .child(status_word(status, zh, p)),
             )
             .child(
                 div()

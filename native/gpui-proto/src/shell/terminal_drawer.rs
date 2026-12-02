@@ -9,6 +9,7 @@ use super::*;
 use threadterm_mac as mac;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use crate::widgets_status::StatusWord;
 
 const DEFAULT_HEIGHT: f32 = 280.;
 const NOMINAL_MIN_HEIGHT: f32 = 180.;
@@ -1037,6 +1038,7 @@ impl Shell {
 
         let selected = terminal_id.clone();
         let sessions = if candidates.len() > 1 {
+            let store = self.store.read(cx);
             let choices = candidates.iter().map(|session| {
                 let id = session.id.clone();
                 let chosen = selected.as_deref() == Some(id.as_str())
@@ -1049,7 +1051,12 @@ impl Shell {
                         self.projects.iter().find(|project| project.id == id).map(|project| project.name.as_str())
                     }))
                     .unwrap_or(if zh { "工作树" } else { "Worktree" });
-                let status = run::run_outcome(session, zh);
+                let (status, status_ink) = if session.run.is_some() {
+                    (run::run_outcome(session, zh), p.muted)
+                } else {
+                    let word = StatusWord::display_for_session(session, store);
+                    (word.label(zh).to_owned(), word.ink(p))
+                };
                 let detail = format!("{worktree} · {status}");
                 let suffix = duplicate_title.then(|| {
                     let number = candidates.iter().filter(|candidate| candidate.title == session.title && candidate.id <= id).count();
@@ -1069,7 +1076,9 @@ impl Shell {
                     }))
                     .child(div().flex_1().min_w_0().flex().flex_col().justify_center()
                         .child(div().truncate().line_height(px(16.)).child(session.title.clone()))
-                        .child(div().truncate().line_height(px(14.)).text_size(px(11.)).text_color(p.muted).child(detail)))
+                        .child(div().flex().min_w_0().gap(px(3.)).line_height(px(14.)).text_size(px(11.))
+                            .child(div().min_w_0().truncate().text_color(p.muted).child(worktree.to_owned()))
+                            .child(div().flex_none().text_color(status_ink).child(format!("· {status}")))))
                     .children(suffix.map(|suffix| div().flex_none().text_size(px(11.)).text_color(p.muted).child(suffix)))
                     .into_any_element()
             }).collect::<Vec<_>>();
