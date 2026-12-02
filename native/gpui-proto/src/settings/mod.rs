@@ -960,6 +960,8 @@ pub struct Dialog {
     issue: Option<String>,
     status: Option<String>,
     detail: Option<String>,
+    agent_diagnostics_open: bool,
+    agent_diagnostics_focus: FocusHandle,
     agent_check: Option<(Instant, agents::AgentCheck)>,
     confirmation: Option<(String, Value)>,
     draft: Value,
@@ -1095,6 +1097,8 @@ impl Dialog {
             issue: None,
             status: None,
             detail: None,
+            agent_diagnostics_open: false,
+            agent_diagnostics_focus: cx.focus_handle(),
             agent_check: None,
             confirmation: None,
             draft: json!({}),
@@ -1145,6 +1149,7 @@ impl Dialog {
         self.issue = None;
         self.status = None;
         self.popup = None;
+        self.agent_diagnostics_open = false;
         self.confirmation = None;
         self.data_poll = (self.tab == "usage").then(|| {
             cx.spawn(async move |this, cx| {
@@ -1456,6 +1461,7 @@ impl Dialog {
         if self.detail.take().is_none() {
             return;
         }
+        self.agent_diagnostics_open = false;
         if let Some(offset) = self.agent_list_offset.take() {
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -1467,7 +1473,7 @@ impl Dialog {
         }
         cx.notify();
     }
-    fn open_usage_page(&mut self, cx: &mut Context<Self>) {
+    fn open_usage_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab != "usage" || self.usage_detail {
             return;
         }
@@ -1476,13 +1482,15 @@ impl Dialog {
         self.usage_detail = true;
         self.search_target = None;
         self.search_flash = None;
+        self.popup_trigger_focus("settings-usage-back", cx).focus(window, cx);
         cx.notify();
     }
-    fn back_to_data_page(&mut self, cx: &mut Context<Self>) {
+    fn back_to_data_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab != "usage" || !self.usage_detail {
             return;
         }
         self.usage_detail = false;
+        self.popup_trigger_focus("settings-usage-open", cx).focus(window, cx);
         if let Some(offset) = self.data_page_offset.take() {
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -1577,6 +1585,7 @@ impl Render for Dialog {
             "usage" if self.usage_detail => column().child(self.usage(zh, w, cx)),
             "usage" => {
                 let p = self.p;
+                let usage_focus = self.popup_trigger_focus("settings-usage-open", cx);
                 column()
                     .child(
                         mac::group(mac_tokens)
@@ -1586,15 +1595,15 @@ impl Render for Dialog {
                                     .accessibility_id("settings-usage-open")
                                     .role(Role::Button)
                                     .aria_label(tr(zh, "用量设置", "Usage settings"))
-                                    .focusable()
+                                    .track_focus(&usage_focus)
                                     .tab_stop(true)
                                     .cursor_pointer()
                                     .rounded_t(px(mac::radius::GROUP - 1.))
                                     .hover(move |row| row.bg(p.fill_hover))
                                     .active(move |row| row.bg(p.fill_selected))
                                     .focus_visible(move |row| mac::focus_ring(row, mac_tokens))
-                                    .on_click(cx.listener(|settings, _, _, cx| {
-                                        settings.open_usage_page(cx)
+                                    .on_click(cx.listener(|settings, _, window, cx| {
+                                        settings.open_usage_page(window, cx)
                                     }))
                                     // The two rows go to different places: this one opens a Settings page, the next
                                     // closes Settings for the statistics page (owner 12-01 detail pass).
@@ -1606,8 +1615,7 @@ impl Render for Dialog {
                                             "Provider history, weekly totals and model prices",
                                         ),
                                         p,
-                                    ))
-                                    .child(icon("chevron-right", 15., p.muted)),
+                                    )),
                             )
                             .child(mac::inset_separator(mac_tokens))
                             .child(
@@ -1620,7 +1628,8 @@ impl Render for Dialog {
                                     .tab_stop(true)
                                     .cursor_pointer()
                                     .rounded_b(px(mac::radius::GROUP - 1.))
-                                    .hover(move |row| row.bg(p.fill_hover))
+                                    .text_color(p.muted)
+                                    .hover(move |row| row.text_color(p.text).underline())
                                     .active(move |row| row.bg(p.fill_selected))
                                     .focus_visible(move |row| mac::focus_ring(row, mac_tokens))
                                     .on_click(cx.listener(|settings, _, window, cx| {
@@ -1634,8 +1643,7 @@ impl Render for Dialog {
                                         zh,
                                         "打开用量统计",
                                         "Open usage statistics",
-                                    )))
-                                    .child(icon("arrow-up-right", 15., p.muted)),
+                                    ))),
                             ),
                     )
                     .child(self.settle_preferences(zh, cx))
@@ -1895,31 +1903,34 @@ impl Render for Dialog {
                         .rounded(px(5.))
                         .px(px(4.))
                         .text_color(p.muted)
-                        .hover(move |button| button.bg(p.fill_hover))
+                        .hover(move |button| button.text_color(p.text).underline())
                         .on_click(cx.listener(|settings, _, _, cx| settings.back_to_agent_list(cx)))
                         .child(tr(zh, "智能体", "Agents")),
                 )
-                .child(icon("chevron-right", 13., p.faint))
+                .child(div().text_color(p.faint).child("/"))
                 .child(crate::tile(&agent_id, 18., &p))
                 .child(div().min_w_0().truncate().child(agent_name));
         } else if self.tab == "usage" && self.usage_detail {
+            let back_focus = self.popup_trigger_focus("settings-usage-back", cx);
             header_title = header_title
                 .child(
                     div()
                         .id("settings-usage-back")
                         .accessibility_id("settings-usage-back")
                         .role(Role::Button)
+                        .track_focus(&back_focus)
                         .tab_stop(true)
                         .aria_label(tr(zh, "返回数据与用量", "Back to Data & usage"))
                         .cursor_pointer()
                         .rounded(px(5.))
                         .px(px(4.))
                         .text_color(p.muted)
-                        .hover(move |button| button.bg(p.fill_hover))
-                        .on_click(cx.listener(|settings, _, _, cx| settings.back_to_data_page(cx)))
+                        .hover(move |button| button.text_color(p.text).underline())
+                        .focus_visible(move |button| mac::focus_ring(button, mac_tokens))
+                        .on_click(cx.listener(|settings, _, window, cx| settings.back_to_data_page(window, cx)))
                         .child(tr(zh, "数据与用量", "Data & usage")),
                 )
-                .child(icon("chevron-right", 13., p.faint))
+                .child(div().text_color(p.faint).child("/"))
                 .child(
                     div()
                         .id("settings-usage-breadcrumb")
@@ -1982,10 +1993,14 @@ impl Render for Dialog {
                                 } else if s.tab == "appearance"
                                     && s.dismiss_appearance_editor(w, cx)
                                 {
+                                } else if s.tab == "agents" && s.agent_diagnostics_open {
+                                    s.agent_diagnostics_open = false;
+                                    s.agent_diagnostics_focus.focus(w, cx);
+                                    cx.notify();
                                 } else if s.tab == "agents" && s.detail.is_some() {
                                     s.back_to_agent_list(cx)
                                 } else if s.tab == "usage" && s.usage_detail {
-                                    s.back_to_data_page(cx)
+                                    s.back_to_data_page(w, cx)
                                 } else if !s.search.read(cx).value().is_empty() {
                                     s.search
                                         .update(cx, |search, cx| search.set_value("", w, cx));

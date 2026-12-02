@@ -14,15 +14,15 @@ use crate::palette::Palette;
 
 pub(crate) fn usage_provider_name(id: &str) -> &str {
     match id {
-        "claude" => "Claude Code",
+        "claude" => "Claude",
         "codex" => "Codex",
-        "grok" => "Grok Build",
-        "kimi" => "Kimi Code",
+        "grok" => "Grok",
+        "kimi" => "Kimi",
         "opencode" => "OpenCode",
         "pi" => "Pi",
-        "gemini" => "Gemini CLI",
+        "gemini" => "Gemini",
         "copilot" => "GitHub Copilot CLI",
-        "agy" => "Antigravity",
+        "agy" | "antigravity" => "Antigravity",
         "omp" => "Oh My Pi",
         "zcode" => "ZCode",
         "dsh" => "DeepSeek Harness",

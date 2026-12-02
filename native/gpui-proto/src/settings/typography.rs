@@ -648,17 +648,24 @@ impl Dialog {
                 .flex_col();
             for family in matches {
                 let option = SharedString::from(family.clone());
+                let tooltip = option.clone();
                 let return_focus = focus.clone();
                 list = list.child(
-                    mac::menu_choice(
+                    mac::menu_choice_with_content(
                         option.clone(),
                         option.clone(),
                         t,
                         family.eq_ignore_ascii_case(actual.as_ref()),
                         false,
+                        div()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
+                            .child(option.clone()),
                     )
                     .role(Role::ListBoxOption)
-                    .font(mac::Typography::font(option.clone()))
+                    .font(mac::Typography::font(option))
+                    .tooltip(move |_, cx| mac::tip(tooltip.clone(), t, cx))
                     .on_click(cx.listener(move |dialog, _, window, cx| {
                         update(cx, |state, cx| state.enqueue(field.key, json!(family), cx));
                         dialog.popup = None;
@@ -670,7 +677,7 @@ impl Dialog {
             }
             let menu = mac::menu(t)
                     .id(SharedString::from(format!("{}-menu", field.id)))
-                    .w(px(220.))
+                    .w(px(320.))
                     .max_w(w.viewport_size().width - px(16.))
                     .gap(px(4.))
                     .on_mouse_down_out(cx.listener(move |dialog, event: &MouseDownEvent, window, cx| {

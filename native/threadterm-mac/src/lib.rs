@@ -371,14 +371,33 @@ pub fn menu_choice(
     keyboard_active: bool,
 ) -> Button {
     let label = label.into();
-    menu_row(id, label.clone(), t)
+    menu_choice_with_content(
+        id,
+        label.clone(),
+        t,
+        selected,
+        keyboard_active,
+        div().min_w_0().truncate().child(label),
+    )
+}
+
+/// A choice with custom content after the standard check column.
+pub fn menu_choice_with_content(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    t: Tokens,
+    selected: bool,
+    keyboard_active: bool,
+    content: impl IntoElement,
+) -> Button {
+    menu_row(id, label, t)
         .aria_selected(selected)
         .cursor_pointer()
         .when(keyboard_active, |e| e.bg(t.selected).aria_active_descendant())
         .hover(move |s| s.bg(t.selected))
         .active(move |s| s.bg(t.selected))
         .child(check(selected))
-        .child(div().min_w_0().truncate().child(label))
+        .child(content)
 }
 
 fn menu_row(id: impl Into<ElementId>, label: impl Into<SharedString>, t: Tokens) -> Button {
