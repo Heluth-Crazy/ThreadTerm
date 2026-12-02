@@ -40,7 +40,7 @@ fn catalogue_scope_options(zh: bool) -> [(CatalogScope, &'static str, &'static s
         (
             CatalogScope::Active,
             "active",
-            if zh { "运行中" } else { "Running" },
+            StatusWord::Working.label(zh),
         ),
         (
             CatalogScope::Recent,
@@ -197,9 +197,9 @@ impl TerminalsPage {
         let zh = store.read(cx).zh();
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(if zh {
-                "搜索会话标题或消息正文"
+                "搜索会话"
             } else {
-                "Search session titles or messages"
+                "Search sessions"
             })
         });
         let subscriptions = vec![
@@ -926,7 +926,10 @@ impl TerminalsPage {
         let status = self
             .status
             .as_ref()
-            .is_none_or(|status| session.status == *status);
+            .is_none_or(|status| {
+                session.status == *status
+                    || (status == "running" && session.status == "starting")
+            });
         let intent = self
             .intent
             .as_ref()
@@ -1204,7 +1207,8 @@ impl TerminalsPage {
                 let option_accessibility_id =
                     format!("{id}-option-{}", pick.as_deref().unwrap_or("all"));
                 menu = menu.child(
-                    mac::menu_item(SharedString::from(format!(
+                    mac::menu_choice(
+                        SharedString::from(format!(
                             "{id}-{}",
                             pick.as_deref().unwrap_or("all")
                         )),
@@ -1217,9 +1221,7 @@ impl TerminalsPage {
                         .on_click(move |_, _, cx| {
                             let _ = page
                                 .update(cx, |page, cx| page.select_filter(kind, pick.clone(), cx));
-                        })
-                        .child(mac::check(option.selected))
-                        .child(div().flex_1().min_w_0().truncate().child(option.label)),
+                        }),
                 );
             }
             button = button.child(deferred(
@@ -2533,13 +2535,7 @@ impl Render for TerminalsPage {
         }))
         .collect::<Vec<_>>();
         let status_values = [
-            ("starting", if zh { "启动中" } else { "Starting" }),
-            ("running", if zh { "运行中" } else { "Running" }),
-            ("idle", if zh { "空闲" } else { "Idle" }),
-            ("waiting", if zh { "需要你" } else { "Needs you" }),
-            ("exited", if zh { "已结束" } else { "Ended" }),
-            ("interrupted", if zh { "停滞" } else { "Stalled" }),
-            ("error", if zh { "失败" } else { "Failed" }),
+            "running", "idle", "waiting", "exited", "interrupted", "error",
         ];
         let status_options = std::iter::once(FilterOption {
             value: None,
@@ -2550,10 +2546,10 @@ impl Render for TerminalsPage {
             },
             selected: self.status.is_none(),
         })
-        .chain(status_values.iter().map(|(value, label)| FilterOption {
-            value: Some((*value).into()),
-            label: (*label).into(),
-            selected: self.status.as_deref() == Some(*value),
+        .chain(status_values.into_iter().map(|value| FilterOption {
+            value: Some(value.into()),
+            label: catalog_status_value(value, zh).into(),
+            selected: self.status.as_deref() == Some(value),
         }))
         .collect::<Vec<_>>();
         let intent_values = [
@@ -2931,7 +2927,7 @@ impl Render for TerminalsPage {
                                 })
                                 .child(
                                 mac::segment_track(p.into())
-                                        .h(px(if compact_filters { 24. } else { 28. }))
+                                        .h(px(mac::BUTTON_HEIGHT))
                                         .flex()
                                         .child(layout_button(
                                             "terminal-cards",
@@ -3596,64 +3592,7 @@ fn catalog_open_label(session: &Session, zh: bool) -> &'static str {
     }
 }
 fn catalog_status_value(status: &str, zh: bool) -> &'static str {
-    match status {
-        "starting" => {
-            if zh {
-                "启动中"
-            } else {
-                "Starting"
-            }
-        }
-        "running" => {
-            if zh {
-                "运行中"
-            } else {
-                "Running"
-            }
-        }
-        "idle" => {
-            if zh {
-                "空闲"
-            } else {
-                "Idle"
-            }
-        }
-        "waiting" => {
-            if zh {
-                "需要你"
-            } else {
-                "Needs you"
-            }
-        }
-        "exited" => {
-            if zh {
-                "已结束"
-            } else {
-                "Ended"
-            }
-        }
-        "interrupted" => {
-            if zh {
-                "停滞"
-            } else {
-                "Stalled"
-            }
-        }
-        "error" => {
-            if zh {
-                "失败"
-            } else {
-                "Failed"
-            }
-        }
-        _ => {
-            if zh {
-                "未知"
-            } else {
-                "Unknown"
-            }
-        }
-    }
+    StatusWord::from_state(status).label(zh)
 }
 fn catalog_summary(total: usize, scope: CatalogScope, zh: bool) -> String {
     let qualifier = match (scope, zh) {
@@ -3665,7 +3604,7 @@ fn catalog_summary(total: usize, scope: CatalogScope, zh: bool) -> String {
         (CatalogScope::Terminal, false) => "terminals",
         (CatalogScope::Group, true) => "群聊",
         (CatalogScope::Group, false) => "group chats",
-        (CatalogScope::Active, true) => "运行中",
+        (CatalogScope::Active, true) => StatusWord::Working.label(true),
         (CatalogScope::Active, false) => "active",
         (CatalogScope::Recent, true) => "最近",
         (CatalogScope::Recent, false) => "recent",
@@ -4068,7 +4007,7 @@ fn catalog_date(value: &str, zh: bool) -> String {
 #[cfg(test)]
 pub(super) mod tests {
     use super::{
-        BrowseFilters, CatalogPreview, CatalogScope, catalog_summary, catalogue_scope_options,
+        BrowseFilters, CatalogPreview, CatalogScope, catalog_status_value, catalog_summary, catalogue_scope_options,
         chat_preview, clean_output, group_preview_page, intent_label, latest_line,
         matching_sentence, search_epoch_matches, status_word_for_kinds,
     };
@@ -4096,6 +4035,13 @@ pub(super) mod tests {
         let scopes = catalogue_scope_options(false);
         assert_eq!(scopes.first().map(|(_, id, _)| *id), Some("all"));
         assert_eq!(scopes.len(), 9);
+        assert_eq!(
+            catalogue_scope_options(true)[4].2,
+            StatusWord::Working.label(true)
+        );
+        assert_eq!(catalog_status_value("waiting", true), "待回答");
+        assert_eq!(catalog_status_value("interrupted", true), "已中断");
+        assert_eq!(catalog_status_value("error", true), "出错");
         assert_eq!(intent_label("research", true), "调研");
         assert_eq!(intent_label("unknown", false), "标签");
         let _ = CatalogPreview::default();
