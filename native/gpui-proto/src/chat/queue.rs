@@ -336,7 +336,8 @@ impl ChatView {
                             .flex()
                             .flex_col()
                             .when(!summary.is_empty(), |row| {
-                                row.child(body_text(div().min_w_0(), &typography).child(summary.to_owned()))
+                                // A queued message stays one line, cut with an ellipsis, as before the font settings.
+                                row.child(body_text(div().min_w_0().truncate(), &typography).child(summary.to_owned()))
                             })
                             .when(summary.is_empty(), |row| row.child(say("Images only", "仅图片")))
                             .when(!item.images.is_empty(), |row| row.child(

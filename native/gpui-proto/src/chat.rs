@@ -2047,11 +2047,13 @@ impl ChatView {
                 cx.notify();
             }))
             .child(step_icon(glyph, 15., p.faint))
-            .child(div().flex_1().min_w_0().flex().flex_wrap().items_baseline().gap_x(px(6.))
+            // One line per step, as before the font settings: the detail takes its role's size and is cut with an
+            // ellipsis; the expanded step shows it in full.
+            .child(div().flex_1().min_w_0().flex().items_baseline().gap_x(px(6.))
                 .text_size(px(12.5)).line_height(px(18.)).text_color(p.text)
-                .child(step.title.clone())
+                .child(div().flex_none().child(step.title.clone()))
                 .when_some(detail, |row, detail| {
-                    let label = div().min_w_0().max_w_full();
+                    let label = div().flex_1().min_w_0().truncate();
                     let label = match step.kind {
                         "command" => code_text(label, &typography),
                         "read" | "edit" => label,
@@ -2619,7 +2621,7 @@ impl ChatView {
                         mac::alert(p.into())
                             .mt(px(12.))
                             .min_w_0()
-                            .child(secondary_text(div().min_w_0(), &typography).text_color(p.danger).child(title))
+                            .child(div().min_w_0().text_color(p.danger).child(title))
                             .child(mac::markdown_fold(
                                 SharedString::from(id.clone()),
                                 if zh { "详情" } else { "Details" }.into(),
@@ -2740,12 +2742,8 @@ impl ChatView {
                 )
             })
             .when(!hint.is_empty() && !self.stopped(cx), |this| {
+                // Status text: interface size, like the notice and the sending pill.
                 let label = div().min_w_0().text_size(px(12.)).line_height(px(18.));
-                let label = if matches!(self.lease(cx), Some(LeaseState::Busy | LeaseState::Lost(_))) {
-                    secondary_text(label, &typography)
-                } else {
-                    label
-                };
                 this.child(
                     div()
                         .px(px(8.))
@@ -3064,7 +3062,6 @@ impl Render for ChatView {
         self.finish_activation(window, cx);
         model_menu::sync_search(self, window, cx);
         let p = self.p;
-        let typography = mac::Typography::current(cx);
         if let Some((turn, fraction)) = self.jump_reveal.take() {
             cx.on_next_frame(window, move |this, _, cx| {
                 if let Some(bounds) = this.list.bounds_for_item(turn) {
@@ -3124,7 +3121,7 @@ impl Render for ChatView {
                     s.child(div().id("chat-history-loading").accessibility_id("chat-history-loading")
                         .role(Role::Status).aria_label(label).text_size(px(13.)).text_color(p.muted).child(label))
                 }).into_any_element(),
-            Phase::Failed(_) => secondary_text(div(), &typography)
+            Phase::Failed(_) => div()
                 .size_full()
                 .pt(px(120.))
                 .flex()
@@ -3200,11 +3197,6 @@ impl Render for ChatView {
             .child(div().flex_1().min_h_0().child(transcript))
             .when_some(self.notice.as_ref().or(self.status_message.as_ref()).cloned(), |this, notice| {
                 let label = div().text_size(px(12.)).line_height(px(18.));
-                let label = if self.notice.is_some() {
-                    secondary_text(label, &typography)
-                } else {
-                    label
-                };
                 this.child(
                     div().flex().justify_center().px(px(CHAT_GUTTER)).child(
                         label
@@ -3261,8 +3253,11 @@ impl Render for ChatView {
                                     .items_center()
                                     .gap(px(4.))
                                     .child(icon("loader", 12., p.primary))
-                                    .child(tr(zh, "发送中：", "Sending:"))
-                                    .child(secondary_text(div().min_w_0(), &typography).child(summary.to_owned())),
+                                    .child(div().min_w_0().truncate().child(format!(
+                                        "{}{}",
+                                        if zh { "发送中：" } else { "Sending: " },
+                                        summary
+                                    ))),
                             ),
                     ),
                 )

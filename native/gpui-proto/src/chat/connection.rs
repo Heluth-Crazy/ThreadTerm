@@ -139,16 +139,19 @@ impl ChatView {
                 .mx(px(12.))
                 .mb(px(8.))
                 .px(px(14.))
-                .min_h(px(40.)).py(px(4.))
+                // Status, not chat text: one 40 px line at interface size whatever the chat size.
+                .h(px(40.))
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(8.))
                 .rounded(px(8.))
                 .bg(p.warning.opacity(if p.dark { 0.18 } else { 0.12 }))
+                .text_size(px(12.))
+                .line_height(px(18.))
                 .text_color(p.text)
                 .child(icon("circle-alert", 15., p.warning))
-                .child(secondary_text(div().flex_1().min_w_0(), &typography).child(message))
+                .child(div().flex_1().min_w_0().truncate().child(message))
                 .when(matches!(kind, RecoveryKind::ReloadHistory | RecoveryKind::SignIn) || self.writable(cx) && self.busy.is_none(), |s| {
                     s.child(
                         mac::button("recovery-action", action, p.into(), mac::ButtonKind::Primary)
