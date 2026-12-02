@@ -1552,6 +1552,7 @@ impl InboxPage {
                                     expanded,
                                     zh,
                                     p.into(),
+                                    None,
                                     cx,
                                     cx.listener(|page, _, _, cx| {
                                         page.notice_technical_open = !page.notice_technical_open;

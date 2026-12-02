@@ -146,16 +146,24 @@ fn parse_inline(node: &Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNo
     let raw = cx.node_source(node)?;
     let (kind, body) = tokenize_inline(raw)?;
     Some(
-        MarkdownNode::new(
-            INLINE,
-            Formula {
-                kind,
-                source: body.into(),
-            },
-        )
+        MarkdownNode::new(INLINE, inline_formula(kind, body))
         .text(raw.to_owned())
         .accessibility_label(body.to_owned()),
     )
+}
+
+/// A formula inside a sentence stays on its line. `$$…$$` there keeps display-size operators
+/// (`\displaystyle`) but not KaTeX's display mode, whose block margins and centring lifted the
+/// formula above the text around it.
+fn inline_formula(kind: Kind, body: &str) -> Formula {
+    let source = match kind {
+        Kind::DisplayMath => format!(r"\displaystyle {body}").into(),
+        Kind::InlineMath | Kind::Mermaid => body.into(),
+    };
+    Formula {
+        kind: Kind::InlineMath,
+        source,
+    }
 }
 
 fn tokenize_inline(raw: &str) -> Option<(Kind, &str)> {
@@ -1159,7 +1167,16 @@ mod tests {
         text::editor_host::{BlockNode, parse_markdown},
     };
 
-    use super::{Extra, Formula, Kind, block_end, parsers, tokenize_inline};
+    use super::{Extra, Formula, Kind, block_end, inline_formula, parsers, tokenize_inline};
+
+    #[test]
+    fn display_delimiters_inside_a_sentence_render_inline() {
+        let formula = inline_formula(Kind::DisplayMath, r"\frac{1}{2}");
+        assert_eq!(formula.kind, Kind::InlineMath);
+        assert_eq!(formula.source.as_ref(), r"\displaystyle \frac{1}{2}");
+        let plain = inline_formula(Kind::InlineMath, "x^2");
+        assert_eq!((plain.kind, plain.source.as_ref()), (Kind::InlineMath, "x^2"));
+    }
 
     #[test]
     fn tokenizer_checks_delimiters_and_marked_whitespace() {

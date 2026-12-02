@@ -60,7 +60,6 @@ impl ChatView {
     /// A single, compact recovery surface directly above the composer. Raw runtime
     /// errors remain available on demand, rather than turning the whole chat red.
     pub(super) fn recovery_bar(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let typography = mac::Typography::current(cx);
         let stopped = self.stopped(cx);
         let session = self.store.read(cx).session(&self.session_id).cloned()?;
         let released = session.released;
@@ -210,7 +209,6 @@ impl ChatView {
                 .when(details_open, |s| {
                     let viewport = window.viewport_size();
                     let technical_focus = self.control_focus("recovery-technical", cx);
-                    let technical_label = if zh { "技术细节" } else { "Technical details" };
                     let panel = mac::popover(p.into())
                         .id("recovery-popover").role(Role::Dialog)
                         .accessibility_id("recovery-popover")
@@ -244,25 +242,23 @@ impl ChatView {
                         }))
                         .child(div().text_size(px(12.5)).text_color(p.text).child(message))
                         .when(!raw_details.is_empty(), |panel| panel.child(
-                            mac::button("recovery-technical", if technical_open { if zh { "收起技术细节" } else { "Hide technical details" } } else { technical_label }, p.into(), mac::ButtonKind::Ghost)
-                                .accessibility_id("recovery-technical")
-                                .accessibility_label(technical_label)
-                                .aria_expanded(technical_open)
-                                .track_focus(&technical_focus)
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                            div().mt(px(6.)).child(mac::technical_details(
+                                "recovery-technical",
+                                raw_details.clone(),
+                                technical_open,
+                                zh,
+                                p.into(),
+                                Some(&technical_focus),
+                                cx,
+                                cx.listener({
+                                    let technical_focus = technical_focus.clone();
+                                    move |this, _, window, cx| {
                                     this.choosing = Some(if technical_open { RECOVERY_DETAILS } else { RECOVERY_TECHNICAL }.into());
                                     window.focus(&technical_focus, cx);
                                     cx.notify();
-                                })),
+                                }}),
+                            )),
                         ))
-                        .when(technical_open, |panel| panel
-                            .child(code_text(div().id("recovery-error-text").min_h_0()
-                                .max_h((viewport.height * 0.36).min(px(260.))).overflow_y_scroll(), &typography)
-                                .child(raw_details.clone()))
-                            .child(mac::button("copy-recovery-error", if zh { "复制错误" } else { "Copy error" }, p.into(), mac::ButtonKind::Default)
-                                .accessibility_id("copy-recovery-error").mt(px(6.))
-                                .track_focus(&self.control_focus("copy-recovery-error", cx))
-                                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(raw_details.clone())))))
                         .when(kind == RecoveryKind::RetrySend, |details| {
                             details.child(mac::button("edit-failed-send", if zh { "编辑这条消息" } else { "Edit this message" }, p.into(), mac::ButtonKind::Ghost)
                                 .accessibility_id("edit-failed-send").mt(px(6.))

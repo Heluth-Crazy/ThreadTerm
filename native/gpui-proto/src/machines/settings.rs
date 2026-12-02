@@ -366,6 +366,7 @@ impl Render for Computers {
                             self.pairing_details,
                             zh,
                             p.into(),
+                            None,
                             cx,
                             cx.listener(|s, _, _, cx| {
                                 s.pairing_details = !s.pairing_details;

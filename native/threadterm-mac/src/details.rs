@@ -18,13 +18,15 @@ pub fn technical_details_label(open: bool, zh: bool) -> &'static str {
 
 /// A muted fold row; when open, the raw text in a code well with 复制 at its top right.
 ///
-/// `id` names the element tree: `{id}-toggle`, `{id}-text` and `{id}-copy`.
+/// `id` names the element tree: `{id}-toggle`, `{id}-text` and `{id}-copy`. Pass `focus` when Esc
+/// in the surrounding layer should return focus to the fold row.
 pub fn technical_details(
     id: &str,
     text: impl Into<SharedString>,
     open: bool,
     zh: bool,
     t: Tokens,
+    focus: Option<&FocusHandle>,
     cx: &App,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
@@ -50,6 +52,7 @@ pub fn technical_details(
         .hover(move |s| s.bg(t.hover).text_color(t.text))
         .active(move |s| s.bg(t.selected))
         .focus_visible(move |s| focus_ring(s, t))
+        .when_some(focus, |toggle, handle| toggle.track_focus(handle))
         .on_click(on_toggle)
         .child(label);
     div()

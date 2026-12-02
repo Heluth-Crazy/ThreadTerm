@@ -492,8 +492,8 @@ impl Room {
         if m.author == "member" {
             let id = m.id.clone();
             actions = actions.child(
+                // Ghost like the other message actions in this row; 「…」 says it opens a menu.
                 message_action(format!("handoff-{id}"), tr(zh, "Hand off to…", "交接给…"), writable)
-                    .bg(p.fill_hover)
                     .aria_expanded(self.handoff.as_deref() == Some(id.as_str()))
                     .when(writable, |b| {
                     b.on_click(cx.listener(move |s, _, _, cx| {
