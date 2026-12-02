@@ -102,11 +102,15 @@ impl Shell {
         }
     }
 
-    pub(super) fn entry_shortcut(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let m = event.keystroke.modifiers;
-        // The palette can leave GPUI focus on the Shell while the browser's
-        // child is being uncovered. Route Escape from that focus as well.
-        if event.keystroke.key == "escape" && m == Modifiers::default()
+    pub(super) fn browser_escape_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Browser layers close before the right-panel sheet's Escape fallback.
+        if event.keystroke.key == "escape"
+            && event.keystroke.modifiers == Modifiers::default()
             && self.browser_open
             && let Some((browser, _)) = &self.browser
             && browser.update(cx, |browser, cx| {
@@ -116,6 +120,11 @@ impl Shell {
             cx.stop_propagation();
             return true;
         }
+        false
+    }
+
+    pub(super) fn entry_shortcut(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let m = event.keystroke.modifiers;
         if m.control && m.shift && !m.alt && !m.platform
             && event.keystroke.key.eq_ignore_ascii_case("d")
             && self.browser_open

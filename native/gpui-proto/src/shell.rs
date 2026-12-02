@@ -2000,6 +2000,7 @@ impl Render for Shell {
                 this.remember_focus(window, cx);
                 if this.catalogue_page_overlay_key(event, window, cx) { return; }
                 if this.room_menu_key(event, window, cx) { return; } // ux2-b
+                if !this.covered() && this.browser_escape_shortcut(event, window, cx) { return; }
                 if this.panel_layout_shortcut(event,window,cx) {return;}
                 if this.catalogue_menu_key(event, window, cx) { return; } // ux-w1
                 if !this.covered() && event.keystroke.key == "left"
