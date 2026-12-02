@@ -6,6 +6,12 @@
 //!
 //! The runtime is found like the desktop app finds it: `THREADTERM_V3_PIPE` / `THREADTERM_V3_DATA`, else the per-user
 //! defaults; it is started from `THREADTERM_V3_RUNTIME` or `runtime/threadterm-v3-runtime.exe` beside this program.
+//!
+//! On Windows it is a windowed program: as a console program every launch also opened an empty console window, with
+//! its own taskbar button and console icon. Whoever starts it can still hand it stdout/stderr (the QA rig does); a
+//! panic is also kept in `panic.log` beside the native data ([`keep_panics`]).
+
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod assets;
 mod browser;
@@ -245,7 +251,30 @@ fn open_shell_window(
     Ok(handle.into())
 }
 
+/// Appends each panic (message, place, backtrace) to `panic.log` in the native data folder, then runs the default hook.
+/// The log rolls over to `panic.old.log` past 1 MiB.
+fn keep_panics(root: Option<std::path::PathBuf>) {
+    let Some(root) = root else { return };
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write as _;
+        let path = root.join("panic.log");
+        if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 1 << 20) {
+            let _ = std::fs::rename(&path, root.join("panic.old.log"));
+        }
+        let _ = std::fs::create_dir_all(&root);
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let seconds = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            let _ = writeln!(file, "[unix {seconds}] {info}\n{}\n", std::backtrace::Backtrace::force_capture());
+        }
+        default(info);
+    }));
+}
+
 fn main() {
+    keep_panics(browser::native_root());
     let args: Vec<String> = std::env::args().collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
