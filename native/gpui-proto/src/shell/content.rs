@@ -1172,11 +1172,11 @@ impl Shell {
             .child(measure_tabs)
             .child(
                 self.content.tool_menu_trigger.track(mac::menu_trigger(
-                    action("content-add", plus, "plus"),
+                    action("content-add", plus, "plus").aria_expanded(self.content.menu_open),
                     self.content.menu_open,
                 ))
                     .track_focus(&self.content.add_button)
-                    .on_click(cx.listener(|s, _, w, cx| s.open_tool_menu(w, cx))),
+                    .on_click(cx.listener(|s, _, w, cx| s.toggle_tool_menu(w, cx))),
             )
             .child(
                 action(

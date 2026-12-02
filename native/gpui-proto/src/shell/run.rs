@@ -612,6 +612,16 @@ impl Shell {
         cx.notify();
     }
 
+    fn dismiss_run_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runs.editor.as_ref().is_some_and(|form| !form.busy) {
+            self.runs.editor = None;
+            if let Some(opener) = self.runs.opener.take() {
+                opener.focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
     fn save_run_editor(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.runs.editor.as_mut() else {
             return;
@@ -1852,10 +1862,7 @@ impl Shell {
                     threadterm_mac::ButtonKind::Default,
                 )
                 .disabled(editor.busy)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.runs.editor = None;
-                    cx.notify();
-                })),
+                .on_click(cx.listener(|this, _, window, cx| this.dismiss_run_editor(window, cx))),
             )
             .child(
                 threadterm_mac::button(
@@ -1932,12 +1939,15 @@ impl Shell {
                 .items_start()
                 .justify_center()
                 .pt(px(threadterm_mac::SHEET_TOP))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.runs.editor.as_ref().is_some_and(|form| !form.busy) {
-                        this.runs.editor = None;
-                        cx.notify();
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        if !event.is_held {
+                            this.dismiss_run_editor(window, cx);
+                        }
+                        cx.stop_propagation();
                     }
                 }))
+                .on_click(cx.listener(|this, _, window, cx| this.dismiss_run_editor(window, cx)))
                 .child(threadterm_mac::sheet_slide("run-editor-in", form))
                 .into_any_element(),
         )

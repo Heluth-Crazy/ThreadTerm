@@ -791,9 +791,10 @@ impl Browser {
             if self.design.open {
                 mac::ButtonKind::Primary
             } else {
-                mac::ButtonKind::Ghost
+                mac::ButtonKind::Default
             },
         )
+        .when(!self.design.open, |button| button.bg(self.p.fill_hover))
         .track_focus(&self.design.annotate)
         .flex_none()
         .relative()
