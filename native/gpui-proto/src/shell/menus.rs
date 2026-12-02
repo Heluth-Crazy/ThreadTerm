@@ -1542,6 +1542,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (target, at) = self.menu.clone()?;
+        let project_create_trigger = match (&target, at) {
+            (MenuTarget::ProjectCreate(_), mac::MenuPosition::Beside(bounds)) => Some(bounds),
+            _ => None,
+        };
         let viewport = window.viewport_size();
         let p = self.p;
         let zh = self.zh;
@@ -2024,7 +2028,11 @@ impl Shell {
                 .inset_0()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        // Leave the menu open until its trigger handles the toggle click.
+                        if project_create_trigger.is_some_and(|bounds| bounds.contains(&event.position)) {
+                            return;
+                        }
                         this.menu = None;
                         cx.notify();
                     }),
