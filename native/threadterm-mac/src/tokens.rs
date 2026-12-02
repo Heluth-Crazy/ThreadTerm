@@ -26,7 +26,7 @@ pub mod radius {
 pub const MENU_PADDING: f32 = 5.;
 pub const MENU_ITEM_HEIGHT: f32 = 24.;
 pub const FIELD_HEIGHT: f32 = 28.;
-pub const BUTTON_HEIGHT: f32 = 26.;
+pub const BUTTON_HEIGHT: f32 = 28.;
 pub const SHEET_TOP: f32 = 46. + 8.;
 
 pub fn inspector(dark: bool) -> Hsla {
