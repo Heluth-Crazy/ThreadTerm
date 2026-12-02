@@ -926,9 +926,6 @@ impl Shell {
     fn toggle_settled(&mut self, cx: &mut Context<Self>) {
         self.settled_open = !self.settled_open;
         self.settled_shown = PAGE;
-        if self.settled_open {
-            self.catalogue_state.tree_scroll.scroll_to_bottom();
-        }
         self.persist_settled_shelf();
         cx.notify();
     }
@@ -959,7 +956,7 @@ impl Shell {
                 this.child(threadterm_mac::separator(p.into()).mx(px(10.)).my(px(6.)))
                     .child(div().px(px(18.)).py(px(4.)).text_size(px(12.)).text_color(p.muted)
                         .child(if zh { "已归档群聊" } else { "Archived group chats" }))
-                    .child(div().id("archived-rooms-list").max_h(max_height).overflow_y_scroll()
+                    .child(div().id("archived-rooms-list").max_h(max_height.min(px(96.))).overflow_y_scroll()
                         .children(rooms.iter().map(|row| self.render_shelf_row(row, zh, p, cx))))
             })
             .when(total > 0, |this| {
@@ -999,7 +996,12 @@ impl Shell {
                                 this.toggle_settled(cx);
                             }
                         }))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(if zh { "已收尾" } else { "Settled" }))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(match (open, zh) {
+                            (true, true) => "收起已收尾",
+                            (true, false) => "Hide settled",
+                            (false, true) => "已收尾",
+                            (false, false) => "Settled",
+                        }))
                         .child(
                             div()
                                 .font_features(TABULAR.clone())
@@ -1079,15 +1081,17 @@ impl Shell {
         let (ids, text) = self.settle_notice.as_ref()?;
         let room_archive = ids.first().is_some_and(|id| id.starts_with("group:"));
         let p = self.p;
+        let sidebar_width = self.catalog_sidebar_width();
+        let in_sidebar = sidebar_width >= 175. && !self.sidebar_is_rail();
         Some(
             super::corner_notice(p)
                 .id(if room_archive { "archive-notice" } else { "settle-notice" })
                 .accessibility_id(if room_archive { "archive-notice" } else { "settle-notice" })
                 .role(Role::Status)
                 .absolute()
-                .left(px(18. + if room_archive { 0. } else { self.catalog_sidebar_width() }))
-                .bottom(px(if room_archive { 50. } else { 114. }))
-                .max_w(px(540.))
+                .left(px(if in_sidebar { 10. } else { sidebar_width + 10. }))
+                .bottom(px(if in_sidebar { 86. } else { 50. }))
+                .max_w(px(if in_sidebar { sidebar_width - 20. } else { 320. }))
                 .px(px(12.))
                 .py(px(7.))
                 .flex()
