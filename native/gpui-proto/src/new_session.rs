@@ -12,6 +12,7 @@ use crate::store::{Store, operation_id};
 use crate::{icon, tile};
 
 mod form;
+mod group;
 mod options;
 use options::DraftOptions;
 
@@ -133,6 +134,10 @@ pub(crate) fn await_provider_detection(client: threadterm_client::Client, cx: &m
     .detach();
 }
 
+pub(crate) struct DraftModeChanged;
+
+impl EventEmitter<DraftModeChanged> for NewSession {}
+
 pub struct NewSession {
     store: Entity<Store>,
     shell: WeakEntity<Shell>,
@@ -152,6 +157,8 @@ pub struct NewSession {
     form: form::FormState,
     options: DraftOptions,
     option_generation: u64,
+    group: Option<group::GroupDraft>,
+    group_source: Option<Session>,
 }
 
 /// A retry may use a new operation identity only when the runtime explicitly
@@ -217,6 +224,8 @@ impl NewSession {
             form: form::FormState::default(),
             options: DraftOptions::default(),
             option_generation: 0,
+            group: None,
+            group_source: None,
         }
     }
 
@@ -260,6 +269,11 @@ impl NewSession {
     }
 
     pub(crate) fn select_provider(&mut self, provider: String, cx: &mut Context<Self>) {
+        if self.group.take().is_some() {
+            self.form.model_menu = Default::default();
+            cx.emit(DraftModeChanged);
+        }
+        self.group_source = None;
         self.preferred_provider = Some(provider.clone());
         self.option_generation = self.option_generation.wrapping_add(1);
         let generation = self.option_generation;

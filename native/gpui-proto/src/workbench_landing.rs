@@ -3,7 +3,7 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::new_session::{DraftScope, NewSession, read_last_draft_scope, resolve_draft_scope};
+use crate::new_session::{DraftModeChanged, DraftScope, NewSession, read_last_draft_scope, resolve_draft_scope};
 use crate::palette::Palette;
 use crate::shell::{Page, Shell};
 use crate::store::Store;
@@ -30,6 +30,7 @@ impl WorkbenchLanding {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&draft, |_, _, _: &DraftModeChanged, cx| cx.notify()).detach();
         Self {
             store,
             shell,
@@ -44,7 +45,8 @@ impl Render for WorkbenchLanding {
         let p = self.p;
         let store = self.store.read(cx);
         let zh = store.zh();
-        let content = if store.loaded && store.projects.is_empty() && store.sessions.is_empty() {
+        let group = self.draft.read(cx).group_mode();
+        let content = if store.loaded && store.projects.is_empty() && store.sessions.is_empty() && !group {
             let shell = self.shell.clone();
             let title = if zh {
                 "选择项目目录"
@@ -66,13 +68,13 @@ impl Render for WorkbenchLanding {
                 .w(px(680.))
                 .max_w_full()
                 .flex_none()
-                .my_auto()
-                .pt(px(32.))
-                .pb(px(32. + f32::from(window.viewport_size().height) * 0.08))
+                .when(group, |col| col.pt(px(56.)))
+                .when(!group, |col| col.my_auto().pt(px(32.))
+                    .pb(px(32. + f32::from(window.viewport_size().height) * 0.08)))
                 .flex()
                 .flex_col()
                 .child(self.draft.clone())
-                .child(self.session_summary(cx))
+                .when(!group, |content| content.child(self.session_summary(cx)))
         };
         div()
             .id("workbench-landing")
@@ -392,6 +394,58 @@ impl Shell {
         );
     }
 
+    pub(crate) fn open_group_draft(
+        &mut self,
+        project: Option<String>,
+        path: Option<String>,
+        seed: Option<threadterm_client::protocol::Session>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        self.prepare_new_draft(
+            DraftScope {
+                project_id: project,
+                worktree_path: path,
+                agent: Some("group".into()),
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
+        let Some(draft) = self.picker.take() else { return };
+        draft.update(cx, |form, _| {
+            form.attach_group_source(seed);
+            form.set_embedded();
+        });
+        let (store, shell, p) = (self.store.clone(), cx.weak_entity(), self.p);
+        self.landing = Some(cx.new(|cx| WorkbenchLanding::new(store, shell, p, draft, window, cx)));
+        self.show_page(Page::Landing, window, cx);
+    }
+
+    pub(crate) fn created_group_if_draft(
+        &mut self,
+        form: EntityId,
+        visit: Option<u64>,
+        id: String,
+        notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let visible = self.visible_draft(cx).map(|draft| (draft.entity_id(), Some(self.draft_visit)));
+        if crate::new_session::should_open_created(visible, (form, visit)) {
+            if self.picker.is_none() {
+                self.landing = None;
+            }
+            if let Some(notice) = notice {
+                self.created_notices.push((id.clone(), Some(notice)));
+            }
+            self.created(id, cx);
+        } else {
+            self.created_notices.push((id, notice));
+            cx.notify();
+        }
+    }
+
     pub(crate) fn provider_remedy_form(
         &mut self,
         project: Option<String>,
@@ -511,7 +565,6 @@ impl Shell {
         // ux-w3
         if self.settings_dialog.is_some()
             || self.session_picker.is_some()
-            || self.group_overlay.is_some()
             || self.command.is_some()
             || self.project_form.is_some()
         {

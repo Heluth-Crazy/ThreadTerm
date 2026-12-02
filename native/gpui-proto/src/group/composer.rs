@@ -416,7 +416,7 @@ impl Room {
                     add,
                 )
                 .when(add, |b| {
-                    b.on_click(cx.listener(move |s, _, w, cx| s.edit(None, h.clone(), w, cx)))
+                    b.on_click(cx.listener(move |s, _, w, cx| s.open_add_members(Some(h.clone()), w, cx)))
                 }),
             );
         }

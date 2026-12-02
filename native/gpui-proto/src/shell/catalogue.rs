@@ -504,9 +504,20 @@ impl Shell {
             .active(move |s| s.bg(p.fill_selected))
             .focus_visible(move |s| s.border_2().border_color(p.primary))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |shell, _, _, cx| {
+            .on_click(cx.listener(move |shell, _, window, cx| {
                 cx.stop_propagation();
+                if matches!(target, MenuTarget::ProjectCreate(_))
+                    && shell.menu.as_ref().is_some_and(|(current, _)| current == &target)
+                {
+                    shell.menu = None;
+                    shell.restore_focus(window, cx);
+                    cx.notify();
+                    return;
+                }
                 if let Some(bounds) = trigger.bounds() {
+                    if matches!(target, MenuTarget::ProjectCreate(_)) {
+                        shell.remember_focus(window, cx);
+                    }
                     shell.open_catalogue_menu(
                         target.clone(),
                         mac::MenuPosition::Beside(bounds),
@@ -529,7 +540,7 @@ impl Shell {
                 Some(path.clone()),
             ),
             MenuTarget::Session(_) => unreachable!("sessions have settle and manage actions"),
-            MenuTarget::Tab(_) => unreachable!("tabs never render catalogue row actions"),
+            MenuTarget::Tab(_) | MenuTarget::ProjectCreate(_) => unreachable!("only location rows render these actions"),
         };
         let focused = keyboard && self.catalogue_state.selected_row.as_deref() == Some(key.as_str());
         let button = |action: &str, title: &'static str| {
@@ -562,7 +573,13 @@ impl Shell {
                     .group_hover("catalog-row", |s| s.visible())
             })
             .child(
-                button("new-draft", if zh { "新会话" } else { "New session" })
+                if matches!(&target, MenuTarget::Project(_)) {
+                    button("new-draft", if zh { "新建会话或群聊" } else { "New session or group chat" })
+                        .relative()
+                        .map(|button| self.catalogue_menu_anchor(button, MenuTarget::ProjectCreate(project.clone()), cx))
+                        .child(icon("plus", 13., p.muted))
+                } else {
+                    button("new-draft", if zh { "新会话" } else { "New session" })
                     .on_click(cx.listener(move |s, _, window, cx| {
                         cx.stop_propagation();
                         s.open_new_draft(
@@ -578,7 +595,8 @@ impl Shell {
                             cx,
                         );
                     }))
-                    .child(icon("plus", 13., p.muted)),
+                    .child(icon("plus", 13., p.muted))
+                },
             )
             .child(
                 button("manage", if zh { "管理" } else { "Manage" })

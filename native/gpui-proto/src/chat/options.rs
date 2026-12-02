@@ -97,7 +97,7 @@ pub(crate) fn relaxed_permission(option: &UiOption) -> bool {
 /// few spellings, so match both the stable id and the displayed title.
 pub fn is_fast(option: &UiOption) -> bool {
     let id = normalize(&option.id);
-    matches!(id.as_str(), "fast" | "servicetier") || id.ends_with("fastmode")
+    matches!(id.as_str(), "fast" | "speed" | "servicetier") || id.ends_with("fastmode")
         || option.category.eq_ignore_ascii_case("speed")
         || option.name.eq_ignore_ascii_case("fast mode")
 }
@@ -115,6 +115,7 @@ pub fn title(option: &UiOption, zh: bool) -> String {
     let id = option.id.to_lowercase();
     match id.as_str() {
         "model" => copy("Model", "模型"),
+        "speed" => copy("Speed", "速度"),
         _ if category(option) == "thinking" => copy("Reasoning effort", "推理强度"),
         "variant" => copy("Model variant", "模型变体"),
         "agent" => copy("Role", "角色"),
@@ -141,6 +142,14 @@ pub fn choice_text(option: &UiOption, value: &str, name: &str, zh: bool) -> Stri
     }
     if is_boolean(option) {
         return if boolean_on(value) { if zh { "开" } else { "On" } } else if zh { "关" } else { "Off" }.to_owned();
+    }
+    if option.id.eq_ignore_ascii_case("speed") {
+        return match value {
+            "default" => super::model_menu::tr(zh, "标准", "Standard").into(),
+            "priority" => super::model_menu::tr(zh, "快速", "Fast").into(),
+            "ultrafast" => super::model_menu::tr(zh, "极速", "Ultrafast").into(),
+            _ => fallback(),
+        };
     }
     let key = normalize(value);
     match VALUE_LABELS.iter().find(|(k, _, _)| *k == key) {
@@ -198,7 +207,9 @@ mod tests {
             kind: String::new(),
             recommended: None,
             choices: choices.iter().map(|(v, n)| (v.to_string(), n.to_string())).collect(),
+            choice_descriptions: Default::default(),
             choice_groups: Default::default(),
+            model_options: Default::default(),
         }
     }
 
@@ -263,5 +274,18 @@ mod tests {
             "off",
             &[("off", "Off")]
         )));
+    }
+
+    #[test]
+    fn speed_uses_the_codex_localized_tier_labels() {
+        let speed = option(
+            "speed",
+            "Speed",
+            "ultrafast",
+            &[("default", "Standard"), ("priority", "Fast"), ("ultrafast", "Ultrafast")],
+        );
+        assert!(is_fast(&speed));
+        assert_eq!(title(&speed, true), "速度");
+        assert_eq!(chip_text(&speed, true), "极速");
     }
 }

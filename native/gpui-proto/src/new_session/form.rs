@@ -36,7 +36,7 @@ pub(super) struct FormState {
     menu_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
     seeded: Option<String>,
-    model_menu: model_menu::State,
+    pub(super) model_menu: model_menu::State,
     model_open: bool,
     compact_model: bool,
     editor_events: Option<Subscription>,
@@ -61,9 +61,19 @@ impl Choice {
     }
 }
 
+fn menu_row_index(menu: Menu, choices: &[Choice], choice: usize) -> usize {
+    choice + if menu != Menu::Agent || choice == 0 {
+        0
+    } else if choices.get(choice).is_some_and(|row| row.value == "shell") && choice > 1 {
+        2
+    } else {
+        1
+    }
+}
+
 fn button(id: impl Into<SharedString>, label: &str, p: Palette, enabled: bool) -> Button {
     let id = id.into();
-    let kind = if id.as_str() == "draft-send-start" {
+    let kind = if matches!(id.as_str(), "draft-send-start" | "group-create-send") {
         mac::ButtonKind::Primary
     } else {
         mac::ButtonKind::Default
@@ -158,7 +168,7 @@ impl NewSession {
                     .map(|t| {
                         Choice::new(
                             &t.path,
-                            t.branch.as_deref().unwrap_or(&t.path),
+                            &t.branch.clone().unwrap_or_else(|| crate::shell::menus::display_path(&t.path)),
                             crate::sidebar::canonical(&t.path) == selected,
                         )
                     })
@@ -167,7 +177,7 @@ impl NewSession {
                     store.trees.get(&project.id).and_then(|trees| trees.iter().find(|tree| tree.missing && crate::sidebar::canonical(&tree.path) == crate::sidebar::canonical(cwd)))
                 });
                 if let Some(tree) = missing_selected {
-                    let mut missing = Choice::new(&tree.path, tree.branch.as_deref().unwrap_or(&tree.path), true);
+                    let mut missing = Choice::new(&tree.path, &tree.branch.clone().unwrap_or_else(|| crate::shell::menus::display_path(&tree.path)), true);
                     missing.suffix = Some(self.t("分支不可用", "Branch unavailable").into());
                     rows.insert(0, missing);
                 } else if !rows.iter().any(|r| r.selected) && self.cwd.is_none() {
@@ -176,10 +186,10 @@ impl NewSession {
                         0,
                         Choice::new(
                             path,
-                            if project.git {
-                                path
+                            &if project.git {
+                                crate::shell::menus::display_path(path)
                             } else {
-                                self.t("项目目录", "Project folder")
+                                self.t("项目目录", "Project folder").to_owned()
                             },
                             true,
                         ),
@@ -213,11 +223,13 @@ impl NewSession {
                     self.t("终端", "Terminal"),
                     provider == Some("shell"),
                 ));
-                rows.push(Choice::new(
+                let mut group = Choice::new(
                     "group",
                     self.t("群聊", "Group chat"),
                     provider == Some("group"),
-                ));
+                );
+                group.suffix = Some(self.t("多个智能体一起", "Work with several agents").into());
+                rows.insert(0, group);
                 rows
             }
         }
@@ -277,6 +289,10 @@ impl NewSession {
             Menu::Branch => self.cwd = Some(choice.value),
             Menu::Agent => {
                 self.form.seeded = Some(choice.value.clone());
+                if choice.value == "group" {
+                    self.enter_group(w, cx);
+                    return;
+                }
                 self.select_provider(choice.value.clone(), cx);
                 let cap = self
                     .store
@@ -302,7 +318,13 @@ impl NewSession {
             .role(Role::ListBox)
             .w(px(if menu == Menu::Agent { 284. } else { 246. }))
             .when_some(self.form.menu_focus.as_ref(), |el, h| el.track_focus(h))
-            .on_mouse_down_out(cx.listener(|s, _, w, cx| s.close_menu(false, w, cx)))
+            .on_mouse_down_out(cx.listener(move |s, event: &MouseDownEvent, w, cx| {
+                if !s.form.menu_triggers.get(&menu).and_then(mac::MenuTrigger::bounds)
+                    .is_some_and(|bounds| bounds.contains(&event.position))
+                {
+                    s.close_menu(false, w, cx);
+                }
+            }))
             .capture_key_down(cx.listener(move |s, event: &KeyDownEvent, w, cx| {
                 let choices = s.choices(menu, cx);
                 let n = choices.len();
@@ -320,7 +342,7 @@ impl NewSession {
                     _ => return,
                 }
                 if s.form.menu.is_some() {
-                    s.form.scroll.scroll_to_item(s.form.active);
+                    s.form.scroll.scroll_to_item(menu_row_index(menu, &choices, s.form.active));
                 }
                 cx.stop_propagation();
                 cx.notify();
@@ -331,15 +353,18 @@ impl NewSession {
             .overflow_y_scroll()
             .track_scroll(&self.form.scroll);
         for (i, choice) in rows.iter().cloned().enumerate() {
-            let id = format!("{}-item-{i}", menu.id());
+            if menu == Menu::Agent && (i == 1 || choice.value == "shell") {
+                choices_list = choices_list.child(mac::separator(p.into()));
+            }
+            let id = if menu == Menu::Agent && choice.value == "group" {
+                "draft-agent-group".to_owned()
+            } else {
+                format!("{}-item-{i}", menu.id())
+            };
             let selected = choice.selected;
             let text = choice.label.clone();
             let suffix = choice.suffix.clone();
-            let glyph = if menu == Menu::Agent && choice.value != "group" {
-                Some(tile(&choice.value, 15., &p))
-            } else {
-                None
-            };
+            let glyph = (menu == Menu::Agent).then(|| tile(&choice.value, 16., &p));
             choices_list = choices_list.child(
                 mac::menu_item(
                     SharedString::from(id.clone()),
@@ -397,7 +422,8 @@ impl NewSession {
         let missing = label.is_empty();
         let unavailable_branch = menu == Menu::Branch && self.selected_branch_is_missing(cx);
         let label = if missing { placeholder } else { label.as_str() };
-        let enabled = !self.busy && self.pending_created.is_none() && !rows.is_empty();
+        let pinned = self.group_source.is_some() && menu != Menu::Agent;
+        let enabled = !self.busy && !pinned && self.pending_created.is_none() && !rows.is_empty();
         let focus = self
             .form
             .triggers
@@ -415,10 +441,7 @@ impl NewSession {
                 |el| el.border_1().border_color(p.warning),
             )
             .child(
-                if menu == Menu::Agent
-                    && !missing
-                    && self.preferred_provider.as_deref() != Some("group")
-                {
+                if menu == Menu::Agent && !missing {
                     tile(
                         self.preferred_provider.as_deref().unwrap_or("shell"),
                         15.,
@@ -430,7 +453,7 @@ impl NewSession {
                 },
             )
             .child(div().min_w_0().truncate().child(label.to_owned()))
-            .child(icon("chevron-down", 11., p.muted))
+            .when(menu != Menu::Agent && !self.group_mode(), |el| el.child(icon("chevron-down", 11., p.muted)))
             .when(enabled, |el| {
                 el.on_click(cx.listener(move |s, _, w, cx| {
                     if s.form.menu == Some(menu) {
@@ -443,8 +466,9 @@ impl NewSession {
                         .position(|r| r.selected)
                         .unwrap_or(0);
                     s.form.scroll = ScrollHandle::new();
-                    s.form.scroll.scroll_to_item(s.form.active);
+                    s.form.scroll.scroll_to_item(menu_row_index(menu, &s.choices(menu, cx), s.form.active));
                     s.form.model_open = false;
+                    s.close_group_layers(w, cx);
                     s.form.menu = Some(menu);
                     s.form
                         .menu_focus
@@ -468,7 +492,7 @@ impl NewSession {
             .into_any_element()
     }
 
-    fn submit(&mut self, send: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn submit(&mut self, send: bool, _w: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.form.menu.is_some() || self.form.model_open {
             return;
         }
@@ -493,28 +517,7 @@ impl NewSession {
             return;
         }
         if agent == "group" {
-            let Some(project) = &self.project else { return };
-            let cwd = self
-                .cwd
-                .clone()
-                .or_else(|| {
-                    self.store
-                        .read(cx)
-                        .projects
-                        .iter()
-                        .find(|p| &p.id == project)
-                        .map(|p| p.path.clone())
-                })
-                .unwrap_or_default();
-            let _ = self.shell.update(cx, |s, cx| {
-                s.group_form(
-                    crate::group::FormTarget::Create { source: None },
-                    Some(project.clone()),
-                    cwd,
-                    w,
-                    cx,
-                )
-            });
+            self.submit_group(send, cx);
         } else if send {
             if self
                 .draft_input
@@ -540,9 +543,12 @@ impl model_menu::Host for NewSession {
     const TRIGGER_ID: &'static str = "draft-model";
 
     fn source<'a>(&'a self, cx: &'a App) -> model_menu::Source<'a> {
+        let (rows, provider) = self.member_rows().unwrap_or_else(|| {
+            (self.options.rows(), self.preferred_provider.as_deref().unwrap_or(""))
+        });
         model_menu::Source::new(
-            self.options.rows(),
-            self.preferred_provider.as_deref().unwrap_or(""),
+            rows,
+            provider,
             self.store.read(cx),
             self.p,
             self.zh,
@@ -556,7 +562,7 @@ impl model_menu::Host for NewSession {
         &mut self.form.model_menu
     }
     fn is_open(&self) -> bool {
-        self.form.model_open
+        self.form.model_open || self.group_member().is_some()
     }
     fn set_open(&mut self, open: bool) {
         self.form.model_open = open;
@@ -566,7 +572,11 @@ impl model_menu::Host for NewSession {
     }
     fn choose(&mut self, id: String, value: String, cx: &mut Context<Self>) {
         if !self.busy && self.pending_created.is_none() {
-            self.select_draft_option(&id, &value, cx);
+            if self.group_mode() {
+                self.select_member_option(&id, &value, cx);
+            } else {
+                self.select_draft_option(&id, &value, cx);
+            }
         }
     }
 }
@@ -633,7 +643,15 @@ impl Render for NewSession {
             && self.form.seeded.as_ref() != Some(&provider)
         {
             self.form.seeded = Some(provider.clone());
-            self.select_provider(provider, cx);
+            if provider == "group" {
+                self.enter_group(window, cx);
+            } else {
+                self.select_provider(provider, cx);
+            }
+        }
+        if self.group_mode() {
+            self.refresh_group_checks(cx);
+            self.seed_group_members(window, cx);
         }
         let provider = self.preferred_provider.as_deref().unwrap_or("");
         let group = provider == "group";
@@ -645,21 +663,20 @@ impl Render for NewSession {
                 .iter()
                 .any(|c| c.id == provider && !c.chat && c.terminal);
         let chat = !group && !terminal;
-        let ready = group
-            || provider == "shell"
+        let ready = if group { self.group_ready(cx) } else { provider == "shell"
             || self
                 .store
                 .read(cx)
                 .providers
                 .iter()
-                .any(|c| c.id == provider && availability(c, zh).1 == "ready");
+                .any(|c| c.id == provider && availability(c, zh).1 == "ready") };
         let enabled = self.project.is_some() && !self.selected_branch_is_missing(cx)
             && ready && !self.busy && !(chat && self.options.reconciling_choices());
         // An unknown receipt may already represent an admitted turn. Preserve the
         // draft and direct the user through the blank chat instead of submitting it
         // again under a fresh identity.
         let can_send = enabled
-            && chat
+            && (chat || group)
             && !self.initial_send_uncertain
             && !draft.read(cx).value().trim().is_empty();
         let focused = window.last_input_was_keyboard()
@@ -729,24 +746,33 @@ impl Render for NewSession {
             }
         }
         let blank = if group {
-            self.t("开始群聊", "Start group chat")
+            self.t("只建群聊", "Create group only")
         } else if terminal {
             self.t("打开终端", "Open terminal")
         } else {
             self.t("打开空白聊天", "Open blank chat")
         };
-        let send = self.t("发送并开始 ⏎", "Send and start ⏎");
+        let send = if group { self.t("发送并开始", "Send and start") } else { self.t("发送并开始 ⏎", "Send and start ⏎") };
+        if group {
+            actions = actions.child(div().text_size(px(12.)).text_color(p.muted)
+                .child(self.t("不 @ 时发给全部成员", "Without @, send to all members")));
+        }
+        let blank_id = if group { "group-create-only" } else { "draft-open-blank" };
+        let send_id = if group { "group-create-send" } else { "draft-send-start" };
         actions = actions.child(div().flex_1()).child(
-            button("draft-open-blank", blank, p, enabled)
+            button(blank_id, blank, p, enabled)
+                .when(group, |button| button.h(px(mac::FIELD_HEIGHT)))
                 .child(blank)
                 .when(enabled, |b| {
                     b.on_click(cx.listener(|s, _, w, cx| s.submit(false, w, cx)))
                 }),
         );
-        if chat {
+        if chat || group {
             actions = actions.child(
-                button("draft-send-start", send, p, can_send)
+                button(send_id, send, p, can_send)
+                    .when(group, |button| button.h(px(mac::FIELD_HEIGHT)))
                     .child(send)
+                    .when(group, |button| button.child(icon("arrow-up", 14., p.on_accent)))
                     .when(can_send, |b| {
                         b.on_click(cx.listener(|s, _, w, cx| s.submit(true, w, cx)))
                     }),
@@ -756,10 +782,12 @@ impl Render for NewSession {
         let shell = self.shell.clone();
         let close = self.shell.clone();
         let embedded = self.form.embedded;
+        let title = if group { self.t("新群聊", "New group chat") } else { self.t("新会话", "New session") };
+        let group_members = group.then(|| self.render_group_members(window, cx));
         let card = if embedded {
             div().id("new-session-form")
         } else {
-            mac::dialog("new-session-form", self.t("新会话", "New session").to_owned(), p.into())
+            mac::dialog("new-session-form", title.to_owned(), p.into())
         }
             .accessibility_id("new-session-form")
             .role(if embedded { Role::Group } else { Role::Dialog })
@@ -787,7 +815,7 @@ impl Render for NewSession {
                             .flex_1()
                             .text_size(px(if embedded { 18. } else { 15. }))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.t("新会话", "New session")),
+                            .child(title),
                     )
                     .when(!embedded, |bar| {
                         bar.child(
@@ -814,23 +842,23 @@ impl Render for NewSession {
                     .gap(px(8.))
                     .px(px(14.))
                     .py(px(12.))
-                    .when(!group, |el| {
-                        el.child(
-                            div().min_h(px(96.)).child(
-                                Textarea::new(&draft)
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .disabled(self.busy || self.pending_created.is_some())
-                                    .accessibility_id("new-session-message"),
-                            ),
-                        )
-                    })
+                    .when_some(group_members, |el, members| el.child(members)
+                        .child(div().h(px(1.)).bg(p.border)))
+                    .child(
+                        div().min_h(px(96.)).child(
+                            Textarea::new(&draft)
+                                .appearance(false)
+                                .bordered(false)
+                                .disabled(self.busy || self.pending_created.is_some())
+                                .accessibility_id("new-session-message"),
+                        ),
+                    )
                     .child(actions),
             )
             .when_some(self.error.clone(), |el, err| {
                 el.child(div().text_size(px(12.)).text_color(p.danger).child(err))
             })
-            .child(
+            .when(!group, |card| card.child(
                 div().flex().child(
                     button("draft-open-existing", existing, p, true)
                         .text_color(p.primary)
@@ -839,7 +867,7 @@ impl Render for NewSession {
                             let _ = shell.update(cx, |s, cx| s.pick_session(w, cx));
                         }),
                 ),
-            );
+            ));
         card.into_any_element()
     }
 }

@@ -616,7 +616,7 @@ impl Shell {
         self.command = None;
         // These commands navigate to a new surface. Escape still returns to the
         // opener, while a completed command leaves focus at its destination.
-        if !matches!(action, Action::Settings | Action::NewGroup) {
+        if !matches!(action, Action::Settings) {
             self.previous_focus = None;
             self.overlay_visible = false;
             self.focus.focus(window, cx);

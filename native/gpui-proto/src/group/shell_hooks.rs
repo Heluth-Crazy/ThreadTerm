@@ -1,43 +1,23 @@
 use super::*;
-use crate::group::{self, Form, FormTarget, Room};
+use crate::group::{self, Room};
 
 impl Shell {
-    pub fn group_form(
+    pub fn start_group(
         &mut self,
-        target: FormTarget,
         project: Option<String>,
-        cwd: String,
+        source: Option<String>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let shell = cx.weak_entity();
-        let store = self.store.clone();
-        let p = self.p;
-        self.picker = None;
-        self.group_overlay = Some(cx.new(|cx| Form::new(target, (project, cwd), store, shell, p, w, cx)).into());
-        cx.notify();
-    }
-
-    pub fn start_group(&mut self, project: Option<String>, source: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
-        let seed = source.and_then(|id| self.sessions.iter().find(|s| s.id == id));
+        let seed = source.and_then(|id| self.sessions.iter().find(|s| s.id == id)).cloned();
         let project = seed
+            .as_ref()
             .and_then(|s| s.project_id.clone())
             .or(project)
             .or_else(|| self.active_project())
             .or_else(|| self.projects.first().map(|p| p.id.clone()));
-        let cwd = seed
-            .and_then(|s| s.worktree_path.clone())
-            .or_else(|| {
-                self.projects
-                    .iter()
-                    .find(|p| Some(&p.id) == project.as_ref())
-                    .map(|p| p.path.clone())
-            })
-            .unwrap_or_default();
-        let target = FormTarget::Create {
-            source: seed.map(|s| (s.id.clone(), s.provider.clone())),
-        };
-        self.group_form(target, project, cwd, w, cx);
+        let path = seed.as_ref().and_then(|s| s.worktree_path.clone());
+        self.open_group_draft(project, path, seed, w, cx);
     }
 
     pub fn group_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
