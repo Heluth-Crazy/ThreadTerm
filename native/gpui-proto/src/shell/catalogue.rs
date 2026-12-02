@@ -163,6 +163,8 @@ impl Shell {
         let p = self.p;
         let active = self.active.as_deref() == Some(session.id.as_str());
         let show_actions = keyboard && self.catalogue_state.selected_row.as_deref() == Some(row_id.as_str());
+        let can_settle = !super::settle::working(session);
+        let hover_inset = px(if can_settle { 53. } else { 29. });
         let id = session.id.clone();
         let ended = sidebar::ended(session);
         let status = self.session_status_word(session, cx);
@@ -237,11 +239,9 @@ impl Shell {
             .ml(px(10.))
             .mr(px(10.))
             .pl(px(36. + 16. * depth as f32))
-            // The trailing actions are absolute overlays. Reserving their width
-            // clipped titles before the in-flow status pill, even when actions
-            // were hidden. Keep the title flexible up to that pill and let the
-            // hover controls cover the pill area without changing row geometry.
             .pr(px(4.))
+            .when(show_actions, |row| row.pr(hover_inset))
+            .group_hover("session-row", move |row| row.pr(hover_inset))
             .rounded(px(6.))
             .relative()
             .flex()
@@ -297,13 +297,6 @@ impl Shell {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    // Without a pill at the end, the two hover actions (archive at 27 + 22, the menu at 4) would sit on
-                    // the title itself; it ends before them while they show.
-                    .when(status.is_none() && delegate_count == 0, |title| {
-                        title
-                            .when(show_actions, |title| title.pr(px(46.)))
-                            .group_hover("session-row", |s| s.pr(px(46.)))
-                    })
                     .text_color(if ended { p.muted } else { p.text })
                     .child(SharedString::from(if depth > 0 {
                         session
@@ -315,15 +308,12 @@ impl Shell {
                         session.title.clone()
                     })),
             )
-            // The hover actions take the pill's place; the pill keeps its width so the title does not move.
             .when_some(status, |row, status| {
                 row.child(
                     div()
                         .flex_none()
                         .rounded_full()
                         .bg(p.sidebar.alpha(1.))
-                        .when(show_actions, |pill| pill.invisible())
-                        .group_hover("session-row", |s| s.invisible())
                         .child(status_word(status, self.zh, p)),
                 )
             })
@@ -400,13 +390,16 @@ impl Shell {
                 )
             })
             // Selected and hovered rows retain both desktop actions.
-            .child({
+            .when(can_settle, |row| row.child({
                 let id = session.id.clone();
-                let archive_id = id.clone();
+                let settle_id = id.clone();
+                let control = format!("settle-{}", session.id);
+                let label = if self.zh { format!("收尾 {}", session.title) }
+                    else { format!("Settle {}", session.title) };
                 let tip = if self.zh {
-                    "归档：移到「已归档」，进程继续运行"
+                    "收尾：停止它，移到「已收尾」"
                 } else {
-                    "Archive: move it to Archived and keep its process running"
+                    "Settle: stop it and move it to Settled"
                 };
                 div()
                     .flex_none()
@@ -416,10 +409,12 @@ impl Shell {
                     .when(true, |this| {
                         this.child(
                             div()
-                                .id(SharedString::from(format!("settle-{}", session.id)))
+                                .id(SharedString::from(control.clone()))
+                                .accessibility_id(control)
                                 .absolute()
                                 .inset_0()
                                 .role(Role::Button)
+                                .aria_label(label)
                                 .focusable()
                                 .tab_stop(true)
                                 .rounded(px(6.))
@@ -431,9 +426,7 @@ impl Shell {
                                         .invisible()
                                         .group_hover("session-row", |s| s.visible())
                                 })
-                                .bg(p.raised)
-                                .border_1()
-                                .border_color(p.border)
+                                .focus_visible(move |s| mac::focus_ring(s.visible(), p.into()))
                                 .hover(move |s| s.bg(p.fill_hover))
                                 .tooltip(move |window, cx| crate::tooltip(tip, window, cx))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -444,15 +437,15 @@ impl Shell {
                                     move |this, event: &KeyDownEvent, _, cx| {
                                         if matches!(event.keystroke.key.as_str(), "enter" | "space")
                                         {
-                                            this.settle(&archive_id, cx);
+                                            this.settle(&settle_id, cx);
                                             cx.stop_propagation();
                                         }
                                     },
                                 ))
-                                .child(icon("archive", 12., p.muted)),
+                                .child(icon("check", 14., p.muted)),
                         )
                     })
-            })
+            }))
             .child({
                 let menu_id = session.id.clone();
                 div()
@@ -1234,7 +1227,7 @@ impl Shell {
                     .flex_col()
                     .pb(px(23.))
                     .children(elements)
-                    .child(self.render_settled(cx)))
+                    .child(self.render_settled((window.viewport_size().height - px(112.)).max(px(0.)), cx)))
                     .child(measure_locator)
                     .children(locator_button),
             )

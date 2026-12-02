@@ -34,26 +34,6 @@ pub enum MenuTarget {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum StopEffect {
-    Ended,
-    Resumable,
-    Final,
-    Stopped,
-}
-
-impl StopEffect {
-    fn needs_stop(self) -> bool {
-        matches!(self, Self::Resumable | Self::Final)
-    }
-}
-
-pub(super) struct ArchiveMember {
-    id: String,
-    title: String,
-    effect: StopEffect,
-}
-
 pub(super) enum Dialog {
     /// 添加项目 (`AddProjectDialog.tsx`): the folder picked, and its display name (the folder's, until edited).
     AddProject {
@@ -75,13 +55,6 @@ pub(super) enum Dialog {
         id: String,
         title: String,
         active: bool,
-        busy: bool,
-        issue: Option<String>,
-    },
-    StopAndArchive {
-        id: String,
-        title: String,
-        sessions: Vec<ArchiveMember>,
         busy: bool,
         issue: Option<String>,
     },
@@ -402,14 +375,13 @@ enum SessionAction {
     Browser,
     Group,
     Device,
-    Archive,
+    Settle,
     Stop,
-    StopArchive,
     Repair,
     Delete,
 }
 
-const SESSION_ACTIONS: [SessionAction; 14] = {
+const SESSION_ACTIONS: [SessionAction; 13] = {
     use SessionAction::*;
     [
         Open,
@@ -421,9 +393,8 @@ const SESSION_ACTIONS: [SessionAction; 14] = {
         Browser,
         Group,
         Device,
-        Archive,
+        Settle,
         Stop,
-        StopArchive,
         Repair,
         Delete,
     ]
@@ -476,16 +447,9 @@ pub fn session_menu(shell: &Shell, session_id: &str, cx: &mut Context<Shell>) ->
                 "Open on another device…",
                 "",
             ),
-            Archive if archived => ("unsettle", "undo-2", "移出归档", "Restore from archive", ""),
-            Archive => ("archive", "archive", "归档", "Archive", "Ctrl Shift A"),
+            Settle if archived => ("unsettle", "undo-2", "回到列表", "Back to the list", ""),
+            Settle => ("settle", "check", "收尾", "Settle", "Ctrl Shift A"),
             Stop => ("release", "circle-stop", "停止进程", "Stop process", ""),
-            StopArchive => (
-                "stop-and-archive",
-                "archive",
-                "停止并归档…",
-                "Stop and archive…",
-                "",
-            ),
             Repair => (
                 "repair",
                 "wrench",
@@ -495,7 +459,7 @@ pub fn session_menu(shell: &Shell, session_id: &str, cx: &mut Context<Shell>) ->
             ),
             Delete => ("delete", "trash-2", "删除记录…", "Delete record…", ""),
         };
-        if matches!(action, Run | Archive | Repair | Delete) {
+        if matches!(action, Run | Settle | Repair | Delete) {
             card = card.child(separator(p));
         }
         let id = session.id.clone();
@@ -605,17 +569,16 @@ impl Shell {
                 self.open_session(s.id, window, cx);
                 self.open_surface(super::right_panel::Surface::Details, window, cx);
             }
-            Archive if self.store.read(cx).page_visibility(&s) == "archived" => {
+            Settle if self.store.read(cx).page_visibility(&s) == "archived" => {
                 self.unsettle(id, cx)
             }
-            Archive => self.settle(id, cx),
+            Settle => self.settle(id, cx),
             Stop if live(&s) => self.send(
                 "session.stop",
                 json!({"sessionId": id, "force": true, "operationId": operation_id()}),
                 cx,
             ),
             Stop => {}
-            StopArchive => self.begin_stop_and_archive(s.id, cx),
             Repair => self.repair_chat(s.id, cx),
             Delete => {
                 self.dialog = Some(Dialog::Delete {
@@ -662,7 +625,6 @@ impl Shell {
                     Some(
                         Dialog::Rename { busy: true, .. }
                             | Dialog::Delete { busy: true, .. }
-                            | Dialog::StopAndArchive { busy: true, .. }
                             | Dialog::CatalogueVisibility { busy: true, .. }
                             | Dialog::AddProject { busy: true, .. }
                             | Dialog::Repair { busy: true, .. }
@@ -694,7 +656,7 @@ impl Shell {
                     SessionAction::Browser
                 }
                 "a" if key.modifiers.control && key.modifiers.shift && !key.modifiers.alt => {
-                    SessionAction::Archive
+                    SessionAction::Settle
                 }
                 _ => return false,
             };
@@ -735,7 +697,7 @@ impl Shell {
                 ),
                 "f2" => self.apply_session_menu_action(&id, SessionAction::Rename, window, cx),
                 "a" if key.modifiers.control && key.modifiers.shift => {
-                    self.apply_session_menu_action(&id, SessionAction::Archive, window, cx)
+                    self.apply_session_menu_action(&id, SessionAction::Settle, window, cx)
                 }
                 _ => return false,
             }
@@ -779,7 +741,6 @@ impl Shell {
                 controls.push(self.dialog_cancel_focus.clone());
             }
             Dialog::Delete { busy, .. }
-            | Dialog::StopAndArchive { busy, .. }
             | Dialog::CatalogueVisibility { busy, .. }
             | Dialog::Repair { busy, .. } => {
                 controls.push(self.dialog_cancel_focus.clone());
@@ -1433,109 +1394,6 @@ impl Shell {
         cx.notify();
     }
 
-    fn begin_stop_and_archive(&mut self, id: String, cx: &mut Context<Self>) {
-        let members = crate::shell::settle::group(&id, &self.sessions);
-        let Some(root) = members.first() else {
-            return;
-        };
-        let providers = &self.store.read(cx).providers;
-        let sessions = members
-            .iter()
-            .map(|session| {
-                let cannot_resume = session.native_id.is_none()
-                    || (session.mode == "terminal"
-                        && providers
-                            .iter()
-                            .find(|provider| provider.id == session.provider)
-                            .is_some_and(|provider| {
-                                provider.terminal_resume_capture.as_deref() == Some("none")
-                            }));
-                ArchiveMember {
-                    id: session.id.clone(),
-                    title: session.title.clone(),
-                    effect: if !live(session) {
-                        StopEffect::Ended
-                    } else if cannot_resume || session.provider == "shell" {
-                        StopEffect::Final
-                    } else {
-                        StopEffect::Resumable
-                    },
-                }
-            })
-            .collect();
-        self.menu = None;
-        self.dialog = Some(Dialog::StopAndArchive {
-            id,
-            title: root.title.clone(),
-            sessions,
-            busy: false,
-            issue: None,
-        });
-        cx.notify();
-    }
-
-    fn confirm_stop_and_archive(&mut self, cx: &mut Context<Self>) {
-        let Some(Dialog::StopAndArchive {
-            id, sessions, busy, ..
-        }) = self.dialog.as_mut()
-        else {
-            return;
-        };
-        if *busy {
-            return;
-        }
-        *busy = true;
-        let root_id = id.clone();
-        let members: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
-        let ids: Vec<String> = sessions
-            .iter()
-            .filter(|s| s.effect.needs_stop())
-            .map(|s| s.id.clone())
-            .collect();
-        let stopped_any =
-            !ids.is_empty() || sessions.iter().any(|s| s.effect == StopEffect::Stopped);
-        let store = self.store.clone();
-        cx.spawn(async move |this, cx| {
-            let mut stopped = Vec::new();
-            for session_id in &ids {
-                let stop = store.read_with(cx, |store, _| {
-                    store.request(
-                        "session.stop",
-                        json!({"sessionId": session_id, "force": true, "operationId": operation_id()}),
-                    )
-                });
-                if let Err(error) = stop.await {
-                    let _ = this.update(cx, |this, cx| {
-                        if let Some(Dialog::StopAndArchive { busy, issue, sessions, .. }) = this.dialog.as_mut() {
-                            *busy = false;
-                            for member in sessions.iter_mut().filter(|s| stopped.contains(&s.id)) {
-                                member.effect = StopEffect::Stopped;
-                            }
-                            let detail = release_error(&error.message, this.zh);
-                            *issue = Some(if stopped.is_empty() {
-                                detail
-                            } else if this.zh {
-                                format!("已停止 {} 个进程。{detail}", stopped.len())
-                            } else {
-                                format!("Stopped {} processes. {detail}", stopped.len())
-                            });
-                        }
-                        cx.notify();
-                    });
-                    return;
-                }
-                stopped.push(session_id.clone());
-            }
-            let _ = this.update(cx, |this, cx| {
-                this.dialog = None;
-                this.archive_after_stopping(&root_id, &members, stopped_any, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
     pub(super) fn render_menu(
         &self,
         window: &mut Window,
@@ -2144,7 +2002,6 @@ impl Shell {
                 ("dialog-add", Dialog::AddProject { path, busy, .. }) => !path.is_empty() && !busy,
                 (_, Dialog::Rename { busy, .. }
                     | Dialog::Delete { busy, .. }
-                    | Dialog::StopAndArchive { busy, .. }
                     | Dialog::CatalogueVisibility { busy, .. }
                     | Dialog::Repair { busy, .. }) if id != "dialog-cancel" => !busy,
                 _ => true,
@@ -2312,49 +2169,6 @@ impl Shell {
                     .child(button("dialog-repair", if *busy { t("Repairing…", "正在修复…") } else { t("Repair", "修复") }, true, false).when(*busy, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| this.confirm_repair(cx))))
                     .into_any_element(),
             ),
-            Dialog::StopAndArchive { title, sessions, busy, issue, .. } => (
-                t("Stop and archive sessions", "停止并归档会话"),
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .text_size(px(12.5))
-                    .text_color(p.text)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(title.clone())))
-                    .child(if !sessions.iter().any(|s| s.effect.needs_stop()) {
-                        t("No running process will be stopped. This will archive the session.", "没有运行中的进程需要停止，将直接归档会话。")
-                    } else {
-                        t("The following processes will be stopped before the sessions are archived.", "归档前将停止以下进程。")
-                    })
-                    .children(sessions.iter().map(|member| {
-                        div()
-                            .pl(px(10.))
-                            .flex()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(SharedString::from(member.title.clone()))
-                            .child(div().text_size(px(11.5)).text_color(if member.effect == StopEffect::Final { rgb(0xff453a).into() } else { p.muted })
-                                .child(match member.effect {
-                                    StopEffect::Ended => t("Already ended", "已结束"),
-                                    StopEffect::Stopped => t("Stopped", "已停止"),
-                                    StopEffect::Final => t("Cannot resume after stopping", "结束后不能恢复"),
-                                    StopEffect::Resumable => t("Can continue later", "之后可以继续"),
-                                }))
-                    }))
-                    .child(div().text_size(px(12.)).text_color(p.muted).child(t("Pending decisions remain in Needs your attention.", "待处理的决定会保留在需要我。")))
-                    .when_some(issue.clone(), |this, issue| this.child(div().text_size(px(12.)).text_color(rgb(0xff453a)).child(SharedString::from(issue))))
-                    .into_any_element(),
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(button("dialog-cancel", t("Cancel", "取消"), false, false).on_click(cx.listener(|this, _, window, cx| {
-                        this.dialog = None;
-                        this.restore_focus(window, cx);
-                        cx.notify();
-                    })))
-                    .child(button("dialog-stop-and-archive", if *busy { t("Stopping…", "正在停止…") } else { t("Stop and archive", "停止并归档") }, false, true).when(*busy, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| this.confirm_stop_and_archive(cx))))
-                    .into_any_element(),
-            ),
             Dialog::Handoff(view) => (
                 t("Open on another device", "在其他设备打开"),
                 view.clone().into_any_element(),
@@ -2411,7 +2225,6 @@ impl Shell {
                             Some(
                                 Dialog::Rename { busy: true, .. }
                                     | Dialog::Delete { busy: true, .. }
-                                    | Dialog::StopAndArchive { busy: true, .. }
                                     | Dialog::CatalogueVisibility { busy: true, .. }
                                     | Dialog::AddProject { busy: true, .. }
                                     | Dialog::Repair { busy: true, .. }

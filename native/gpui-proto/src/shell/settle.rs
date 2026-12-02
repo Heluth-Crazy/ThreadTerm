@@ -1,6 +1,4 @@
-//! Archiving moves a session and its delegates from the project tree to the 已归档 shelf.
-//! It never stops a process. The shelf lists archived sessions ten at a time, newest first,
-//! each with 回到列表. Archiving shows a 撤销 notice for 6 s.
+//! Settle stops a session and its delegates before moving them to the 已收尾 shelf.
 
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
@@ -8,7 +6,7 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
-use threadterm_client::protocol::Session;
+use threadterm_client::protocol::{Session, Snapshot};
 use threadterm_client::protocol::group::Group;
 
 use super::catalogue_rooms::{self, ArchivedRoom};
@@ -19,6 +17,27 @@ use crate::tile;
 
 /// `SETTLED_PAGE`.
 const PAGE: usize = 10;
+static TABULAR: std::sync::LazyLock<FontFeatures> =
+    std::sync::LazyLock::new(|| FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])));
+pub(crate) const AUTO_SETTLE_CHOICES: [i64; 5] = [3, 7, 14, 30, 0];
+pub(crate) const AUTO_SETTLE_KEY: &str = "sessions.autoSettleDays";
+
+pub(crate) fn auto_settle_days(value: Option<&Value>) -> i64 {
+    value.and_then(Value::as_i64).filter(|days| AUTO_SETTLE_CHOICES.contains(days)).unwrap_or(7)
+}
+
+pub(crate) fn quiet_days_label(days: i64, zh: bool) -> String {
+    match (days, zh) {
+        (0, true) => "从不".into(),
+        (0, false) => "Never".into(),
+        (_, true) => format!("{days} 天没动静"),
+        (_, false) => format!("After {days} quiet days"),
+    }
+}
+
+pub(crate) fn auto_settle_patch(days: i64) -> Option<Value> {
+    AUTO_SETTLE_CHOICES.contains(&days).then(|| json!({(AUTO_SETTLE_KEY): days}))
+}
 
 impl Store {
     // ux2-d: a completed inbox delivery and the ordinary archive command share
@@ -159,8 +178,9 @@ pub(super) struct Upkeep {
     last_sweep: Option<std::time::Instant>,
     /// Sessions working at the previous look; `None` until the first look, so a restart wakes nothing.
     working: Option<HashSet<String>>,
-    /// When each session was last brought back from 已归档 (saved in the catalogue preferences).
+    /// When each session was last brought back from 已收尾 (saved in the catalogue preferences).
     restored_at: std::collections::HashMap<String, SystemTime>,
+    settling: HashSet<String>,
 }
 
 impl Upkeep {
@@ -176,13 +196,12 @@ impl Upkeep {
 }
 
 /// `autoSettleCandidates`: roots shown in the tree, not pinned or followed, not a delegate (it goes with its parent),
-/// quiet for `days` (since its last activity, or since it was brought back from 已归档 if that is later), with no
-/// member working and no terminal whose shell still runs (archiving keeps processes, and a hidden shell would be easy
-/// to forget). A chat with an idle process is archived like the hover action does.
-pub(super) fn auto_archive_roots(
+/// quiet for `days`, with no member working and no live member that cannot be resumed.
+pub(super) fn auto_settle_roots(
     sessions: &[Session],
     shown: impl Fn(&Session) -> bool,
     restored: impl Fn(&str) -> Option<SystemTime>,
+    can_release: impl Fn(&Session) -> bool,
     now: SystemTime,
     days: i64,
 ) -> Vec<String> {
@@ -206,10 +225,126 @@ pub(super) fn auto_archive_roots(
                     .is_some_and(|quiet_since| quiet_since <= cutoff)
                 && group(&s.id, sessions)
                     .iter()
-                    .all(|m| !working(m) && !(m.mode != "chat" && super::menus::live(m)))
+                    .all(|m| !working(m) && (!super::menus::live(m) || can_release(m)))
         })
         .map(|s| s.id.clone())
         .collect()
+}
+
+fn blocked_reason(members: &[Session], zh: bool) -> Option<String> {
+    let working = members.iter().filter(|session| working(session)).collect::<Vec<_>>();
+    if working.is_empty() {
+        return None;
+    }
+    let names = working.iter().map(|session| session.title.as_str()).collect::<Vec<_>>()
+        .join(if zh { "、" } else { ", " });
+    Some(if zh {
+        format!("{names} 正在工作或在等待处理，完成后再收尾。")
+    } else {
+        let verb = if working.len() == 1 { "is" } else { "are" };
+        format!("{names} {verb} working or waiting for an answer. Settle once done.")
+    })
+}
+
+fn stop_refusal(members: &[Session], refused: &[ReleaseRefusal], zh: bool) -> String {
+    let names = refused.iter().map(|entry| {
+        members.iter().find(|session| session.id == entry.session_id)
+            .map_or(entry.session_id.as_str(), |session| session.title.as_str())
+    }).collect::<Vec<_>>().join(if zh { "、" } else { ", " });
+    if zh {
+        format!("{names} 现在无法停止，稍后再收尾。")
+    } else {
+        format!("{names} cannot be stopped right now. Settle again later.")
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReleaseRefusal {
+    session_id: String,
+    message: String,
+}
+
+#[derive(serde::Deserialize)]
+struct BulkRelease {
+    refused: Vec<ReleaseRefusal>,
+}
+
+async fn settle_group(
+    store: &Entity<Store>,
+    root: &str,
+    automatic: bool,
+    zh: bool,
+    cx: &mut AsyncApp,
+) -> Result<(Vec<String>, Option<String>), String> {
+    let request = |method, params| store.read_with(cx, |store, _| store.request(method, params));
+    let before: Snapshot = serde_json::from_value(request("runtime.snapshot", json!({})).await.map_err(|error| error.message)?)
+        .map_err(|error| error.to_string())?;
+    let members = group(root, &before.sessions);
+    if let Some(reason) = blocked_reason(&members, zh) {
+        return Err(reason);
+    }
+    let mut live = members.iter().filter(|session| super::menus::live(session)).map(|session| &session.id).collect::<Vec<_>>();
+    if automatic && members.iter().any(|session| {
+        super::menus::live(session) && super::menus::release_blocked(session, &before.providers, zh).is_some()
+    }) {
+        return Ok((Vec::new(), None));
+    }
+    for attempt in 0..2 {
+        if live.is_empty() {
+            break;
+        }
+        let result: BulkRelease = serde_json::from_value(request("session.releaseResources.bulk", json!({
+            "sessionIds": live, "operationId": operation_id(),
+        })).await.map_err(|error| error.message)?).map_err(|error| error.to_string())?;
+        if result.refused.is_empty() {
+            break;
+        }
+        if automatic || attempt > 0 || result.refused.iter().any(|entry| {
+            let message = entry.message.to_ascii_lowercase();
+            !message.contains("no native session id") && !message.contains("cannot resume a terminal")
+        }) {
+            return Err(stop_refusal(&members, &result.refused, zh));
+        }
+        for entry in &result.refused {
+            request("session.stop", json!({
+                "sessionId": entry.session_id, "force": true, "operationId": operation_id(),
+            })).await.map_err(|_| stop_refusal(&members, std::slice::from_ref(entry), zh))?;
+        }
+        live.retain(|id| !result.refused.iter().any(|entry| &entry.session_id == *id));
+    }
+    let rows: Vec<Value> = serde_json::from_value(request("catalog.visibility.list", json!({})).await.map_err(|error| error.message)?)
+        .map_err(|error| error.to_string())?;
+    let after: Snapshot = serde_json::from_value(request("runtime.snapshot", json!({})).await.map_err(|error| error.message)?)
+        .map_err(|error| error.to_string())?;
+    let mut settled = Vec::new();
+    for member in members {
+        let Some(session) = after.sessions.iter().find(|session| session.id == member.id) else {
+            continue;
+        };
+        let row = rows.iter().find(|row| row["kind"] == "session" && row["id"] == session.id);
+        if row.is_some_and(|row| matches!(row["visibility"].as_str(), Some("archived" | "removed"))) {
+            continue;
+        }
+        let revision = row.and_then(|row| row["revision"].as_i64()).unwrap_or(session.organization_revision);
+        if let Err(error) = request("catalog.visibility.update", json!({
+            "kind": "session", "id": session.id, "visibility": "archived",
+            "expectedRevision": revision, "operationId": operation_id(),
+        })).await {
+            return Ok((settled, Some(error.message)));
+        }
+        settled.push(member.id);
+    }
+    Ok((settled, None))
+}
+
+fn settled_notice(title: &str, automatic: Option<(usize, i64)>, zh: bool) -> String {
+    match (automatic, zh) {
+        (Some((count, days)), true) => format!("已自动收尾 {count} 个 {days} 天没动静的会话"),
+        (Some((count, days)), false) => format!("Settled {count} sessions quiet for {days} days"),
+        (None, true) => format!("已收尾「{title}」"),
+        (None, false) => format!("Settled “{title}”"),
+    }
 }
 
 /// "刚刚", "5 分钟前", "3 小时前", "2 天前".
@@ -317,18 +452,24 @@ impl Shell {
             key.clone()
         };
         let restore = target.clone();
+        let open_id = target.clone();
+        let restore_id = restore.clone();
+        let label = if room { if zh { "恢复群聊" } else { "Restore group" } }
+            else if zh { "回到列表" } else { "Back to the list" };
         div()
             .id(SharedString::from(format!("settled-{target}")))
             .accessibility_id(format!("settled-{target}"))
             .role(Role::Button)
             .aria_label(title.clone())
+            .group("settled-row")
+            .relative()
             .flex_none()
             .h(px(28.))
             .ml(px(10.))
             .mr(px(22.))
             .pl(px(36.))
             .pr(px(10.))
-            .rounded(px(6.))
+            .rounded(px(threadterm_mac::radius::ROW))
             .flex()
             .items_center()
             .gap(px(8.))
@@ -342,6 +483,12 @@ impl Shell {
                     this.open_session(target.clone(), window, cx)
                 }),
             )
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if activation_key(event) {
+                    cx.stop_propagation();
+                    this.open_session(open_id.clone(), window, cx);
+                }
+            }))
             .child(if room {
                 icon("users", 16., p.muted).into_any_element()
             } else {
@@ -354,11 +501,14 @@ impl Shell {
                     .truncate()
                     .text_size(px(12.5))
                     .text_color(p.muted)
-                    .child(title),
+                    .child(title.clone()),
             )
             .child(
                 div()
-                    .text_size(px(11.))
+                    .min_w(px(22.))
+                    .group_hover("settled-row", |s| s.invisible())
+                    .text_size(px(11.5))
+                    .font_features(TABULAR.clone())
                     .text_color(p.faint)
                     .child(when(&updated_at, zh)),
             )
@@ -367,24 +517,32 @@ impl Shell {
                     .id(SharedString::from(format!("restore-{restore}")))
                     .accessibility_id(format!("restore-{restore}"))
                     .role(Role::Button)
-                    .aria_label(if room {
-                        if zh { "恢复群聊" } else { "Restore group" }
-                    } else if zh {
-                        "回到列表"
-                    } else {
-                        "Back to the list"
-                    })
+                    .aria_label(format!("{label} {title}"))
+                    .tooltip(move |window, cx| crate::tooltip(label, window, cx))
+                    .absolute()
+                    .right(px(8.))
                     .size(px(22.))
-                    .rounded(px(5.))
+                    .rounded(px(threadterm_mac::radius::ROW))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .invisible()
+                    .group_hover("settled-row", |s| s.visible())
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |s| threadterm_mac::focus_ring(s.visible(), p.into()).bg(p.raised))
                     .hover(move |s| s.bg(p.fill_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.unsettle(&restore, cx);
+                        this.restore_shelf_row(&restore, cx);
                     }))
-                    .child(icon("undo-2", 12., p.muted)),
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if activation_key(event) {
+                            cx.stop_propagation();
+                            this.restore_shelf_row(&restore_id, cx);
+                        }
+                    }))
+                    .child(icon("undo-2", 14., p.muted)),
             )
             .into_any_element()
     }
@@ -594,30 +752,20 @@ impl Shell {
                         .is_none_or(|id| s.project_id.as_ref() == Some(id))
             })
             .collect();
-        let ids: HashSet<&str> = settled.iter().map(|s| s.id.as_str()).collect();
-        let mut out: Vec<Session> = settled
-            .into_iter()
-            .filter(|s| {
-                s.delegation
-                    .as_ref()
-                    .is_none_or(|d| !ids.contains(d.parent_session_id.as_str()))
-            })
-            .cloned()
-            .collect();
-        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
-        out
+        settled_roots(settled.into_iter())
     }
 
-    /// Archive the session and its delegated group without touching their processes.
-    /// A running process stays available after its catalogue row moves to 已归档.
     pub(crate) fn settle(&mut self, id: &str, cx: &mut Context<Self>) {
-        // ux2-d
-        self.archive(group(id, &self.sessions), None, None, cx);
+        let members = group(id, &self.sessions);
+        if let Some(reason) = blocked_reason(&members, self.zh) {
+            self.show_issue(reason, cx);
+        } else {
+            self.start_settle(vec![id.to_owned()], None, cx);
+        }
     }
 
-    /// Runs after each store sync of the main window: brings back archived sessions that started working again, and
-    /// archives sessions quiet for the configured days (see [`Upkeep`]).
-    pub(super) fn archive_upkeep(&mut self, cx: &mut Context<Self>) {
+    /// Brings back sessions that start working and settles quiet sessions.
+    pub(super) fn settle_upkeep(&mut self, cx: &mut Context<Self>) {
         if self.fixture || self.options.detached {
             return;
         }
@@ -647,21 +795,16 @@ impl Shell {
             }
         }
         self.upkeep.working = Some(now_working);
-        let days = store
-            .settings
-            .extra
-            .get("sessions.autoSettleDays")
-            .and_then(Value::as_i64)
-            .filter(|days| [0, 3, 7, 14, 30].contains(days))
-            .unwrap_or(7);
+        let days = auto_settle_days(store.settings.extra.get(AUTO_SETTLE_KEY));
         let due = self.upkeep.last_sweep.is_none_or(|at| at.elapsed() >= SWEEP_EVERY);
         let roots = if due {
             self.upkeep.last_sweep = Some(std::time::Instant::now());
             let restored_at = &self.upkeep.restored_at;
-            auto_archive_roots(
+            auto_settle_roots(
                 &self.sessions,
                 |s| store.page_visibility(s) == "active",
                 |id| restored_at.get(id).copied(),
+                |s| super::menus::release_blocked(s, &store.providers, self.zh).is_none(),
                 SystemTime::now(),
                 days,
             )
@@ -671,150 +814,86 @@ impl Shell {
         for root in woke {
             self.unsettle(&root, cx);
         }
-        if !roots.is_empty() {
-            let mut seen = HashSet::new();
-            let members: Vec<Session> = roots
-                .iter()
-                .flat_map(|root| group(root, &self.sessions))
-                .filter(|s| seen.insert(s.id.clone()))
-                .collect();
-            self.archive(members, None, Some((roots.len(), days)), cx);
-        }
+        self.start_settle(roots, Some(days), cx);
     }
 
-    pub(super) fn archive_after_stopping(
-        &mut self,
-        root: &str,
-        confirmed: &[String],
-        stopped_any: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let members = confirmed
-            .iter()
-            .filter_map(|id| self.sessions.iter().find(|s| &s.id == id).cloned())
-            .collect::<Vec<_>>();
-        if members.first().is_some_and(|s| s.id == root) {
-            self.archive(members, Some(stopped_any), None, cx);
-        }
-    }
-
-    /// `automatic`: the number of roots and the quiet days, when the sweep archives them (one notice for all).
-    fn archive(
-        &mut self,
-        members: Vec<Session>,
-        stop_confirmation: Option<bool>,
-        automatic: Option<(usize, i64)>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(root) = members.first().cloned() else {
-            return;
-        };
-        let has_live_process = members.iter().any(super::menus::live);
-        let members: Vec<(String, bool)> = members
-            .iter()
-            .map(|session| (session.id.clone(), session.archived))
-            .collect();
+    fn start_settle(&mut self, roots: Vec<String>, auto_days: Option<i64>, cx: &mut Context<Self>) {
+        let roots = roots.into_iter().filter(|root| {
+            self.upkeep.settling.insert(root_of(root, &self.sessions))
+        }).collect::<Vec<_>>();
+        let Some(first) = roots.first() else { return };
+        let title = self.sessions.iter().find(|session| &session.id == first)
+            .map(|session| session.title.clone()).unwrap_or_default();
+        let locks = roots.iter().map(|root| root_of(root, &self.sessions)).collect::<Vec<_>>();
         let store = self.store.clone();
         let zh = self.zh;
-        let list = store.read(cx).request("catalog.visibility.list", json!({}));
-        cx.spawn(async move |this, cx| {
-            let rows = match list.await {
-                Ok(value) if value.is_array() => value.as_array().unwrap().clone(),
-                result => {
-                    let message = result
-                        .err()
-                        .map(|e| e.message)
-                        .unwrap_or_else(|| "Invalid catalogue response".into());
-                    let _ = this.update(cx, |shell, cx| shell.show_issue(message, cx));
-                    return;
-                }
-            };
-            let mut archived = Vec::new();
-            let mut failures = Vec::new();
-            for (id, legacy_archived) in members {
-                match Store::archive_catalogue_member(
-                    &store,
-                    &id,
-                    legacy_archived,
-                    &rows,
-                    stop_confirmation.is_none(),
-                    cx,
-                )
-                .await
-                {
-                    Ok(true) => archived.push(id),
-                    Ok(false) => {}
-                    Err(reason) => failures.push(reason),
+        cx.spawn(async move |shell, cx| {
+            let mut changed = Vec::new();
+            let mut count = 0;
+            let mut issue = None;
+            for root in roots {
+                match settle_group(&store, &root, auto_days.is_some(), zh, cx).await {
+                    Ok((ids, failure)) => {
+                        if !ids.is_empty() {
+                            count += 1;
+                            changed.extend(ids);
+                        }
+                        if let Some(failure) = failure {
+                            issue = Some(failure);
+                        }
+                    }
+                    Err(reason) if auto_days.is_none() => issue = Some(reason),
+                    Err(_) => {}
                 }
             }
             store.update(cx, |store, cx| store.reload_soon(cx));
-            let _ = this.update(cx, |this, cx| {
-                if !archived.is_empty() {
-                    let text = if let Some((roots, days)) = automatic {
-                        if zh {
-                            format!("已自动归档 {roots} 个 {days} 天没动静的会话")
-                        } else {
-                            format!("Archived {roots} sessions quiet for {days} days")
-                        }
-                    } else if zh {
-                        if stop_confirmation == Some(true) {
-                            format!("已停止进程并归档「{}」", root.title)
-                        } else if has_live_process && stop_confirmation.is_none() {
-                            format!("已归档「{}」· 进程仍在运行", root.title)
-                        } else {
-                            format!("已归档「{}」", root.title)
-                        }
-                    } else if stop_confirmation == Some(true) {
-                        format!("Stopped processes and archived “{}”", root.title)
-                    } else if has_live_process && stop_confirmation.is_none() {
-                        format!("Archived “{}” · process is still running", root.title)
-                    } else {
-                        format!("Archived “{}”", root.title)
-                    };
-                    this.settle_notice = Some((archived, text));
-                    this.settle_notice_task = Some(cx.spawn(async move |this, cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                for root in locks {
+                    shell.upkeep.settling.remove(&root);
+                }
+                if !changed.is_empty() {
+                    let text = settled_notice(&title, auto_days.map(|days| (count, days)), zh);
+                    shell.settle_notice = Some((changed, text));
+                    shell.settle_notice_task = Some(cx.spawn(async move |shell, cx| {
                         cx.background_executor().timer(Duration::from_secs(6)).await;
-                        let _ = this.update(cx, |this, cx| {
-                            this.settle_notice = None;
+                        let _ = shell.update(cx, |shell, cx| {
+                            shell.settle_notice = None;
                             cx.notify();
                         });
                     }));
                 }
-                if !failures.is_empty() {
-                    let message = if zh {
-                        "部分会话未能归档，未归档的会话仍保留在列表中。"
-                    } else {
-                        "Some sessions could not be archived and remain in the list."
-                    };
-                    this.show_issue(message.to_owned(), cx);
+                if let Some(issue) = issue {
+                    shell.show_issue(issue, cx);
                 }
                 cx.notify();
             });
-        })
-        .detach();
-        cx.notify();
+        }).detach();
     }
 
-    /// Restore an archived group to the tree without changing its processes.
     pub(crate) fn unsettle(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(room_id) = id.strip_prefix("group:") {
-            self.settle_notice = None;
-            self.restore_room(room_id.to_owned(), cx);
-            return;
+        let ids = group(id, &self.sessions).into_iter().map(|session| session.id).collect();
+        self.unsettle_members(ids, cx);
+    }
+
+    fn undo_settle(&mut self, cx: &mut Context<Self>) {
+        if let Some((ids, _)) = self.settle_notice.take() {
+            if let [id] = ids.as_slice() && let Some(room) = id.strip_prefix("group:") {
+                self.restore_room(room.to_owned(), cx);
+            } else {
+                self.unsettle_members(ids, cx);
+            }
         }
-        let ids = self
-            .settle_notice
-            .as_ref()
-            .filter(|(ids, _)| ids.iter().any(|saved| saved == id))
-            .map(|(ids, _)| ids.clone())
-            .unwrap_or_else(|| {
-                group(id, &self.sessions)
-                    .into_iter()
-                    .map(|session| session.id)
-                    .collect()
-            });
-        self.settle_notice = None;
-        // Automatic archiving counts these as quiet from now at the earliest.
+    }
+
+    fn restore_shelf_row(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(room) = id.strip_prefix("group:") {
+            self.restore_room(room.to_owned(), cx);
+        } else {
+            self.unsettle(id, cx);
+        }
+    }
+
+    fn unsettle_members(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
         let now = SystemTime::now();
         let unix = now.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
         for id in &ids {
@@ -843,47 +922,65 @@ impl Shell {
         cx.notify();
     }
 
-    pub(crate) fn open_archive_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_settings(window, cx);
-        self.show_sidebar_by_user();
-        self.settled_open = true;
+
+    fn toggle_settled(&mut self, cx: &mut Context<Self>) {
+        self.settled_open = !self.settled_open;
         self.settled_shown = PAGE;
+        if self.settled_open {
+            self.catalogue_state.tree_scroll.scroll_to_bottom();
+        }
         self.persist_settled_shelf();
-        self.catalogue_state.tree_scroll.scroll_to_bottom();
-        self.catalogue_state.tree_focus.focus(window, cx);
         cx.notify();
     }
 
-    /// The 已归档 shelf at the bottom of the sidebar, and the 撤销 notice after archiving.
-    pub(super) fn render_settled(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_settled(&self, sidebar_height: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
-        let rows = ordered_shelf_rows(self.settled(cx), self.archived_rooms());
+        let rows = ordered_shelf_rows(self.settled(cx), Vec::new());
+        let rooms = ordered_shelf_rows(Vec::new(), self.archived_rooms());
         let total = rows.len();
         let more = total.saturating_sub(self.settled_shown);
         let open = self.settled_open;
         let shown = self.settled_shown;
+        let max_height = (sidebar_height * 0.5).min(px(420.));
+        let days = auto_settle_days(self.store.read(cx).settings.extra.get(AUTO_SETTLE_KEY));
+        let tip = match (days, zh) {
+            (0, true) => "自动收尾已关闭（在 ⋯ 菜单里修改）".into(),
+            (0, false) => "Automatic settling is off (change it in the ⋯ menu)".into(),
+            (_, true) => format!("{days} 天没动静的会话会自动收尾（在 ⋯ 菜单里修改）"),
+            (_, false) => format!("Sessions quiet for {days} days settle automatically (change it in the ⋯ menu)"),
+        };
         div()
+            .mt_auto()
             .flex_none()
             .flex()
             .flex_col()
-            .when(total > 0 || open, |this| {
-                this.child(
+            .when(!rooms.is_empty(), |this| {
+                this.child(threadterm_mac::separator(p.into()).mx(px(10.)).my(px(6.)))
+                    .child(div().px(px(18.)).py(px(4.)).text_size(px(12.)).text_color(p.muted)
+                        .child(if zh { "已归档群聊" } else { "Archived group chats" }))
+                    .child(div().id("archived-rooms-list").max_h(max_height).overflow_y_scroll()
+                        .children(rooms.iter().map(|row| self.render_shelf_row(row, zh, p, cx))))
+            })
+            .when(total > 0, |this| {
+                this.child(threadterm_mac::separator(p.into()).mx(px(10.)).my(px(6.)))
+                    .child(
                     div()
                         .id("settled-head")
                         .accessibility_id("settled-head")
                         .role(Role::Button)
                         .aria_label(if zh {
-                            "已归档的会话"
+                            "已收尾"
                         } else {
-                            "Archived sessions"
+                            "Settled"
                         })
                         .aria_expanded(open)
+                        .tooltip(move |window, cx| crate::tooltip(tip.clone(), window, cx))
                         .h(px(28.))
                         .ml(px(10.))
                         .mr(px(22.))
                         .px(px(8.))
-                        .rounded(px(6.))
+                        .rounded(px(threadterm_mac::radius::ROW))
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -895,27 +992,17 @@ impl Shell {
                         .focusable()
                         .tab_stop(true)
                         .focus_visible(move |s| s.border_2().border_color(p.primary))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settled_open = !this.settled_open;
-                            this.settled_shown = PAGE;
-                            if this.settled_open {
-                                this.catalogue_state.tree_scroll.scroll_to_bottom();
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_settled(cx)))
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            if activation_key(event) {
+                                cx.stop_propagation();
+                                this.toggle_settled(cx);
                             }
-                            this.persist_settled_shelf();
-                            cx.notify();
                         }))
-                        .child(icon(
-                            if open {
-                                "chevron-down"
-                            } else {
-                                "chevron-right"
-                            },
-                            12.,
-                            p.faint,
-                        ))
-                        .child(if zh { "已归档" } else { "Archived" })
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(if zh { "已收尾" } else { "Settled" }))
                         .child(
                             div()
+                                .font_features(TABULAR.clone())
                                 .text_color(p.faint)
                                 .child(SharedString::from(total.to_string())),
                         ),
@@ -924,15 +1011,11 @@ impl Shell {
                     this.child(
                         div()
                             .id("settled-list")
-                            .max_h(px(308.))
+                            .accessibility_id("settled-list")
+                            .max_h(max_height)
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .when(total == 0, |list| {
-                                list.child(div().ml(px(22.)).text_color(p.muted).child(
-                                    if zh { "没有已归档的会话" } else { "No archived sessions" },
-                                ))
-                            })
                             .children(
                                 rows.iter()
                                     .take(shown)
@@ -954,7 +1037,7 @@ impl Shell {
                                         .ml(px(10.))
                                         .mr(px(22.))
                                         .pl(px(36.))
-                                        .rounded(px(6.))
+                                        .rounded(px(threadterm_mac::radius::ROW))
                                         .flex()
                                         .items_center()
                                         .gap(px(6.))
@@ -972,7 +1055,13 @@ impl Shell {
                                             this.settled_shown += PAGE;
                                             cx.notify();
                                         }))
-                                        .child(icon("chevron-down", 12., p.faint))
+                                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                            if activation_key(event) {
+                                                cx.stop_propagation();
+                                                this.settled_shown += PAGE;
+                                                cx.notify();
+                                            }
+                                        }))
                                         .child(SharedString::from(if zh {
                                             format!("再显示 {next} 个")
                                         } else {
@@ -986,18 +1075,18 @@ impl Shell {
             .into_any_element()
     }
 
-    pub(super) fn archive_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_settle_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let (ids, text) = self.settle_notice.as_ref()?;
-        let first = ids.first()?.clone();
+        let room_archive = ids.first().is_some_and(|id| id.starts_with("group:"));
         let p = self.p;
         Some(
             super::corner_notice(p)
-                .id("archive-notice")
-                .accessibility_id("archive-notice")
+                .id(if room_archive { "archive-notice" } else { "settle-notice" })
+                .accessibility_id(if room_archive { "archive-notice" } else { "settle-notice" })
                 .role(Role::Status)
                 .absolute()
-                .left(px(18.))
-                .bottom(px(50.))
+                .left(px(18. + if room_archive { 0. } else { self.catalog_sidebar_width() }))
+                .bottom(px(if room_archive { 50. } else { 114. }))
                 .max_w(px(540.))
                 .px(px(12.))
                 .py(px(7.))
@@ -1011,16 +1100,32 @@ impl Shell {
                 .child(
                     threadterm_mac::button("settle-undo", if self.zh { "撤销" } else { "Undo" },
                         p.into(), threadterm_mac::ButtonKind::Ghost).accessibility_id("settle-undo")
-                        .on_click(cx.listener(move |shell, _, _, cx| shell.unsettle(&first, cx))),
+                        .on_click(cx.listener(|shell, _, _, cx| shell.undo_settle(cx))),
                 )
                 .into_any_element(),
         )
     }
 }
 
+fn activation_key(event: &KeyDownEvent) -> bool {
+    matches!(event.keystroke.key.as_str(), "enter" | "space")
+}
+
+fn settled_roots<'a>(sessions: impl Iterator<Item = &'a Session>) -> Vec<Session> {
+    let sessions = sessions.collect::<Vec<_>>();
+    let ids = sessions.iter().map(|session| session.id.as_str()).collect::<HashSet<_>>();
+    let mut roots = sessions.iter().copied().filter(|session| session.delegation.as_ref()
+        .is_none_or(|child| !ids.contains(child.parent_session_id.as_str())))
+        .cloned().collect::<Vec<_>>();
+    roots.sort_by(|left, right| crate::island::parse_utc(&right.updated_at)
+        .cmp(&crate::island::parse_utc(&left.updated_at)).then(left.id.cmp(&right.id)));
+    roots
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ArchivedRoom, ShelfRow, auto_archive_roots, group, ordered_shelf_rows, root_of, working};
+    use super::{ArchivedRoom, ShelfRow, auto_settle_roots, auto_settle_days, auto_settle_patch, blocked_reason,
+        group, ordered_shelf_rows, root_of, settled_roots, settled_notice, working};
     use threadterm_client::protocol::Session;
 
     fn session(id: &str, extra: serde_json::Value) -> Session {
@@ -1039,11 +1144,11 @@ mod tests {
     }
 
     #[test]
-    fn automatic_archiving_takes_quiet_roots_only() {
+    fn automatic_settle_takes_quiet_roots_only() {
         let now = crate::island::parse_utc("2026-12-20T12:00:00.000Z").unwrap();
         let old = "2026-12-01T00:00:00.000Z";
         let sessions = vec![
-            quiet("quiet", old, serde_json::json!({})),
+            quiet("quiet", old, serde_json::json!({"nativeId": "quiet-live"})),
             quiet("recent", "2026-12-18T00:00:00.000Z", serde_json::json!({})),
             quiet("pinned", old, serde_json::json!({"pinned": true})),
             quiet("followed", old, serde_json::json!({"followed": true})),
@@ -1051,24 +1156,30 @@ mod tests {
             quiet("running", old, serde_json::json!({"status": "running"})),
             quiet("asks", old, serde_json::json!({"activity": {"state": "awaiting_input"}})),
             quiet("shell", old, serde_json::json!({"mode": "terminal", "status": "running"})),
+            quiet("unresumable-chat", old, serde_json::json!({})),
             quiet("ended-shell", old, serde_json::json!({"mode": "terminal", "status": "exited"})),
             session("no-project", serde_json::json!({"updatedAt": old})),
             quiet("hidden", old, serde_json::json!({})),
             quiet("parent", old, serde_json::json!({})),
             quiet("busy-child", old, serde_json::json!({
                 "delegation": {"id": "d", "parentSessionId": "parent", "state": "running"}})),
-            quiet("calm-parent", old, serde_json::json!({})),
+            quiet("calm-parent", old, serde_json::json!({"nativeId": "calm-live"})),
             quiet("calm-child", old, serde_json::json!({
+                "status": "exited",
                 "delegation": {"id": "e", "parentSessionId": "calm-parent", "state": "completed"}})),
+            quiet("parent-of-shell", old, serde_json::json!({"status": "exited"})),
+            quiet("child-shell", old, serde_json::json!({"mode": "terminal", "status": "running",
+                "delegation": {"id": "f", "parentSessionId": "parent-of-shell", "state": "completed"}})),
         ];
         let shown = |s: &Session| s.id != "hidden";
+        let can_release = |s: &Session| super::super::menus::release_blocked(s, &[], false).is_none();
         let never = |_: &str| None;
-        let roots = auto_archive_roots(&sessions, shown, never, now, 7);
+        let roots = auto_settle_roots(&sessions, shown, never, can_release, now, 7);
         assert_eq!(roots, ["quiet", "ended-shell", "calm-parent"]);
         // 14 days: the session quiet for 19 days still goes, 0 turns it off.
-        assert_eq!(auto_archive_roots(&sessions, shown, never, now, 14), ["quiet", "ended-shell", "calm-parent"]);
-        assert_eq!(auto_archive_roots(&sessions, shown, never, now, 30), Vec::<String>::new());
-        assert!(auto_archive_roots(&sessions, shown, never, now, 0).is_empty());
+        assert_eq!(auto_settle_roots(&sessions, shown, never, can_release, now, 14), ["quiet", "ended-shell", "calm-parent"]);
+        assert_eq!(auto_settle_roots(&sessions, shown, never, can_release, now, 30), Vec::<String>::new());
+        assert!(auto_settle_roots(&sessions, shown, never, can_release, now, 0).is_empty());
         // Brought back from 已归档 two days ago: quiet only since then, so it stays; a restore before the activity
         // changes nothing.
         let two_days_ago = crate::island::parse_utc("2026-12-18T12:00:00.000Z");
@@ -1078,7 +1189,7 @@ mod tests {
             "ended-shell" => long_ago,
             _ => None,
         };
-        assert_eq!(auto_archive_roots(&sessions, shown, restored, now, 7), ["ended-shell", "calm-parent"]);
+        assert_eq!(auto_settle_roots(&sessions, shown, restored, can_release, now, 7), ["ended-shell", "calm-parent"]);
         // A delegate archives and comes back with its root.
         assert_eq!(root_of("calm-child", &sessions), "calm-parent");
         assert_eq!(root_of("quiet", &sessions), "quiet");
@@ -1169,5 +1280,46 @@ mod tests {
             ]
         );
         assert_eq!(ordered.into_iter().take(2).count(), 2);
+    }
+
+    #[test]
+    fn blocked_reason_names_working_members_and_ignores_read_only_history() {
+        let sessions = [session("ready", serde_json::json!({})),
+            session("waiting", serde_json::json!({"status": "waiting"})),
+            session("history", serde_json::json!({"status": "running", "readOnly": true}))];
+        assert_eq!(blocked_reason(&sessions, true).as_deref(), Some("waiting 正在工作或在等待处理，完成后再收尾。"));
+        assert_eq!(blocked_reason(&sessions, false).as_deref(), Some("waiting is working or waiting for an answer. Settle once done."));
+        assert!(blocked_reason(&sessions[..1], false).is_none());
+    }
+
+    #[test]
+    fn shelf_roots_are_recent_first_and_only_hide_children_of_visible_parents() {
+        let parent = session("parent", serde_json::json!({"updatedAt":"2026-12-01T12:00:00Z"}));
+        let child = session("child", serde_json::json!({"updatedAt":"2026-12-01T14:00:00Z",
+            "delegation": {"id": "d", "parentSessionId": "parent", "state": "completed"}}));
+        let newest = session("newest", serde_json::json!({"updatedAt":"2026-12-01T13:00:00Z"}));
+        assert_eq!(settled_roots([&parent, &child, &newest].into_iter()).into_iter()
+            .map(|session| session.id).collect::<Vec<_>>(), ["newest", "parent"]);
+        assert_eq!(settled_roots([&child, &newest].into_iter()).into_iter()
+            .map(|session| session.id).collect::<Vec<_>>(), ["child", "newest"]);
+    }
+
+    #[test]
+    fn settle_choice_patch_uses_the_same_values_as_the_reader() {
+        use super::{AUTO_SETTLE_CHOICES, AUTO_SETTLE_KEY};
+        for days in AUTO_SETTLE_CHOICES {
+            let patch = auto_settle_patch(days).unwrap();
+            assert_eq!(patch, serde_json::json!({"sessions.autoSettleDays": days}));
+            assert_eq!(auto_settle_days(patch.get(AUTO_SETTLE_KEY)), days);
+        }
+        assert!(auto_settle_patch(4).is_none());
+        assert_eq!(auto_settle_days(None), 7);
+    }
+
+    #[test]
+    fn notices_explain_manual_and_automatic_settling() {
+        assert_eq!(settled_notice("计划", None, true), "已收尾「计划」");
+        assert_eq!(settled_notice("", Some((12, 3)), true), "已自动收尾 12 个 3 天没动静的会话");
+        assert_eq!(settled_notice("Plan", None, false), "Settled “Plan”");
     }
 }

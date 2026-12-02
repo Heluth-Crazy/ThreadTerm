@@ -1407,17 +1407,17 @@ impl TerminalsPage {
                 }),
             );
         }
-        let (archive_page, archive_session) = (page.clone(), session.clone());
+        let (settle_page, settle_session) = (page.clone(), session.clone());
         let archived = self.store.read(cx).page_visibility(session) == "archived";
         menu = menu.child(
             menu_row(
-                "terminal-archive".into(),
+                "terminal-settle".into(),
                 if archived {
-                    if zh { "取消归档" } else { "Unarchive" }
+                    if zh { "回到列表" } else { "Back to the list" }
                 } else if zh {
-                    "归档"
+                    "收尾"
                 } else {
-                    "Archive"
+                    "Settle"
                 },
                 false,
                 p,
@@ -1425,13 +1425,13 @@ impl TerminalsPage {
             .when(busy, |row| row.opacity(0.4))
             .on_click(move |_, _, cx| {
                 if !busy {
-                    let _ = archive_page.update(cx, |page, cx| {
-                        if page.card_menu.as_deref() != Some(&archive_session.id) {
+                    let _ = settle_page.update(cx, |page, cx| {
+                        if page.card_menu.as_deref() != Some(&settle_session.id) {
                             return;
                         }
                         page.card_menu = None;
                         let shell = page.shell.clone();
-                        let id = archive_session.id.clone();
+                        let id = settle_session.id.clone();
                         let _ = shell.update(cx, |shell, cx| {
                             if archived {
                                 shell.unsettle(&id, cx); // ux2-d

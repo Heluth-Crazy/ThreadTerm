@@ -625,13 +625,13 @@ const FIELDS: &[SettingFieldDef] = &[
     },
     SettingFieldDef {
         tab: "usage",
-        target: "settings-auto-archive",
+        target: "settings-auto-settle",
         agent: None,
-        cn: "自动归档",
-        en: "Automatic archiving",
-        description_cn: "设置完成会话自动归档的等待时间",
-        description_en: "Set how long completed sessions wait before archiving",
-        aliases: "收尾 归档 archive 自动归档",
+        cn: "自动收尾",
+        en: "Settle automatically",
+        description_cn: "设置会话没动静多久后自动收尾",
+        description_en: "Set how long quiet sessions wait before settling",
+        aliases: "收尾 已收尾 已归档 归档 archive archived settled settle 自动归档",
     },
     SettingFieldDef {
         tab: "usage",
@@ -720,7 +720,6 @@ const FIELDS: &[SettingFieldDef] = &[
     indexed_field("worktrees", "worktree-prefix", "分支名前缀", "Branch name prefix", "工作树 分支命名 worktree branch naming prefix"),
     indexed_field("worktrees", "worktree-start", "默认起点", "Default start point", "工作树 远端跟踪分支 worktree remote tracking base branch"),
     indexed_field("worktrees", "worktree-save", "保存工作树偏好", "Save worktree preferences", "保存工作树设置 save worktree settings"),
-    indexed_field("usage", "settings-archive-shelf", "已归档", "Archived", "已归档的会话 已归档列表 archived sessions archive shelf"),
 ];
 
 fn dynamic_agent_fields(agents: &Value) -> Vec<SettingField> {
@@ -1306,44 +1305,25 @@ impl Dialog {
             cx,
         );
     }
-    fn archive_preferences(&mut self, zh: bool, cx: &mut Context<Self>) -> Div {
-        let current = self
-            .store
-            .read(cx)
-            .settings
-            .extra
-            .get("sessions.autoSettleDays")
-            .and_then(Value::as_i64)
-            .filter(|days| [0, 3, 7, 14, 30].contains(days))
-            .unwrap_or(7);
-        let archive_focus = self.popup_trigger_focus("settings-archive-shelf", cx);
-        let archived = self.indexed_card("settings-archive-shelf",
-            row().child(labels(
-                tr(zh, "已归档", "Archived"),
-                tr(zh, "查看或恢复已归档的会话。", "View or restore archived sessions."),
-                self.p,
-            )).child(button("settings-archive-shelf", tr(zh, "打开", "Open"), self.p)
-                .track_focus(&archive_focus)
-                .on_click(cx.listener(|settings, _, window, cx| {
-                    let _ = settings.shell.update(cx, |shell, cx| shell.open_archive_from_settings(window, cx));
-                }))),
-        );
-        let card = card(self.p)
-            .child(archived)
-            .child(divider(self.p))
-            .child(row().child(labels(
-                tr(zh, "自动归档", "Automatic archiving"),
-                tr(zh, "会话完成后经过指定天数归档。选择“从不”可关闭。", "Archive completed sessions after the selected number of days. Choose Never to turn it off."),
-                self.p,
-            )).child(self.select(
-                "auto-archive-days",
-                [(0, "从不", "Never"), (3, "3 天", "3 days"), (7, "7 天", "7 days"), (14, "14 天", "14 days"), (30, "30 天", "30 days")]
-                    .into_iter().map(|(days, cn, en)| (days.to_string(), tr(zh, cn, en).into())).collect(),
-                &current.to_string(),
-                |s, value, _, cx| if let Ok(days) = value.parse::<i64>() { s.patch(json!({"sessions.autoSettleDays":days}), cx) },
-                cx,
-            )));
-        self.indexed_card("settings-auto-archive", card)
+    fn settle_preferences(&mut self, zh: bool, cx: &mut Context<Self>) -> Div {
+        use crate::shell::settle::{AUTO_SETTLE_CHOICES, AUTO_SETTLE_KEY, auto_settle_days, auto_settle_patch, quiet_days_label};
+        let current = auto_settle_days(self.store.read(cx).settings.extra.get(AUTO_SETTLE_KEY));
+        let card = card(self.p).child(row().child(labels(
+            tr(zh, "自动收尾", "Settle automatically"),
+            tr(zh, "停止没动静的会话，移到侧栏「已收尾」。", "Stop quiet sessions and move them to Settled in the sidebar."),
+            self.p,
+        )).child(self.select(
+            "auto-settle-days",
+            AUTO_SETTLE_CHOICES.into_iter().map(|days| (days.to_string(), quiet_days_label(days, zh))).collect(),
+            &current.to_string(),
+            |settings, value, _, cx| {
+                if let Some(patch) = value.parse().ok().and_then(auto_settle_patch) {
+                    settings.patch(patch, cx);
+                }
+            },
+            cx,
+        )));
+        self.indexed_card("settings-auto-settle", card)
     }
     fn resource(&self, key: &str) -> &Value {
         self.resources.get(key).unwrap_or(&Value::Null)
@@ -1656,7 +1636,7 @@ impl Render for Dialog {
                                     .child(icon("arrow-up-right", 15., p.muted)),
                             ),
                     )
-                    .child(self.archive_preferences(zh, cx))
+                    .child(self.settle_preferences(zh, cx))
                     .child(self.data(zh, w, cx))
             }
             _ => self.appearance(zh, w, cx),
@@ -2263,7 +2243,7 @@ mod tests {
         );
         assert_eq!(
             matching_fields("收尾", &agents, false, true)[0].target,
-            "settings-auto-archive"
+            "settings-auto-settle"
         );
     }
     #[test]
@@ -2289,7 +2269,10 @@ mod tests {
             ("remote tracking base", "worktrees", "worktree-start"),
             ("OpenConsole", "terminal", "conpty-host"),
             ("AI 补全兼容性", "terminal", "completion-hints"),
-            ("已归档", "usage", "settings-archive-shelf"),
+            ("已归档", "usage", "settings-auto-settle"),
+            ("已收尾", "usage", "settings-auto-settle"),
+            ("archive", "usage", "settings-auto-settle"),
+            ("settle", "usage", "settings-auto-settle"),
             ("supervision observation range", "background", "supervision-minutes"),
         ] {
             assert!(matching_fields(query, &json!([]), false, true)

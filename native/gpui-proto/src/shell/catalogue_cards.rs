@@ -289,9 +289,9 @@ impl Shell {
                 }
             } else if self.catalogue_archived_count(cx) > 0 {
                 if zh {
-                    "会话都已归档"
+                    "会话都已收尾"
                 } else {
-                    "All sessions are archived"
+                    "All sessions are settled"
                 }
             } else {
                 if zh {
@@ -1121,6 +1121,8 @@ impl Shell {
                 .child(crate::icon(glyph, 14., p.muted))
         };
         let archive = id.to_owned();
+        let can_settle = room || self.sessions.iter().find(|session| session.id == id)
+            .is_some_and(|session| !super::settle::working(session));
         let more = id.to_owned();
         let menu_open = if room {
             self.catalogue_state
@@ -1156,11 +1158,16 @@ impl Shell {
                     .when(!focused, |s| {
                         s.invisible().group_hover("session-card", |s| s.visible())
                     })
-                    .child(
+                    .when(can_settle, |controls| controls.child(
                         button(
-                            "archive",
-                            if self.zh { "归档" } else { "Archive" },
-                            "archive",
+                            if room { "archive" } else { "settle" },
+                            match (room, self.zh) {
+                                (true, true) => "归档",
+                                (true, false) => "Archive",
+                                (false, true) => "收尾",
+                                (false, false) => "Settle",
+                            },
+                            if room { "archive" } else { "check" },
                         )
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             cx.stop_propagation();
@@ -1170,7 +1177,7 @@ impl Shell {
                                 shell.settle(&archive, cx);
                             }
                         })),
-                    )
+                    ))
                     .child(
                         menu_trigger
                             .track(mac::menu_trigger(
