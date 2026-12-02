@@ -245,6 +245,7 @@ pub struct TerminalView {
     action: FooterAction,
     rerunning: bool,
     rerun_error: Option<String>,
+    rerun_details_open: bool,
     retry_operation_id: Option<String>,
     context_menu: Option<Point<Pixels>>,
     _typography_subscription: Subscription,
@@ -344,6 +345,7 @@ impl TerminalView {
             action: FooterAction::None,
             rerunning: false,
             rerun_error: None,
+            rerun_details_open: false,
             retry_operation_id: None,
             context_menu: None,
             _typography_subscription: typography_subscription,
@@ -423,6 +425,7 @@ impl TerminalView {
         }
         self.rerunning = true;
         self.rerun_error = None;
+        self.rerun_details_open = false;
         let client = self.client.clone();
         let session_id = self.session_id.clone();
         let action = self.action;
@@ -801,7 +804,9 @@ impl Render for TerminalView {
             } else {
                 "Session ended"
             };
-            let detail = self.rerun_error.as_deref().unwrap_or(if self.read_only {
+            let detail = if self.rerun_error.is_some() {
+                if self.zh { "无法继续此会话。" } else { "Could not continue this session." }
+            } else if self.read_only {
                 if self.zh {
                     "这是保存的终端输出，无法继续输入。"
                 } else {
@@ -811,7 +816,7 @@ impl Render for TerminalView {
                 "正在显示保存的输出。"
             } else {
                 "Showing saved output."
-            });
+            };
             let action = if self.rerunning {
                 if self.zh {
                     if self.action == FooterAction::Resume {
@@ -852,7 +857,6 @@ impl Render for TerminalView {
                     // content and 10px right so the action lands at x=1345.
                     .pl(px(16.))
                     .pr(px(10.))
-                    .py(px(6.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -861,35 +865,51 @@ impl Render for TerminalView {
                     .bg(rgb(chrome.footer))
                     .text_size(px(12.))
                     .when(
-                        !(self.released && self.action == FooterAction::Resume),
+                        self.rerun_error.is_some() || !(self.released && self.action == FooterAction::Resume),
                         |this| {
                             this.child(
                                 div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(chrome.text))
-                                    .child(title),
-                            )
-                            .child(
-                                div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_color(rgb(chrome.muted))
-                                    .child(detail.to_owned()),
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_x(px(8.))
+                                    .line_height(px(16.))
+                                    .child(div().max_w_full().truncate().font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(chrome.text)).child(title))
+                                    .child(div().id("terminal-ended-detail").truncate()
+                                        .flex_1().flex_basis(px(160.)).min_w_0()
+                                        .accessibility_id("terminal-ended-detail")
+                                        .role(Role::Label)
+                                        .aria_label(detail)
+                                        .text_color(rgb(chrome.muted))
+                                        .tooltip(move |_, cx| mac::tip(detail, tokens, cx))
+                                        .child(detail)),
                             )
                         },
                     )
                     .when(
-                        self.released && self.action == FooterAction::Resume,
+                        self.rerun_error.is_none() && self.released && self.action == FooterAction::Resume,
                         |this| this.child(div().flex_1()),
                     )
                     .when(self.action != FooterAction::None, |this| {
                         this.child(
-                            mac::button("terminal-rerun", action, tokens, mac::ButtonKind::Ghost)
+                            mac::button("terminal-rerun", action, tokens, mac::ButtonKind::Default)
+                                .flex_none()
                                 .disabled(self.rerunning)
                                 .on_click(cx.listener(|view, _, _, cx| view.continue_session(cx))),
                         )
                     }),
-            );
+            )
+            .when_some(self.rerun_error.clone(), |root, error| {
+                root.child(div().flex_none().px(px(16.)).bg(rgb(chrome.footer)).child(
+                    mac::technical_details("terminal-rerun-error", error, self.rerun_details_open,
+                        self.zh, tokens, None, cx, cx.listener(|view, _, _, cx| {
+                            view.rerun_details_open = !view.rerun_details_open;
+                            cx.notify();
+                        })),
+                ))
+            });
         }
         if let Some(position) = self.context_menu {
             let copy = if self.zh { "复制" } else { "Copy" };
