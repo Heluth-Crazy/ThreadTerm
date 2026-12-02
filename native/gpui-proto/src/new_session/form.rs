@@ -31,6 +31,7 @@ pub(super) struct FormState {
     pub(super) awaiting_external_install: bool,
     menu: Option<Menu>,
     active: usize,
+    keyboard_active: bool,
     triggers: HashMap<Menu, FocusHandle>,
     menu_triggers: HashMap<Menu, mac::MenuTrigger>,
     menu_focus: Option<FocusHandle>,
@@ -342,6 +343,7 @@ impl NewSession {
                     _ => return,
                 }
                 if s.form.menu.is_some() {
+                    s.form.keyboard_active = true;
                     s.form.scroll.scroll_to_item(menu_row_index(menu, &choices, s.form.active));
                 }
                 cx.stop_propagation();
@@ -365,28 +367,29 @@ impl NewSession {
             let text = choice.label.clone();
             let suffix = choice.suffix.clone();
             let glyph = (menu == Menu::Agent).then(|| tile(&choice.value, 16., &p));
+            let active = self.form.keyboard_active && i == self.form.active;
             choices_list = choices_list.child(
-                mac::menu_item(
+                mac::menu_choice_row(
                     SharedString::from(id.clone()),
                     text.clone(),
                     p.into(),
-                    i == self.form.active,
+                    selected,
+                    active,
                     false,
                 )
                     .accessibility_id(id)
                     .role(Role::ListBoxOption)
                     .aria_label(text.clone())
-                    .aria_selected(selected)
                     .focusable(false)
-                    .child(mac::check(selected))
                     .when_some(glyph, |el, t| el.child(t))
                     .child(div().flex_1().min_w_0().truncate().child(text))
                     .when_some(suffix, |el, s| {
-                        el.child(mac::shortcut(s, p.into(), i == self.form.active))
+                        el.child(mac::shortcut(s, p.into(), active))
                     })
                     .on_mouse_move(cx.listener(move |s, _, _, cx| {
-                        if s.form.active != i {
+                        if s.form.active != i || s.form.keyboard_active {
                             s.form.active = i;
+                            s.form.keyboard_active = false;
                             cx.notify();
                         }
                     }))
@@ -467,6 +470,7 @@ impl NewSession {
                         .iter()
                         .position(|r| r.selected)
                         .unwrap_or(0);
+                    s.form.keyboard_active = false;
                     s.form.scroll = ScrollHandle::new();
                     s.form.scroll.scroll_to_item(menu_row_index(menu, &s.choices(menu, cx), s.form.active));
                     s.form.model_open = false;

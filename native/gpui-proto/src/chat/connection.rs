@@ -1,11 +1,31 @@
 use super::*;
 
 const DETAILS: &str = "\0connection";
+const CONNECTION_TECHNICAL: &str = "\0connection-technical";
 const RECOVERY_DETAILS: &str = "\0recovery-details";
 const RECOVERY_TECHNICAL: &str = "\0recovery-technical";
 
 fn recovery_details_open(choosing: Option<&str>) -> bool {
     matches!(choosing, Some(RECOVERY_DETAILS | RECOVERY_TECHNICAL))
+}
+
+fn connection_details_open(choosing: Option<&str>) -> bool {
+    matches!(choosing, Some(DETAILS | CONNECTION_TECHNICAL))
+}
+
+fn connection_diagnostics(cwd: Option<&str>, native_id: Option<&str>, zh: bool) -> String {
+    let cwd = cwd.map(|path| path.trim_start_matches(r"\\?\"));
+    let labels = if zh {
+        ["工作目录", "智能体会话"]
+    } else {
+        ["Working directory", "Agent session"]
+    };
+    labels.into_iter().zip([cwd, native_id])
+        .filter_map(|(label, value)| {
+            value.filter(|value| !value.is_empty()).map(|value| format!("{label}: {value}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,6 +298,20 @@ impl ChatView {
         )
     }
 
+    fn escape_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = if self.choosing.as_deref() == Some(CONNECTION_TECHNICAL) {
+            self.choosing = Some(DETAILS.into());
+            "connection-technical-toggle"
+        } else {
+            self.choosing = None;
+            "connection-chip"
+        };
+        self.control_focus(focus, cx).focus(window, cx);
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     pub(super) fn connection_chip(&self, cx: &mut Context<Self>) -> AnyElement {
         let (zh, p) = (self.zh, self.p);
         let (en, cn, color) = match self.connection.as_str() {
@@ -288,7 +322,8 @@ impl ChatView {
             _ => ("Disconnected", "已断开", p.faint),
         };
         let label = if zh { cn } else { en };
-        let open = self.choosing.as_deref() == Some(DETAILS);
+        let open = connection_details_open(self.choosing.as_deref());
+        let technical_open = self.choosing.as_deref() == Some(CONNECTION_TECHNICAL);
         let tip = format!("{} · {label}", if zh { "连接" } else { "Connection" });
         let focus = self.control_focus("connection-chip", cx);
         let trigger_bounds = Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
@@ -298,15 +333,13 @@ impl ChatView {
             .track_focus(&focus)
             .aria_expanded(open)
             .when(open, |s| s.bg(p.fill_selected))
-            .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && s.choosing.as_deref() == Some(DETAILS) {
-                    s.choosing = None;
-                    cx.stop_propagation();
-                    cx.notify();
+            .on_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && connection_details_open(s.choosing.as_deref()) {
+                    s.escape_connection(window, cx);
                 }
             }))
             .on_click(cx.listener(|s, _, window, cx| {
-                s.choosing = if s.choosing.as_deref() == Some(DETAILS) { None } else { Some(DETAILS.into()) };
+                s.choosing = (!connection_details_open(s.choosing.as_deref())).then(|| DETAILS.into());
                 s.control_focus("connection-chip", cx).focus(window, cx);
                 cx.notify()
             }));
@@ -321,6 +354,15 @@ impl ChatView {
             })
             .child(trigger)
             .when(open, |d| {
+                let store = self.store.read(cx);
+                let session = store.session(&self.session_id);
+                let cwd = session.and_then(|session| session.worktree_path.as_deref());
+                let native_id = self.connection_details["nativeId"].as_str()
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| session.and_then(|session| session.native_id.as_deref()));
+                let diagnostics = connection_diagnostics(cwd, native_id, zh);
+                let row = |key| div().flex().gap(px(6.)).items_center()
+                    .child(div().flex_none().text_color(p.muted).child(key));
                 let mut card = mac::popover(p.into())
                     .id("connection-details")
                     .accessibility_id("connection-details")
@@ -329,12 +371,9 @@ impl ChatView {
                     .p(px(12.)).w(px(300.)).gap(px(7.))
                     .text_size(px(12.))
                     .text_color(p.text)
-                    .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
+                    .capture_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
-                            s.choosing = None;
-                            window.focus(&focus, cx);
-                            cx.stop_propagation();
-                            cx.notify();
+                            s.escape_connection(window, cx);
                         }
                     }))
                     .on_mouse_down_out(cx.listener(move |s, event: &MouseDownEvent, _, cx| {
@@ -343,42 +382,37 @@ impl ChatView {
                             cx.notify();
                         }
                     }))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(if zh { "连接" } else { "Connection" }));
-                let session = self.store.read(cx).session(&self.session_id);
-                let mut rows = vec![(if zh { "状态" } else { "State" }, label.to_string(), false)];
-                if let Some(s) = session {
-                    if let Some(cwd) = &s.worktree_path {
-                        rows.push((
-                            if zh { "工作目录" } else { "Working directory" },
-                            cwd.trim_start_matches(r"\\?\").to_owned(),
-                            true,
-                        ));
-                    }
-                    if let Some(id) = self.connection_details["nativeId"].as_str().or(s.native_id.as_deref()) {
-                        rows.push((if zh { "智能体会话" } else { "Agent session" }, id.to_owned(), true));
-                    }
-                    let provider = self.store.read(cx).providers.iter().find(|c| c.id == s.provider);
-                    let name = provider
-                        .map(|c| format!("{} {}", c.name, c.version.as_deref().unwrap_or_default()).trim().to_owned())
-                        .unwrap_or_else(|| crate::tiles::usage_provider_name(&s.provider).to_owned());
-                    rows.push((if zh { "智能体" } else { "Agent" }, name, false));
-                }
-                for (key, value, copy) in rows {
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(if zh { "连接" } else { "Connection" }))
+                    .child(row(if zh { "状态" } else { "State" }).child(label));
+                if let Some(session) = session {
+                    let provider = &session.provider;
+                    let name = store.providers.iter().find(|entry| entry.id == *provider)
+                        .map_or_else(|| crate::tiles::usage_provider_name(provider), |entry| entry.name.as_str());
                     card = card.child(
-                        div()
-                            .flex()
-                            .gap(px(6.))
-                            .items_center()
-                            .child(div().flex_none().text_color(p.muted).child(key))
-                            .child(div().flex_1().min_w_0().truncate().child(value.clone()))
-                            .when(copy, |s| {
-                                s.child(
-                                    mac::button(SharedString::from(format!("copy-{key}")), if zh { "复制" } else { "Copy" }, p.into(), mac::ButtonKind::Ghost)
-                                        .accessibility_label(if zh { format!("复制{key}") } else { format!("Copy {key}") })
-                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(value.clone()))),
-                                )
-                            }),
+                        row(if zh { "智能体" } else { "Agent" })
+                            .child(div().flex_none().child(crate::tile(provider, 16., &p)))
+                            .child(div().flex_1().min_w_0().truncate().child(name.to_owned())),
                     );
+                }
+                if !diagnostics.is_empty() {
+                    let technical_focus = self.control_focus("connection-technical-toggle", cx);
+                    card = card.child(mac::technical_details(
+                        "connection-technical",
+                        diagnostics,
+                        technical_open,
+                        zh,
+                        p.into(),
+                        Some(&technical_focus),
+                        cx,
+                        cx.listener({
+                            let technical_focus = technical_focus.clone();
+                            move |s, _, window, cx| {
+                                s.choosing = Some(if technical_open { DETAILS } else { CONNECTION_TECHNICAL }.into());
+                                technical_focus.focus(window, cx);
+                                cx.notify();
+                            }
+                        }),
+                    ));
                 }
                 let can = self.writable(cx) && self.active_turn(cx).is_none() && !self.connecting && self.busy.is_none();
                 card = card
@@ -403,7 +437,28 @@ impl ChatView {
 
 #[cfg(test)]
 mod tests {
-    use super::{RECOVERY_DETAILS, RECOVERY_TECHNICAL, RecoveryKind, recovery_details_open, recovery_kind};
+    use super::{
+        CONNECTION_TECHNICAL, DETAILS, RECOVERY_DETAILS, RECOVERY_TECHNICAL, RecoveryKind,
+        connection_details_open, connection_diagnostics, recovery_details_open, recovery_kind,
+    };
+
+    #[test]
+    fn connection_details_collect_diagnostics_in_one_localized_entry() {
+        assert_eq!(
+            connection_diagnostics(Some(r"\\?\D:\project"), Some("sample-id"), true),
+            "工作目录: D:\\project\n智能体会话: sample-id"
+        );
+        assert_eq!(connection_diagnostics(None, Some("sample-id"), false), "Agent session: sample-id");
+        assert!(connection_diagnostics(None, Some(""), true).is_empty());
+    }
+
+    #[test]
+    fn connection_keeps_the_popover_open_for_its_technical_fold() {
+        assert!(connection_details_open(Some(DETAILS)));
+        assert!(connection_details_open(Some(CONNECTION_TECHNICAL)));
+        assert!(!connection_details_open(Some(RECOVERY_TECHNICAL)));
+        assert!(!connection_details_open(None));
+    }
     use serde_json::Value;
     #[test]
     fn recovery_action_follows_the_actual_cause() {

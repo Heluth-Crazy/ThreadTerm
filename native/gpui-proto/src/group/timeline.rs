@@ -5,6 +5,26 @@ use chrono::{DateTime, Local, Utc};
 use threadterm_mac as mac;
 use threadterm_client::protocol::Session;
 
+pub(super) struct HandoffMenu {
+    pub(super) message_id: String,
+    anchor: mac::MenuTrigger,
+    trigger_focus: FocusHandle,
+    active: Option<usize>,
+    scroll: ScrollHandle,
+}
+
+fn handoff_step(active: Option<usize>, count: usize, forward: bool) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    Some(match (active, forward) {
+        (Some(index), true) => (index + 1) % count,
+        (Some(index), false) if index > 0 => (index - 1) % count,
+        (None, true) => 0,
+        _ => count - 1,
+    })
+}
+
 fn status(state: &str, zh: bool, p: Palette) -> Div {
     let color = match state {
         "working" => p.running,
@@ -313,6 +333,77 @@ impl Room {
         )).into_any_element())
     }
 
+    pub(super) fn handoff_layer(&self, g: &Group, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let handoff = self.handoff.as_ref()?;
+        let bounds = handoff.anchor.bounds()?;
+        let message = g.messages.iter().find(|message| message.id == handoff.message_id)?;
+        let store = self.store.read(cx);
+        let zh = store.zh();
+        let t = self.p.into();
+        let quote = json!({"kind":"reply","messageId":message.id});
+        let handles: Vec<_> = g.summary.members.iter().map(|member| member.handle.clone()).collect();
+        let keyboard_quote = quote.clone();
+        let menu = mac::menu(t)
+            .id("group-handoff-menu")
+            .accessibility_id("group-handoff-menu")
+            .role(Role::Menu)
+            .aria_label(tr(zh, "Hand off to…", "交接给…"))
+            .w(px(220.))
+            .max_h(px(220.))
+            .overflow_y_scroll()
+            .track_scroll(&handoff.scroll)
+            .track_focus(&self.handoff_menu_focus)
+            .capture_key_down(cx.listener(move |room, event: &KeyDownEvent, w, cx| {
+                let Some(handoff) = room.handoff.as_mut() else { return };
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        handoff.trigger_focus.focus(w, cx);
+                        room.handoff = None;
+                    }
+                    "down" | "up" => {
+                        handoff.active = handoff_step(handoff.active, handles.len(), event.keystroke.key == "down");
+                        room.handoff_menu_focus.focus(w, cx);
+                        if let Some(index) = handoff.active {
+                            handoff.scroll.scroll_to_item(index);
+                        }
+                    }
+                    "enter" | "space" if room.handoff_menu_focus.is_focused(w) && !event.is_held => {
+                        if let Some(handle) = handoff.active.and_then(|index| handles.get(index)) {
+                            room.quote(keyboard_quote.clone(), Some(handle.clone()), w, cx);
+                        }
+                    }
+                    _ => return,
+                }
+                w.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_mouse_down_out(cx.listener(|room, event: &MouseDownEvent, _, cx| {
+                if room.handoff.as_ref().is_some_and(|menu| {
+                    !menu.anchor.bounds().is_some_and(|bounds| bounds.contains(&event.position))
+                }) {
+                    room.handoff = None;
+                    cx.notify();
+                }
+            }))
+            .children(g.summary.members.iter().enumerate().map(|(index, member)| {
+                let name = store.providers.iter().find(|provider| provider.id == member.provider)
+                    .map_or_else(|| crate::tiles::usage_provider_name(&member.provider), |provider| provider.name.as_str());
+                let id = format!("handoff-recipient-{}", member.handle);
+                let handle = member.handle.clone();
+                let quote = quote.clone();
+                mac::menu_item(id.clone(), format!("{name} (@{handle})"), t, handoff.active == Some(index), false)
+                    .accessibility_id(id)
+                    .child(tile(&member.provider, 16., &self.p))
+                    .child(div().min_w_0().truncate().child(name.to_owned()))
+                    .child(div().min_w_0().truncate().ml_auto().text_color(self.p.muted).child(format!("@{handle}")))
+                    .on_click(cx.listener(move |room, _, w, cx| {
+                        room.quote(quote.clone(), Some(handle.clone()), w, cx);
+                    }))
+            }));
+        Some(deferred(mac::menu_below(bounds, mac::MenuAlignment::Leading).child(menu)).into_any_element())
+    }
+
     fn open_output(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
         let Some(g) = &self.group else {
             return;
@@ -447,7 +538,8 @@ impl Room {
                 .iter()
                 .rposition(|message| message.author == "member")
                 == Some(index);
-        let hide_actions = m.author == "user" || !newest_member;
+        let open_handoff = self.handoff.as_ref().filter(|menu| menu.message_id == m.id);
+        let hide_actions = (m.author == "user" || !newest_member) && open_handoff.is_none();
         let mut wrap = column().w_full().py(px(8.)).group(action_group.clone());
         if m.author == "system" {
             return wrap
@@ -491,20 +583,42 @@ impl Room {
         }
         if m.author == "member" {
             let id = m.id.clone();
+            self.handoff_controls.retain(|_, handle| handle.upgrade().is_some());
+            let focus = self.handoff_controls.get(&id).and_then(WeakFocusHandle::upgrade)
+                .unwrap_or_else(|| {
+                    let focus = cx.focus_handle().tab_stop(true);
+                    self.handoff_controls.insert(id.clone(), focus.downgrade());
+                    focus
+                });
+            let anchor = open_handoff.map(|menu| menu.anchor.clone()).unwrap_or_default();
+            let open = open_handoff.is_some();
             actions = actions.child(
                 // Ghost like the other message actions in this row; 「…」 says it opens a menu.
-                message_action(format!("handoff-{id}"), tr(zh, "Hand off to…", "交接给…"), writable)
-                    .aria_expanded(self.handoff.as_deref() == Some(id.as_str()))
-                    .when(writable, |b| {
-                    b.on_click(cx.listener(move |s, _, _, cx| {
-                        s.handoff = if s.handoff.as_ref() == Some(&id) {
-                            None
-                        } else {
-                            Some(id.clone())
-                        };
-                        cx.notify();
-                    }))
-                }),
+                anchor.track(mac::menu_trigger(
+                    message_action(format!("handoff-{id}"), tr(zh, "Hand off to…", "交接给…"), writable)
+                        .track_focus(&focus)
+                        .aria_expanded(open)
+                        .when(writable, |b| {
+                            let anchor = anchor.clone();
+                            b.on_click(cx.listener(move |room, _, w, cx| {
+                                if room.handoff.as_ref().is_some_and(|menu| menu.message_id == id) {
+                                    room.handoff = None;
+                                    focus.focus(w, cx);
+                                } else {
+                                    room.handoff = Some(HandoffMenu {
+                                        message_id: id.clone(),
+                                        anchor: anchor.clone(),
+                                        trigger_focus: focus.clone(),
+                                        active: None,
+                                        scroll: ScrollHandle::new(),
+                                    });
+                                    room.handoff_menu_focus.focus(w, cx);
+                                }
+                                cx.notify();
+                            }))
+                        }),
+                    open,
+                )),
             );
         }
         actions = actions
@@ -665,16 +779,12 @@ impl Room {
                 card = card.child(self.outputs(m, outputs, zh, cx));
             }
             let mut choices = Vec::new();
-            if self.handoff.as_ref() == Some(&m.id) {
-                choices.extend(g.summary.members.iter().map(|m| (m.handle.clone(), format!("@{}", m.handle))));
-            } else {
-                for s in &m.suggestions {
-                    if !choices.iter().any(|(h, _)| *h == s.handle) {
-                        choices.push((
-                            s.handle.clone(),
-                            format!("{} @{}", tr(zh, "Suggested next:", "建议下一步："), s.handle),
-                        ));
-                    }
+            for s in &m.suggestions {
+                if !choices.iter().any(|(h, _)| *h == s.handle) {
+                    choices.push((
+                        s.handle.clone(),
+                        format!("{} @{}", tr(zh, "Suggested next:", "建议下一步："), s.handle),
+                    ));
                 }
             }
             if !choices.is_empty() {
@@ -750,7 +860,16 @@ impl Room {
 
 #[cfg(test)]
 mod tests {
-    use super::{byte_label, reference_presentation};
+    use super::{byte_label, handoff_step, reference_presentation};
+
+    #[test]
+    fn handoff_navigation_wraps_and_handles_an_empty_room() {
+        assert_eq!(handoff_step(None, 0, true), None);
+        assert_eq!(handoff_step(None, 3, true), Some(0));
+        assert_eq!(handoff_step(None, 3, false), Some(2));
+        assert_eq!(handoff_step(Some(0), 3, false), Some(2));
+        assert_eq!(handoff_step(Some(2), 3, true), Some(0));
+    }
 
     #[test]
     fn localizes_only_runtime_generated_reference_titles() {

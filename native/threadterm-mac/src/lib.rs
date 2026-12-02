@@ -371,14 +371,8 @@ pub fn menu_choice(
     keyboard_active: bool,
 ) -> Button {
     let label = label.into();
-    menu_choice_with_content(
-        id,
-        label.clone(),
-        t,
-        selected,
-        keyboard_active,
-        div().min_w_0().truncate().child(label),
-    )
+    menu_choice_row(id, label.clone(), t, selected, keyboard_active, false)
+        .child(div().min_w_0().truncate().child(label))
 }
 
 /// A choice with custom content after the standard check column.
@@ -390,14 +384,21 @@ pub fn menu_choice_with_content(
     keyboard_active: bool,
     content: impl IntoElement,
 ) -> Button {
-    menu_row(id, label, t)
+    menu_choice_row(id, label, t, selected, keyboard_active, false).child(content)
+}
+
+/// A choice row with room for a caller's tile, label and secondary text.
+pub fn menu_choice_row(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    t: Tokens,
+    selected: bool,
+    keyboard_active: bool,
+    disabled: bool,
+) -> Button {
+    menu_item(id, label, t, keyboard_active, disabled)
         .aria_selected(selected)
-        .cursor_pointer()
-        .when(keyboard_active, |e| e.bg(t.selected).aria_active_descendant())
-        .hover(move |s| s.bg(t.selected))
-        .active(move |s| s.bg(t.selected))
         .child(check(selected))
-        .child(content)
 }
 
 fn menu_row(id: impl Into<ElementId>, label: impl Into<SharedString>, t: Tokens) -> Button {
