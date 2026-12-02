@@ -105,7 +105,7 @@ fn reference_chip(id: impl Into<ElementId>, reference: &GroupReference, zh: bool
         .child(div().flex_none().child(format!("· {}", byte_label(reference.bytes))))
 }
 
-fn member_status<'a>(member: &'a GroupMember, session: Option<&Session>, messages: &'a [GroupMessage]) -> &'a str {
+pub(super) fn member_status<'a>(member: &'a GroupMember, session: Option<&Session>, messages: &'a [GroupMessage]) -> &'a str {
     let activity = session.and_then(|s| s.activity.as_ref()).map(|a| a.state.as_str());
     let unread = activity == Some("awaiting_input") && session.is_some_and(|s| s.status != "waiting");
     let states = || {
@@ -136,91 +136,181 @@ fn member_status<'a>(member: &'a GroupMember, session: Option<&Session>, message
         .unwrap_or("idle")
 }
 
+pub(super) fn member_is_busy(state: &str) -> bool {
+    matches!(state, "working" | "queued")
+}
+
 impl Room {
-    pub(super) fn member_strip(&self, g: &Group, cx: &mut Context<Self>) -> Div {
+    /// The compact member controls live in the room header. Keeping them in
+    /// the timeline module preserves the delivery status calculation.
+    pub(super) fn member_chips(&self, g: &Group, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.p;
-        let t: mac::Tokens = p.into();
         let store = self.store.read(cx);
         let zh = store.zh();
-        let enabled = !self.busy && !g.archived && store.client().is_some();
-        line()
-            .gap(px(8.))
-            .flex_wrap()
-            .px(px(24.))
-            .py(px(12.))
-            .border_b_1()
-            .border_color(p.border)
-            .children(g.summary.members.iter().map(|m| {
-                let state = member_status(m, store.session(&m.session_id), &g.messages);
-                let id = m.session_id.clone();
-                let member = m.clone();
-                let shell = self.shell.clone();
-                line()
-                    .px(px(4.))
-                    .flex_1().flex_basis(px(260.))
-                    .max_w(px(300.))
-                    .min_w(px(180.))
-                    .h(px(36.))
-                    .border_1()
-                    .border_color(p.border)
-                    .rounded(px(8.))
-                    .child(
-                        line()
-                            .flex_1().min_w_0().h(px(22.)).justify_center().rounded(px(6.)).border_1().border_color(p.border).bg(p.control)
-                            .id(SharedString::from(format!("chat-{id}")))
-                            .accessibility_id(format!("chat-{id}"))
-                            .role(Role::Button)
-                            .aria_label(format!("@{}", m.handle))
-                            .focusable()
-                            .tab_stop(true)
-                            .cursor_pointer()
-                            .child(div().size(px(16.)).relative().top(px(1.)).child(tile(&m.provider, 16., &p)))
-                            .child(format!("@{}", m.handle))
-                            .on_click(move |_, w, cx| {
-                                let _ = shell.update(cx, |s, cx| s.open_session(id.clone(), w, cx));
-                            }),
-                    )
-                    .child(status(state, zh, p).min_w(px(60.)).h(px(20.)).flex().items_center().justify_center())
-                    .when(m.mode.as_deref() == Some("read_only"), |b| {
-                        let read_only_note = match m.read_only.as_deref() {
+        line().id("group-member-strip").gap(px(4.)).min_w_0().overflow_x_scroll()
+            .children(g.summary.members.iter().filter_map(|member| {
+                let (anchor, focus) = self.member_controls.get(&member.session_id)?;
+                let state = member_status(member, store.session(&member.session_id), &g.messages);
+                let label = state_label(state, zh).to_owned();
+                let selected = self.member_panel.as_ref().is_some_and(|current| current.session_id == member.session_id);
+                let id = SharedString::from(format!("chat-{}", member.session_id));
+                let summary = self.member_summaries.get(&member.session_id).map_or("", String::as_str);
+                let click = member.clone();
+                let keyboard = member.clone();
+                let chip = super::member_panel::chip(id.clone(), &member.provider, &member.handle, state, &label, summary, selected, p)
+                    .accessibility_id(id).track_focus(focus).flex_none().max_w(px(200.))
+                    .tooltip(move |w, cx| crate::tooltip(label.clone(), w, cx))
+                    .on_click(cx.listener(move |room, _, w, cx| room.open_member_panel(click.clone(), w, cx)))
+                    .on_key_down(cx.listener(move |room, event: &KeyDownEvent, w, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            room.open_member_panel(keyboard.clone(), w, cx);
+                            w.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .when(member.mode.as_deref() == Some("read_only"), |chip| {
+                        let note = match member.read_only.as_deref() {
                             Some("enforced") => tr(zh, "Read-only enforced", "已强制只读"),
                             _ => tr(zh, "Read-only by instruction", "按说明只读"),
                         };
-                        b.child(
-                            div()
-                                .id(SharedString::from(format!("read-only-{}", m.session_id)))
-                                .w(px(28.))
-                                .h(px(20.))
-                                .rounded_full()
-                                .bg(p.soft)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .accessibility_id(format!("read-only-{}", m.session_id))
-                                .role(Role::Image)
-                                .aria_label(read_only_note)
-                                .tooltip(move |window, cx| crate::tooltip(read_only_note, window, cx))
-                                .child(icon("shield", 12., p.muted)),
-                        )
-                    })
-                    .child(
-                        mac::round_icon_button(
-                            format!("edit-{}", m.session_id),
-                            tr(zh, "More member actions", "更多成员操作"),
-                            t,
-                            icon("ellipsis", 14., p.muted),
-                            mac::RoundButtonKind::Ghost,
-                            26.,
-                        )
-                        .accessibility_id(format!("edit-{}", m.session_id))
-                        .disabled(!enabled)
-                        .when(enabled, |b| {
-                            b.on_click(cx.listener(move |s, _, w, cx| {
-                                s.edit(Some(member.clone()), String::new(), w, cx)
-                            }))
-                        }),
-                    )
+                        chip.child(div()
+                            .id(SharedString::from(format!("read-only-{}", member.session_id)))
+                            .accessibility_id(format!("read-only-{}", member.session_id))
+                            .role(Role::Image).aria_label(note)
+                            .text_size(px(12.)).text_color(p.muted)
+                            .tooltip(move |w, cx| crate::tooltip(note, w, cx))
+                            .child(tr(zh, "Read-only", "只读")))
+                    });
+                Some(anchor.track(mac::menu_trigger(chip, selected)))
             }))
+    }
+
+    pub(super) fn member_panel_layer(&self, g: &Group, w: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let selected = self.member_panel.as_ref()?;
+        let member = g.summary.members.iter().find(|m| m.session_id == selected.session_id)?;
+        let (anchor, _) = self.member_controls.get(&member.session_id)?;
+        let bounds = anchor.bounds();
+        if bounds.is_none() {
+            cx.on_next_frame(w, |_, _, cx| cx.notify());
+        }
+        let bounds = bounds?;
+        let handle = self.member_handle.as_ref()?;
+        let p = self.p;
+        let store = self.store.read(cx);
+        let zh = store.zh();
+        let provider_name = store.providers.iter().find(|p| p.id == member.provider)
+            .map_or_else(|| crate::tiles::usage_provider_name(&member.provider), |p| p.name.as_str())
+            .to_owned();
+        let busy = member_is_busy(member_status(member, store.session(&member.session_id), &g.messages));
+        let can_edit = !busy && !self.busy && !g.archived && !self.member_option_menu.is_applying();
+        let busy_note = busy.then(|| super::member_panel::busy_note(&member.handle, zh));
+        let session_id = member.session_id.clone();
+        let session_for_open = session_id.clone();
+        let session_for_remove = session_id.clone();
+
+        let mut footer = line().gap(px(6.)).justify_between()
+            .child(mac::button("open-member-session", tr(zh, "Open its chat", "打开它的会话"), p.into(), mac::ButtonKind::Ghost)
+                .on_click(cx.listener(move |room, _, w, cx| {
+                    let shell = room.shell.clone();
+                    let session = session_for_open.clone();
+                    // Opening another session updates the room's visibility.
+                    w.defer(cx, move |w, cx| {
+                        let _ = shell.update(cx, |shell, cx| shell.open_session(session, w, cx));
+                    });
+                })));
+        if handle.read(cx).value().as_ref() != member.handle {
+            footer = footer.child(button("save-member", tr(zh, "Save", "保存"), p, !self.busy && !g.archived)
+                .on_click(cx.listener(|room, _, w, cx| room.save_member_handle(w, cx))));
+        }
+        footer = footer.child(
+            mac::button("remove-member", tr(zh, "Remove from group", "移出群聊"), p.into(), mac::ButtonKind::Ghost)
+                .text_color(p.danger).disabled(self.busy || g.archived || g.summary.members.len() < 2)
+                .on_click(cx.listener(move |room, _, w, cx| {
+                    room.mutate("group.member.remove", json!({"sessionId":session_for_remove}), w, cx);
+                    room.close_member_panel(false, w, cx);
+                    room.add_member_focus.focus(w, cx);
+                })),
+        );
+        let options = column().gap(px(8.))
+            .child(crate::chat::model_menu::render_embedded(self, w, cx, can_edit))
+            .child(super::member_panel::mode_row(p, zh, member.mode.as_deref() == Some("read_only"), can_edit, |read_only, button| {
+                let session = session_id.clone();
+                button.on_click(cx.listener(move |room, _, w, cx| {
+                    room.mutate("group.member.update", json!({"sessionId":session,"mode":if read_only {"read_only"} else {"default"}}), w, cx);
+                }))
+            }));
+        let anchor = anchor.clone();
+        Some(deferred(mac::menu_below(bounds, mac::MenuAlignment::Leading).child(
+            super::member_panel::panel(p, zh, &member.provider, &provider_name, handle, options.into_any_element(), busy_note.as_deref(), footer)
+                .capture_key_down(cx.listener(|room, event: &KeyDownEvent, w, cx| {
+                    if event.keystroke.key == "escape" {
+                        if !crate::chat::model_menu::embedded_key(room, event, w, cx) {
+                            room.close_member_panel(true, w, cx);
+                        }
+                        w.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_mouse_down_out(cx.listener(move |room, event: &MouseDownEvent, w, cx| {
+                    if !anchor.bounds().is_some_and(|bounds| bounds.contains(&event.position)) {
+                        room.close_member_panel(false, w, cx);
+                    }
+                })),
+        )).into_any_element())
+    }
+
+    pub(super) fn add_member_layer(&self, g: &Group, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.add_members { return None; }
+        let bounds = self.add_member_anchor.bounds()?;
+        let p = self.p;
+        let store = self.store.read(cx);
+        let zh = store.zh();
+        let rows = self.add_checks.as_ref().map(|checks| super::member_panel::provider_rows(
+            &store.providers, checks, g.summary.members.iter().map(|member| member.provider.as_str()), zh,
+        )).unwrap_or_default();
+        Some(deferred(mac::menu_below(bounds, mac::MenuAlignment::Leading).child(
+            super::member_panel::add_menu(p, zh, rows, |row, button| {
+                button.on_click(cx.listener(move |room, _, w, cx| {
+                    if row.usable {
+                        room.add_member(row.id.clone(), w, cx);
+                    } else {
+                        room.add_members = false;
+                        let shell = room.shell.clone();
+                        let capability = room.store.read(cx).providers.iter().find(|provider| provider.id == row.id).cloned();
+                        let location = room.group.as_ref().map(|group| (group.summary.project_id.clone(), group.cwd.clone()));
+                        w.defer(cx, move |w, cx| {
+                            if let (Some(capability), Some((project, cwd))) = (capability, location) {
+                                crate::new_session::offer_readiness(&shell, project, Some(cwd), String::new(), capability, w, cx);
+                            } else {
+                                let _ = shell.update(cx, |shell, cx| shell.group_settings(w, cx));
+                            }
+                        });
+                        cx.notify();
+                    }
+                }))
+            })
+            .track_focus(&self.add_menu_focus)
+            .capture_key_down(cx.listener(|room, event: &KeyDownEvent, w, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        room.add_members = false;
+                        room.add_member_focus.focus(w, cx);
+                        cx.notify();
+                    }
+                    "down" => w.focus_next(cx),
+                    "up" => w.focus_prev(cx),
+                    _ => return,
+                }
+                w.prevent_default();
+                cx.stop_propagation();
+            }))
+            .on_mouse_down_out(cx.listener(|room, event: &MouseDownEvent, _, cx| {
+                if !room.add_member_anchor.bounds().is_some_and(|bounds| bounds.contains(&event.position)) {
+                    room.add_members = false;
+                    cx.notify();
+                }
+            })),
+        )).into_any_element())
     }
 
     fn open_output(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
@@ -679,5 +769,17 @@ mod tests {
         );
         assert_eq!(byte_label(1023), "1023 B");
         assert_eq!(byte_label(1024), "1.0 KB");
+    }
+}
+
+
+#[cfg(test)]
+mod member_option_tests {
+    #[test]
+    fn replying_and_queued_members_cannot_change_options() {
+        assert!(super::member_is_busy("working"));
+        assert!(super::member_is_busy("queued"));
+        assert!(!super::member_is_busy("idle"));
+        assert!(!super::member_is_busy("failed"));
     }
 }

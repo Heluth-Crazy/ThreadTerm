@@ -364,6 +364,23 @@ fn insert_member(tx: &Transaction<'_>, group: &str, m: &Value, saved: &Value) ->
     )?;
     Ok(())
 }
+
+/// A model chosen in the member's Chat replaces the model specified at group creation.
+/// Otherwise reconnecting a delivery would reapply the original model over this edit.
+pub(crate) fn remember_member_model(db: &Database, session: &str, model: &str) -> Result<()> {
+    db.transaction(|tx| {
+        let Some(link) = session_link(tx, session)? else { return Ok(()) };
+        let mut group = load(tx, &link.id)?;
+        if let Some(member) = members_mut(&mut group).iter_mut()
+            .find(|m| m["sessionId"] == session && m["model"] != model)
+        {
+            member["model"] = json!(model);
+            store(tx, &group)?;
+            touch(tx, &link.id)?;
+        }
+        Ok(())
+    })
+}
 fn clean_member(m: &mut Value) {
     if m["model"].is_null() {
         m.as_object_mut().unwrap().remove("model");

@@ -647,13 +647,21 @@ impl Shell {
                     button(
                         "details-start-group",
                         "",
-                        t("Start a group from this chat", "从此聊天开始群聊"),
+                        if session.group.is_some() { t("Open group chat", "打开群聊") }
+                        else { t("Convert to group chat…", "转为群聊…") },
                         false,
                     )
                     .mt(px(10.))
                     .on_click({
                         let id = session.id.clone();
-                        cx.listener(move |s, _, w, cx| s.start_group(None, Some(id.clone()), w, cx))
+                        let group = session.group.as_ref().map(|group| group.id.clone());
+                        cx.listener(move |s, _, w, cx| {
+                            if let Some(group) = &group {
+                                s.open_group(group, w, cx);
+                            } else {
+                                s.start_group(None, Some(id.clone()), w, cx);
+                            }
+                        })
                     }),
                 )
             });

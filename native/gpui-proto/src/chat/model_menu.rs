@@ -54,7 +54,11 @@ fn choice(option: &UiOption, value: &str, name: &str, zh: bool) -> Row {
     Row {
         id: format!("model-choice-{}-{value}", option.id),
         title: options::choice_text(option, value, name, zh),
-        summary: String::new(),
+        summary: option
+            .choice_descriptions
+            .get(value)
+            .cloned()
+            .unwrap_or_default(),
         action: Action::Set(option.id.clone(), value.to_owned()),
         glyph: None,
         selected: option.value == value,
@@ -261,27 +265,32 @@ pub(crate) struct State {
     scroll: ScrollHandle,
     applying: Option<String>,
     failure: Option<String>,
+    embedded_models: bool,
 }
 impl State {
     fn focus(&self, cx: &App) -> &FocusHandle {
         self.focus.get_or_init(|| cx.focus_handle().tab_stop(true))
     }
 
+    pub(crate) fn embedded(open_models: bool) -> Self {
+        Self { embedded_models: open_models, ..Self::default() }
+    }
+
     pub(crate) fn bounds(&self) -> Option<Bounds<Pixels>> {
         self.trigger_bounds.bounds()
     }
 
-    pub(super) fn applying(&mut self, label: String) {
+    pub(crate) fn applying(&mut self, label: String) {
         self.applying = Some(label);
         self.failure = None;
     }
-    pub(super) fn is_applying(&self) -> bool {
+    pub(crate) fn is_applying(&self) -> bool {
         self.applying.is_some()
     }
-    pub(super) fn applied(&mut self) {
+    pub(crate) fn applied(&mut self) {
         self.applying = None;
     }
-    pub(super) fn failed(&mut self, reason: String) {
+    pub(crate) fn failed(&mut self, reason: String) {
         self.applying = None;
         self.failure = Some(reason);
     }
@@ -743,16 +752,57 @@ pub(crate) fn key<H: Host>(
 }
 
 pub(crate) fn render<H: Host>(host: &H, window: &mut Window, cx: &mut Context<H>) -> AnyElement {
+    render_options(host, window, cx, false, true)
+}
+
+/// The member panel uses the same catalogue and rows with native tab stops.
+pub(crate) fn render_embedded<H: Host>(
+    host: &H, window: &mut Window, cx: &mut Context<H>, enabled: bool,
+) -> AnyElement {
+    render_options(host, window, cx, true, enabled)
+}
+
+pub(crate) fn embedded_key<H: Host>(
+    host: &mut H, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<H>,
+) -> bool {
+    if event.keystroke.key != "escape" {
+        return false;
+    }
+    if host.menu().page != Page::Main {
+        apply(host, Action::Open(Page::Main), window, cx);
+    } else if host.menu().embedded_models
+        && options::partition(host.source(cx).rows).model.is_some()
+    {
+        host.menu_mut().embedded_models = false;
+        host.menu().focus(cx).focus(window, cx);
+        cx.notify();
+    } else {
+        return false;
+    }
+    window.prevent_default();
+    true
+}
+
+fn render_options<H: Host>(
+    host: &H, window: &mut Window, cx: &mut Context<H>, embedded: bool, enabled: bool,
+) -> AnyElement {
     let source = host.source(cx);
     let (p, zh) = (source.palette, source.zh);
     let repair = source.repair;
-    let Some(trigger) = host.menu().bounds() else {
+    let embedded_model_label = (embedded && host.menu().page == Page::Main)
+        .then(|| options::partition(source.rows).model.map(|index| options::chip_text(&source.rows[index], zh)))
+        .flatten();
+    let max_height = if embedded {
+        (window.viewport_size().height * 0.45).min(px(375.))
+    } else if let Some(trigger) = host.menu().bounds() {
+        // Keep the trigger and the gap clear when neither side fits the full menu.
+        let space = trigger.top().max(window.viewport_size().height - trigger.bottom());
+        (space - px(12.)).clamp(px(0.), px(390.))
+    } else {
         return div().into_any_element();
     };
-    // Leave the trigger and its 4 px gap clear even when neither side fits the full menu.
-    let space = trigger.top().max(window.viewport_size().height - trigger.bottom());
-    let max_height = (space - px(12.)).clamp(px(0.), px(390.));
     let page = host.menu().page;
+    let show_models = !embedded || host.menu().embedded_models;
     let sections = sections(host, cx);
     let composing = host.menu().search.as_ref().is_some_and(|s| {
         s.read(cx).focus_handle(cx).is_focused(window)
@@ -760,38 +810,59 @@ pub(crate) fn render<H: Host>(host: &H, window: &mut Window, cx: &mut Context<H>
                 input.marked_text_range(window, cx).is_some()
             })
     });
-    let mut menu = threadterm_mac::menu(p.into()).id("model-menu")
-        .when(!composing, |el| el.key_context("ChatModelKeys"))
-        .accessibility_id("model-menu")
-        .role(Role::Group)
-        .w(px(300.))
-        .max_w_full()
-        .max_h(max_height)
-        .gap(px(3.))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .capture_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
-            if key(this, e, w, cx) {
-                cx.stop_propagation();
-            }
-        }))
-        .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
-            if this.menu().bounds().is_some_and(|bounds| bounds.contains(&event.position)) {
-                return;
-            }
-            this.set_open(false);
-            cx.notify();
-        }));
+    let mut menu = if embedded {
+        div().id("group-member-options")
+            .accessibility_id("group-member-options")
+            .role(Role::Group)
+            .flex().flex_col().min_h_0().max_h(max_height).overflow_y_scroll()
+    } else {
+        threadterm_mac::menu(p.into()).id("model-menu")
+            .when(!composing, |el| el.key_context("ChatModelKeys"))
+            .accessibility_id("model-menu")
+            .role(Role::Group)
+            .w(px(300.))
+            .max_w_full()
+            .max_h(max_height)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
+                if key(this, e, w, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if this.menu().bounds().is_some_and(|bounds| bounds.contains(&event.position)) {
+                    return;
+                }
+                this.set_open(false);
+                cx.notify();
+            }))
+    }.gap(px(3.));
+    if let Some(current) = embedded_model_label {
+        menu = menu.child(
+            threadterm_mac::menu_item("group-member-model", tr(zh, "模型", "Model"), p.into(), false, !enabled)
+                .accessibility_id("group-member-model")
+                .track_focus(host.menu().focus(cx))
+                .tab_stop(enabled)
+                .child(div().flex_1().child(tr(zh, "模型", "Model")))
+                .child(div().text_color(p.muted).child(current))
+                .on_click(cx.listener(|host, _, _, cx| {
+                    host.menu_mut().embedded_models = !host.menu().embedded_models;
+                    cx.notify();
+                })),
+        );
+    }
     if page != Page::Main && !repair {
         menu = menu.child(
             threadterm_mac::menu_item("model-menu-back", tr(zh, "返回会话选项", "Back to session options"), p.into(), false, false)
                 .accessibility_id("model-menu-back")
+                .when(embedded, |row| row.track_focus(host.menu().focus(cx)).tab_stop(true))
                 .child(threadterm_mac::menu_ink(icon("arrow-left", 14., p.muted), p.muted, false))
                 .child(tr(zh, "返回会话选项", "Back to session options"))
                 .on_click(
                     cx.listener(|this, _, w, cx| apply(this, Action::Open(Page::Main), w, cx)),
                 ),
         );
-    } else if let Some(input) = &host.menu().search {
+    } else if show_models && enabled && let Some(input) = &host.menu().search {
         menu = menu.child(
             threadterm_mac::field(p.into()).flex_none().gap(px(9.))
                 .when(window.last_input_was_keyboard() && input.read(cx).focus_handle(cx).is_focused(window),
@@ -818,11 +889,16 @@ pub(crate) fn render<H: Host>(host: &H, window: &mut Window, cx: &mut Context<H>
         .flex()
         .flex_col();
     let mut bottom = div().flex_none().flex().flex_col();
+    let mut inserted_list = false;
     for section in &sections {
+        if section.layout == Layout::Models && !show_models {
+            continue;
+        }
         let scrolls =
             page != Page::Main || matches!(section.layout, Layout::Models | Layout::Radio);
         let mut children = Vec::<AnyElement>::new();
-        if !section.title.is_empty() {
+        let inline = embedded && section.layout == Layout::Segmented;
+        if !section.title.is_empty() && !inline {
             children.push(
                 div()
                     .flex_none()
@@ -849,18 +925,29 @@ pub(crate) fn render<H: Host>(host: &H, window: &mut Window, cx: &mut Context<H>
         let entries: Vec<_> = section
             .rows
             .iter()
-            .map(|row| model_row(host, row, section.layout, cx))
+            .map(|row| model_row(host, row, section.layout, embedded, enabled, cx))
             .collect();
         if section.layout == Layout::Segmented {
-            children.push(
-                threadterm_mac::segment_track(p.into())
-                    .children(entries)
-                    .into_any_element(),
-            );
+            let track = threadterm_mac::segment_track(p.into()).children(entries);
+            children.push(if inline {
+                div().flex().items_center().gap(px(8.))
+                    .child(div().w(px(68.)).flex_none().text_size(px(12.)).text_color(p.muted).child(section.title.clone()))
+                    .child(track.flex_1().min_w_0())
+                    .into_any_element()
+            } else {
+                track.into_any_element()
+            });
         } else {
             children.extend(entries);
         }
-        if scrolls {
+        if embedded && section.layout != Layout::Models {
+            if !inserted_list && show_models && page == Page::Main {
+                menu = menu.child(list);
+                list = div().id("empty-model-options");
+                inserted_list = true;
+            }
+            menu = menu.children(children);
+        } else if scrolls {
             list = list.children(children);
         } else {
             bottom = bottom.child(
@@ -873,7 +960,12 @@ pub(crate) fn render<H: Host>(host: &H, window: &mut Window, cx: &mut Context<H>
             );
         }
     }
-    menu = menu.child(list).child(bottom);
+    if !inserted_list && (!embedded || show_models && page == Page::Main) {
+        menu = menu.child(list);
+    }
+    if !embedded {
+        menu = menu.child(bottom);
+    }
     if let Some(value) = &host.menu().applying {
         let status = format!("{} {value}", tr(zh, "正在应用…", "Applying…"));
         menu = menu.child(
@@ -908,19 +1000,26 @@ pub(crate) fn render<H: Host>(host: &H, window: &mut Window, cx: &mut Context<H>
     menu.into_any_element()
 }
 
-fn model_row<H: Host>(host: &H, row: &Row, layout: Layout, cx: &mut Context<H>) -> AnyElement {
+fn model_row<H: Host>(
+    host: &H, row: &Row, layout: Layout, embedded: bool, enabled: bool, cx: &mut Context<H>,
+) -> AnyElement {
     let source = host.source(cx);
     let (p, zh) = (source.palette, source.zh);
     let action = row.action.clone();
     let compact = layout == Layout::Segmented;
     let id = row.id.clone();
-    let active = host.menu().active.as_ref() == Some(&id);
+    let active = !embedded && host.menu().active.as_ref() == Some(&id);
     let provider = source.provider.to_owned();
+    let summary_tip = row.summary.clone();
     let icon_offset =
         super::model_icon_offset(&row.title, if layout == Layout::Models { 1.5 } else { 0.5 });
     let mut el = threadterm_mac::menu_item(SharedString::from(id.clone()),
-        format!("{} {}", row.title, row.summary).trim().to_owned(), p.into(), active, false)
+        format!("{} {}", row.title, row.summary).trim().to_owned(), p.into(), active, !enabled)
         .accessibility_id(id.clone()).role(Role::Button).min_w_0()
+        .when(embedded, |entry| entry.tab_stop(enabled))
+        .when(!summary_tip.is_empty(), |el| {
+            el.tooltip(move |window, cx| crate::tooltip(summary_tip.clone(), window, cx))
+        })
         .when(compact, |s| s.flex_1().px(px(4.)).rounded(px(threadterm_mac::radius::SEGMENT)).justify_center())
         .when(compact && row.selected && !active, |s| s.bg(p.control).text_color(p.primary))
         .on_click(cx.listener(move |this, _, w, cx| {
@@ -947,7 +1046,7 @@ fn model_row<H: Host>(host: &H, row: &Row, layout: Layout, cx: &mut Context<H>) 
             .when(!compact, |s| s.flex_1())
             .child(row.title.clone()),
     );
-    if row.recommended {
+    if row.recommended && layout == Layout::Models {
         el = el.child(
             threadterm_mac::menu_ink(div(), p.muted, active)
                 .rounded_full()
@@ -957,7 +1056,7 @@ fn model_row<H: Host>(host: &H, row: &Row, layout: Layout, cx: &mut Context<H>) 
                 .child(tr(zh, "推荐", "Recommended")),
         );
     }
-    if !row.summary.is_empty() {
+    if !compact && !row.summary.is_empty() {
         el = el.child(
             threadterm_mac::menu_ink(div(), p.muted, active)
                 .min_w_0().truncate().text_size(px(11.))
@@ -970,7 +1069,9 @@ fn model_row<H: Host>(host: &H, row: &Row, layout: Layout, cx: &mut Context<H>) 
             .aria_toggled(if on { Toggled::True } else { Toggled::False })
             .child(threadterm_mac::switch(p.into(), on));
     } else if matches!(row.action, Action::Open(_)) {
-        el = el.child(threadterm_mac::menu_ink(icon("chevron-right", 14., p.muted), p.muted, active));
+        if !embedded {
+            el = el.child(threadterm_mac::menu_ink(icon("chevron-right", 14., p.muted), p.muted, active));
+        }
     } else {
         el = el.role(Role::RadioButton).aria_toggled(if row.selected {
             Toggled::True
@@ -1061,5 +1162,23 @@ mod tests {
         assert_eq!(main[0].rows[0].switch, Some(false));
         assert_eq!(main[0].rows[1].id, "model-menu-more");
         assert!(catalogue(&ui.options, Page::Permissions, "", "Pi", true).is_empty());
+    }
+
+    #[test]
+    fn speed_with_three_tiers_is_segmented_and_keeps_its_tip() {
+        let ui = super::super::Ui::parse(&json!({"options":[{
+            "id":"speed","name":"Speed","category":"speed","value":"ultrafast",
+            "choices":[
+                {"value":"default","name":"Standard"},
+                {"value":"priority","name":"Fast","description":"2x speed"},
+                {"value":"ultrafast","name":"Ultrafast","description":"Fastest"}
+            ]
+        }]}));
+        let sections = catalogue(&ui.options, Page::Main, "", "Codex", true);
+        assert!(sections[0].layout == Layout::Segmented);
+        assert_eq!(sections[0].title, "速度");
+        assert_eq!(sections[0].rows[1].title, "快速");
+        assert_eq!(sections[0].rows[1].summary, "2x speed");
+        assert_eq!(sections[0].rows[2].title, "极速");
     }
 }

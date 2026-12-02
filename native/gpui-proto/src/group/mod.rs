@@ -1,9 +1,9 @@
 mod composer;
-mod form;
+mod live_options;
+pub(crate) use live_options::with_member_lease;
 pub(crate) mod model;
+pub(crate) mod member_panel;
 mod timeline;
-
-pub use form::{Form, FormTarget};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::text::TextViewState;
@@ -16,6 +16,7 @@ use threadterm_client::protocol::group::*;
 use threadterm_mac as mac;
 
 
+use crate::chat::{model_menu, UiOption};
 use crate::palette::Palette;
 use crate::shell::Shell;
 use crate::store::{Store, StoreEvent, operation_id};
@@ -48,15 +49,6 @@ fn line() -> Div {
 fn column() -> Div {
     div().flex().flex_col().gap(px(8.))
 }
-fn panel(p: Palette, title: impl Into<SharedString>) -> Stateful<Div> {
-    mac::dialog("group-form", title, p.into())
-        .w(px(500.))
-        .max_w_full()
-        .p(px(18.))
-        .gap(px(8.))
-        .text_size(px(13.))
-}
-
 fn text_reveal_fraction(text: &str, query: &str) -> f32 {
     let lower = text.to_lowercase();
     let query = query.trim().to_lowercase();
@@ -86,6 +78,19 @@ pub struct Room {
     recipient_menu_focus: FocusHandle,
     more_trigger_focus: FocusHandle,
     more_menu_focus: FocusHandle,
+    member_panel: Option<GroupMember>,
+    member_handle: Option<Entity<InputState>>,
+    member_options: Vec<UiOption>,
+    member_summaries: HashMap<String, String>,
+    member_option_menu: model_menu::State,
+    add_members: bool,
+    add_checks: Option<Prerequisites>,
+    add_handle: Option<String>,
+    member_controls: HashMap<String, (mac::MenuTrigger, FocusHandle)>,
+    member_handle_events: Option<Subscription>,
+    add_member_anchor: mac::MenuTrigger,
+    add_member_focus: FocusHandle,
+    add_menu_focus: FocusHandle,
     name: Entity<InputState>,
     renaming: bool,
     more: bool,
@@ -194,6 +199,19 @@ impl Room {
             recipient_menu_focus: cx.focus_handle().tab_stop(true),
             more_trigger_focus: cx.focus_handle().tab_stop(true),
             more_menu_focus: cx.focus_handle().tab_stop(true),
+            member_panel: None,
+            member_handle: None,
+            member_options: Vec::new(),
+            member_summaries: HashMap::new(),
+            member_option_menu: Default::default(),
+            add_members: false,
+            add_checks: None,
+            add_handle: None,
+            member_controls: HashMap::new(),
+            member_handle_events: None,
+            add_member_anchor: mac::MenuTrigger::default(),
+            add_member_focus: cx.focus_handle().tab_stop(true),
+            add_menu_focus: cx.focus_handle(),
             name,
             renaming: false,
             more: false,
@@ -227,11 +245,23 @@ impl Room {
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible != visible {
             self.visible = visible;
+            if !visible {
+                self.dismiss_header_layers(cx);
+            }
             self.sync_clock(cx);
             if visible {
                 self.refresh(false, cx);
             }
         }
+    }
+
+    pub(crate) fn dismiss_header_layers(&mut self, cx: &mut Context<Self>) {
+        self.member_panel = None;
+        self.member_handle = None;
+        self.member_handle_events = None;
+        self.add_members = false;
+        self.more = false;
+        cx.notify();
     }
 
     pub(crate) fn jump_to_message(
@@ -291,6 +321,12 @@ impl Room {
         model::reconcile(&mut self.group, page, older);
         let g = self.group.as_ref().unwrap();
         self.title.clone_from(&g.summary.title);
+        self.member_controls.retain(|id, _| g.summary.members.iter().any(|m| &m.session_id == id));
+        for member in &g.summary.members {
+            self.member_controls.entry(member.session_id.clone()).or_insert_with(|| {
+                (mac::MenuTrigger::default(), cx.focus_handle().tab_stop(true))
+            });
+        }
         let added = g.messages.len().saturating_sub(old_len);
         let prepend = first
             .and_then(|id| g.messages.iter().position(|m| m.id == id))
@@ -304,8 +340,28 @@ impl Room {
         }
         self.list.remeasure();
         self.sync_clock(cx);
+        self.refresh_member_summaries(cx);
         self.jump_to_loaded_message(cx);
         cx.notify();
+    }
+
+    fn refresh_member_summaries(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.store.read(cx).client() else { return };
+        let sessions = self.group.as_ref().into_iter().flat_map(|group| group.summary.members.iter())
+            .filter(|member| !self.member_summaries.contains_key(&member.session_id))
+            .map(|member| member.session_id.clone()).collect::<Vec<_>>();
+        for session_id in sessions {
+            let request = client.request("chat.options", json!({"sessionId":session_id.clone()}));
+            cx.spawn(async move |this, cx| {
+                let options = request.await;
+                let _ = this.update(cx, |room, cx| {
+                    if let Ok(options) = options {
+                        room.member_summaries.insert(session_id, member_panel::member_summary(&UiOption::parse_rows(&options), room.store.read(cx).zh()));
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        }
     }
 
     fn sync_clock(&mut self, cx: &mut Context<Self>) {
@@ -450,20 +506,205 @@ impl Room {
         }
     }
 
-    fn edit(&self, member: Option<GroupMember>, handle: String, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(g) = &self.group else {
+    fn close_member_panel(&mut self, restore: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let member = self.member_panel.take();
+        self.member_handle = None;
+        self.member_handle_events = None;
+        if restore && let Some(member) = member && let Some((_, focus)) = self.member_controls.get(&member.session_id) {
+            focus.focus(w, cx);
+        }
+        cx.notify();
+    }
+
+    fn save_member_handle(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let (Some(member), Some(input), Some(group)) = (&self.member_panel, &self.member_handle, &self.group) else {
             return;
         };
-        let target = FormTarget::Member {
-            id: self.id.clone(),
-            revision: g.revision,
-            members: g.summary.members.clone(),
-            member,
-            handle,
-        };
-        let _ = self.shell.update(cx, |s, cx| {
-            s.group_form(target, g.summary.project_id.clone(), g.cwd.clone(), w, cx)
-        });
+        let session_id = member.session_id.clone();
+        let handle = input.read(cx).value().trim().trim_start_matches('@').to_owned();
+        let mut handles = group.summary.members.iter().filter(|m| m.session_id != session_id)
+            .map(|m| m.handle.clone()).collect::<Vec<_>>();
+        handles.push(handle.clone());
+        if self.busy || group.archived {
+            return;
+        }
+        if handle.is_empty() || !model::valid_handles(&handles) {
+            self.member_option_menu.failed(tr(self.store.read(cx).zh(),
+                "Use a unique handle of 1–24 lowercase letters, digits or hyphens. All is reserved.",
+                "请输入唯一昵称：1–24 个小写字母、数字或连字符。all 为保留名称。").into());
+            cx.notify();
+        } else if handle != member.handle {
+            self.mutate("group.member.update", json!({"sessionId":session_id,"handle":handle}), w, cx);
+        }
+    }
+
+    pub(super) fn open_member_panel(&mut self, member: GroupMember, w: &mut Window, cx: &mut Context<Self>) {
+        if self.member_panel.as_ref().is_some_and(|current| current.session_id == member.session_id) {
+            self.close_member_panel(true, w, cx);
+            return;
+        }
+        self.add_members = false;
+        self.more = false;
+        let input = field(&member.handle, tr(self.store.read(cx).zh(), "Handle", "昵称"), w, cx);
+        self.member_handle_events = Some(cx.subscribe_in(&input, w, |room, _, event, w, cx| {
+            match event {
+                InputEvent::PressEnter { .. } => room.save_member_handle(w, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }
+        }));
+        input.read(cx).focus_handle(cx).focus(w, cx);
+        let session_id = member.session_id.clone();
+        let store = self.store.read(cx);
+        let request = store.request("chat.options", json!({"sessionId": session_id.clone()}));
+        let client = store.client();
+        let held_epoch = store.epoch(&session_id);
+        let may_connect = self.group.as_ref().is_some_and(|g| !g.archived)
+            && !timeline::member_is_busy(&member.state);
+        self.member_panel = Some(member);
+        self.member_handle = Some(input);
+        self.member_options.clear();
+        self.member_option_menu = model_menu::State::embedded(false);
+        cx.spawn(async move |this, cx| {
+            let state = async {
+                let state = request.await.map_err(|error| error.message)?;
+                if may_connect && state["options"].as_array().is_some_and(Vec::is_empty)
+                    && state["loadState"] != "error"
+                    && let Some(client) = client
+                {
+                    let id = session_id.as_str();
+                    let runtime = &client;
+                    return with_member_lease(runtime, id, held_epoch, |epoch| async move {
+                        runtime.request("chat.connect", json!({
+                            "sessionId":id,"leaseEpoch":epoch,"operationId":operation_id(),"resume":true,
+                        })).await.map_err(|error| error.message)?;
+                        runtime.request("chat.options", json!({"sessionId":id})).await.map_err(|error| error.message)
+                    }).await;
+                }
+                Ok(state)
+            }.await;
+            let _ = this.update(cx, |room, cx| {
+                if room.member_panel.as_ref().is_some_and(|member| member.session_id == session_id) {
+                    if let Ok(state) = state {
+                        room.member_options = UiOption::parse_rows(&state);
+                    } else if let Err(error) = state {
+                        room.member_option_menu.failed(error);
+                    }
+                    cx.notify();
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn set_member_option(&mut self, option: String, value: String, cx: &mut Context<Self>) {
+        let Some(panel) = self.member_panel.as_ref() else { return };
+        let Some(group) = &self.group else { return };
+        let Some(member) = group.summary.members.iter().find(|member| member.session_id == panel.session_id) else { return };
+        let state = timeline::member_status(member, self.store.read(cx).session(&member.session_id), &group.messages);
+        if self.busy || group.archived || self.member_option_menu.is_applying() || timeline::member_is_busy(state) {
+            return;
+        }
+        if !self.member_options.iter().any(|row| row.id == option && row.choices.iter().any(|(choice, _)| choice == &value)) {
+            return;
+        }
+        let session_id = member.session_id.clone();
+        let store = self.store.read(cx);
+        let Some(client) = store.client() else { return };
+        let held_epoch = store.epoch(&session_id);
+        self.member_option_menu.applying(value.clone());
+        cx.spawn(async move |this, cx| {
+            let id = session_id.as_str();
+            let runtime = &client;
+            let result = with_member_lease(runtime, id, held_epoch, |epoch| async move {
+                runtime.request("chat.connect", json!({
+                    "sessionId":id,"leaseEpoch":epoch,"operationId":operation_id(),"resume":true,
+                })).await.map_err(|error| error.message)?;
+                runtime.request("chat.option.set", json!({
+                    "sessionId":id,"leaseEpoch":epoch,"optionId":option,"value":value,"operationId":operation_id(),
+                })).await.map_err(|error| error.message)
+            }).await;
+            let _ = this.update(cx, |room, cx| {
+                if room.member_panel.as_ref().is_none_or(|member| member.session_id != session_id) {
+                    return;
+                }
+                match result {
+                    Ok(state) => {
+                        if let Some(error) = state.pointer("/error/message").and_then(Value::as_str) {
+                            room.member_option_menu.failed(error.to_owned());
+                        } else {
+                            room.member_options = UiOption::parse_rows(&state);
+                            if let Some(member) = &room.member_panel {
+                                room.member_summaries.insert(member.session_id.clone(), member_panel::member_summary(&room.member_options, room.store.read(cx).zh()));
+                            }
+                            room.member_option_menu.applied();
+                        }
+                    }
+                    Err(error) => room.member_option_menu.failed(error),
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn open_add_members(&mut self, handle: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(group) = &self.group else { return };
+        let store = self.store.read(cx);
+        let providers = store.providers.iter().filter(|provider| !matches!(provider.id.as_str(), "shell" | "custom")).map(|provider| provider.id.clone()).collect::<Vec<_>>();
+        let Some(client) = store.client() else { return };
+        let cwd = group.cwd.clone();
+        self.close_member_panel(false, w, cx);
+        self.more = false;
+        self.add_members = true;
+        self.add_handle = handle;
+        self.add_checks = None;
+        self.add_menu_focus.focus(w, cx);
+        let request = client.call::<Prerequisites>("group.prerequisites", json!({"providers":providers,"cwd":cwd}));
+        cx.spawn(async move |this, cx| {
+            let checks = request.await;
+            let _ = this.update(cx, |room, cx| {
+                if room.add_members {
+                    match checks {
+                        Ok(checks) => room.add_checks = Some(checks),
+                        Err(error) => room.issue = Some(error.to_string()),
+                    }
+                    cx.notify();
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    pub(super) fn add_member(&mut self, provider: String, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy { return; }
+        let Some(group) = &self.group else { return };
+        let Some(client) = self.store.read(cx).client() else { return };
+        let id = self.id.clone();
+        let revision = group.revision;
+        self.busy = true;
+        let mut params = json!({"id":id,"expectedRevision":revision,"provider":provider,"mode":"default","operationId":operation_id()});
+        if let Some(handle) = self.add_handle.take() {
+            params["handle"] = json!(handle);
+        }
+        let request = client.call::<Group>("group.member.add", params);
+        cx.spawn_in(w, async move |this, cx| {
+            let result = request.await;
+            let _ = this.update_in(cx, |room, w, cx| {
+                room.busy = false;
+                room.add_members = false;
+                match result {
+                    Ok(group) => {
+                        let added = group.summary.members.iter().rev().find(|member| member.provider == provider).cloned();
+                        room.apply(group, false, cx);
+                        if let Some(member) = added { room.open_member_panel(member, w, cx); }
+                    }
+                    Err(error) => room.issue = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
     }
 
     fn header(&self, g: &Group, cx: &mut Context<Self>) -> Div {
@@ -477,8 +718,7 @@ impl Room {
         let mut bar = line()
             .gap(px(8.))
             .flex_none()
-            .mt(px(10.))
-            .h(px(38.))
+            .h(px(52.))
             .pl(px(14.))
             .pr(px(6.))
             .border_b_1()
@@ -510,25 +750,11 @@ impl Room {
                 );
         } else {
             bar = bar.child(
-                line()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(22.)).justify_center().rounded(px(6.)).border_1().border_color(p.border).bg(p.control)
+                mac::button("group-name", g.summary.title.clone(), t, mac::ButtonKind::Ghost)
+                    .h(px(mac::FIELD_HEIGHT)).min_w_0().max_w(px(176.)).justify_start()
                     .text_size(px(12.))
-                    .id("group-name")
                     .accessibility_id("group-name")
-                    .role(Role::Button)
-                    .aria_label(tr(zh, "Rename group", "重命名群聊"))
-                    .focusable()
-                    .tab_stop(true)
-                    .cursor_pointer()
-                    .child(crate::icon("users", 14., p.muted))
-                    .child(
-                        div()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(g.summary.title.clone()),
-                    )
+                    .accessibility_label(tr(zh, "Rename group", "重命名群聊"))
                     .on_click(cx.listener(|s, _, w, cx| {
                         s.renaming = true;
                         s.name.update(cx, |n, cx| {
@@ -539,19 +765,24 @@ impl Room {
                     })),
             );
         }
-        let count = g.summary.members.len();
-        bar.when(self.renaming, |b| b.child(div().flex_1()))
-            .child(div().text_color(p.muted).child(if zh {
-                format!("{count} 位成员")
-            } else {
-                format!("{count} member{}", if count == 1 { "" } else { "s" })
-            }))
+        let chips = self.member_chips(g, cx);
+        let bar = bar.when(!self.renaming, |b| b.child(chips))
             .when(archived, |b| b.child(tr(zh, "Archived", "已归档")))
-            .child(
-                button("add-agent", tr(zh, "+ Add agent", "＋ 添加智能体"), p, add).min_w(px(98.)).h(px(22.)).justify_center().when(add, |b| {
-                    b.on_click(cx.listener(|s, _, w, cx| s.edit(None, String::new(), w, cx)))
-                }),
-            )
+            .child(self.add_member_anchor.track(mac::menu_trigger(
+                mac::round_icon_button("add-agent", tr(zh, "Add member", "添加成员"), t, icon("plus", 14., p.muted), mac::RoundButtonKind::Ghost, 28.)
+                    .accessibility_id("add-agent").disabled(!add)
+                    .track_focus(&self.add_member_focus)
+                    .aria_expanded(self.add_members)
+                    .when(add, |button| button.on_click(cx.listener(|room, _, w, cx| {
+                        if room.add_members {
+                            room.add_members = false;
+                            room.add_member_focus.focus(w, cx);
+                            cx.notify();
+                        } else { room.open_add_members(None, w, cx); }
+                    }))),
+                self.add_members,
+            )))
+            .child(div().flex_1())
             .child(
                 div()
                     .relative()
@@ -578,6 +809,8 @@ impl Room {
                             .on_click(cx.listener(|s, _, w, cx| {
                                 s.more = !s.more;
                                 if s.more {
+                                    s.close_member_panel(false, w, cx);
+                                    s.add_members = false;
                                     s.more_menu_focus.focus(w, cx);
                                 }
                                 cx.notify();
@@ -611,6 +844,19 @@ impl Room {
                                     }
                                 }))
                                 .child(
+                                    mac::menu_item("rename", tr(zh, "Rename group", "重命名群聊"), t, false, !enabled)
+                                        .child(tr(zh, "Rename group", "重命名群聊"))
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            s.more = false;
+                                            s.renaming = true;
+                                            s.name.update(cx, |name, cx| {
+                                                name.set_value(s.title.clone(), w, cx);
+                                                name.focus_handle(cx).focus(w, cx);
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
                                     mac::menu_item(
                                         "archive",
                                         if archived {
@@ -637,7 +883,31 @@ impl Room {
                             .with_priority(2),
                         )
                     }),
-            )
+            );
+        bar
+    }
+}
+
+impl model_menu::Host for Room {
+    const TRIGGER_ID: &'static str = "group-member-options";
+
+    fn source<'a>(&'a self, cx: &'a App) -> model_menu::Source<'a> {
+        let store = self.store.read(cx);
+        let provider = self.member_panel.as_ref().map_or("", |member| member.provider.as_str());
+        model_menu::Source::new(&self.member_options, provider, store, self.p, store.zh())
+    }
+
+    fn menu(&self) -> &model_menu::State { &self.member_option_menu }
+    fn menu_mut(&mut self) -> &mut model_menu::State { &mut self.member_option_menu }
+    fn is_open(&self) -> bool { self.member_panel.is_some() }
+    fn set_open(&mut self, open: bool) {
+        if !open {
+            self.member_panel = None;
+            self.member_handle = None;
+        }
+    }
+    fn choose(&mut self, id: String, value: String, cx: &mut Context<Self>) {
+        self.set_member_option(id, value, cx);
     }
 }
 
@@ -695,10 +965,17 @@ impl Render for Room {
         {
             self.refresh(true, cx);
         }
+        model_menu::sync_search(self, w, cx);
         let Some(g) = &self.group else {
             return root.child(tr(zh, "Loading group chat…", "正在加载群聊…"));
         };
-        root = root.child(self.header(g, cx)).child(self.member_strip(g, cx));
+        root = root.child(self.header(g, cx));
+        if let Some(panel) = self.member_panel_layer(g, w, cx) {
+            root = root.child(panel);
+        }
+        if let Some(menu) = self.add_member_layer(g, cx) {
+            root = root.child(menu);
+        }
         if g.files_check.as_ref().is_some_and(|c| c.state == "off")
             && g.summary.members.iter().any(|m| m.mode.as_deref() == Some("read_only"))
         {

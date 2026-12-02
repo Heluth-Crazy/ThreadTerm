@@ -2737,9 +2737,18 @@ impl RuntimeService {
                 "chat.projectTrust.set" => self.set_pi_project_trust(principal, &request.params),
                 "chat.options" => {
                     let p: ChatRead = parse(&request.params)?;
-                    let state = permission_modes::options(&self.db, &self.providers, &p.session_id)?;
+                    let mut state = permission_modes::options(&self.db, &self.providers, &p.session_id)?;
                     if let Ok(Some(session)) = self.db.session_by_id(&p.session_id) {
-                        let _ = crate::code_review::remember_provider_options(&self.db, &session.provider, &state);
+                        if state["options"].as_array().is_some_and(Vec::is_empty)
+                            && state["loadState"] != "error"
+                            && !self.providers.chat_is_open(&p.session_id)
+                        {
+                            // The catalogue remains useful to drafts and group members after an app restart.
+                            // Every write still validates against the live provider after reconnecting.
+                            state["options"] = self.db.latest_chat_options(&p.session_id)?;
+                        } else {
+                            let _ = crate::code_review::remember_provider_options(&self.db, &session.provider, &state);
+                        }
                     }
                     Ok(state)
                 }
@@ -2808,7 +2817,14 @@ impl RuntimeService {
                         .require(&self.db, &p.session_id, principal, p.lease_epoch)?;
                     let session = self.db.session_by_id(&p.session_id)?
                         .ok_or_else(|| anyhow::anyhow!("session_not_found"))?;
-                    set_chat_option(&self.db, &self.providers, &p.session_id, &session.provider, &p.option_id, &p.value)
+                    let result = set_chat_option(&self.db, &self.providers, &p.session_id, &session.provider, &p.option_id, &p.value)?;
+                    if session.group.is_some() && result["options"].as_array().into_iter().flatten().any(|row| {
+                        row["id"] == p.option_id && row["value"] == p.value
+                            && (row["category"] == "model" || matches!(p.option_id.as_str(), "model" | "next-model"))
+                    }) {
+                        crate::group_chat::remember_member_model(&self.db, &p.session_id, &p.value)?;
+                    }
+                    Ok(result)
                 }
                 _ => Err(anyhow::anyhow!("unknown_method")),
             }

@@ -85,8 +85,14 @@ impl DraftOptions {
     }
 
     pub(crate) fn retaining_compatible(mut self, previous: &Self) -> Self {
-        for (option_id, value) in &previous.selected {
-            let _ = self.select(option_id, value);
+        if previous.rows.is_empty() {
+            for (option_id, value) in &previous.selected {
+                let _ = self.select(option_id, value);
+            }
+        } else {
+            for (option_id, value) in previous.selections() {
+                let _ = self.select(option_id, value);
+            }
         }
         self
     }
@@ -114,13 +120,11 @@ impl DraftOptions {
     /// `initialize_chat` remains responsible for applying the preference to
     /// the new chat only after the provider advertises it there.
     pub(crate) fn show_preferred_model(&mut self, preferred: &str) {
-        if let Some(model) = self
-            .rows
-            .iter_mut()
-            .find(|row| options::category(row) == "model")
-            && model.choices.iter().any(|(value, _)| value == preferred)
-        {
-            model.value = preferred.to_owned();
+        let Some(model) = self.model() else { return };
+        if model.choices.iter().any(|(value, _)| value == preferred) {
+            let model_id = model.id.clone();
+            let _ = self.select(&model_id, preferred);
+            self.selected.retain(|(id, _)| id != &model_id);
         }
     }
 
@@ -131,11 +135,27 @@ impl DraftOptions {
         if !row.choices.iter().any(|(choice, _)| choice == value) {
             return false;
         }
+        let by_model = row.model_options.get(value).cloned();
+        let dependent_ids = by_model.is_some().then(|| {
+            row.model_options.values().flatten().map(|option| option.id.clone()).collect::<std::collections::HashSet<_>>()
+        });
         row.value = value.to_owned();
-        self.selected
-            .retain(|(selected_id, _)| selected_id != option_id);
-        // A row reaches this method only after the user picked a value. Keep
-        // that explicit choice even when it equals a seed chat's value.
+        if let (Some(ids), Some(mut derived_rows)) = (dependent_ids, by_model) {
+            for row in &mut derived_rows {
+                if let Some((_, selection)) = self.selected.iter().find(|(id, _)| id == &row.id)
+                    && row.choices.iter().any(|(value, _)| value == selection)
+                {
+                    row.value.clone_from(selection);
+                }
+            }
+            self.rows.retain(|row| !ids.contains(&row.id));
+            self.rows.extend(derived_rows);
+            self.selected.retain(|(id, value)| {
+                self.rows.iter().any(|row| row.id == *id && row.choices.iter().any(|(offered, _)| offered == value))
+            });
+        }
+        self.selected.retain(|(selected_id, _)| selected_id != option_id);
+        // Keep an explicit choice even when it equals the seed chat's value.
         self.selected.push((option_id.to_owned(), value.to_owned()));
         true
     }
@@ -247,6 +267,22 @@ mod tests {
     use super::DraftOptions;
     use crate::chat::options;
     use serde_json::json;
+
+    #[test]
+    fn model_change_swaps_the_draft_speed_catalogue() {
+        let mut options = DraftOptions::from_chat_options(&json!({"options":[
+            {"id":"model","value":"old","choices":[
+                {"value":"old","modelOptions":[{"id":"fast","value":"false","choices":[{"value":"true"},{"value":"false"}]}]},
+                {"value":"new","modelOptions":[{"id":"speed","value":"default","choices":[{"value":"default"},{"value":"priority"},{"value":"ultrafast"}]}]}
+            ]},
+            {"id":"fast","value":"false","choices":[{"value":"true"},{"value":"false"}]}
+        ]}));
+        assert!(options.select("fast","true"));
+        assert!(options.select("model","new"));
+        assert!(options.select("speed","ultrafast"));
+        assert_eq!(options.selections(), [("model","new"), ("speed","ultrafast")]);
+        assert!(!options.select("fast","true"));
+    }
 
     #[test]
     fn stores_only_provider_advertised_choices() {

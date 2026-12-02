@@ -136,7 +136,6 @@ struct HeaderGit {
 pub struct Shell {
     groups: Vec<threadterm_client::protocol::group::GroupSummary>,
     rooms: HashMap<String, Entity<crate::group::Room>>,
-    group_overlay: Option<AnyView>,
     pub p: Palette,
     pub(crate) computers: Option<Entity<crate::machines::Computers>>,
     pub(crate) machine: Option<crate::machines::Machine>,
@@ -432,7 +431,6 @@ impl Shell {
             open_folds: catalogue_preferences.open_folds.iter().cloned().collect(),
             groups: Vec::new(),
             rooms: HashMap::new(),
-            group_overlay: None,
             tabs: Vec::new(),
             tab_close_hint_seen: false,
             views: HashMap::new(),
@@ -960,6 +958,9 @@ impl Shell {
 
     pub(crate) fn open_settings(&mut self, tab: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None; self.session_picker = None; // parity-p4
+        if let Some(room) = self.active.as_ref().and_then(|id| self.rooms.get(id)) {
+            room.update(cx, |room, cx| room.dismiss_header_layers(cx));
+        }
         let shell = cx.weak_entity();
         let store = self.store.clone();
         let computers = self.computers.clone();
@@ -1575,7 +1576,6 @@ impl Shell {
             || self.content.menu_open || self.content.tab_menu.is_some() || self.content.dirty_close.is_some()
             || self.config.is_some()
             || self.runs.covered() || self.panes.covered()
-            || self.group_overlay.is_some()
             || self.session_picker.is_some() // parity-p4
             || self.picker.is_some()
             || self.project_form.is_some()
@@ -1666,7 +1666,6 @@ impl Shell {
 
     pub fn close_picker(&mut self, cx: &mut Context<Self>) {
         self.draft_visit += 1; // ux-w3
-        self.group_overlay = None;
         self.picker = None;
         cx.notify();
     }
@@ -2074,7 +2073,7 @@ impl Render for Shell {
                     }
                     cx.stop_propagation();
                     cx.notify();
-                } else if s.group_overlay.is_some() || s.picker.is_some() {
+                } else if s.picker.is_some() {
                     s.close_picker(cx);
                     cx.stop_propagation();
                 }
@@ -2225,9 +2224,7 @@ impl Render for Shell {
                 this.child(menu)
             })
             .when_some(
-                self.group_overlay
-                    .clone()
-                    .or_else(|| self.picker.clone().map(Into::into)),
+                self.picker.clone(),
                 |this, picker| {
                     this.child(
                         threadterm_mac::scrim()

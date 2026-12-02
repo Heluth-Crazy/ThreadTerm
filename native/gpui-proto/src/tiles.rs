@@ -123,7 +123,7 @@ pub fn tile(provider: &str, size: f32, p: &Palette) -> Div {
                 "zcode" => Some("square-pen"),
                 "dsh" => Some("layers"),
                 "codebuddy" => Some("message-square"),
-                "workbuddy" => Some("users"),
+                "workbuddy" | "group" => Some("users"),
                 "mcode" => Some("target"),
                 _ => None,
             };

@@ -476,6 +476,11 @@ fn create_can_link_an_existing_chat_as_a_member() {
     )
     .unwrap();
     assert_eq!(group["members"][0]["sessionId"], source_id);
+    let id = group["id"].as_str().unwrap();
+    group_chat::remember_member_model(&fixture.db, &source_id, "new-model").unwrap();
+    let changed = fixture.dispatch("group.read", json!({"id":id}));
+    assert_eq!(changed["members"][0]["model"], "new-model");
+    assert!(changed["revision"].as_u64() > group["revision"].as_u64());
 }
 
 #[test]

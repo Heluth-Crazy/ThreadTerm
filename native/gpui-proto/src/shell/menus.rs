@@ -26,6 +26,7 @@ pub enum MenuTarget {
     Session(String),
     Tab(String),
     Project(String),
+    ProjectCreate(String),
     Branch {
         project_id: String,
         path: String,
@@ -466,7 +467,8 @@ pub fn session_menu(shell: &Shell, session_id: &str, cx: &mut Context<Shell>) ->
                 "Open browser…",
                 "Ctrl Alt /",
             ),
-            Group => ("group", "users", "开始群聊…", "Start group chat…", ""),
+            Group if session.group.is_some() => ("group", "users", "打开群聊", "Open group chat", ""),
+            Group => ("group", "users", "转为群聊…", "Convert to group chat…", ""),
             Device => (
                 "other-device",
                 "monitor",
@@ -594,6 +596,7 @@ impl Shell {
                 self.open_session(s.id, window, cx);
                 self.open_session_browser(window, cx);
             }
+            Group if s.group.is_some() => self.open_group(&s.group.unwrap().id, window, cx),
             Group => self.start_group(s.project_id, Some(s.id), window, cx),
             Device => {
                 self.open_handoff(&s, window, cx);
@@ -820,7 +823,7 @@ impl Shell {
             )),
             // A tab menu is intentionally local: it must not fetch or expose
             // the broader catalogue-management action set.
-            MenuTarget::Session(_) | MenuTarget::Tab(_) => None,
+            MenuTarget::Session(_) | MenuTarget::Tab(_) | MenuTarget::ProjectCreate(_) => None,
         };
         self.menu = Some((target, at.into()));
         if let Some((method, params)) = request {
@@ -1596,6 +1599,31 @@ impl Shell {
                                 }
                             },
                         )),
+                    )
+            }
+            MenuTarget::ProjectCreate(id) => {
+                let group = id.clone();
+                frame("project-create-menu", viewport, p)
+                    .w(px(184.))
+                    .child(
+                        item("project-create-session", "message-square", t("New session", "新建会话"), p, false, false)
+                            .accessibility_id("project-create-session")
+                            .tab_stop(true)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.menu = None;
+                                this.open_new_draft(DraftScope {
+                                    project_id: Some(id.clone()),
+                                    ..Default::default()
+                                }, window, cx);
+                            })),
+                    )
+                    .child(
+                        item("project-create-group", "users", t("New group chat", "新建群聊"), p, false, false)
+                            .accessibility_id("project-create-group")
+                            .tab_stop(true)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_group(Some(group.clone()), None, window, cx);
+                            })),
                     )
             }
             MenuTarget::Project(id) => {

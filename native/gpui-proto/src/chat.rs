@@ -152,25 +152,41 @@ pub(crate) struct UiOption {
     /// `boolean` or `select`; empty on old rows.
     pub(crate) kind: String,
     pub(crate) choices: Vec<(String, String)>,
+    /// Per-choice catalogue descriptions. These remain separate from the
+    /// legacy `(value, name)` pair used throughout the composer.
+    pub(crate) choice_descriptions: HashMap<String, String>,
     /// Runtime model catalogue grouping. Preserved separately so legacy choice
     /// tuples remain available to the rest of the composer.
     pub(crate) choice_groups: HashMap<String, String>,
+    pub(crate) model_options: HashMap<String, Vec<UiOption>>,
     pub(crate) recommended: Option<String>,
 }
 
 impl UiOption {
     pub(crate) fn parse_rows(payload: &Value) -> Vec<Self> {
+        Self::parse_options(&payload["options"], true)
+    }
+
+    fn parse_options(rows: &Value, include_model_options: bool) -> Vec<Self> {
         let text = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_owned();
-        payload["options"].as_array().into_iter().flatten().filter_map(|row| {
+        rows.as_array().into_iter().flatten().filter_map(|row| {
             let id = row["id"].as_str()?.trim();
             let mut choices = Vec::new();
+            let mut choice_descriptions = HashMap::new();
             let mut choice_groups = HashMap::new();
+            let mut model_options = HashMap::new();
             let mut recommended = row["recommended"].as_str().map(str::to_owned);
             for choice in row["choices"].as_array()? {
                 let Some(value) = choice["value"].as_str() else { continue };
                 choices.push((value.to_owned(), choice["name"].as_str().unwrap_or(value).to_owned()));
+                if let Some(description) = choice["description"].as_str().filter(|d| !d.is_empty()) {
+                    choice_descriptions.insert(value.to_owned(), description.to_owned());
+                }
                 if let Some(group) = choice["group"].as_str().filter(|g| !g.is_empty()) {
                     choice_groups.insert(value.to_owned(), group.to_owned());
+                }
+                if include_model_options && choice["modelOptions"].is_array() {
+                    model_options.insert(value.to_owned(), Self::parse_options(&choice["modelOptions"], false));
                 }
                 if recommended.is_none() && choice["recommended"] == true {
                     recommended = Some(value.to_owned());
@@ -183,7 +199,9 @@ impl UiOption {
                 category: text(row, "category"),
                 kind: text(row, "kind"),
                 choices,
+                choice_descriptions,
                 choice_groups,
+                model_options,
                 recommended,
             })
         }).collect()
