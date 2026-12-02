@@ -53,7 +53,7 @@ impl PageAction {
             Self::CreateWorktree => ("New worktree…", "新建工作树…"),
             Self::SwitchBranch => ("Switch Git branch…", "切换 Git 分支…"),
             Self::Refresh => ("Refresh", "刷新"),
-            Self::ProjectSettings => ("Project settings…", "项目设置…"),
+            Self::ProjectSettings => ("Rename project…", "重命名项目…"),
             Self::Pin if target.project.pinned => ("Unpin project", "取消置顶"),
             Self::Pin => ("Pin project", "置顶项目"),
             Self::Archive => ("Archive project…", "归档项目…"),
@@ -87,7 +87,7 @@ impl PageAction {
             Self::CreateWorktree => "plus",
             Self::SwitchBranch => "git-branch",
             Self::Refresh => "refresh-cw",
-            Self::ProjectSettings => "settings",
+            Self::ProjectSettings => "pencil",
             Self::Pin => "pin",
             Self::Archive => "archive",
         }
@@ -241,6 +241,7 @@ impl Shell {
                 "archived",
                 Some(target.project.id),
                 None,
+                window,
                 cx,
             ),
         }
