@@ -106,7 +106,9 @@ pub struct Room {
     manual: Option<(Vec<String>, Vec<String>)>,
     extra: Vec<Value>,
     excluded: HashSet<String>,
-    handoff: Option<String>,
+    handoff: Option<timeline::HandoffMenu>,
+    handoff_controls: HashMap<String, WeakFocusHandle>,
+    handoff_menu_focus: FocusHandle,
     expanded: HashSet<String>,
     attachment: Option<Entity<InputState>>,
     busy: bool,
@@ -182,6 +184,14 @@ impl Room {
         ];
         let list = ListState::new(0, ListAlignment::Top, px(600.));
         list.set_follow_mode(FollowMode::Tail);
+        let room = cx.weak_entity();
+        list.set_scroll_handler(move |_, _, cx| {
+            let _ = room.update(cx, |room, cx| {
+                if room.handoff.take().is_some() {
+                    cx.notify();
+                }
+            });
+        });
         let mut this = Self {
             id,
             title,
@@ -226,6 +236,8 @@ impl Room {
             extra: vec![],
             excluded: HashSet::new(),
             handoff: None,
+            handoff_controls: HashMap::new(),
+            handoff_menu_focus: cx.focus_handle(),
             expanded: HashSet::new(),
             attachment: None,
             busy: false,
@@ -261,6 +273,7 @@ impl Room {
         self.member_handle_events = None;
         self.add_members = false;
         self.more = false;
+        self.handoff = None;
         cx.notify();
     }
 
@@ -320,6 +333,11 @@ impl Room {
         let first = self.group.as_ref().and_then(|g| g.messages.first()).map(|m| m.id.clone());
         model::reconcile(&mut self.group, page, older);
         let g = self.group.as_ref().unwrap();
+        if g.archived || self.handoff.as_ref().is_some_and(|menu| {
+            !g.messages.iter().any(|message| message.id == menu.message_id)
+        }) {
+            self.handoff = None;
+        }
         self.title.clone_from(&g.summary.title);
         self.member_controls.retain(|id, _| g.summary.members.iter().any(|m| &m.session_id == id));
         for member in &g.summary.members {
@@ -1013,7 +1031,7 @@ impl Render for Room {
                 .size_full()
                 .into_any_element()
         };
-        root.child(
+        root = root.child(
             div().flex_1().min_h_0().px(px(24.)).flex().flex_col().items_center().child(
                 div()
                     .w_full()
@@ -1025,7 +1043,11 @@ impl Render for Room {
                     .child(div().flex_1().min_h_0().pt(px(16.)).child(timeline))
                     .child(self.compose(g, w, cx)),
             ),
-        )
+        );
+        if let Some(menu) = self.handoff_layer(g, cx) {
+            root = root.child(menu);
+        }
+        root
     }
 }
 
