@@ -80,8 +80,53 @@ pub(super) fn session_shortcut(
 }
 
 impl Shell {
+    pub(super) fn browser_design_disabled(&self, cx: &App) -> Option<&'static str> {
+        if self.browser_open && let Some((browser, _)) = &self.browser {
+            return browser.read(cx).design_disabled_reason();
+        }
+        if self.active.is_some() && self.annotation_queue.borrow().orphan_notes().next().is_some() {
+            return None;
+        }
+        Some(if self.zh { "请先打开网页" } else { "Open a page first" })
+    }
+
+    pub(super) fn toggle_browser_design(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.browser_design_disabled(cx).is_some() {
+            return;
+        }
+        if !self.browser_open {
+            self.open_session_browser(window, cx);
+        }
+        if let Some((browser, _)) = &self.browser {
+            browser.update(cx, |browser, cx| browser.toggle_design(window, cx));
+        }
+    }
+
     pub(super) fn entry_shortcut(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let m = event.keystroke.modifiers;
+        // The palette can leave GPUI focus on the Shell while the browser's
+        // child is being uncovered. Route Escape from that focus as well.
+        if event.keystroke.key == "escape" && m == Modifiers::default()
+            && self.browser_open
+            && let Some((browser, _)) = &self.browser
+            && browser.update(cx, |browser, cx| {
+                browser.design_active() && (event.is_held || browser.design_escape(window, cx))
+            })
+        {
+            cx.stop_propagation();
+            return true;
+        }
+        if m.control && m.shift && !m.alt && !m.platform
+            && event.keystroke.key.eq_ignore_ascii_case("d")
+            && self.browser_open
+            && !self.browser.as_ref().is_some_and(|(browser, _)| browser.read(cx).page_has_focus())
+        {
+            if !event.is_held {
+                self.toggle_browser_design(window, cx);
+            }
+            cx.stop_propagation();
+            return true;
+        }
         if !m.control || m.platform || self.shortcut_belongs_to_control(window, cx) {
             return false;
         }

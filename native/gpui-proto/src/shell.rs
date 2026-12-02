@@ -11,6 +11,7 @@ use threadterm_mac as mac;
 use threadterm_client::protocol::{ChatItem, Session, Worktree};
 
 use crate::browser::{Browser, BrowserEvent};
+use crate::browser::design::AnnotationQueue;
 use crate::chat::ChatView;
 use menus::{Dialog, MenuTarget};
 
@@ -256,6 +257,7 @@ pub struct Shell {
     choosing_folder: bool,
     browser_key: Option<(scope::BrowserScope,Option<u16>)>,
     parked_browsers: HashMap<(scope::BrowserScope,Option<u16>), (Entity<Browser>, Subscription)>,
+    annotation_queue: std::rc::Rc<std::cell::RefCell<AnnotationQueue>>,
     catalogue_scope: Option<WbScope>,
     catalogue_pages: overview::CataloguePages,
     /// 浏览器 (`browser.rs`): made on first use, and whether the panel shows it.
@@ -511,6 +513,7 @@ impl Shell {
             choosing_folder: false,
             browser_key: None,
             parked_browsers: HashMap::new(),
+            annotation_queue: Default::default(),
             catalogue_scope: None,
             catalogue_pages: Default::default(),
             browser: None,
@@ -815,8 +818,17 @@ impl Shell {
             }
         }
         if loaded { self.reconcile_terminal_drawer(); }
-        // A session that is gone closes its tab.
-        let known: HashSet<String> = self.sessions.iter().map(|s| s.id.clone()).chain(self.rooms.keys().cloned()).collect();
+        // The snapshot retains deleted session rows for history. Only a live
+        // source can own an open tab or receive an annotation batch.
+        let removed_sources: HashSet<_> = self.visibility.iter()
+            .filter(|((kind, _), visibility)| kind == "session" && visibility.as_str() == "removed")
+            .map(|((_, id), _)| id.as_str())
+            .collect();
+        let known: HashSet<String> = self.sessions.iter()
+            .filter(|session| !removed_sources.contains(session.id.as_str()))
+            .map(|session| session.id.clone())
+            .chain(self.rooms.keys().cloned())
+            .collect();
         if loaded && !self.fixture {
             let removed: Vec<_> = self.tabs.iter().filter(|id| !known.contains(*id)).cloned().collect();
             for id in removed {
@@ -828,10 +840,20 @@ impl Shell {
             self.tabs.retain(|id| known.contains(id));
             self.views.retain(|id, _| known.contains(id));
             self.content.retain(&known);
-            self.parked_browsers.retain(|(scope,_), _| scope.session_id().is_some_and(|id| known.contains(id)));
+            self.annotation_queue.borrow_mut().retain_sources(&known);
+            self.parked_browsers.retain(|(scope,_), (browser, _)| {
+                let keep = scope.session_id().is_some_and(|id| known.contains(id));
+                if !keep {
+                    browser.update(cx, |browser, cx| browser.page_closed(true, cx));
+                }
+                keep
+            });
             if self.browser_key.as_ref().and_then(|(scope,_)|scope.session_id()).is_some_and(|id| !known.contains(id)) {
                 if let Some((browser, _)) = self.browser.take() {
-                    browser.update(cx, |browser, cx| browser.show(false, true, cx));
+                    browser.update(cx, |browser, cx| {
+                        browser.page_closed(true, cx);
+                        browser.show(false, true, cx);
+                    });
                 }
                 self.browser_key = None;
                 self.browser_open = false;
@@ -1415,6 +1437,7 @@ impl Shell {
         };
         if let Some((b, _)) = removed {
             b.update(cx, |b, cx| {
+                b.page_closed(false, cx);
                 b.set_retained(false, cx);
                 b.show(false, true, cx);
             });
@@ -1482,7 +1505,9 @@ impl Shell {
         }
         let (p, zh) = (self.p, self.zh);
         let root = self.store.read(cx).browser_profile_root();
-        let browser = cx.new(|cx| Browser::new(p, zh, root, window, cx));
+        let source_session_id = scope.0.session_id().unwrap_or_default().to_owned();
+        let queue = self.annotation_queue.clone();
+        let browser = cx.new(|cx| Browser::new(p, zh, root, source_session_id, queue, window, cx));
         browser.update(cx,|b,cx|b.set_retained(true,cx));
         let source = self.browser_source_line(cx);
         let feedback = self.active_chat().is_some();
@@ -1495,12 +1520,11 @@ impl Shell {
                 .unwrap_or_else(||format!("http://localhost:{port}"));
             browser.update(cx,|b,cx|b.navigate(url,window,cx));
         }
-        let origin = self.active.clone();
         let subscription = cx.subscribe_in(
             &browser,
             window,
-            move |shell, _, event: &BrowserEvent, window, cx| {
-                shell.handle_browser_event(origin.as_deref(), event, window, cx);
+            |shell, browser, event: &BrowserEvent, window, cx| {
+                shell.handle_browser_event(&browser, event, window, cx);
             },
         );
         self.browser_key = Some(scope);

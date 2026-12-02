@@ -62,11 +62,10 @@ enum LinkTarget {
 fn action_disabled(action: &Action) -> bool {
     matches!(
         action,
-        Action::DesignMode
-            | Action::SessionLink {
-                target: LinkTarget::Unpaired,
-                ..
-            }
+        Action::SessionLink {
+            target: LinkTarget::Unpaired,
+            ..
+        }
     )
 }
 
@@ -260,8 +259,8 @@ impl Shell {
             Entry {
                 key: "browser:design-mode".into(),
                 group: t("Browser", "浏览器"),
-                label: t("Toggle Design Mode", "切换设计模式").into(),
-                detail: "Ctrl+Shift+D".into(),
+                label: t("Toggle annotation mode", "切换标注").into(),
+                detail: self.browser_design_disabled(cx).unwrap_or("Ctrl+Shift+D").into(),
                 glyph: "pencil",
                 provider: None,
                 tone: None,
@@ -609,9 +608,9 @@ impl Shell {
     }
 
     fn run_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if action_disabled(&action) {
-            // Design Mode requires an annotation host. An embedded WebView2 page
-            // has no annotation host, just as an empty desktop browser has none.
+        if action_disabled(&action)
+            || matches!(action, Action::DesignMode) && self.browser_design_disabled(cx).is_some()
+        {
             return;
         }
         self.command = None;
@@ -623,7 +622,7 @@ impl Shell {
             self.focus.focus(window, cx);
         }
         match action {
-            Action::DesignMode => unreachable!(),
+            Action::DesignMode => self.toggle_browser_design(window, cx),
             Action::NewSession => self.open_new_draft(DraftScope::default(), window, cx),
             Action::NewGroup => self.start_group(None, None, window, cx),
             Action::Group(id) => self.open_group(&id, window, cx),
@@ -805,7 +804,9 @@ impl Shell {
             }
             let action = entry.action.clone();
             let selected = at == active;
-            let disabled = action_disabled(&action);
+            let design_reason = matches!(action, Action::DesignMode)
+                .then(|| self.browser_design_disabled(cx)).flatten();
+            let disabled = action_disabled(&action) || design_reason.is_some();
             // `cmd-<key>` for UI Automation (the group probe and screen readers find rows by it).
             let name = SharedString::from(format!("{} · {}", entry.label, entry.detail));
             list = list.child(
@@ -818,8 +819,7 @@ impl Shell {
                         row.aria_description(match &action {
                             Action::SessionLink { .. } if zh => "这台电脑还没有配对。",
                             Action::SessionLink { .. } => "This computer is not paired.",
-                            _ if zh => "此浏览器不支持设计模式。",
-                            _ => "Design Mode is unavailable in this browser.",
+                            _ => design_reason.unwrap_or_default(),
                         })
                     })
                     .aria_selected(selected)
