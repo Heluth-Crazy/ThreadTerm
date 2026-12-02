@@ -1781,6 +1781,7 @@ impl Render for Shell {
         let show_panel = on_session && !self.fullscreen && self.panel_open();
         let sheet = viewport <= 980.;
         let frame_radius = frame::paint_radius(window);
+        frame::sync_corners(window, cx);
         let modal_panel = show_panel && sheet && !self.session_content().is_some_and(|s| s.maximized);
         let width = self.panel_width(viewport, workspace_width);
         let maximized = show_panel && self.session_content().is_some_and(|s| s.maximized);
