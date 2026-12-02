@@ -143,8 +143,6 @@ impl Dialog {
             .as_str()
             .unwrap_or(string(&stored, "method"))
             .to_owned();
-        let acknowledged =
-            self.draft["authAcknowledged"] == true || stored["method"] == "oauth-personal";
         let label = if string(&stored, "method").is_empty() {
             t("notChosen")
         } else {
@@ -180,28 +178,27 @@ impl Dialog {
                     ))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.draft["authMethod"] = json!(value);
-                        s.draft["authAcknowledged"] = json!(false);
                         cx.notify()
                     })),
             )
         }
-        if method == "oauth-personal" {
-            c = c
-                .child(labels(t("riskTitle"), t("risk"), p))
-                .child(
-                    button("auth-terms", t("terms"), p)
-                        .on_click(|_, _, cx| cx.open_url("https://antigravity.google/terms")),
-                )
-                .when(stored["method"] != "oauth-personal", |v| {
-                    v.child(row().child(hint(t("acknowledge"), p)).child(
-                        toggle("auth-ack", t("acknowledge"), acknowledged, p).on_click(
-                            cx.listener(move |s, _, _, cx| {
-                                s.draft["authAcknowledged"] = json!(!acknowledged);
-                                cx.notify()
-                            }),
-                        ),
-                    ))
-                });
+        // Google's terms (section 6, 2026-11-30) permit the unmodified CLI behind a third-party UI over ACP; the note
+        // says so for the two Google sign-ins, with the terms and the FAQ one click away.
+        if matches!(method.as_str(), "oauth-personal" | "oauth-business") {
+            c = c.child(labels(t("policyTitle"), t("policy"), p)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        button("auth-terms", t("terms"), p)
+                            .on_click(|_, _, cx| cx.open_url("https://antigravity.google/terms")),
+                    )
+                    .child(
+                        button("auth-faq", t("faq"), p)
+                            .on_click(|_, _, cx| cx.open_url("https://antigravity.google/docs/faq")),
+                    ),
+            );
         }
         if method == "agent-platform" {
             for k in ["project", "location"] {
@@ -290,8 +287,8 @@ impl Dialog {
                 )
             }
         }
-        let c = c.child(hint(t("applyNote"),p)).child(row().child(button("auth-discard",t("discard"),p).on_click(cx.listener(|s,_,_,cx|{s.draft["authMethod"]=Value::Null;s.draft["authAcknowledged"]=Value::Null;for k in ["auth-project","auth-location","auth-secret"]{s.fields.remove(k);}cx.notify()})))
-            .child(button("auth-save",t("save"),p).when(!method.is_empty() && (method!="oauth-personal" || acknowledged),|d|d.on_click(cx.listener(move|s,_,_,cx|{
+        let c = c.child(hint(t("applyNote"),p)).child(row().child(button("auth-discard",t("discard"),p).on_click(cx.listener(|s,_,_,cx|{s.draft["authMethod"]=Value::Null;for k in ["auth-project","auth-location","auth-secret"]{s.fields.remove(k);}cx.notify()})))
+            .child(button("auth-save",t("save"),p).when(!method.is_empty(),|d|d.on_click(cx.listener(move|s,_,_,cx|{
                 let get=|k:&str|if s.fields.contains_key(&format!("auth-{k}")){s.value(&format!("auth-{k}"),cx).trim().to_owned()}else{string(&stored,k).into()};
                 let (project,location)=(get("project"),get("location"));
                 if method=="agent-platform" && (!regex::Regex::new("^[a-z0-9.:-]{1,100}$").unwrap().is_match(&project)||!regex::Regex::new("^[a-z0-9-]{0,40}$").unwrap().is_match(&location)){s.issue=Some(t("saveFailed").into());cx.notify();return}
