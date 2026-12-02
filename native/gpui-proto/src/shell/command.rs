@@ -748,12 +748,9 @@ impl Shell {
         let zh = self.zh;
         let rows = self.visible(cx);
         let active = command.active.min(rows.len().saturating_sub(1));
-        let selection_bg = p.primary;
-        let selection_fg = p.on_accent;
-        let palette_backing = {
-            let tokens: mac::Tokens = p.into();
-            tokens.menu_fill()
-        };
+        let tokens: mac::Tokens = p.into();
+        let selection_bg = tokens.selected;
+        let palette_backing = tokens.menu_fill();
         let mut list = div()
             .id("command-results")
             .accessibility_id("command-results")
@@ -825,10 +822,8 @@ impl Shell {
                     .gap(px(10.))
                     .when(!disabled, |b| b.cursor_pointer())
                     .when(disabled, |b| b.opacity(0.5))
-                    .when(selected, |row| {
-                        row.bg(selection_bg).text_color(selection_fg)
-                    })
-                    .active(move |style| style.bg(selection_bg).text_color(selection_fg))
+                    .when(selected, |row| row.bg(selection_bg))
+                    .active(move |style| style.bg(selection_bg))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered
                             && let Some(command) = this.command.as_mut()
@@ -851,8 +846,6 @@ impl Shell {
                         None => this.child({
                             let glyph = if disabled {
                                 tool_icon_with_ink(entry.glyph, 16., p.muted)
-                            } else if selected {
-                                tool_icon_with_ink(entry.glyph, 16., selection_fg)
                             } else {
                                 tool_icon(entry.glyph, 16., p, palette_backing)
                             };
@@ -890,7 +883,7 @@ impl Shell {
                             .truncate()
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if selected { selection_fg } else { p.text })
+                            .text_color(p.text)
                             .child(SharedString::from(entry.label)),
                     )
                     .child(
@@ -905,7 +898,7 @@ impl Shell {
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(12.))
-                                    .text_color(if selected { selection_fg } else { p.muted })
+                                    .text_color(p.muted)
                                     .child(SharedString::from(entry.detail)),
                             )
                             .when_some(entry.status, |row, status| row.child(status_word(status, zh, p))),
