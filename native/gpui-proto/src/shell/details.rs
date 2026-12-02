@@ -49,6 +49,7 @@ pub struct DetailState {
     document_issues: HashMap<String, String>,
     intent_menu_open: bool,
     intent_focus: Option<FocusHandle>,
+    intent_trigger: mac::MenuTrigger,
     intent_index: usize,
 }
 
@@ -61,6 +62,18 @@ fn active(session: &Session) -> bool {
 }
 
 impl Shell {
+    pub(super) fn dismiss_details_intent(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.details_open || !self.detail_state.intent_menu_open {
+            return false;
+        }
+        self.detail_state.intent_menu_open = false;
+        if let Some(handle) = &self.detail_state.intent_focus {
+            handle.focus(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
     fn active_session(&self) -> Option<Session> {
         self.active
             .as_ref()
@@ -217,7 +230,7 @@ impl Shell {
 
     pub(super) fn render_details(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let p = self.p;
@@ -476,6 +489,7 @@ impl Shell {
             .position(|(v, _)| *v == selected)
             .unwrap_or(0);
         let open = self.detail_state.intent_menu_open;
+        let keyboard = window.last_input_was_keyboard();
         let organize = block()
             .child(heading(t("Organize", "整理")))
             .child(
@@ -537,7 +551,9 @@ impl Shell {
             // ux-w4: the runtime stores one legacy intent value. Display it as
             // an editable tag alongside the other organization controls.
             .child(div().relative().mt(px(10.)).flex().self_start().items_center().child(
-                mac::style_button(div().id("details-intent"), tokens, mac::ButtonKind::Ghost)
+                self.detail_state.intent_trigger.track(mac::style_button(
+                    div().id("details-intent").relative(), tokens, mac::ButtonKind::Ghost,
+                )
                     .accessibility_id("details-intent")
                     .role(Role::ComboBox)
                     .aria_label(format!("{} · {}", t("Tags", "标签"), choices[index].1))
@@ -551,9 +567,17 @@ impl Shell {
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        s.detail_state.intent_menu_open = !open;
-                        s.detail_state.intent_index = index;
+                    .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                        let was_open = s.detail_state.intent_menu_open;
+                        s.detail_state.intent_menu_open = !was_open;
+                        if !was_open {
+                            s.detail_state.intent_index = index;
+                        } else if event.is_keyboard() {
+                            s.organize_active(
+                                json!({"intent":choices[s.detail_state.intent_index].0}),
+                                cx,
+                            );
+                        }
                         if let Some(handle) = &s.detail_state.intent_focus {
                             handle.focus(w, cx);
                         }
@@ -577,55 +601,41 @@ impl Shell {
                                     (s.detail_state.intent_index + step) % choices.len();
                                 s.detail_state.intent_menu_open = true;
                             }
-                            "enter" | "space" => {
-                                if s.detail_state.intent_menu_open {
-                                    s.organize_active(
-                                        json!({"intent":choices[s.detail_state.intent_index].0}),
-                                        cx,
-                                    );
-                                } else {
-                                    s.detail_state.intent_index = index;
-                                }
-                                s.detail_state.intent_menu_open = !s.detail_state.intent_menu_open;
-                            }
-                            "escape" if s.detail_state.intent_menu_open => {
-                                s.detail_state.intent_menu_open = false
-                            }
                             _ => return,
                         }
                         cx.stop_propagation();
                         cx.notify();
                     }))
                     .child(icon(if index == 0 { "plus" } else { "tag" }, 12., if index == 0 { p.muted } else { p.primary }))
-                    .child(if index == 0 { t("Add tag", "添加标签") } else { choices[index].1 }),
+                    .child(if index == 0 { t("Add tag", "添加标签") } else { choices[index].1 })),
             )
-            .when(open, |el| {
-                el.child(div().absolute().top_0().left_0().child(deferred(
-                    anchored().anchor(Anchor::TopLeft)
-                    .offset(point(px(0.), px(mac::BUTTON_HEIGHT + 3.)))
-                    .snap_to_window_with_margin(px(8.)).child(
+            .when_some(self.detail_state.intent_trigger.bounds().filter(|_| open), |el, bounds| {
+                el.child(deferred(
+                    mac::menu_below(bounds, mac::MenuAlignment::Leading).child(
                     mac::menu(tokens)
                         .w(px(168.))
                         .id("details-intent-menu")
                         .accessibility_id("details-intent-menu")
                         .role(Role::ListBox)
-                        .on_mouse_down_out(cx.listener(|s, _, _, cx| {
-                            s.detail_state.intent_menu_open = false;
-                            cx.notify();
+                        .on_mouse_down_out(cx.listener(|s, event: &MouseDownEvent, _, cx| {
+                            if !s.detail_state.intent_trigger.bounds().is_some_and(|bounds| bounds.contains(&event.position)) {
+                                s.detail_state.intent_menu_open = false;
+                                cx.notify();
+                            }
                         }))
                         .children(choices.into_iter().enumerate().map(|(i, (value, label))| {
-                            mac::menu_item(format!("details-intent-{value}"), label, tokens, i == self.detail_state.intent_index, false)
+                            mac::menu_choice(format!("details-intent-{value}"), label, tokens, i == index, keyboard && i == self.detail_state.intent_index)
                                 .accessibility_id(format!("details-tag-{value}"))
                                 .role(Role::ListBoxOption)
-                                .aria_selected(i == index)
-                                .child(mac::check(i == index))
-                                .child(label)
-                                .on_click(cx.listener(move |s, _, _, cx| {
+                                .on_click(cx.listener(move |s, _, w, cx| {
                                     s.detail_state.intent_menu_open = false;
+                                    if let Some(handle) = &s.detail_state.intent_focus {
+                                        handle.focus(w, cx);
+                                    }
                                     s.organize_active(json!({"intent":value}), cx);
                                 }))
                         })),
-                )).with_priority(2)))
+                )).with_priority(2))
             }))
             .when(session.mode == "chat", |el| {
                 el.child(

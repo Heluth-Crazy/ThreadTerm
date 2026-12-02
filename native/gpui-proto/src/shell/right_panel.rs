@@ -189,11 +189,22 @@ impl Shell {
         self.open_surface(Surface::Files, w, cx);
     }
 
-    pub(super) fn open_tool_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_tool_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.content.menu_open {
+            self.dismiss_tool_menu(w, cx);
+            cx.notify();
+            return;
+        }
         self.content.menu_open = self.selected_content().is_some();
         self.content.tool_index = 0;
         self.content.chooser.focus(w, cx);
         cx.notify();
+    }
+
+    fn dismiss_tool_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.content.menu_open = false;
+        self.previous_focus = Some(self.content.add_button.downgrade());
+        self.restore_focus(w, cx);
     }
 
     pub(super) fn tool_chooser(&self, popup: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -229,10 +240,7 @@ impl Shell {
                         s.content.tool_index = move_tool(s.content.tool_index, true, &enabled)
                     }
                     "enter" | "space" => s.choose_tool(s.content.tool_index, w, cx),
-                    "escape" if popup => {
-                        s.content.menu_open = false;
-                        s.content.add_button.focus(w, cx);
-                    }
+                    "escape" if popup => s.dismiss_tool_menu(w, cx),
                     key => {
                         if let Some(i) = TOOLS.iter().position(|(k, ..)| *k == key) {
                             s.choose_tool(i, w, cx);
@@ -333,9 +341,11 @@ impl Shell {
             return deferred(
                 mac::menu_below(bounds, mac::MenuAlignment::Trailing).child(
                     mac::menu(p.into()).w(px(242.))
-                    .on_mouse_down_out(cx.listener(|s, _, _, cx| {
-                        s.content.menu_open = false;
-                        cx.notify();
+                    .on_mouse_down_out(cx.listener(|s, event: &MouseDownEvent, _, cx| {
+                        if !s.content.tool_menu_trigger.bounds().is_some_and(|bounds| bounds.contains(&event.position)) {
+                            s.content.menu_open = false;
+                            cx.notify();
+                        }
                     }))
                     .child(rows),
                 ),
@@ -448,21 +458,13 @@ impl Shell {
             return true;
         }
         if !m.control && key == "escape" && !e.is_held {
-            if self.overview_overlay_open() {
-                if self.menu.is_some() || self.runs.covered() || self.header_branch.is_some() {
-                    return false;
-                }
-                self.dismiss_overview_popover();
-                self.focus_session(w, cx);
-            } else if self.panel_open()
-                && f32::from(w.viewport_size().width) <= 980.
-                && !self.covered()
-                && !navigation::input_context(&w.context_stack())
+            if !self.overview_overlay_open()
+                || self.menu.is_some() || self.runs.covered() || self.header_branch.is_some()
             {
-                self.toggle_right_panel(w, cx);
-            } else {
                 return false;
             }
+            self.dismiss_overview_popover();
+            self.focus_session(w, cx);
         } else if m.control && !m.function && !m.platform && !e.is_held {
             let overlay = self.overview_overlay_open();
             if self.covered() && !overlay {
@@ -507,7 +509,7 @@ impl Shell {
                         && self.content.panel_focus.contains_focused(w, cx)
                         && !in_terminal =>
                 {
-                    self.open_tool_menu(w, cx)
+                    self.toggle_tool_menu(w, cx)
                 }
                 _ => return false,
             }
@@ -516,6 +518,21 @@ impl Shell {
         }
         cx.notify();
         cx.stop_propagation();
+        true
+    }
+
+    pub(super) fn dismiss_panel_layer(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.page != Page::Session || self.catalogue_scope.is_some() || !self.panel_open() || self.covered()
+        {
+            return false;
+        }
+        if self.dismiss_details_intent(w, cx) {
+            return true;
+        }
+        if f32::from(w.viewport_size().width) > 980. || navigation::input_context(&w.context_stack()) {
+            return false;
+        }
+        self.toggle_right_panel(w, cx);
         true
     }
 }

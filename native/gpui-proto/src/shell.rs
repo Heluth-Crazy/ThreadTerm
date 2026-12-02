@@ -2077,6 +2077,10 @@ impl Render for Shell {
                 } else if s.picker.is_some() {
                     s.close_picker(cx);
                     cx.stop_propagation();
+                } else if !event.is_held && !event.keystroke.modifiers.control
+                    && s.dismiss_panel_layer(window, cx)
+                {
+                    cx.stop_propagation();
                 }
             }))
             .size_full()
