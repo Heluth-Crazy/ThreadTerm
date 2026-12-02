@@ -2038,8 +2038,8 @@ impl ChatView {
             }
             let toggle = id.clone();
             let button = if summary.is_empty() {
-                mac::markdown_fold(SharedString::from(id.clone()),
-                    tr(self.zh, "思考过程", "Thought process").into(), expanded, p.into())
+                markdown::summary_fold(SharedString::from(id.clone()).into(),
+                    tr(self.zh, "思考过程", "Thought process").into(), expanded, p.into(), &typography)
             } else {
                 markdown::summary_fold(SharedString::from(id.clone()).into(), summary.into(), expanded, p.into(), &typography)
                     .accessibility_id(id.clone())
@@ -2071,10 +2071,11 @@ impl ChatView {
         }
 
         let detail = step.detail.as_deref().filter(|detail| !detail.is_empty());
+        let step_title = if self.zh && step.kind == "command" && step.title == "Execute" { "执行" } else { &step.title };
         let title = if let Some(detail) = detail {
-            format!("{} {detail}", step.title)
+            format!("{step_title} {detail}")
         } else {
-            step.title.clone()
+            step_title.to_owned()
         };
         let toggle = id.clone();
         let row = mac::list_row(SharedString::from(id.clone()), p.into(), false)
@@ -2099,7 +2100,7 @@ impl ChatView {
             // ellipsis; the expanded step shows it in full.
             .child(div().flex_1().min_w_0().flex().items_baseline().gap_x(px(6.))
                 .text_size(px(12.5)).line_height(px(18.)).text_color(p.text)
-                .child(div().flex_none().child(step.title.clone()))
+                .child(div().flex_none().child(step_title.to_owned()))
                 .when_some(detail, |row, detail| {
                     let label = div().flex_1().min_w_0().truncate();
                     let label = match step.kind {
@@ -2109,8 +2110,7 @@ impl ChatView {
                     };
                     row.child(label.child(detail.to_owned()))
                 }))
-            .when_some(status_icon, |this, name| this.child(step_icon(name, 14., status_color)))
-            .child(step_icon(if expanded { "chevron-down" } else { "chevron-right" }, 14., p.faint));
+            .when_some(status_icon, |this, name| this.child(step_icon(name, 14., status_color)));
         if !expanded {
             return row.into_any_element();
         }
@@ -2497,7 +2497,6 @@ impl ChatView {
                                         .flex()
                                         .items_center()
                                         .gap(px(6.))
-                                        .child(icon(if expanded { "chevron-down" } else { "chevron-right" }, 12., p.faint))
                                         .child(if zh { "投递详情" } else { "Delivery details" }),
                                 )
                                 .when(expanded, |this| {
@@ -2610,8 +2609,7 @@ impl ChatView {
                                         "Collapse"
                                     }))
                                 })
-                                .child(div().flex_1())
-                                .child(icon(if open { "chevron-down" } else { "chevron-right" }, 13., p.faint)),
+                                .child(div().flex_1()),
                         )
                     })
                     .when(open && (!steps.is_empty() || has_resolved), |this| {
@@ -2670,11 +2668,12 @@ impl ChatView {
                             .mt(px(12.))
                             .min_w_0()
                             .child(div().min_w_0().text_color(p.danger).child(title))
-                            .child(mac::markdown_fold(
-                                SharedString::from(id.clone()),
-                                if zh { "详情" } else { "Details" }.into(),
+                            .child(markdown::summary_fold(
+                                SharedString::from(id.clone()).into(),
+                                if zh { "技术细节" } else { "Technical details" }.into(),
                                 details,
                                 p.into(),
+                                &typography,
                             ).on_click(cx.listener({
                                 let id = id.clone();
                                 move |this, _, _, cx| {
@@ -2900,7 +2899,7 @@ impl ChatView {
                     .gap(px(1.))
                     .child(self.composer_menu_trigger.track(mac::menu_trigger(
                         mac::round_icon_button("attach", if zh { "添加" } else { "Add" }, p.into(),
-                            icon("plus", 15., p.muted), mac::RoundButtonKind::Ghost, 26.)
+                            icon("plus", 15., p.muted), mac::RoundButtonKind::Ghost, mac::BUTTON_HEIGHT)
                             .accessibility_id("composer-add").disabled(!writable)
                             .on_click(cx.listener(|s, _, window, cx| {
                                     s.composer.update(cx, |input, cx| input.focus(window, cx));

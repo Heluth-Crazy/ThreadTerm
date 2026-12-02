@@ -187,7 +187,7 @@ impl Room {
                     active,
                 )
                 .child(icon("x", 12., p.text))
-                .min_w(px(66.)).h(px(26.)).rounded_full().justify_center().bg(p.bg).border_1().border_color(p.border)
+                .min_w(px(66.)).rounded_full().justify_center().bg(p.bg).border_1().border_color(p.border)
                 .when(active, |b| {
                     b.on_click(cx.listener(move |s, _, _, cx| {
                         s.manual = Some((key.clone(), remaining.clone()));
@@ -253,8 +253,7 @@ impl Room {
                 .child(
                     self.recipient_menu_trigger.track(mac::menu_trigger(
                     button("add-recipient", tr(zh, "Add recipient", "添加接收者"), p, active)
-                        .child(icon("chevron-down", 13., p.text))
-                        .min_w(px(104.)).h(px(26.)).rounded_full().justify_center().bg(p.bg).border_1().border_color(p.border)
+                        .min_w(px(104.)).rounded_full().justify_center().bg(p.fill_hover).border_1().border_color(p.border)
                         .track_focus(&self.recipient_trigger_focus)
                         .when(active, |b| {
                             b.on_click(cx.listener(|s, _, w, cx| {
@@ -267,13 +266,13 @@ impl Room {
                         }),
                     self.recipients,
                     )))
-                .when_some(self.recipients.then(|| self.recipient_menu_trigger.bounds()).flatten(), |anchor, bounds| {
+                .when_some((active && self.recipients).then(|| self.recipient_menu_trigger.bounds()).flatten(), |anchor, bounds| {
                     anchor.child(deferred(mac::menu_above(bounds, mac::MenuAlignment::Leading).child(recipient_menu)))
                 }),
         );
         let keyboard_focus = window.last_input_was_keyboard()
             && self.composer.read(cx).focus_handle(cx).is_focused(window);
-        let mut body = mac::composer(t, p.composer, keyboard_focus)
+        let mut body = mac::composer(t, if g.archived { p.raised } else { p.composer }, keyboard_focus && !g.archived)
             .flex().flex_col().gap(px(8.))
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 if s.attachment.as_ref().is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(w)) {
@@ -430,14 +429,14 @@ impl Room {
                 })));
             }
         }
-        if let Some(input) = &self.attachment {
+        if let Some(input) = self.attachment.as_ref().filter(|_| active) {
             body =
                 body.child(line().child(div().flex_1().child(Input::new(input).accessibility_id("group-reference-path"))).child(
                     button("include", tr(zh, "Include", "附加"), p, true).on_click(cx.listener(|s, _, _, cx| s.attach(cx))),
                 ));
         }
         let send = active && c.ready();
-        body.child(
+        let composer = body.child(
             Textarea::new(&self.composer)
                 .accessibility_id("group-message")
                 .aria_label(tr(zh, "Message the group", "发送群聊消息"))
@@ -455,7 +454,7 @@ impl Room {
                         t,
                         icon("plus", 14., p.muted),
                         mac::RoundButtonKind::Ghost,
-                        26.,
+                        mac::BUTTON_HEIGHT,
                     )
                         .accessibility_id("attachment")
                         .track_focus(&self.attachment_trigger_focus)
@@ -480,7 +479,7 @@ impl Room {
                         .text_size(px(12.))
                         .text_color(p.muted)
                         .child(if g.archived {
-                            tr(zh, "This group is archived.", "此群聊已归档。")
+                            ""
                         } else if !c.text.trim().is_empty() && to.is_empty() {
                             tr(zh, "Choose at least one recipient.", "请至少选择一个接收者。")
                         } else if c.refs.len() > 8 {
@@ -506,7 +505,23 @@ impl Room {
                         .disabled(!send)
                         .when(send, |b| b.on_click(cx.listener(|s, _, w, cx| s.send(w, cx)))),
                 ),
-        )
+        );
+        div().flex().flex_col().gap(px(8.))
+            .when(g.archived, |section| section.child(
+                mac::edge_fill(div(), mac::radius::BUTTON, 0., mac::Edge::All)
+                    .id("group-archived-banner").accessibility_id("group-archived-banner")
+                    .flex().items_center().gap(px(8.)).px(px(12.)).py(px(6.))
+                    .bg(p.warning.opacity(if p.dark { 0.18 } else { 0.12 }))
+                    .child(icon("circle-alert", 15., p.warning))
+                    .child(div().flex_1().min_w_0().text_size(px(12.)).child(tr(zh, "This group is archived", "此群聊已归档")))
+                    .child(mac::button("group-restore", tr(zh, "Restore group", "恢复群聊"), t, mac::ButtonKind::Primary)
+                        .accessibility_id("group-restore")
+                        .disabled(self.busy || self.store.read(cx).client().is_none())
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            s.mutate("group.archive", json!({"archived": false}), window, cx);
+                        }))),
+            ))
+            .child(composer.when(g.archived, |body| body.opacity(0.55)))
     }
 }
 

@@ -440,6 +440,9 @@ impl NewSession {
                 (missing && matches!(menu, Menu::Project | Menu::Agent)) || unavailable_branch,
                 |el| el.border_1().border_color(p.warning),
             )
+            .when(missing && menu == Menu::Agent, |el| {
+                el.focus_visible(move |style| mac::focus_ring(style.border_color(gpui_kit::transparent_black()), p.into()))
+            })
             .child(
                 if menu == Menu::Agent && !missing {
                     tile(
@@ -453,7 +456,6 @@ impl NewSession {
                 },
             )
             .child(div().min_w_0().truncate().child(label.to_owned()))
-            .when(menu != Menu::Agent && !self.group_mode(), |el| el.child(icon("chevron-down", 11., p.muted)))
             .when(enabled, |el| {
                 el.on_click(cx.listener(move |s, _, w, cx| {
                     if s.form.menu == Some(menu) {

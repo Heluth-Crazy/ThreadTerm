@@ -687,7 +687,7 @@ impl Render for HandoffDialog {
                         t("Offline", "离线")
                     }
                 ))
-                .h(px(32.))
+                .h(px(mac::BUTTON_HEIGHT))
                 // Base Button sets the line box to the font size; a truncated name would lose its descenders.
                 .line_height(px(18.))
                 .flex()

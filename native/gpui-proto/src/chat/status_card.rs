@@ -8,6 +8,19 @@ fn number(value: Option<&Value>) -> Option<f64> {
     value.and_then(Value::as_f64).filter(|value| value.is_finite())
 }
 
+fn rate_heading(rate: &Value, zh: bool) -> (String, Option<String>) {
+    let name = rate.get("limitName").or_else(|| rate.get("limitId"));
+    for value in [name, rate.get("limitId")].into_iter().flatten() {
+        if let Some(id) = value.as_str().map(str::to_ascii_lowercase) {
+            let display = crate::tiles::usage_provider_name(&id);
+            if display != id {
+                return (display.to_owned(), Some(id));
+            }
+        }
+    }
+    (text(name, if zh { "限制" } else { "Limit" }), None)
+}
+
 fn pretty(value: Option<&Value>, fallback: &str) -> String {
     match value {
         Some(Value::String(value)) if !value.trim().is_empty() => value.clone(),
@@ -415,13 +428,13 @@ impl ChatView {
         });
         if let Some(rates) = data.get("rateLimits").and_then(Value::as_array).filter(|rates| !rates.is_empty()) {
             for rate in rates {
-                let rate_name =
-                    text(rate.get("limitName").or_else(|| rate.get("limitId")), if self.zh { "限制" } else { "Limit" });
+                let rate_id = text(rate.get("limitName").or_else(|| rate.get("limitId")), "limit");
+                let (rate_name, provider) = rate_heading(rate, self.zh);
                 let mut rate_row = div()
-                    .id(SharedString::from(format!("limit-{rate_name}")))
-                    .accessibility_id(format!("limit-{rate_name}"))
+                    .id(SharedString::from(format!("limit-{rate_id}")))
+                    .accessibility_id(format!("limit-{rate_id}"))
                     .role(Role::Group)
-                    .aria_label(rate_name)
+                    .aria_label(rate_name.clone())
                     .flex()
                     .flex_col()
                     .gap(px(6.))
@@ -437,10 +450,9 @@ impl ChatView {
                             .h(px(19.))
                             .items_center()
                             .justify_between()
-                            .child(div().text_size(px(12.)).font_weight(FontWeight::BOLD).child(text(
-                                rate.get("limitName").or_else(|| rate.get("limitId")),
-                                if self.zh { "限制" } else { "Limit" },
-                            )))
+                            .child(div().flex().items_center().gap(px(6.)).min_w_0()
+                                .when_some(provider, |heading, provider| heading.child(crate::tile(&provider, 14., &p)))
+                                .child(div().truncate().text_size(px(12.)).font_weight(FontWeight::BOLD).child(rate_name)))
                             .child(div().text_size(px(11.)).text_color(p.muted).child(plan_name(rate.get("planType"), unavailable))),
                     );
                 for key in ["primary", "secondary"] {
@@ -510,6 +522,14 @@ impl ChatView {
 mod tests {
     use super::{ProviderRetry, ProviderRetryKind, plan_name, pretty, provider_retry, reset_text, status_title, window_label};
     use serde_json::json;
+    #[test]
+    fn matching_provider_limit_uses_display_name_and_tile_id() {
+        assert_eq!(super::rate_heading(&json!({"limitId":"codex"}), true), ("Codex".into(), Some("codex".into())));
+        assert_eq!(super::rate_heading(&json!({"limitName":"Codex"}), false), ("Codex".into(), Some("codex".into())));
+        assert_eq!(super::rate_heading(&json!({"limitName":"Pro"}), true), ("Pro".into(), None));
+        assert_eq!(super::rate_heading(&json!({}), true), ("限制".into(), None));
+    }
+
     #[test]
     fn desktop_rate_labels_and_plans_are_formatted() {
         assert_eq!(plan_name(Some(&json!("prolite")), "Unavailable"), "Pro Lite");

@@ -21,6 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
 use threadterm_client::protocol::{ChatItem, ChatTurnReview, RuntimeEvent, Session};
+use threadterm_mac as mac;
 use threadterm_workbench::View as WbView;
 
 use super::{ChatView, body_text};
@@ -664,7 +665,8 @@ impl ChatView {
                         .accessibility_id("overview-finished")
                         .role(Role::Button)
                         .aria_label(label.clone())
-                        .h(px(32.))
+                        .aria_expanded(open)
+                        .h(px(mac::BUTTON_HEIGHT))
                         .px(px(10.))
                         .rounded(px(6.))
                         .flex()
@@ -681,15 +683,6 @@ impl ChatView {
                             this.overview.finished_open = !this.overview.finished_open;
                             cx.notify();
                         }))
-                        .child(icon(
-                            if open {
-                                "chevron-down"
-                            } else {
-                                "chevron-right"
-                            },
-                            12.,
-                            p.muted,
-                        ))
                         .child(
                             div()
                                 .flex_1()
@@ -721,7 +714,8 @@ impl ChatView {
                 .accessibility_id("overview-message-navigation")
                 .role(Role::Button)
                 .aria_label(copy("Messages", "消息导航"))
-                .h(px(32.))
+                .aria_expanded(open)
+                .h(px(mac::BUTTON_HEIGHT))
                 .px(px(10.))
                 .rounded(px(8.))
                 .flex()
@@ -765,8 +759,7 @@ impl ChatView {
                         } else {
                             count.to_string()
                         })),
-                )
-                .child(icon("chevron-right", 13., p.faint));
+                );
             let mut section = section_box()
                 .when(!delegates.is_empty(), |s| {
                     s.border_t_1().border_color(p.border)
@@ -899,6 +892,10 @@ impl ChatView {
                 .child(
                     div()
                         .id("overview-plan")
+                        .accessibility_id("overview-plan")
+                        .role(Role::Button)
+                        .aria_expanded(open)
+                        .track_focus(&self.control_focus("overview-plan", cx))
                         .px(px(4.))
                         .py(px(4.))
                         .rounded(px(6.))
@@ -929,16 +926,7 @@ impl ChatView {
                                     body_text(div().flex_1().min_w_0(), &typography)
                                         .text_color(p.text)
                                         .child(SharedString::from(text)),
-                                )
-                                .child(icon(
-                                    if open {
-                                        "chevron-down"
-                                    } else {
-                                        "chevron-right"
-                                    },
-                                    12.,
-                                    p.muted,
-                                )),
+                                ),
                         ),
                 );
             if open {
@@ -1000,7 +988,7 @@ impl ChatView {
                 .accessibility_id("overview-chip")
                 .role(Role::Button)
                 .aria_label(label.clone())
-                .h(px(26.))
+                .h(px(mac::BUTTON_HEIGHT))
                 .min_w_0()
                 .max_w_full()
                 .overflow_hidden()
