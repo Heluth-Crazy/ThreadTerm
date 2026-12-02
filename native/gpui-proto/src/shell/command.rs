@@ -641,18 +641,12 @@ impl Shell {
                     page.update(cx, |page, cx| page.search_all_sessions(query, window, cx));
                 }
             }
-            // A project: show it in the sidebar and open its most recent session.
             Action::Project(id) => {
                 self.closed_projects.remove(&id);
-                let latest = self
-                    .sessions
-                    .iter()
-                    .filter(|s| s.project_id.as_deref() == Some(id.as_str()) && !s.archived)
-                    .max_by_key(|s| time(&s.updated_at))
-                    .map(|s| s.id.clone());
-                if let Some(session) = latest {
-                    self.open_session(session, window, cx);
-                }
+                self.open_catalogue(
+                    super::WbScope { project_id: id, worktree_path: None },
+                    cx,
+                );
             }
             Action::Session(id) => self.open_session(id, window, cx),
             Action::SessionLink {
