@@ -25,7 +25,8 @@ use threadterm_client::protocol::{CatalogVisibility, Project, Session, SessionAc
 use threadterm_client::{Client, Endpoint, Incoming};
 
 use crate::palette::Palette;
-use crate::{icon, tile};
+use crate::widgets_status::StatusWord;
+use crate::tile;
 
 const PILL_HEIGHT: f32 = 36.;
 const TOP: f32 = 8.;
@@ -42,6 +43,28 @@ enum Live {
     /// A turn the island showed working ended with a reply (`inbox.created` kind `reply`) or an error; shown once.
     Done,
     Failed,
+}
+
+impl Live {
+    fn status(self, session_status: Option<&str>) -> StatusWord {
+        match self {
+            Self::Running => StatusWord::Working,
+            Self::Approval => StatusWord::Answer,
+            Self::Done => StatusWord::Ended,
+            Self::Failed if session_status == Some("interrupted") => StatusWord::Interrupted,
+            Self::Failed => StatusWord::Error,
+        }
+    }
+}
+
+fn island_provider_name(id: &str) -> &str {
+    match id {
+        "claude" => "Claude",
+        "kimi" => "Kimi",
+        "gemini" => "Gemini",
+        "grok" => "Grok",
+        _ => crate::tiles::usage_provider_name(id),
+    }
 }
 
 /// How long a finished card and an approval stay open on their own (`taskIsland.ts`, alert on: 5.2 s; alertHold 5.5).
@@ -496,8 +519,13 @@ impl Island {
         .detach();
     }
 
+    fn item_status(&self, item: &Item) -> StatusWord {
+        item.state.status(self.sessions.iter().find(|session| session.id == item.session_id)
+            .map(|session| session.status.as_str()))
+    }
+
     /// An agent mark in its ring box (rules agreed with Astra, 12-01): a running agent gets the turning ring, the
-    /// others a static dot at the box corner (orange waits for approval, green finished, red failed), as the desktop
+    /// others a static status dot at the box corner, as the desktop
     /// island's `.ti-ring` and `.ti-badge`. Only the front mark of a stack (`front`) carries either. The box reserves
     /// the ring's room, so the pill's rounded edge never cuts it.
     fn mark(&self, item: &Item, size: f32, front: bool, place: &str, cx: &App) -> Div {
@@ -516,9 +544,7 @@ impl Island {
         let dot: Option<Hsla> = match item.state {
             _ if !front => None,
             Live::Running => None,
-            Live::Approval => Some(rgb(0xff9f0a).into()),
-            Live::Done => Some(p.running),
-            Live::Failed => Some(rgb(0xff453a).into()),
+            _ => Some(self.item_status(item).ink(Palette::dark())),
         };
         let dot_size = if size >= 24. { 12. } else { 9. };
         threadterm_mac::status_ring(
@@ -616,19 +642,20 @@ impl Island {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(hsla(0., 0., 1., 0.95)).child(if zh { "正在运行" } else { "Running" }))
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(hsla(0., 0., 1., 0.95)).child(StatusWord::Working.label(zh)))
                     .child(div().px(px(7.)).rounded_full().bg(rgb(0x30d158).opacity(0.18)).text_size(px(11.)).text_color(rgb(0x30d158)).child(SharedString::from(running.to_string())))
                     .child(div().flex_1())
                     .child(div().text_size(px(12.)).text_color(hsla(0., 0., 1., 0.55)).child(if zh { "点一项查看" } else { "Click to open" })),
             )
             .children(self.items.iter().take(5).map(|item| {
                 let id = item.session_id.clone();
-                let sub = [Some(item.provider.clone()), item.project.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-                let (note, note_color): (Option<&str>, Hsla) = match item.state {
-                    Live::Approval => (Some(if zh { "等你批准" } else { "Needs approval" }), rgb(0xff9f0a).into()),
-                    Live::Done => (Some(if zh { "已完成" } else { "Done" }), rgb(0x30d158).into()),
-                    Live::Failed => (Some(if zh { "出错了" } else { "Failed" }), rgb(0xff453a).into()),
-                    Live::Running => (None, hsla(0., 0., 1., 0.8)),
+                let provider = island_provider_name(&item.provider);
+                let sub = item.project.as_ref().map_or_else(|| provider.to_owned(), |project| format!("{provider} · {project}"));
+                let status = self.item_status(item);
+                let note = if item.state == Live::Running {
+                    format!("{} · {}", status.label(zh), clock(item.since))
+                } else {
+                    status.label(zh).to_owned()
                 };
                 div()
                     .id(SharedString::from(format!("row-{}", item.session_id)))
@@ -656,10 +683,9 @@ impl Island {
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(note_color)
-                            .child(SharedString::from(note.map_or_else(|| clock(item.since), str::to_owned))),
+                            .text_color(status.ink(Palette::dark()))
+                            .child(SharedString::from(note)),
                     )
-                    .child(icon("chevron-right", 13., hsla(0., 0., 1., 0.4)))
             }))
     }
 }
@@ -833,7 +859,20 @@ mod win {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's glob brings its own `test` attribute along.
-    use super::{UNIX_EPOCH, parse_utc};
+    use super::{Live, StatusWord, UNIX_EPOCH, island_provider_name, parse_utc};
+
+    #[test]
+    fn island_subtitles_use_provider_display_names() {
+        for (id, name) in [("codex", "Codex"), ("claude", "Claude"), ("kimi", "Kimi"), ("agy", "Antigravity")] {
+            assert_eq!(island_provider_name(id), name);
+        }
+    }
+
+    #[test]
+    fn interrupted_announcements_differ_from_errors() {
+        assert_eq!(Live::Failed.status(Some("interrupted")), StatusWord::Interrupted);
+        assert_eq!(Live::Failed.status(Some("error")), StatusWord::Error);
+    }
 
     #[test]
     fn parses_runtime_timestamps() {
