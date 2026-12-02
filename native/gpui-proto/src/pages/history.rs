@@ -26,6 +26,8 @@ pub struct CatalogHistory {
     state: CatalogHistoryState,
     selected: Option<CatalogHistoryItem>,
     transcript: Option<Vec<ChatItem>>,
+    technical_open: bool,
+    reload_focus: FocusHandle,
     generation: u64,
     _subscription: Subscription,
 }
@@ -58,6 +60,8 @@ impl CatalogHistory {
             state: CatalogHistoryState::Loading,
             selected: None,
             transcript: None,
+            technical_open: false,
+            reload_focus: cx.focus_handle(),
             generation: 0,
             _subscription: subscription,
         };
@@ -71,6 +75,7 @@ impl CatalogHistory {
         self.state = CatalogHistoryState::Loading;
         self.selected = None;
         self.transcript = None;
+        self.technical_open = false;
 
         // Unlike a saved ThreadTerm session, history has no local catalogue
         // entry.  Ask every runtime-advertised provider and keep the response
@@ -137,6 +142,7 @@ impl CatalogHistory {
         );
         self.selected = Some(item);
         self.transcript = None;
+        self.technical_open = false;
         self.state = CatalogHistoryState::Loading;
         cx.spawn(async move |this, cx| {
             let result: Result<Vec<ChatItem>, String> = match request.await {
@@ -244,6 +250,8 @@ impl Render for CatalogHistory {
                                 "Reload native history"
                             })
                             .h(px(mac::BUTTON_HEIGHT))
+                            .track_focus(&self.reload_focus)
+                            .tab_stop(true)
                             .px(px(9.))
                             .rounded(px(6.))
                             .bg(p.control)
@@ -253,7 +261,11 @@ impl Render for CatalogHistory {
                             .items_center()
                             .cursor_pointer()
                             .hover(move |this| this.bg(p.fill_hover))
-                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                            .focus_visible(move |button| mac::focus_ring(button, p.into()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reload_focus.focus(window, cx);
+                                this.reload(cx);
+                            }))
                             .child(if zh { "重新加载" } else { "Reload" }),
                     ),
             )
@@ -386,14 +398,39 @@ impl Render for CatalogHistory {
                 )
             })
             .when(selected.is_none() && !loading && error.is_some(), |this| {
+                let details = error.clone().unwrap_or_default();
+                let summary = if zh {
+                    "无法读取本机历史。请确认智能体服务正在运行后重试。"
+                } else {
+                    "Native history could not be read. Check that the agent service is running, then try again."
+                };
                 this.child(
                     div()
                         .rounded(px(8.))
                         .bg(rgb(0xff453a).opacity(0.10))
                         .p(px(10.))
-                        .text_size(px(11.5))
-                        .text_color(rgb(0xff453a))
-                        .child(error.clone().unwrap_or_default()),
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(0xff453a))
+                                .child(summary),
+                        )
+                        .child(threadterm_mac::technical_details(
+                            "catalog-history-technical",
+                            details,
+                            self.technical_open,
+                            zh,
+                            p.into(),
+                            None,
+                            cx,
+                            cx.listener(|this, _, _, cx| {
+                                this.technical_open = !this.technical_open;
+                                cx.notify();
+                            }),
+                        )),
                 )
             })
             .when(
