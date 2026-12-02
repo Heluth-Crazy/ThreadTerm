@@ -245,7 +245,7 @@ pub struct TerminalView {
     action: FooterAction,
     rerunning: bool,
     rerun_error: Option<String>,
-    rerun_details_open: bool,
+    footer_details_open: bool,
     retry_operation_id: Option<String>,
     context_menu: Option<Point<Pixels>>,
     _typography_subscription: Subscription,
@@ -345,7 +345,7 @@ impl TerminalView {
             action: FooterAction::None,
             rerunning: false,
             rerun_error: None,
-            rerun_details_open: false,
+            footer_details_open: false,
             retry_operation_id: None,
             context_menu: None,
             _typography_subscription: typography_subscription,
@@ -425,7 +425,7 @@ impl TerminalView {
         }
         self.rerunning = true;
         self.rerun_error = None;
-        self.rerun_details_open = false;
+        self.footer_details_open = false;
         let client = self.client.clone();
         let session_id = self.session_id.clone();
         let action = self.action;
@@ -481,14 +481,14 @@ impl TerminalView {
 
     /// The connection or retention message currently shown over the grid.
     pub fn status_message(&self) -> Option<&str> {
-        let notice = match self.screen.as_ref() {
+        self.output_diagnostic().or(match self.screen.as_ref() {
             None => Some("Restoring terminal output…"),
-            Some(s) => s
-                .notice
-                .as_deref()
-                .or((!s.ready).then_some("Connecting live output…")),
-        };
-        self.error.as_deref().or(notice)
+            Some(screen) => (!screen.ready).then_some("Connecting live output…"),
+        })
+    }
+
+    fn output_diagnostic(&self) -> Option<&str> {
+        self.error.as_deref().or_else(|| self.screen.as_ref()?.notice.as_deref())
     }
 
     fn command(&self, c: Command) {
@@ -793,6 +793,11 @@ impl Render for TerminalView {
                 ),
             );
         if self.ended {
+            let diagnostic = self.rerun_error.as_deref().or_else(|| self.output_diagnostic()).map(str::to_owned);
+            if diagnostic.is_none() {
+                self.footer_details_open = false;
+            }
+            let show_status = diagnostic.is_some() || !(self.released && self.action == FooterAction::Resume);
             let title = if self.read_only {
                 if self.zh {
                     "只读记录"
@@ -806,6 +811,10 @@ impl Render for TerminalView {
             };
             let detail = if self.rerun_error.is_some() {
                 if self.zh { "无法继续此会话。" } else { "Could not continue this session." }
+            } else if diagnostic.is_some() {
+                if self.zh { "终端输出有提示。" } else { "There is a notice about terminal output." }
+            } else if self.screen.as_ref().is_none_or(|screen| !screen.ready) {
+                if self.zh { "正在恢复终端输出…" } else { "Restoring terminal output…" }
             } else if self.read_only {
                 if self.zh {
                     "这是保存的终端输出，无法继续输入。"
@@ -865,7 +874,7 @@ impl Render for TerminalView {
                     .bg(rgb(chrome.footer))
                     .text_size(px(12.))
                     .when(
-                        self.rerun_error.is_some() || !(self.released && self.action == FooterAction::Resume),
+                        show_status,
                         |this| {
                             this.child(
                                 div()
@@ -889,7 +898,7 @@ impl Render for TerminalView {
                         },
                     )
                     .when(
-                        self.rerun_error.is_none() && self.released && self.action == FooterAction::Resume,
+                        !show_status,
                         |this| this.child(div().flex_1()),
                     )
                     .when(self.action != FooterAction::None, |this| {
@@ -901,11 +910,11 @@ impl Render for TerminalView {
                         )
                     }),
             )
-            .when_some(self.rerun_error.clone(), |root, error| {
+            .when_some(diagnostic, |root, error| {
                 root.child(div().flex_none().px(px(16.)).bg(rgb(chrome.footer)).child(
-                    mac::technical_details("terminal-rerun-error", error, self.rerun_details_open,
+                    mac::technical_details("terminal-footer-technical", error, self.footer_details_open,
                         self.zh, tokens, None, cx, cx.listener(|view, _, _, cx| {
-                            view.rerun_details_open = !view.rerun_details_open;
+                            view.footer_details_open = !view.footer_details_open;
                             cx.notify();
                         })),
                 ))
@@ -1017,7 +1026,7 @@ impl Render for TerminalView {
         } else {
             "Possibly ready for input"
         });
-        if let Some(message) = self.status_message().or(completion) {
+        if !self.ended && let Some(message) = self.status_message().or(completion) {
             root = root.child(
                 div()
                     .absolute()
