@@ -187,7 +187,6 @@ impl ChatView {
             .track_focus(&self.control_focus(&id, cx))
             .accessibility_id(id)
             .disabled(!enabled)
-            .h(px(22.)).px(px(8.))
             .on_click(cx.listener(move |s, _, w, cx| click(s, w, cx)))
             .into_any_element()
     }
