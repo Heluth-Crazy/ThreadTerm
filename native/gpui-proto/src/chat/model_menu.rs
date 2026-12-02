@@ -24,7 +24,6 @@ enum Action {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Layout {
     Models,
-    Segmented,
     Radio,
     Footer,
 }
@@ -67,22 +66,11 @@ fn choice(option: &UiOption, value: &str, name: &str, zh: bool) -> Row {
     }
 }
 
-fn option_section(option: &UiOption, zh: bool, segment: bool) -> Section {
-    let rows: Vec<_> = option
-        .choices
-        .iter()
-        .map(|(v, n)| choice(option, v, n, zh))
-        .collect();
-    let compact =
-        segment && rows.len() <= 5 && rows.iter().all(|row| row.title.chars().count() <= 8);
+fn option_section(option: &UiOption, zh: bool) -> Section {
     Section {
         title: options::title(option, zh),
-        layout: if compact {
-            Layout::Segmented
-        } else {
-            Layout::Radio
-        },
-        rows,
+        layout: Layout::Radio,
+        rows: option.choices.iter().map(|(v, n)| choice(option, v, n, zh)).collect(),
     }
 }
 
@@ -162,7 +150,7 @@ fn catalogue(
                         rows: vec![switch_row(o, format!("model-toggle-{}", o.id), None, zh)],
                     }
                 } else {
-                    option_section(o, zh, false)
+                    option_section(o, zh)
                 }
             })
             .collect();
@@ -205,7 +193,7 @@ fn catalogue(
         }
     }
     if let Some(i) = groups.thinking {
-        sections.push(option_section(&options[i], zh, true));
+        sections.push(option_section(&options[i], zh));
     }
     let mut footer = Vec::new();
     if let Some(option) = fast {
@@ -217,7 +205,7 @@ fn catalogue(
                 zh,
             ));
         } else {
-            sections.push(option_section(option, zh, true));
+            sections.push(option_section(option, zh));
         }
     }
     if !permissions.is_empty() {
@@ -768,6 +756,7 @@ pub(crate) fn embedded_key<H: Host>(
         && options::partition(host.source(cx).rows).model.is_some()
     {
         host.menu_mut().embedded_models = false;
+        host.menu().scroll.scroll_to_item(0);
         host.menu().focus(cx).focus(window, cx);
         cx.notify();
     } else {
@@ -809,6 +798,10 @@ fn render_options<H: Host>(
             .accessibility_id("group-member-options")
             .role(Role::Group)
             .flex().flex_col().min_h_0().max_h(max_height).overflow_y_scroll()
+            .track_scroll(&host.menu().scroll)
+            .when(page == Page::Main && embedded_model_label.is_none(), |menu| {
+                menu.track_focus(host.menu().focus(cx))
+            })
     } else {
         threadterm_mac::menu(p.into()).id("model-menu")
             .when(!composing, |el| el.key_context("ChatModelKeys"))
@@ -841,6 +834,7 @@ fn render_options<H: Host>(
                 .child(div().text_color(p.muted).child(current))
                 .on_click(cx.listener(|host, _, _, cx| {
                     host.menu_mut().embedded_models = !host.menu().embedded_models;
+                    host.menu().scroll.scroll_to_item(0);
                     cx.notify();
                 })),
         );
@@ -883,7 +877,6 @@ fn render_options<H: Host>(
         .flex()
         .flex_col();
     let mut bottom = div().flex_none().flex().flex_col();
-    let mut inserted_list = false;
     for section in &sections {
         if section.layout == Layout::Models && !show_models {
             continue;
@@ -891,8 +884,7 @@ fn render_options<H: Host>(
         let scrolls =
             page != Page::Main || matches!(section.layout, Layout::Models | Layout::Radio);
         let mut children = Vec::<AnyElement>::new();
-        let inline = embedded && section.layout == Layout::Segmented;
-        if !section.title.is_empty() && !inline {
+        if !section.title.is_empty() {
             children.push(
                 div()
                     .flex_none()
@@ -916,30 +908,11 @@ fn render_options<H: Host>(
                     .into_any_element(),
             );
         }
-        let entries: Vec<_> = section
+        children.extend(section
             .rows
             .iter()
-            .map(|row| model_row(host, row, section.layout, embedded, enabled, cx))
-            .collect();
-        if section.layout == Layout::Segmented {
-            let track = threadterm_mac::segment_track(p.into()).children(entries);
-            children.push(if inline {
-                div().flex().items_center().gap(px(8.))
-                    .child(div().w(px(68.)).flex_none().text_size(px(12.)).text_color(p.muted).child(section.title.clone()))
-                    .child(track.flex_1().min_w_0())
-                    .into_any_element()
-            } else {
-                track.into_any_element()
-            });
-        } else {
-            children.extend(entries);
-        }
-        if embedded && section.layout != Layout::Models {
-            if !inserted_list && show_models && page == Page::Main {
-                menu = menu.child(list);
-                list = div().id("empty-model-options");
-                inserted_list = true;
-            }
+            .map(|row| model_row(host, row, section.layout, embedded, enabled, cx)));
+        if embedded {
             menu = menu.children(children);
         } else if scrolls {
             list = list.children(children);
@@ -954,11 +927,8 @@ fn render_options<H: Host>(
             );
         }
     }
-    if !inserted_list && (!embedded || show_models && page == Page::Main) {
-        menu = menu.child(list);
-    }
     if !embedded {
-        menu = menu.child(bottom);
+        menu = menu.child(list).child(bottom);
     }
     if let Some(value) = &host.menu().applying {
         let status = format!("{} {value}", tr(zh, "正在应用…", "Applying…"));
@@ -1000,22 +970,27 @@ fn model_row<H: Host>(
     let source = host.source(cx);
     let (p, zh) = (source.palette, source.zh);
     let action = row.action.clone();
-    let compact = layout == Layout::Segmented;
     let id = row.id.clone();
     let active = !embedded && host.menu().active.as_ref() == Some(&id);
     let provider = source.provider.to_owned();
     let summary_tip = row.summary.clone();
     let icon_offset =
         super::model_icon_offset(&row.title, if layout == Layout::Models { 1.5 } else { 0.5 });
-    let mut el = threadterm_mac::menu_item(SharedString::from(id.clone()),
-        format!("{} {}", row.title, row.summary).trim().to_owned(), p.into(), active, !enabled)
+    let label = format!("{} {}", row.title, row.summary).trim().to_owned();
+    let is_choice = row.switch.is_none() && matches!(&row.action, Action::Set(..));
+    let button = if is_choice {
+        threadterm_mac::menu_choice_row(
+            SharedString::from(id.clone()), label, p.into(), row.selected, active, !enabled,
+        )
+    } else {
+        threadterm_mac::menu_item(SharedString::from(id.clone()), label, p.into(), active, !enabled)
+    };
+    let mut el = button
         .accessibility_id(id.clone()).role(Role::Button).min_w_0()
         .when(embedded, |entry| entry.tab_stop(enabled))
         .when(!summary_tip.is_empty(), |el| {
             el.tooltip(move |window, cx| crate::tooltip(summary_tip.clone(), window, cx))
         })
-        .when(compact, |s| s.flex_1().px(px(4.)).rounded(px(threadterm_mac::radius::SEGMENT)).justify_center())
-        .when(compact && row.selected && !active, |s| s.bg(p.control).text_color(p.primary))
         .on_click(cx.listener(move |this, _, w, cx| {
             this.menu_mut().active = Some(id.clone());
             apply(this, action.clone(), w, cx);
@@ -1037,7 +1012,7 @@ fn model_row<H: Host>(
         div()
             .min_w_0()
             .truncate()
-            .when(!compact, |s| s.flex_1())
+            .flex_1()
             .child(row.title.clone()),
     );
     if row.recommended && layout == Layout::Models {
@@ -1050,7 +1025,7 @@ fn model_row<H: Host>(
                 .child(tr(zh, "推荐", "Recommended")),
         );
     }
-    if !compact && !row.summary.is_empty() {
+    if !row.summary.is_empty() {
         el = el.child(
             threadterm_mac::menu_ink(div(), p.muted, active)
                 .min_w_0().truncate().text_size(px(11.))
@@ -1062,19 +1037,12 @@ fn model_row<H: Host>(
             .role(Role::Switch)
             .aria_toggled(if on { Toggled::True } else { Toggled::False })
             .child(threadterm_mac::switch(p.into(), on));
-    } else if !matches!(row.action, Action::Open(_)) {
+    } else if is_choice {
         el = el.role(Role::RadioButton).aria_toggled(if row.selected {
             Toggled::True
         } else {
             Toggled::False
         });
-        if row.selected && !compact {
-            el = el.child(
-                threadterm_mac::menu_ink(icon("check", 14., p.primary), p.primary, active)
-                    .relative()
-                    .top(icon_offset),
-            );
-        }
     }
     el.into_any_element()
 }
@@ -1155,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn speed_with_three_tiers_is_segmented_and_keeps_its_tip() {
+    fn speed_with_three_tiers_keeps_its_selection_and_tip() {
         let ui = super::super::Ui::parse(&json!({"options":[{
             "id":"speed","name":"Speed","category":"speed","value":"ultrafast",
             "choices":[
@@ -1165,10 +1133,11 @@ mod tests {
             ]
         }]}));
         let sections = catalogue(&ui.options, Page::Main, "", "Codex", true);
-        assert!(sections[0].layout == Layout::Segmented);
+        assert!(sections[0].layout == Layout::Radio);
         assert_eq!(sections[0].title, "速度");
         assert_eq!(sections[0].rows[1].title, "快速");
         assert_eq!(sections[0].rows[1].summary, "2x speed");
         assert_eq!(sections[0].rows[2].title, "极速");
+        assert!(sections[0].rows[2].selected);
     }
 }
