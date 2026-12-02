@@ -318,7 +318,7 @@ impl Shell {
                         .flex_none()
                         .rounded_full()
                         .bg(p.sidebar.alpha(1.))
-                        .group_hover("session-row", |pill| pill.hidden())
+                        .group_hover("session-row", |pill| pill.opacity(0.))
                         .child(status_word(status, self.zh, p)),
                 )
             })
