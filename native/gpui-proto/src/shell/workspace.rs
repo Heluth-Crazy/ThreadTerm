@@ -1322,7 +1322,7 @@ impl Shell {
                     .accessibility_id(format!("secondary-pane-{id}"))
                     .role(Role::Button)
                     .aria_label(label.clone())
-                    .h(px(30.))
+                    .h(px(threadterm_mac::BUTTON_HEIGHT))
                     .px(px(8.))
                     .rounded(px(6.))
                     .cursor_pointer()

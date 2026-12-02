@@ -289,7 +289,7 @@ impl Shell {
                     .when(selected, |row| row.bg(tokens.selected).text_color(tokens.text).font_weight(FontWeight::SEMIBOLD))
                     .hover(move |row| row.bg(if selected { tokens.selected } else { tokens.hover }).text_color(tokens.text))
                     .active(move |row| row.bg(tokens.selected).text_color(tokens.text))
-                    .when(!popup, |row| row.h(px(32.)))
+                    .when(!popup, |row| row.h(px(threadterm_mac::BUTTON_HEIGHT)))
                     .tooltip(move |w, cx| crate::tooltip(reason.unwrap_or(description), w, cx))
                     .on_click(cx.listener(move |s, _, w, cx| s.choose_tool(i, w, cx)))
                     .child(

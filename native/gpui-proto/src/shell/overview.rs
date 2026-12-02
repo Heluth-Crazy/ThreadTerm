@@ -740,8 +740,6 @@ impl Shell {
                         t,
                         mac::ButtonKind::Primary,
                     )
-                    .h(px(30.))
-                    .min_w(px(96.))
                     .child(icon("plus", 16., t.on_accent))
                     .child(tr(zh, "New session", "新建会话"))
                     .on_click(cx.listener(move |shell, _, window, cx| {
@@ -752,7 +750,8 @@ impl Shell {
             .when(target.branch() && target.available(), |e| {
                 e.child(
                     catalogue_button("overview-terminal", tr(zh, "Open terminal", "打开终端"), t)
-                        .child(tool_icon("square-terminal", 16., p, t.surface))
+                        .bg(t.hover)
+                        .child(icon("square-terminal", 16., t.text))
                         .child(tr(zh, "Open terminal", "打开终端"))
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             shell.new_terminal(
@@ -770,7 +769,8 @@ impl Shell {
                         run_anchor.track(
                             catalogue_button("overview-run", tr(zh, "Run…", "运行…"), t)
                                 .relative()
-                                .child(tool_icon("play", 16., p, t.surface))
+                                .bg(t.hover)
+                                .child(icon("play", 16., t.text))
                                 .child(tr(zh, "Run…", "运行…"))
                                 .on_click(cx.listener(move |shell, _, window, cx| {
                                     shell.run_anchor = run_at.clone();

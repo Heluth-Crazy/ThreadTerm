@@ -322,7 +322,7 @@ impl Shell {
             };
             mac::list_row(id, t, false)
                 .aria_label(label.clone())
-                .h(px(32.))
+                .h(px(threadterm_mac::BUTTON_HEIGHT))
                 .w_full()
                 .px(px(10.))
                 .gap(px(9.))
@@ -481,19 +481,14 @@ impl Shell {
                             } else {
                                 "Switch branch or create worktree"
                             })
+                            .bg(p.fill_hover)
+                            .aria_expanded(self.header_branch.is_some())
                             .cursor_pointer()
                             .on_click(cx.listener(move |shell, _, window, cx| {
                                 if let Some(bounds) = shell.overview.branch_trigger.bounds() {
                                     shell.open_header_branch_menu(branch_scope.clone(), bounds, window, cx);
                                 }
-                            }))
-                            .child(
-                                div().ml_auto().child(crate::icon(
-                                    "chevron-down",
-                                    14.,
-                                    p.muted,
-                                )),
-                            )),
+                            }))),
                         ),
                 );
             }
@@ -517,6 +512,7 @@ impl Shell {
                     .role(Role::Button)
                     .focusable()
                     .tab_stop(true)
+                    .aria_expanded(self.overview.git_menu_open)
                     .aria_label(if zh {
                         "打开提交和推送"
                     } else {
@@ -526,12 +522,7 @@ impl Shell {
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         shell.overview.git_menu_open = !shell.overview.git_menu_open;
                         cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .ml_auto()
-                            .child(crate::icon("chevron-down", 14., p.muted)),
-                    ),
+                    })),
                 ),
             );
             if self.overview.git_menu_open {

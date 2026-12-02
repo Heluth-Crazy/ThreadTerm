@@ -395,7 +395,7 @@ impl Shell {
                 div()
                     .id(format!("details-document-{}", doc.path))
                     .mt(px(4.))
-                    .h(px(26.))
+                    .h(px(mac::BUTTON_HEIGHT))
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -611,8 +611,7 @@ impl Shell {
                         cx.notify();
                     }))
                     .child(icon(if index == 0 { "plus" } else { "tag" }, 12., if index == 0 { p.muted } else { p.primary }))
-                    .child(if index == 0 { t("Add tag", "添加标签") } else { choices[index].1 })
-                    .child(icon("chevron-down", 10., p.muted)),
+                    .child(if index == 0 { t("Add tag", "添加标签") } else { choices[index].1 }),
             )
             .when(open, |el| {
                 el.child(div().absolute().top_0().left_0().child(deferred(
