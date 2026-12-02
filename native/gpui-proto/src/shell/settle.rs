@@ -132,6 +132,86 @@ pub fn group(id: &str, sessions: &[Session]) -> Vec<Session> {
     out
 }
 
+/// The root a session archives and comes back with: it, or the session that delegated it (and so on up).
+fn root_of(id: &str, sessions: &[Session]) -> String {
+    let mut root = id.to_owned();
+    let mut seen = HashSet::from([root.clone()]);
+    while let Some(parent) = sessions
+        .iter()
+        .find(|s| s.id == root)
+        .and_then(|s| s.delegation.as_ref())
+        .map(|d| d.parent_session_id.clone())
+        .filter(|parent| sessions.iter().any(|s| &s.id == parent) && seen.insert(parent.clone()))
+    {
+        root = parent;
+    }
+    root
+}
+
+/// Automatic archiving checks at most this often (the desktop app's sweep).
+const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Automatic archiving and the way back, ported from the desktop app's 收尾 sweep (`autoSettleCandidates`):
+/// sessions quiet for `sessions.autoSettleDays` days (default 7, 0 = never) are archived with their delegates, at most
+/// once an hour; an archived session that starts working again comes back to the list.
+#[derive(Default)]
+pub(super) struct Upkeep {
+    last_sweep: Option<std::time::Instant>,
+    /// Sessions working at the previous look; `None` until the first look, so a restart wakes nothing.
+    working: Option<HashSet<String>>,
+    /// When each session was last brought back from 已归档 (saved in the catalogue preferences).
+    restored_at: std::collections::HashMap<String, SystemTime>,
+}
+
+impl Upkeep {
+    pub(super) fn from_saved(restored_at: &std::collections::BTreeMap<String, u64>) -> Self {
+        Self {
+            restored_at: restored_at
+                .iter()
+                .map(|(id, at)| (id.clone(), std::time::UNIX_EPOCH + Duration::from_secs(*at)))
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
+/// `autoSettleCandidates`: roots shown in the tree, not pinned or followed, not a delegate (it goes with its parent),
+/// quiet for `days` (since its last activity, or since it was brought back from 已归档 if that is later), with no
+/// member working and no terminal whose shell still runs (archiving keeps processes, and a hidden shell would be easy
+/// to forget). A chat with an idle process is archived like the hover action does.
+pub(super) fn auto_archive_roots(
+    sessions: &[Session],
+    shown: impl Fn(&Session) -> bool,
+    restored: impl Fn(&str) -> Option<SystemTime>,
+    now: SystemTime,
+    days: i64,
+) -> Vec<String> {
+    if days <= 0 {
+        return Vec::new();
+    }
+    let Some(cutoff) = now.checked_sub(Duration::from_secs(days as u64 * 86_400)) else {
+        return Vec::new();
+    };
+    sessions
+        .iter()
+        .filter(|s| {
+            s.delegation.is_none()
+                && !s.pinned
+                && !s.followed
+                && !s.archived
+                && s.project_id.is_some()
+                && shown(s)
+                && crate::island::parse_utc(&s.updated_at)
+                    .map(|active| restored(&s.id).map_or(active, |back| back.max(active)))
+                    .is_some_and(|quiet_since| quiet_since <= cutoff)
+                && group(&s.id, sessions)
+                    .iter()
+                    .all(|m| !working(m) && !(m.mode != "chat" && super::menus::live(m)))
+        })
+        .map(|s| s.id.clone())
+        .collect()
+}
+
 /// "刚刚", "5 分钟前", "3 小时前", "2 天前".
 fn when(updated_at: &str, zh: bool) -> String {
     let Some(at) = crate::island::parse_utc(updated_at) else {
@@ -532,7 +612,74 @@ impl Shell {
     /// A running process stays available after its catalogue row moves to 已归档.
     pub(crate) fn settle(&mut self, id: &str, cx: &mut Context<Self>) {
         // ux2-d
-        self.archive(group(id, &self.sessions), None, cx);
+        self.archive(group(id, &self.sessions), None, None, cx);
+    }
+
+    /// Runs after each store sync of the main window: brings back archived sessions that started working again, and
+    /// archives sessions quiet for the configured days (see [`Upkeep`]).
+    pub(super) fn archive_upkeep(&mut self, cx: &mut Context<Self>) {
+        if self.fixture || self.options.detached {
+            return;
+        }
+        let store = self.store.read(cx);
+        if !store.loaded || store.is_peer() {
+            return;
+        }
+        let now_working: HashSet<String> =
+            self.sessions.iter().filter(|s| working(s)).map(|s| s.id.clone()).collect();
+        let own_archive = |s: &Session| {
+            s.archived
+                || store.has_live_archive(&s.id)
+                || self
+                    .visibility
+                    .get(&("session".into(), s.id.clone()))
+                    .is_some_and(|v| v == "archived")
+        };
+        let mut woke: Vec<String> = Vec::new();
+        if let Some(before) = &self.upkeep.working {
+            for s in self.sessions.iter().filter(|s| now_working.contains(&s.id) && !before.contains(&s.id)) {
+                let root = root_of(&s.id, &self.sessions);
+                if self.sessions.iter().find(|r| r.id == root).is_some_and(|r| own_archive(r))
+                    && !woke.contains(&root)
+                {
+                    woke.push(root);
+                }
+            }
+        }
+        self.upkeep.working = Some(now_working);
+        let days = store
+            .settings
+            .extra
+            .get("sessions.autoSettleDays")
+            .and_then(Value::as_i64)
+            .filter(|days| [0, 3, 7, 14, 30].contains(days))
+            .unwrap_or(7);
+        let due = self.upkeep.last_sweep.is_none_or(|at| at.elapsed() >= SWEEP_EVERY);
+        let roots = if due {
+            self.upkeep.last_sweep = Some(std::time::Instant::now());
+            let restored_at = &self.upkeep.restored_at;
+            auto_archive_roots(
+                &self.sessions,
+                |s| store.page_visibility(s) == "active",
+                |id| restored_at.get(id).copied(),
+                SystemTime::now(),
+                days,
+            )
+        } else {
+            Vec::new()
+        };
+        for root in woke {
+            self.unsettle(&root, cx);
+        }
+        if !roots.is_empty() {
+            let mut seen = HashSet::new();
+            let members: Vec<Session> = roots
+                .iter()
+                .flat_map(|root| group(root, &self.sessions))
+                .filter(|s| seen.insert(s.id.clone()))
+                .collect();
+            self.archive(members, None, Some((roots.len(), days)), cx);
+        }
     }
 
     pub(super) fn archive_after_stopping(
@@ -547,14 +694,16 @@ impl Shell {
             .filter_map(|id| self.sessions.iter().find(|s| &s.id == id).cloned())
             .collect::<Vec<_>>();
         if members.first().is_some_and(|s| s.id == root) {
-            self.archive(members, Some(stopped_any), cx);
+            self.archive(members, Some(stopped_any), None, cx);
         }
     }
 
+    /// `automatic`: the number of roots and the quiet days, when the sweep archives them (one notice for all).
     fn archive(
         &mut self,
         members: Vec<Session>,
         stop_confirmation: Option<bool>,
+        automatic: Option<(usize, i64)>,
         cx: &mut Context<Self>,
     ) {
         let Some(root) = members.first().cloned() else {
@@ -601,7 +750,13 @@ impl Shell {
             store.update(cx, |store, cx| store.reload_soon(cx));
             let _ = this.update(cx, |this, cx| {
                 if !archived.is_empty() {
-                    let text = if zh {
+                    let text = if let Some((roots, days)) = automatic {
+                        if zh {
+                            format!("已自动归档 {roots} 个 {days} 天没动静的会话")
+                        } else {
+                            format!("Archived {roots} sessions quiet for {days} days")
+                        }
+                    } else if zh {
                         if stop_confirmation == Some(true) {
                             format!("已停止进程并归档「{}」", root.title)
                         } else if has_live_process && stop_confirmation.is_none() {
@@ -659,6 +814,13 @@ impl Shell {
                     .collect()
             });
         self.settle_notice = None;
+        // Automatic archiving counts these as quiet from now at the earliest.
+        let now = SystemTime::now();
+        let unix = now.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+        for id in &ids {
+            self.upkeep.restored_at.insert(id.clone(), now);
+        }
+        self.persist_restored(&ids, unix);
         let mut canonical = Vec::new();
         for id in ids {
             if self.store.read(cx).has_live_archive(&id) {
@@ -858,7 +1020,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArchivedRoom, ShelfRow, group, ordered_shelf_rows, working};
+    use super::{ArchivedRoom, ShelfRow, auto_archive_roots, group, ordered_shelf_rows, root_of, working};
     use threadterm_client::protocol::Session;
 
     fn session(id: &str, extra: serde_json::Value) -> Session {
@@ -867,6 +1029,59 @@ mod tests {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         serde_json::from_value(base).unwrap()
+    }
+
+    /// A project session last active on `updated` (UTC, 2026-12-20 is "now" below).
+    fn quiet(id: &str, updated: &str, extra: serde_json::Value) -> Session {
+        let mut fields = serde_json::json!({"projectId": "p", "updatedAt": updated});
+        fields.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        session(id, fields)
+    }
+
+    #[test]
+    fn automatic_archiving_takes_quiet_roots_only() {
+        let now = crate::island::parse_utc("2026-12-20T12:00:00.000Z").unwrap();
+        let old = "2026-12-01T00:00:00.000Z";
+        let sessions = vec![
+            quiet("quiet", old, serde_json::json!({})),
+            quiet("recent", "2026-12-18T00:00:00.000Z", serde_json::json!({})),
+            quiet("pinned", old, serde_json::json!({"pinned": true})),
+            quiet("followed", old, serde_json::json!({"followed": true})),
+            quiet("archived", old, serde_json::json!({"archived": true})),
+            quiet("running", old, serde_json::json!({"status": "running"})),
+            quiet("asks", old, serde_json::json!({"activity": {"state": "awaiting_input"}})),
+            quiet("shell", old, serde_json::json!({"mode": "terminal", "status": "running"})),
+            quiet("ended-shell", old, serde_json::json!({"mode": "terminal", "status": "exited"})),
+            session("no-project", serde_json::json!({"updatedAt": old})),
+            quiet("hidden", old, serde_json::json!({})),
+            quiet("parent", old, serde_json::json!({})),
+            quiet("busy-child", old, serde_json::json!({
+                "delegation": {"id": "d", "parentSessionId": "parent", "state": "running"}})),
+            quiet("calm-parent", old, serde_json::json!({})),
+            quiet("calm-child", old, serde_json::json!({
+                "delegation": {"id": "e", "parentSessionId": "calm-parent", "state": "completed"}})),
+        ];
+        let shown = |s: &Session| s.id != "hidden";
+        let never = |_: &str| None;
+        let roots = auto_archive_roots(&sessions, shown, never, now, 7);
+        assert_eq!(roots, ["quiet", "ended-shell", "calm-parent"]);
+        // 14 days: the session quiet for 19 days still goes, 0 turns it off.
+        assert_eq!(auto_archive_roots(&sessions, shown, never, now, 14), ["quiet", "ended-shell", "calm-parent"]);
+        assert_eq!(auto_archive_roots(&sessions, shown, never, now, 30), Vec::<String>::new());
+        assert!(auto_archive_roots(&sessions, shown, never, now, 0).is_empty());
+        // Brought back from 已归档 two days ago: quiet only since then, so it stays; a restore before the activity
+        // changes nothing.
+        let two_days_ago = crate::island::parse_utc("2026-12-18T12:00:00.000Z");
+        let long_ago = crate::island::parse_utc("2026-10-01T00:00:00.000Z");
+        let restored = |id: &str| match id {
+            "quiet" => two_days_ago,
+            "ended-shell" => long_ago,
+            _ => None,
+        };
+        assert_eq!(auto_archive_roots(&sessions, shown, restored, now, 7), ["ended-shell", "calm-parent"]);
+        // A delegate archives and comes back with its root.
+        assert_eq!(root_of("calm-child", &sessions), "calm-parent");
+        assert_eq!(root_of("quiet", &sessions), "quiet");
     }
 
     #[test]

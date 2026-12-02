@@ -44,10 +44,16 @@ pub(super) struct Preferences {
     recent: bool,
     sidebar_by_machine: BTreeMap<String, SavedSidebar>,
     pub(super) settled_open: bool,
+    /// Session id → when it was last brought back from 已归档 (Unix seconds). Automatic archiving counts a session as
+    /// quiet from this time at the earliest, so a session restored by hand is not archived again at the next sweep.
+    pub(super) restored_at: BTreeMap<String, u64>,
     /// Preserve fields written by a newer native build during a downgrade.
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
+
+/// A restore older than the longest automatic-archiving choice (30 days) no longer matters.
+const RESTORE_KEEP_SECS: u64 = 31 * 86_400;
 
 impl Default for Preferences {
     fn default() -> Self {
@@ -58,6 +64,7 @@ impl Default for Preferences {
             recent: false,
             sidebar_by_machine: BTreeMap::new(),
             settled_open: false,
+            restored_at: BTreeMap::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -132,6 +139,10 @@ enum Change<'a> {
     Settled {
         open: bool,
     },
+    Restored {
+        ids: &'a [String],
+        at: u64,
+    },
 }
 
 fn update(root: Option<&Path>, change: Change<'_>) -> Result<()> {
@@ -187,6 +198,14 @@ fn update(root: Option<&Path>, change: Change<'_>) -> Result<()> {
                 .project = project.map(str::to_owned);
         }
         Change::Settled { open } => preferences.settled_open = open,
+        Change::Restored { ids, at } => {
+            preferences
+                .restored_at
+                .retain(|_, when| at.saturating_sub(*when) <= RESTORE_KEEP_SECS);
+            for id in ids {
+                preferences.restored_at.insert(id.clone(), at);
+            }
+        }
     }
     preferences.save(root)
 }
@@ -248,6 +267,16 @@ impl Shell {
         );
     }
 
+    pub(super) fn persist_restored(&self, ids: &[String], at: u64) {
+        self.report_catalogue_preference_error(
+            "write restored sessions",
+            update(
+                self.catalogue_preferences_root.as_deref(),
+                Change::Restored { ids, at },
+            ),
+        );
+    }
+
     pub(super) fn persist_settled_shelf(&self) {
         self.report_catalogue_preference_error(
             "write settled shelf",
@@ -275,6 +304,22 @@ mod tests {
         std::fs::write(root.path().join(FILE), b"not json").unwrap();
         let invalid = Preferences::load(Some(root.path()));
         assert!(invalid.open_folds.is_empty());
+    }
+
+    #[test]
+    fn restore_times_persist_and_drop_after_the_longest_archive_choice() {
+        let root = tempfile::tempdir().unwrap();
+        let ids = ["a".to_owned(), "b".to_owned()];
+        update(Some(root.path()), Change::Restored { ids: &ids, at: 1_000 }).unwrap();
+        update(Some(root.path()), Change::Settled { open: true }).unwrap();
+        let saved = Preferences::load(Some(root.path()));
+        assert_eq!(saved.restored_at.get("a"), Some(&1_000));
+        assert!(saved.settled_open);
+        // 32 days later: a new restore of "c" drops the month-old entries.
+        let later = 1_000 + 32 * 86_400;
+        update(Some(root.path()), Change::Restored { ids: &["c".to_owned()], at: later }).unwrap();
+        let saved = Preferences::load(Some(root.path()));
+        assert_eq!(saved.restored_at.keys().collect::<Vec<_>>(), ["c"]);
     }
 
     #[test]

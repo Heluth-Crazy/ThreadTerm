@@ -212,6 +212,8 @@ pub struct Shell {
     settled_shown: usize,
     settle_notice: Option<(Vec<String>, String)>,
     settle_notice_task: Option<Task<()>>,
+    /// Automatic archiving and the way back (`settle::Upkeep`).
+    upkeep: settle::Upkeep,
     progress_notice: Option<(String, String, Task<()>)>, // ux-w1
     /// The command palette (Ctrl K / 搜索), while open.
     command: Option<command::Command>,
@@ -480,6 +482,7 @@ impl Shell {
             settled_shown: 10,
             settle_notice: None,
             settle_notice_task: None,
+            upkeep: settle::Upkeep::from_saved(&catalogue_preferences.restored_at),
             progress_notice: None,
             command: None,
             notifications_open: false,
@@ -842,6 +845,7 @@ impl Shell {
             }
         }
         self.check_draft_remedy(cx); // ux-w3
+        self.archive_upkeep(cx);
         cx.notify();
     }
 
