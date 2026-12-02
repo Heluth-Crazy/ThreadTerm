@@ -1,4 +1,5 @@
 use super::*;
+use crate::MONO_FONT;
 
 fn footer_button(id: String, label: &str, p: Palette, focus: FocusHandle) -> Stateful<Div> {
     div()
@@ -186,6 +187,7 @@ impl ChatView {
                 );
             }
             TurnChangesState::Failed(error) => {
+                let typography = mac::Typography::current(cx);
                 let retry_key = turn.key.clone();
                 let retry = if zh { "重试" } else { "Retry" }.to_owned();
                 card = card.child(
@@ -198,11 +200,8 @@ impl ChatView {
                         .gap(px(8.))
                         .text_size(px(12.))
                         .text_color(p.muted)
-                        .child(if zh {
-                            "无法载入本轮差异"
-                        } else {
-                            "Could not load this turn's diff"
-                        })
+                        .child(secondary_text(div().min_w_0(), &typography)
+                            .child(tr(zh, "无法载入本轮差异", "Could not load this turn's diff")))
                         .child(div().flex_1())
                         .child(
                             control(format!("{key}-retry"), retry.clone())

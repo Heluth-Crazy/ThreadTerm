@@ -77,10 +77,47 @@ fn decode_data_url(url: &str) -> Option<Arc<Image>> {
 }
 
 use crate::icon;
-use crate::MONO_FONT;
 
 const CHAT_COLUMN: f32 = 760.;
 const CHAT_GUTTER: f32 = 12.;
+
+fn body_text<T: Styled>(element: T, typography: &mac::Typography) -> T {
+    prose_text(element, typography, 1.)
+}
+
+fn secondary_text<T: Styled>(element: T, typography: &mac::Typography) -> T {
+    prose_text(element, typography, 0.875)
+}
+
+fn prose_text<T: Styled>(element: T, typography: &mac::Typography, ratio: f32) -> T {
+    let size = typography.chat_size() * ratio;
+    Styled::font(element, mac::Typography::font(typography.ui_family.clone()))
+        .text_size(size)
+        .line_height(size * 1.6)
+}
+
+fn code_text<T: Styled>(element: T, typography: &mac::Typography) -> T {
+    let size = typography.code_size();
+    Styled::font(element, typography.code_font())
+        .text_size(size)
+        .line_height(size * 1.55)
+}
+
+fn composer_text<T: Styled>(element: T, typography: &mac::Typography) -> T {
+    let size = typography.composer_size();
+    Styled::font(element, typography.composer_font())
+        .text_size(size)
+        .line_height(size * 1.6)
+}
+
+fn transcript_typography_changed(previous: &mac::Typography, next: &mac::Typography) -> bool {
+    previous.chat_size() != next.chat_size()
+        || previous.code_size() != next.code_size()
+        || previous.composer_size() != next.composer_size()
+        || previous.ui_family != next.ui_family
+        || previous.code_family != next.code_family
+        || previous.composer_family != next.composer_family
+}
 
 // Segoe UI descenders lower the ink centre. The 28 px trigger and 30 px
 // model rows place their text at different baselines.
@@ -390,6 +427,19 @@ impl ChatView {
                 this.on_store(event, window, cx)
             }),
         ];
+        let mut previous_typography = mac::Typography::current(cx);
+        subscriptions.push(cx.observe_global::<mac::Typography>(move |this, cx| {
+            let next = mac::Typography::current(cx);
+            if transcript_typography_changed(&previous_typography, &next) {
+                this.list.remeasure();
+                // Keep the same document and selection while its geometry changes.
+                for (_, state) in this.answers.values() {
+                    state.update(cx, |state, cx| state.invalidate_inline_layout(cx));
+                }
+                cx.notify();
+            }
+            previous_typography = next;
+        }));
         let editor_focus = composer.read(cx).focus_handle(cx);
         let navigation = navigation::Navigation::new(cx);
         subscriptions.push(cx.on_focus_out(&navigation.root, window, |this, event, _, _| {
@@ -1887,6 +1937,7 @@ impl ChatView {
 
     fn render_step(&mut self, step: &turns::Step, id: String, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
+        let typography = mac::Typography::current(cx);
         let glyph = match step.kind {
             "thinking" => "brain",
             "commentary" => "message-square",
@@ -1912,8 +1963,6 @@ impl ChatView {
                 .accessibility_id(id.clone())
                 .min_w_0()
                 .py(px(3.))
-                .text_size(px(12.5))
-                .line_height(px(20.))
                 .child(markdown::transient(
                     format!("commentary-{id}"),
                     step.detail.as_ref().unwrap_or(&step.title).clone(),
@@ -1927,31 +1976,38 @@ impl ChatView {
         if step.kind == "thinking" {
             let text = step.detail.as_deref().unwrap_or(&step.title);
             let (summary, body) = markdown::thought(text);
-            let summary = if summary.is_empty() {
-                if self.zh { "思考过程" } else { "Thought process" }.to_owned()
-            } else {
-                summary
-            };
             let row = div().min_w_0().flex().items_center().gap(px(6.))
                 .child(step_icon(glyph, 15., p.faint));
             if body.is_empty() || body == summary {
-                return row.min_h(px(26.)).text_size(px(12.5)).text_color(p.muted)
-                    .child(div()
+                return row.min_h(px(26.)).text_color(p.muted)
+                    .child(secondary_text(div()
                         .id(SharedString::from(format!("thinking-summary-{id}")))
-                        .min_w_0()
-                        .text_ellipsis()
-                        .tooltip({
-                            let label = summary.clone();
-                            move |_, cx| mac::tip(label.clone(), p.into(), cx)
-                        })
-                        .child(summary))
+                        .min_w_0(), &typography)
+                        .child(if summary.is_empty() {
+                            tr(self.zh, "思考过程", "Thought process").into()
+                        } else { summary }))
                     .into_any_element();
             }
             let toggle = id.clone();
+            let button = if summary.is_empty() {
+                mac::markdown_fold(SharedString::from(id.clone()),
+                    tr(self.zh, "思考过程", "Thought process").into(), expanded, p.into())
+            } else {
+                markdown::summary_fold(SharedString::from(id.clone()).into(), summary.into(), expanded, p.into(), &typography)
+                    .accessibility_id(id.clone())
+            };
+            let collapse = id.clone();
             return div().min_w_0().flex().flex_col()
-                .child(row.child(mac::markdown_fold(
-                    SharedString::from(id.clone()), summary.into(), expanded, p.into(),
-                ).track_focus(&self.control_focus(&id, cx)).on_click(cx.listener(move |this, _, _, cx| {
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && this.open_folds.remove(&collapse) {
+                        this.control_focus(&collapse, cx).focus(window, cx);
+                        this.list.remeasure_items(index..index + 1);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .child(row.child(button.track_focus(&self.control_focus(&id, cx)).on_click(cx.listener(move |this, _, _, cx| {
                     if !this.open_folds.remove(&toggle) {
                         this.open_folds.insert(toggle.clone());
                     }
@@ -1960,13 +2016,14 @@ impl ChatView {
                 }))))
                 .when(expanded, |this| this.child(
                     div().ml(px(24.)).pl(px(8.)).border_l_1().border_color(p.border)
-                        .pt(px(3.)).text_size(px(12.5)).line_height(px(20.))
+                        .pt(px(3.))
                         .child(markdown::transient(format!("thinking-body-{id}"), body.to_owned(), p, self.zh, self.markdown_navigation(cx), self.markdown_insert(cx)))
                 ))
                 .into_any_element();
         }
 
-        let title = if let Some(detail) = step.detail.as_deref().filter(|detail| !detail.is_empty()) {
+        let detail = step.detail.as_deref().filter(|detail| !detail.is_empty());
+        let title = if let Some(detail) = detail {
             format!("{} {detail}", step.title)
         } else {
             step.title.clone()
@@ -1990,7 +2047,18 @@ impl ChatView {
                 cx.notify();
             }))
             .child(step_icon(glyph, 15., p.faint))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(p.text).child(title))
+            .child(div().flex_1().min_w_0().flex().flex_wrap().items_baseline().gap_x(px(6.))
+                .text_size(px(12.5)).line_height(px(18.)).text_color(p.text)
+                .child(step.title.clone())
+                .when_some(detail, |row, detail| {
+                    let label = div().min_w_0().max_w_full();
+                    let label = match step.kind {
+                        "command" => code_text(label, &typography),
+                        "read" | "edit" => label,
+                        _ => secondary_text(label, &typography),
+                    };
+                    row.child(label.child(detail.to_owned()))
+                }))
             .when_some(status_icon, |this, name| this.child(step_icon(name, 14., status_color)))
             .child(step_icon(if expanded { "chevron-down" } else { "chevron-right" }, 14., p.faint));
         if !expanded {
@@ -2028,6 +2096,7 @@ impl ChatView {
     fn render_approval(&mut self, request: &turns::Approval, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
+        let typography = mac::Typography::current(cx);
         let pending = request.status == "pending";
         let writable = self.writable(cx);
         let busy = self.busy.as_deref() == Some(request.approval_id.as_str());
@@ -2099,12 +2168,11 @@ impl ChatView {
                     }
                 }
             };
-            let result = match request.answer_summary.as_deref() {
-                Some(answer) if asks && request.status == "answered" => {
-                    format!("{outcome}{}{answer}", if zh { "：" } else { ": " })
-                }
-                _ => outcome.to_owned(),
-            };
+            let answer = request.answer_summary.as_deref()
+                .filter(|_| asks && request.status == "answered");
+            let result = answer.map_or_else(|| outcome.to_owned(), |answer| {
+                format!("{outcome}{}{answer}", if zh { "：" } else { ": " })
+            });
             return div()
                 .id(SharedString::from(format!("approval-result-{}", request.approval_id)))
                 .accessibility_id(format!("approval-result-{}", request.approval_id))
@@ -2116,8 +2184,12 @@ impl ChatView {
                 .text_size(px(12.5))
                 .text_color(p.muted)
                 .aria_label(format!("{title} · {result}"))
-                .child(div().text_color(p.text).child(title))
-                .child(result)
+                .child(secondary_text(div().min_w_0(), &typography).text_color(p.text).child(title))
+                .child(div().min_w_0().flex().flex_wrap().items_baseline().gap_x(px(6.))
+                    .child(outcome)
+                    .when_some(answer, |row, answer| {
+                        row.child(secondary_text(div().min_w_0().max_w_full(), &typography).child(answer.to_owned()))
+                    }))
                 .into_any_element();
         }
 
@@ -2127,23 +2199,18 @@ impl ChatView {
         let accessible_title = title.clone();
         let body = div().flex_1().min_w_0().flex().flex_col().gap(px(8.))
             .child(
-                div()
-                    .min_w_0()
+                body_text(div().min_w_0(), &typography)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(14.))
-                    .line_height(px(22.))
                     .text_color(p.text)
                     .child(title),
             )
             .when_some(request.command.clone(), |this, command| {
                 this.child(
-                    div()
+                    code_text(div().min_w_0(), &typography)
                         .px(px(10.))
                         .py(px(6.))
                         .rounded(px(mac::radius::CODE))
                         .bg(p.soft)
-                        .font_family(MONO_FONT)
-                        .text_size(px(12.))
                         .text_color(p.text)
                         .child(SharedString::from(command)),
                 )
@@ -2186,7 +2253,7 @@ impl ChatView {
                 )
             })
             .when(pending && request.unsupported, |this| {
-                this.child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
+                this.child(secondary_text(div().min_w_0(), &typography).text_color(p.muted).child(if zh {
                     "此请求暂不支持。"
                 } else {
                     "This request is not supported here."
@@ -2219,6 +2286,7 @@ impl ChatView {
     fn render_turn(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
+        let typography = mac::Typography::current(cx);
         let Some(turn) = self.turns.get(index).cloned() else {
             return div().into_any_element();
         };
@@ -2384,10 +2452,8 @@ impl ChatView {
                                 )
                                 .when(expanded, |this| {
                                     this.child(
-                                        div()
+                                        secondary_text(div().min_w_0(), &typography)
                                             .mt(px(6.))
-                                            .text_size(px(11.5))
-                                            .line_height(px(17.))
                                             .text_color(p.muted)
                                             .child(SharedString::from(details)),
                                     )
@@ -2411,9 +2477,7 @@ impl ChatView {
                                     .border_color(p.muted.opacity(if p.dark { 0.35 } else { 0.42 }))
                                     .bg(p.bubble)
                                     .text_color(p.text)
-                                    .text_size(px(13.5))
-                                    .line_height(px(21.6))
-                                    .child(TextView::new(&user).selectable(true)),
+                                    .child(body_text(TextView::new(&user), &typography).selectable(true)),
                             ),
                         )
                     })
@@ -2457,6 +2521,7 @@ impl ChatView {
                                 .when(open, |s| s.bg(p.soft))
                                 .gap(px(9.))
                                 .text_size(px(12.5))
+                                .line_height(px(18.))
                                 .text_color(p.muted)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !this.open_folds.remove(&fold_key) {
@@ -2527,7 +2592,7 @@ impl ChatView {
                         )
                     })
                     .children(pending_approvals)
-                    .when_some(turn.status_card.as_ref(), |this, status| this.child(self.render_status_card(status)))
+                    .when_some(turn.status_card.as_ref(), |this, status| this.child(self.render_status_card(status, &typography)))
                     .when_some(answer, |this, state| {
                         this.child(
                             div()
@@ -2539,8 +2604,6 @@ impl ChatView {
                                 .max_w_full()
                                 .overflow_x_hidden()
                                 .mt(px(20.))
-                                .text_size(px(13.5))
-                                .line_height(px(22.3))
                                 .text_color(p.text)
                                 .child(
                                     markdown::view_with_insert(&state, p, zh, markdown::Surface::Conversation, self.markdown_navigation(cx), self.markdown_insert(cx)),
@@ -2556,7 +2619,7 @@ impl ChatView {
                         mac::alert(p.into())
                             .mt(px(12.))
                             .min_w_0()
-                            .child(div().text_color(p.danger).child(title))
+                            .child(secondary_text(div().min_w_0(), &typography).text_color(p.danger).child(title))
                             .child(mac::markdown_fold(
                                 SharedString::from(id.clone()),
                                 if zh { "详情" } else { "Details" }.into(),
@@ -2583,7 +2646,6 @@ impl ChatView {
         let p = self.p;
         let zh = self.zh;
         let typography = mac::Typography::current(cx);
-        let composer_size = typography.composer_size();
         let writable = self.writable(cx);
         let running = self.active_turn(cx).is_some();
         let can_send = writable && self.draft_loaded && self.busy.is_none() && self.failed_send.is_none();
@@ -2678,6 +2740,12 @@ impl ChatView {
                 )
             })
             .when(!hint.is_empty() && !self.stopped(cx), |this| {
+                let label = div().min_w_0().text_size(px(12.)).line_height(px(18.));
+                let label = if matches!(self.lease(cx), Some(LeaseState::Busy | LeaseState::Lost(_))) {
+                    secondary_text(label, &typography)
+                } else {
+                    label
+                };
                 this.child(
                     div()
                         .px(px(8.))
@@ -2685,9 +2753,8 @@ impl ChatView {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .text_size(px(12.))
                         .text_color(p.muted)
-                        .child(SharedString::from(hint.clone()))
+                        .child(label.child(SharedString::from(hint.clone())))
                         .when(busy_lease, |this| {
                             this.child(
                                 mac::button("retry-lease", if zh { "重试" } else { "Retry" }, p.into(), mac::ButtonKind::Default)
@@ -2757,8 +2824,6 @@ impl ChatView {
                 div()
                     .min_h(px(54.))
                     .when_some(chooser_keys, |el, keys| el.key_context(keys))
-                    .text_size(composer_size)
-                    .line_height(composer_size * 1.5)
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if model_menu::key(this, event, window, cx)
                             || (this.composer.read(cx).focus_handle(cx).is_focused(window) && this.menu_key(event, window, cx))
@@ -2771,15 +2836,12 @@ impl ChatView {
                         if s.writable(cx) && !crate::settings::quick::messages(s.store.read(cx).settings.extra.get("quickMessages")).is_empty(){s.choosing=Some("quick-messages".into());cx.notify()}
                     }))
                     .child(
-                        Textarea::new(&self.composer)
+                        composer_text(Textarea::new(&self.composer)
                             .appearance(false)
                             .bordered(false)
                             .px(px(4.))
                             .pt(px(4.))
-                            .pb(px(2.))
-                            .font(typography.composer_font())
-                            .line_height(composer_size * 1.5)
-                            .text_size(composer_size),
+                            .pb(px(2.)), &typography),
                     ),
             )
             .child(
@@ -3002,6 +3064,7 @@ impl Render for ChatView {
         self.finish_activation(window, cx);
         model_menu::sync_search(self, window, cx);
         let p = self.p;
+        let typography = mac::Typography::current(cx);
         if let Some((turn, fraction)) = self.jump_reveal.take() {
             cx.on_next_frame(window, move |this, _, cx| {
                 if let Some(bounds) = this.list.bounds_for_item(turn) {
@@ -3061,7 +3124,7 @@ impl Render for ChatView {
                     s.child(div().id("chat-history-loading").accessibility_id("chat-history-loading")
                         .role(Role::Status).aria_label(label).text_size(px(13.)).text_color(p.muted).child(label))
                 }).into_any_element(),
-            Phase::Failed(_) => div()
+            Phase::Failed(_) => secondary_text(div(), &typography)
                 .size_full()
                 .pt(px(120.))
                 .flex()
@@ -3136,9 +3199,15 @@ impl Render for ChatView {
             .when_some(origin, |this, origin| this.child(origin))
             .child(div().flex_1().min_h_0().child(transcript))
             .when_some(self.notice.as_ref().or(self.status_message.as_ref()).cloned(), |this, notice| {
+                let label = div().text_size(px(12.)).line_height(px(18.));
+                let label = if self.notice.is_some() {
+                    secondary_text(label, &typography)
+                } else {
+                    label
+                };
                 this.child(
                     div().flex().justify_center().px(px(CHAT_GUTTER)).child(
-                        div()
+                        label
                             .id("chat-notice")
                             .accessibility_id("chat-notice")
                             .role(if self.notice.is_some() { Role::Alert } else { Role::Status })
@@ -3147,7 +3216,6 @@ impl Render for ChatView {
                             .max_w(px(CHAT_COLUMN))
                             .px(px(12.))
                             .py(px(4.))
-                            .text_size(px(12.))
                             .text_color(if self.notice.is_some() { p.danger } else { p.muted })
                             .child(SharedString::from(notice)),
                     ),
@@ -3182,21 +3250,19 @@ impl Render for ChatView {
                                     .id("in-flight-message")
                                     .accessibility_id("in-flight-message")
                                     .max_w_full()
-                                    .h(px(22.))
+                                    .min_h(px(22.))
                                     .px(px(8.))
                                     .rounded_full()
                                     .bg(p.primary.opacity(0.10))
                                     .text_size(px(12.))
+                                    .line_height(px(18.))
                                     .text_color(p.primary)
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
                                     .child(icon("loader", 12., p.primary))
-                                    .child(div().min_w_0().truncate().child(format!(
-                                        "{}{}",
-                                        if zh { "发送中：" } else { "Sending: " },
-                                        summary
-                                    ))),
+                                    .child(tr(zh, "发送中：", "Sending:"))
+                                    .child(secondary_text(div().min_w_0(), &typography).child(summary.to_owned())),
                             ),
                     ),
                 )

@@ -98,6 +98,7 @@ pub(super) fn render(
     cx: &mut App,
 ) -> Option<InlineElement> {
     let picture = node.data::<Picture>()?;
+    let typography = mac::Typography::current(cx);
     let state = window.use_keyed_state("picture", cx, |_, _| PictureState {
         source: picture.source.clone(),
         loading: Loading::Inert,
@@ -130,13 +131,10 @@ pub(super) fn render(
     };
     let placeholder = || {
         let caption = label.clone();
-        mac::markdown_image(tokens).max_w(px(340.)).child(
-            div()
-                .id("picture-caption")
-                .text_size(px(12.))
-                .min_w_0()
+        mac::markdown_image(tokens).max_w(px(340.)).flex_wrap()
+            .font(crate::ui_font()).text_size(px(12.)).line_height(px(18.)).child(
+            super::super::secondary_text(div().id("picture-caption").min_w_0().max_w_full(), &typography)
                 .text_color(tokens.muted)
-                .text_ellipsis()
                 .tooltip(move |_, cx| mac::tip(caption.clone(), tokens, cx))
                 .child(label),
         )

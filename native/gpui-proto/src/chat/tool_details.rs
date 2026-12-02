@@ -5,7 +5,6 @@ use crate::turns::tool_details::{
 };
 
 const PREVIEW_LINES: usize = 12;
-const LINE_HEIGHT: f32 = 17.;
 
 fn output_preview(output: String, expanded: bool) -> (String, bool, ClipboardItem) {
     let lines: Vec<_> = output.lines().take(PREVIEW_LINES + 1).collect();
@@ -54,23 +53,25 @@ fn file_action(zh: bool, operation: &str) -> Option<&'static str> {
     }
 }
 
-fn region(id: String, body: String, tokens: mac::Tokens, height: f32) -> Stateful<Div> {
+fn region(
+    id: String,
+    body: String,
+    tokens: mac::Tokens,
+    typography: &mac::Typography,
+    height: Pixels,
+) -> Stateful<Div> {
     mac::group(tokens)
         .id(SharedString::from(id.clone()))
         .accessibility_id(id)
-        .min_h(px(LINE_HEIGHT + 12.))
-        .max_h(px(height))
+        .min_h(typography.code_size() * 1.55 + px(12.))
+        .max_h(height)
         .w_full()
         .overflow_scroll()
         .p(px(6.))
-        .child(
-            div()
-                .font_family(MONO_FONT)
-                .text_size(px(11.5))
-                .line_height(px(LINE_HEIGHT))
-                .whitespace_nowrap()
-                .child(body),
-        )
+        .child(super::code_text(
+            div().whitespace_nowrap().child(body),
+            typography,
+        ))
 }
 
 impl ChatView {
@@ -112,6 +113,7 @@ impl ChatView {
     ) -> Div {
         let zh = self.zh;
         let tokens: mac::Tokens = self.p.into();
+        let typography = mac::Typography::current(cx);
         let disclosure = format!("{id}-output");
         let expanded = self.open_folds.contains(&disclosure);
         let (body, long, clipboard) = output_preview(output, expanded);
@@ -159,10 +161,11 @@ impl ChatView {
                 format!("{id}-output-body"),
                 body,
                 tokens,
+                &typography,
                 if expanded {
-                    320.
+                    px(320.)
                 } else {
-                    PREVIEW_LINES as f32 * LINE_HEIGHT + 14.
+                    typography.code_size() * (PREVIEW_LINES as f32 * 1.55) + px(14.)
                 },
             ))
     }
@@ -176,6 +179,7 @@ impl ChatView {
     ) -> Div {
         let zh = self.zh;
         let tokens: mac::Tokens = self.p.into();
+        let typography = mac::Typography::current(cx);
         let checkpoint = self.turns.get(turn).and_then(|turn| {
             let review = turn.review.as_ref()?;
             let entry = self.turn_changes.get(&turn.key)?;
@@ -277,7 +281,13 @@ impl ChatView {
             .child(summary)
             .when(has_actions, |column| column.child(actions))
             .when_some(file.patch.filter(|_| patch_open), |column, patch| {
-                column.child(region(format!("{patch_id}-body"), patch, tokens, 260.))
+                column.child(region(
+                    format!("{patch_id}-body"),
+                    patch,
+                    tokens,
+                    &typography,
+                    px(260.),
+                ))
             })
     }
 
@@ -311,6 +321,7 @@ impl ChatView {
         }
         let zh = self.zh;
         let tokens: mac::Tokens = self.p.into();
+        let typography = mac::Typography::current(cx);
         let mut body = mac::group(tokens)
             .id(SharedString::from(format!("{id}-details")))
             .accessibility_id(format!("{id}-details"))
@@ -318,10 +329,7 @@ impl ChatView {
             .p(px(12.))
             .gap(px(6.));
         let note = |message: String| {
-            div()
-                .text_size(px(12.))
-                .text_color(tokens.muted)
-                .child(message)
+            div().text_size(px(12.)).line_height(px(18.)).text_color(tokens.muted).child(message)
         };
         if details.redacted {
             let receipt = match details.output.as_deref() {
@@ -339,7 +347,13 @@ impl ChatView {
         } else {
             if details.kind == ToolKind::Command {
                 if let Some(command) = details.command.take().or_else(|| details.arguments.take()) {
-                    body = body.child(region(format!("{id}-command"), command, tokens, 100.));
+                    body = body.child(region(
+                        format!("{id}-command"),
+                        command,
+                        tokens,
+                        &typography,
+                        px(100.),
+                    ));
                 }
                 if let Some(code) = details.exit_code.filter(|code| *code != 0) {
                     let failure = if zh {
@@ -375,7 +389,13 @@ impl ChatView {
                 {
                     body = body
                         .child(note(tr(zh, "参数", "Arguments").into()))
-                        .child(region(format!("{id}-arguments"), arguments, tokens, 140.));
+                        .child(region(
+                            format!("{id}-arguments"),
+                            arguments,
+                            tokens,
+                            &typography,
+                            px(140.),
+                        ));
                 }
                 if details.json.is_none() {
                     if let Some(output) = details.output.filter(|output| !output.trim().is_empty())
@@ -384,11 +404,10 @@ impl ChatView {
                     }
                 } else {
                     body = body.children(details.fields.into_iter().map(|(key, value)| {
-                        div()
+                        code_text(div(), &typography)
                             .min_w_0()
                             .flex()
                             .gap(px(6.))
-                            .text_size(px(12.))
                             .child(
                                 div()
                                     .flex_none()
@@ -409,7 +428,13 @@ impl ChatView {
                                 cx,
                             )))
                             .when(self.open_folds.contains(&json_id), |section| {
-                                section.child(region(format!("{json_id}-body"), json, tokens, 260.))
+                                section.child(region(
+                                    format!("{json_id}-body"),
+                                    json,
+                                    tokens,
+                                    &typography,
+                                    px(260.),
+                                ))
                             });
                     }
                 }

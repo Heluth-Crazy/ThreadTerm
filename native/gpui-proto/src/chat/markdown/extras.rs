@@ -17,10 +17,10 @@ use gpui_kit::{
 };
 use threadterm_mac as mac;
 
-use crate::{CJK_FONT, MONO_FONT, UI_FONT, palette::Palette};
+use crate::{CJK_FONT, UI_FONT, palette::Palette};
 
 use super::{
-    super::generated_ui::{self, GeneratedUiSpec, InsertText},
+    super::{code_text, generated_ui::{self, GeneratedUiSpec, InsertText}, secondary_text},
     extras_renderer::{
         self, Asset, Colors, Failure, Key, Kind, MemoryCache, Outcome, Queue, Request,
     },
@@ -78,6 +78,7 @@ impl InlineMathRenderer {
         cx: &mut App,
     ) -> Option<InlineElement> {
         let math = node.data::<Formula>()?;
+        let typography = mac::Typography::current(cx);
         let request = request(
             math.kind,
             math.source.clone(),
@@ -103,6 +104,7 @@ impl InlineMathRenderer {
                     key,
                     self.palette,
                     self.zh,
+                    &typography,
                 ));
             }
             None => {
@@ -111,6 +113,7 @@ impl InlineMathRenderer {
                     self.palette,
                     Some(rendering(self.zh)),
                     true,
+                    &typography,
                 ));
                 if let Some(admission) = admission {
                     wrapper = wrapper.child(admission);
@@ -394,31 +397,29 @@ fn diagram_error(zh: bool) -> &'static str {
     if zh { "图表错误" } else { "Diagram error" }
 }
 
-fn source(text: &str, p: Palette, status: Option<&'static str>, inline: bool) -> Stateful<Div> {
+fn source(text: &str, p: Palette, status: Option<&'static str>, inline: bool, typography: &mac::Typography) -> Stateful<Div> {
     let t = p.into();
     let mut source = div()
         .id("extra-source")
         .min_w_0()
         .max_w_full()
-        .text_color(p.text)
-        .font_family(MONO_FONT);
+        .text_color(p.text);
     if inline {
         source.style().refine(&mac::markdown_inline_code());
-        source = source
+        source = code_text(source, typography)
             .bg(p.soft)
-            .text_size(px(12.))
             .flex()
             .items_center()
             .gap(px(5.));
     } else {
-        source.style().refine(&mac::markdown_code(t, MONO_FONT));
+        source.style().refine(&mac::markdown_code_with_size(t, typography.code_font(), typography.code_size()));
         source = source.w_full().max_h(px(230.)).overflow_y_scroll();
     }
     let text: SharedString = text.to_owned().into();
     source
         .child(div().min_w_0().child(text))
         .when_some(status, |el, status| {
-            el.child(div().text_size(px(11.)).text_color(p.muted).child(status))
+            el.child(div().font(crate::ui_font()).text_size(px(11.)).line_height(px(16.)).text_color(p.muted).child(status))
         })
 }
 
@@ -443,12 +444,13 @@ fn inline_math_error(
     key: Key,
     p: Palette,
     zh: bool,
+    typography: &mac::Typography,
 ) -> InlineElement {
     let tokens = p.into();
     let title = math_error(zh);
     let detail = format!("{title} · {}", message(failure, zh));
     let label = format!("{detail} {raw}");
-    let mut error = div()
+    let mut error = code_text(div(), typography)
         .id("inline-math-error")
         .accessibility_id("inline-math-error")
         .role(Role::Label)
@@ -456,9 +458,6 @@ fn inline_math_error(
         .max_w(px(440.))
         .bg(p.soft)
         .text_color(mac::label_ink(p.danger, p.soft))
-        .font_family(MONO_FONT)
-        .text_size(px(12.))
-        .line_height(px(18.))
         .whitespace_nowrap()
         .text_ellipsis()
         .tooltip(move |_, cx| mac::tip(detail.clone(), tokens, cx))
@@ -476,7 +475,7 @@ fn inline_math_error(
         })
         .child(SharedString::from(raw.to_owned()));
     error.style().refine(&mac::markdown_inline_code());
-    InlineElement::new(error).with_baseline(px(13.))
+    InlineElement::new(error).with_baseline(typography.code_size() * (13. / 12.))
 }
 
 fn error_source(
@@ -489,6 +488,7 @@ fn error_source(
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
+    let typography = mac::Typography::current(cx);
     let detail = match failure {
         Failure::Invalid(detail) | Failure::Unavailable(detail) => Some(detail.clone()),
         _ => None,
@@ -499,7 +499,7 @@ fn error_source(
         .flex_col()
         .gap(px(4.))
         .min_w_0()
-        .child(div().text_size(px(12.)).text_color(p.danger).child(error))
+        .child(secondary_text(div().min_w_0(), &typography).text_color(p.danger).child(error))
         .when_some(detail, |el, detail| {
             let tokens = p.into();
             let label = if zh { "详情" } else { "Details" };
@@ -515,7 +515,7 @@ fn error_source(
                     },
                 ),
             )
-            .when(open, |el| el.child(source(&detail, p, None, false)))
+            .when(open, |el| el.child(source(&detail, p, None, false, &typography)))
         })
         .when_some(key.filter(|_| failure.is_fatal()), |el, key| {
             el.child(
@@ -531,7 +531,7 @@ fn error_source(
                 }),
             )
         })
-        .child(source(raw, p, None, title == math_error(zh)))
+        .child(source(raw, p, None, title == math_error(zh), &typography))
 }
 
 fn bitmap(asset: &Asset, size: Size<Pixels>, label: &str) -> Stateful<Div> {
@@ -557,10 +557,11 @@ fn render_block(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    let typography = mac::Typography::current(cx);
     match node.data::<Extra>() {
-        Some(Extra::Source(raw)) => source(raw, p, None, false).into_any_element(),
+        Some(Extra::Source(raw)) => source(raw, p, None, false, &typography).into_any_element(),
         Some(Extra::Generated(_, Ok(spec))) => {
-            generated_ui::render_generated_ui(spec, p, zh, insert).into_any_element()
+            generated_ui::render_generated_ui(spec, p, zh, &typography, insert).into_any_element()
         }
         Some(Extra::Generated(raw, Err(detail))) => error_source(
             if zh {
@@ -579,7 +580,8 @@ fn render_block(
         .into_any_element(),
         Some(Extra::Render(formula)) => {
             let key = node.source_range().map_or(0, |range| range.start);
-            let request = request(formula.kind, formula.source.clone(), p, 13.5, window);
+            let font_size = if formula.kind == Kind::Mermaid { 13.5 } else { typography.chat_size().into() };
+            let request = request(formula.kind, formula.source.clone(), p, font_size, window);
             let (render_key, cached, admission) = prepare(request, cx);
             let frame = div().id(("extra-block", key)).relative().min_w_0().w_full();
             match (formula.kind, cached) {
@@ -616,7 +618,7 @@ fn render_block(
                     ))
                     .into_any_element(),
                 (_, None) => frame
-                    .child(source(&formula.source, p, Some(rendering(zh)), false))
+                    .child(source(&formula.source, p, Some(rendering(zh)), false, &typography))
                     .when_some(admission, |el, admission| el.child(admission))
                     .into_any_element(),
             }
@@ -682,6 +684,7 @@ fn mermaid(
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
+    let typography = mac::Typography::current(cx);
     let title = if zh { "图表" } else { "Diagram" };
     let t = p.into();
     let state = window.use_keyed_state("mermaid-state", cx, |_, cx| Diagram {
@@ -822,9 +825,9 @@ fn mermaid(
             cx,
         )
         .into_any_element(),
-        _ if raw => source(&formula.source, p, None, false).into_any_element(),
+        _ if raw => source(&formula.source, p, None, false, &typography).into_any_element(),
         Some(Ok(asset)) => diagram_bitmap(asset, diagram, p, viewport, false).into_any_element(),
-        None => source(&formula.source, p, Some(rendering(zh)), false).into_any_element(),
+        None => source(&formula.source, p, Some(rendering(zh)), false, &typography).into_any_element(),
     };
     mac::group(t)
         .w_full()

@@ -9,6 +9,74 @@ use super::{DraftRestoreAction, PendingSend, draft_restore_action, group_deliver
 use std::collections::HashSet;
 use threadterm_client::protocol::ChatItem;
 
+#[test]
+fn chat_typography_roles_use_their_own_sizes_at_each_monitor_scale() {
+    use gpui_kit::*;
+    use threadterm_mac::Typography;
+
+    for chat in [12., 14., 24.] {
+        for code in [10., 12., 20.] {
+            for composer in [18., chat] {
+                for (zoom, dpi) in [(0.85, 1.25), (1.25, 1.5)] {
+                    let typography = Typography {
+                        ui_zoom: zoom,
+                        chat_px: chat,
+                        code_px: code,
+                        composer_px: composer,
+                        ..Default::default()
+                    };
+                    for (mut element, physical_size, line_ratio) in [
+                        (super::body_text(div(), &typography), chat * dpi, 1.6),
+                        (super::secondary_text(div(), &typography), chat * 0.875 * dpi, 1.6),
+                        (super::code_text(div(), &typography), code * dpi, 1.55),
+                        (super::composer_text(div(), &typography), composer * dpi, 1.6),
+                    ] {
+                        let style = &element.style().text;
+                        let Some(AbsoluteLength::Pixels(size)) = style.font_size else {
+                            panic!("expected logical pixels for font size");
+                        };
+                        assert!((f32::from(size) * zoom * dpi - physical_size).abs() < 0.001);
+                        assert_eq!(style.line_height, Some((size * line_ratio).into()));
+                    }
+                    let mut metadata = div().text_size(px(12.)).line_height(px(18.));
+                    assert_eq!(metadata.style().text.font_size, Some(px(12.).into()));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn typography_remeasures_for_chat_roles_and_keeps_list_modes() {
+    use gpui_kit::*;
+    use threadterm_mac::Typography;
+
+    let base = Typography::default();
+    for next in [
+        Typography { chat_px: 24., ..base.clone() },
+        Typography { code_px: 20., ..base.clone() },
+        Typography { composer_px: 18., ..base.clone() },
+        Typography { code_family: "Consolas".into(), ..base.clone() },
+        Typography { ui_zoom: 1.2, ..base.clone() },
+    ] {
+        assert!(super::transcript_typography_changed(&base, &next));
+    }
+    assert!(!super::transcript_typography_changed(
+        &base, &Typography { terminal_px: 20., ..base.clone() },
+    ));
+
+    let list = ListState::new(20, ListAlignment::Bottom, px(200.));
+    list.set_follow_mode(FollowMode::Tail);
+    list.remeasure();
+    assert!(list.is_following_tail());
+    list.pause_following_tail();
+    list.scroll_to(ListOffset { item_ix: 8, offset_in_item: px(17.) });
+    list.remeasure();
+    assert!(!list.is_following_tail());
+    let anchor = list.logical_scroll_top();
+    assert_eq!((anchor.item_ix, anchor.offset_in_item), (8, px(17.)));
+}
+
 fn item(id: &str) -> ChatItem {
     ChatItem {
         id: id.into(),

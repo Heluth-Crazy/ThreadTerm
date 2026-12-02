@@ -14,6 +14,7 @@ use gpui_kit::{
 use serde_json::Value;
 use threadterm_mac as mac;
 
+use super::{body_text, secondary_text};
 use crate::palette::Palette;
 
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
@@ -358,6 +359,7 @@ pub(crate) fn render_generated_ui(
     spec: &GeneratedUiSpec,
     p: Palette,
     zh: bool,
+    typography: &mac::Typography,
     on_insert: Option<InsertText>,
 ) -> AnyElement {
     let tokens = p.into();
@@ -369,7 +371,9 @@ pub(crate) fn render_generated_ui(
                 spec.components
                     .iter()
                     .enumerate()
-                    .map(|(index, component)| render_component(component, p, zh, index)),
+                    .map(|(index, component)| {
+                        render_component(component, p, zh, typography, index)
+                    }),
             ),
         )
         .when(!spec.buttons.is_empty(), |card| {
@@ -395,34 +399,44 @@ pub(crate) fn render_generated_ui(
         .into_any_element()
 }
 
-fn render_component(component: &UiComponent, p: Palette, zh: bool, index: usize) -> AnyElement {
+fn render_component(
+    component: &UiComponent,
+    p: Palette,
+    zh: bool,
+    typography: &mac::Typography,
+    index: usize,
+) -> AnyElement {
     match component {
-        UiComponent::Card { title, children } => mac::group(p.into())
-            .p(px(10.))
-            .gap(px(8.))
-            .when_some(title.clone(), |card, title| {
-                card.child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-            })
-            .child(div().flex().flex_col().gap(px(8.)).children(
-                children.iter().enumerate().map(|(child, component)| {
-                    render_component(component, p, zh, index * 257 + child)
-                }),
-            ))
-            .into_any_element(),
+        UiComponent::Card { title, children } => {
+            mac::group(p.into())
+                .p(px(10.))
+                .gap(px(8.))
+                .when_some(title.clone(), |card, title| {
+                    card.child(
+                        body_text(div(), typography)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                })
+                .child(div().flex().flex_col().gap(px(8.)).children(
+                    children.iter().enumerate().map(|(child, component)| {
+                        render_component(component, p, zh, typography, index * 257 + child)
+                    }),
+                ))
+                .into_any_element()
+        }
         UiComponent::Stat { label, value } => div()
             .flex()
             .items_end()
             .justify_between()
             .gap(px(12.))
             .child(
-                div()
-                    .text_size(px(12.))
+                secondary_text(div(), typography)
                     .text_color(p.muted)
                     .child(label.clone()),
             )
             .child(
-                div()
-                    .text_size(px(13.5))
+                body_text(div(), typography)
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(value.label()),
             )
@@ -437,11 +451,15 @@ fn render_component(component: &UiComponent, p: Palette, zh: bool, index: usize)
                     .flex()
                     .flex_col()
                     .children(
-                        std::iter::once(render_table_row(columns.iter().cloned(), p, true)).chain(
-                            rows.iter().map(|row| {
-                                render_table_row(row.iter().map(UiText::label), p, false)
-                            }),
-                        ),
+                        std::iter::once(render_table_row(
+                            columns.iter().cloned(),
+                            p,
+                            typography,
+                            true,
+                        ))
+                        .chain(rows.iter().map(|row| {
+                            render_table_row(row.iter().map(UiText::label), p, typography, false)
+                        })),
                     ),
             )
             .into_any_element(),
@@ -450,7 +468,7 @@ fn render_component(component: &UiComponent, p: Palette, zh: bool, index: usize)
             .flex_col()
             .gap(px(4.))
             .children(items.iter().map(|item| {
-                div()
+                body_text(div(), typography)
                     .flex()
                     .gap(px(7.))
                     .child("•")
@@ -502,10 +520,14 @@ fn render_component(component: &UiComponent, p: Palette, zh: bool, index: usize)
                     div()
                         .flex()
                         .justify_between()
+                        .gap(px(8.))
                         .text_size(px(12.))
+                        .line_height(px(18.))
                         .text_color(p.muted)
-                        .when_some(label.clone(), |view, label| view.child(label))
-                        .child(format!("{percent:.0}%")),
+                        .when_some(label.clone(), |view, label| {
+                            view.child(secondary_text(div().min_w_0(), typography).child(label))
+                        })
+                        .child(div().flex_none().child(format!("{percent:.0}%"))),
                 )
                 .child(
                     Progress::new(("generated-ui-progress", index))
@@ -529,7 +551,7 @@ fn render_component(component: &UiComponent, p: Palette, zh: bool, index: usize)
                 .into_any_element()
         }
         UiComponent::Chart { kind, title, data } => {
-            render_chart(*kind, title.as_deref(), data, p, zh, index)
+            render_chart(*kind, title.as_deref(), data, p, zh, typography, index)
         }
     }
 }
@@ -537,12 +559,13 @@ fn render_component(component: &UiComponent, p: Palette, zh: bool, index: usize)
 fn render_table_row(
     values: impl IntoIterator<Item = String>,
     p: Palette,
+    typography: &mac::Typography,
     head: bool,
 ) -> AnyElement {
     div()
         .flex()
         .children(values.into_iter().map(|value| {
-            div()
+            body_text(div(), typography)
                 .flex_1()
                 .min_w_0()
                 .px(px(7.))
@@ -565,6 +588,7 @@ fn render_chart(
     data: &[ChartPoint],
     p: Palette,
     zh: bool,
+    typography: &mac::Typography,
     index: usize,
 ) -> AnyElement {
     let maximum = data
@@ -585,6 +609,7 @@ fn render_chart(
                 .items_center()
                 .gap(px(4.))
                 .text_size(px(11.))
+                .line_height(px(16.))
                 .text_color(p.muted)
                 .child(div().size(px(8.)).rounded_full().bg(chart_color(index, p)))
                 .child(format!(
@@ -595,13 +620,12 @@ fn render_chart(
         }));
     let empty = data.iter().all(|point| point.value == 0.);
     let graphic = if empty {
-        div()
+        body_text(div(), typography)
             .w_full()
             .aspect_ratio(600. / 260.)
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(12.))
             .text_color(p.muted)
             .child(if zh { "暂无数据" } else { "No data" })
             .into_any_element()
@@ -622,7 +646,11 @@ fn render_chart(
         .gap(px(7.))
         .child(graphic)
         .when_some(title.map(str::to_owned), |view, title| {
-            view.child(div().text_size(px(12.)).text_color(p.muted).child(title))
+            view.child(
+                secondary_text(div(), typography)
+                    .text_color(p.muted)
+                    .child(title),
+            )
         })
         .child(legend)
         .into_any_element()
