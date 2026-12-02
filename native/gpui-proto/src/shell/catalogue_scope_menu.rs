@@ -75,7 +75,12 @@ impl Shell {
                         .id("catalog-scope-menu")
                         .accessibility_id("catalog-scope-menu")
                         .role(Role::Menu)
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            if this.catalogue_state.scope_anchor.get()
+                                .is_some_and(|bounds| bounds.contains(&event.position))
+                            {
+                                return;
+                            }
                             this.catalogue_state.scope_open = false;
                             cx.notify();
                         }))
