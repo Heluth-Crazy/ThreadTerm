@@ -388,6 +388,7 @@ pub struct InboxPage {
     notice_menu: Option<String>,
     notice_menu_bounds: Option<Bounds<Pixels>>,
     notice_detail: Option<InboxItem>,
+    notice_technical_open: bool,
     answer_item: Option<String>,
     tab: InboxTab,
     _subscriptions: Vec<Subscription>,
@@ -491,6 +492,7 @@ impl InboxPage {
             notice_menu: None,
             notice_menu_bounds: None,
             notice_detail: None,
+            notice_technical_open: false,
             answer_item: None,
             tab: InboxTab::Pending,
             _subscriptions: vec![send_back_input, changed, release],
@@ -957,6 +959,15 @@ impl InboxPage {
         }
         dismissed
     }
+
+    fn open_notice_detail(&mut self, item: InboxItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_layer_focus(window, cx);
+        self.notice_menu = None;
+        self.notice_technical_open = false;
+        self.notice_detail = Some(item);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
 }
 
 impl Render for InboxPage {
@@ -1076,7 +1087,12 @@ impl Render for InboxPage {
         // workbench rows. They never enter `current_ids` or `pending_total`, so neither a
         // reminder nor a minute poll can move a decision under the pointer or inflate the badge.
 
-        let header = self.header(pending_total, new_count, zh, cx);
+        let visible_pending = current.iter().filter(|item| counts_as_pending_decision(item)).count()
+            + sessions.iter().filter(|session| {
+                acceptance_ids.contains(&session.id) && order.contains_key(acceptance_key(session).as_str())
+            }).count();
+        let visible_errors = current.iter().filter(|item| is_inbox_error(item)).count();
+        let header = self.header(visible_pending, visible_errors, new_count, zh, cx);
         let page_column = |body: Div| {
             div()
                 .w_full()
@@ -1244,12 +1260,7 @@ impl Render for InboxPage {
             .collect();
         let mut errors: Vec<_> = current
             .iter()
-            .filter(|item| {
-                matches!(
-                    item.kind.as_str(),
-                    "error" | "retry_exhausted" | "autowake_exhausted"
-                )
-            })
+            .filter(|item| is_inbox_error(item))
             .cloned()
             .collect();
         let mut acceptances: Vec<_> = sessions
@@ -1314,7 +1325,7 @@ impl Render for InboxPage {
                 rows = rows.child(self.notice_row(item, zh, cx));
             }
             content = content.child(self.pending_section(
-                if zh { "出错" } else { "Errors" },
+                StatusWord::Error.label(zh),
                 count,
                 rows,
             ));
@@ -1492,6 +1503,17 @@ impl InboxPage {
             .get(&item.id)
             .filter(|s| !s.is_empty())
             .cloned();
+        let error = is_inbox_error(&item);
+        let summary = if error {
+            error_recovery_summary(diagnostic.as_deref().unwrap_or_default(), zh)
+        } else {
+            item.title.clone()
+        };
+        let details = diagnostic.map_or_else(|| item.session_id.clone(), |raw| {
+            format!("{}\n{}", item.session_id, raw)
+        });
+        let copy = details.clone();
+        let expanded = self.notice_technical_open;
         let title = if zh { "记录详情" } else { "Record details" };
         deferred(crate::fade_overlay(
             "inbox-record-open",
@@ -1500,7 +1522,7 @@ impl InboxPage {
                 .flex()
                 .justify_center()
                 .items_start()
-                .pt(px(mac::SHEET_TOP))
+                .pt(px(mac::SHEET_TOP)).px(px(12.)).pb(px(12.))
                 .on_click(cx.listener(|page, _, _, cx| {
                     page.notice_detail = None;
                     cx.notify();
@@ -1508,7 +1530,7 @@ impl InboxPage {
                 .child(mac::sheet_slide(
                     "inbox-record-sheet-in",
                     mac::dialog("inbox-record-sheet", title, p.into())
-                        .w(px(420.))
+                        .w(px(420.)).max_w_full().max_h_full()
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(mac::dialog_header().child(title))
                         .child(
@@ -1516,22 +1538,30 @@ impl InboxPage {
                                 .gap(px(10.))
                                 .child(div().text_size(px(12.)).text_color(p.muted).child(format!(
                                     "{} · {}",
-                                    inbox_label(&item.kind, zh).0,
+                                    if error { StatusWord::Error.label(zh) } else { inbox_label(&item.kind, zh).0 },
                                     session_time(&item.created_at, zh)
                                 )))
                                 .child(
                                     div()
                                         .text_size(px(13.))
                                         .text_color(p.text)
-                                        .child(item.title.clone()),
+                                        .child(summary),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(p.muted)
-                                        .child(item.session_id.clone()),
+                                    mac::button("inbox-error-technical", match (expanded, zh) {
+                                        (false, true) => "技术细节",
+                                        (true, true) => "收起技术细节",
+                                        (false, false) => "Technical details",
+                                        (true, false) => "Hide technical details",
+                                    }, p.into(), mac::ButtonKind::Ghost)
+                                        .justify_start()
+                                        .aria_expanded(expanded)
+                                        .on_click(cx.listener(|page, _, _, cx| {
+                                            page.notice_technical_open = !page.notice_technical_open;
+                                            cx.notify();
+                                        })),
                                 )
-                                .when_some(diagnostic, |body, text| {
+                                .when(expanded, |body| {
                                     body.child(
                                         div()
                                             .id("inbox-error-diagnostic")
@@ -1541,8 +1571,11 @@ impl InboxPage {
                                             .bg(p.soft)
                                             .text_size(px(12.))
                                             .text_color(p.text)
-                                            .child(text),
+                                            .child(details),
                                     )
+                                    .child(mac::button("inbox-error-copy", if zh { "复制技术细节" } else { "Copy technical details" },
+                                        p.into(), mac::ButtonKind::Default)
+                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))
                                 }),
                         )
                         .child(
@@ -1564,7 +1597,7 @@ impl InboxPage {
                 )),
         ))
     }
-    fn header(&self, pending: usize, new_count: usize, zh: bool, cx: &mut Context<Self>) -> Div {
+    fn header(&self, pending: usize, errors: usize, new_count: usize, zh: bool, cx: &mut Context<Self>) -> Div {
         let p = self.p;
         let pending_tab = self.tab == InboxTab::Pending;
         let tab = |id: &'static str, label: &'static str, active: bool, target: InboxTab| {
@@ -1648,11 +1681,7 @@ impl InboxPage {
                                 )
                             }),
                     )
-                    .child(div().text_size(px(11.)).text_color(p.muted).child(if zh {
-                        format!("{pending} 项待处理")
-                    } else {
-                        format!("{pending} pending")
-                    })),
+                    .child(div().text_size(px(11.)).text_color(p.muted).child(inbox_count_summary(pending, errors, zh))),
             )
             .when(new_count > 0 && pending_tab, |row| {
                 row.child(
@@ -1661,7 +1690,7 @@ impl InboxPage {
                         .accessibility_id("inbox-new-items")
                         .role(Role::Button)
                         .tab_stop(true)
-                        .h(px(26.))
+                        .h(px(mac::BUTTON_HEIGHT))
                         .px(px(9.))
                         .rounded(px(6.))
                         .bg(p.soft)
@@ -1692,7 +1721,7 @@ impl InboxPage {
                     .role(Role::Button)
                     .aria_label(if zh { "规则" } else { "Rules" })
                     .tab_stop(true)
-                    .size(px(26.))
+                    .size(px(mac::BUTTON_HEIGHT))
                     .ml(px(8.))
                     .rounded(px(6.))
                     .flex()
@@ -1924,7 +1953,7 @@ impl InboxPage {
                                     .accessibility_id(open_selector.to_string())
                                     .role(Role::Button)
                                     .tab_stop(true)
-                                    .h(px(26.))
+                                    .h(px(mac::BUTTON_HEIGHT))
                                     .px(px(9.))
                                     .rounded(px(6.))
                                     .bg(p.soft)
@@ -1940,8 +1969,7 @@ impl InboxPage {
                                         move |_, w, cx| {
                                             if let Some(item) = &diagnostic {
                                                 let _ = page.update(cx, |page, cx| {
-                                                    page.notice_detail = Some(item.clone());
-                                                    cx.notify();
+                                                    page.open_notice_detail(item.clone(), w, cx);
                                                 });
                                                 return;
                                             }
@@ -2042,7 +2070,7 @@ impl InboxPage {
                 .child(notice_menu_item(format!("notice-follow-{read}"),match (followed,zh) {(true,true)=>"取消关注",(true,false)=>"Unfollow",(false,true)=>"关注会话",(false,false)=>"Follow session"},p)
                     .on_click(cx.listener(move |page,_,_,cx|page.notice_change(session.clone(),"session.update",json!({"sessionId":session,"followed":!followed,"operationId":operation_id()}),cx))))
                 .child(notice_menu_item(format!("notice-record-{read}"),if zh {"查看记录详情"} else {"Record details"},p)
-                    .on_click(cx.listener(move |page,_,_,cx|{page.notice_detail=Some(detail.clone());page.notice_menu=None;cx.notify();})));
+                    .on_click(cx.listener(move |page,_,window,cx| page.open_notice_detail(detail.clone(), window, cx))));
             root.child(deferred(mac::menu_below(bounds, mac::MenuAlignment::Trailing)
                 .child(crate::fade_overlay("inbox-actions-open", menu))))
         })
@@ -3472,6 +3500,25 @@ fn error_recovery_summary(raw: &str, zh: bool) -> String {
     }
 }
 
+fn is_inbox_error(item: &InboxItem) -> bool {
+    matches!(item.kind.as_str(), "error" | "retry_exhausted" | "autowake_exhausted")
+}
+
+fn inbox_count_summary(pending: usize, errors: usize, zh: bool) -> String {
+    let summary = match (zh, pending) {
+        (true, 0) => "无待处理".into(),
+        (false, 0) => "Nothing pending".into(),
+        (true, count) => format!("{count} 项待处理"),
+        (false, count) => format!("{count} pending"),
+    };
+    match (zh, errors) {
+        (_, 0) => summary,
+        (true, count) => format!("{summary} · {count} 个出错"),
+        (false, 1) => format!("{summary} · 1 error"),
+        (false, count) => format!("{summary} · {count} errors"),
+    }
+}
+
 fn counts_as_pending_decision(item: &InboxItem) -> bool {
     matches!(
         item.kind.as_str(),
@@ -4371,6 +4418,13 @@ pub(crate) async fn page_snapshot(
 #[cfg(test)]
 pub(super) mod receipt_tests {
     use std::collections::HashSet;
+
+    #[test]
+    fn header_reports_errors_when_no_decisions_are_pending() {
+        assert_eq!(super::inbox_count_summary(0, 2, true), "无待处理 · 2 个出错");
+        assert_eq!(super::inbox_count_summary(2, 1, false), "2 pending · 1 error");
+        assert_eq!(super::inbox_count_summary(0, 0, true), "无待处理");
+    }
 
     use super::{
         ApprovalAttention, ArchiveReceipt, InboxReceipts, approval_attention_from_item,

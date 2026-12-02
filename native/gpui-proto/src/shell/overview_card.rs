@@ -486,14 +486,7 @@ impl Shell {
                                 if let Some(bounds) = shell.overview.branch_trigger.bounds() {
                                     shell.open_header_branch_menu(branch_scope.clone(), bounds, window, cx);
                                 }
-                            }))
-                            .child(
-                                div().ml_auto().child(crate::icon(
-                                    "chevron-down",
-                                    14.,
-                                    p.muted,
-                                )),
-                            )),
+                            }))),
                         ),
                 );
             }
@@ -517,6 +510,7 @@ impl Shell {
                     .role(Role::Button)
                     .focusable()
                     .tab_stop(true)
+                    .aria_expanded(self.overview.git_menu_open)
                     .aria_label(if zh {
                         "打开提交和推送"
                     } else {
@@ -526,12 +520,7 @@ impl Shell {
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         shell.overview.git_menu_open = !shell.overview.git_menu_open;
                         cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .ml_auto()
-                            .child(crate::icon("chevron-down", 14., p.muted)),
-                    ),
+                    })),
                 ),
             );
             if self.overview.git_menu_open {

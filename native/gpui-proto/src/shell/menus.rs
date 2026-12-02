@@ -1657,11 +1657,11 @@ impl Shell {
                         }))
                     ))
                     .child(separator(p))
-                    .child(item("archive-project", "archive", t("Archive", "归档"), p, false, false).on_click(cx.listener(move |this, _, _, cx| {
-                        this.confirm_catalogue_visibility("project", archive_project.clone(), archive_title.clone(), "archived", Some(archive_project.clone()), None, cx);
+                    .child(item("archive-project", "archive", t("Archive", "归档"), p, false, false).on_click(cx.listener(move |this, _, window, cx| {
+                        this.confirm_catalogue_visibility("project", archive_project.clone(), archive_title.clone(), "archived", Some(archive_project.clone()), None, window, cx);
                     })))
-                    .child(item("delete-project", "trash-2", t("Delete", "删除"), p, true, false).on_click(cx.listener(move |this, _, _, cx| {
-                        this.confirm_catalogue_visibility("project", remove_project.clone(), remove_title.clone(), "removed", Some(remove_project.clone()), None, cx);
+                    .child(item("delete-project", "trash-2", t("Delete", "删除"), p, true, false).on_click(cx.listener(move |this, _, window, cx| {
+                        this.confirm_catalogue_visibility("project", remove_project.clone(), remove_title.clone(), "removed", Some(remove_project.clone()), None, window, cx);
                     })))
                     .when(!archived_trees.is_empty(), |card| {
                         card.child(separator(p))
@@ -1835,7 +1835,7 @@ impl Shell {
                             false,
                             false,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.confirm_catalogue_visibility(
                                 "worktree",
                                 archive_worktree.clone(),
@@ -1843,6 +1843,7 @@ impl Shell {
                                 "archived",
                                 Some(archive_project.clone()),
                                 Some(archive_path.clone()),
+                                window,
                                 cx,
                             );
                         })),
@@ -1857,7 +1858,7 @@ impl Shell {
                             true,
                             false,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.confirm_catalogue_visibility(
                                 "worktree",
                                 remove_worktree.clone(),
@@ -1865,6 +1866,7 @@ impl Shell {
                                 "removed",
                                 Some(remove_project.clone()),
                                 Some(remove_path.clone()),
+                                window,
                                 cx,
                             );
                         })),

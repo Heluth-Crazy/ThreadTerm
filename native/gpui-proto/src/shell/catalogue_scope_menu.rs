@@ -56,9 +56,11 @@ impl Shell {
         let current_days = auto_settle_days(self.store.read(cx).settings.extra.get(AUTO_SETTLE_KEY));
 
         let row = move |id: SharedString, label: String, selected: bool| {
-            mac::menu_item(id.clone(), label.clone(), p.into(), selected, false)
+            mac::menu_item(id.clone(), label.clone(), p.into(), false, false)
                 .accessibility_id(id)
                 .aria_label(label.clone())
+                .hover(move |style| style.bg(p.fill_selected).text_color(p.text))
+                .child(mac::check(selected))
         };
         let divider = || mac::separator(p.into());
 
@@ -85,7 +87,7 @@ impl Shell {
                             cx.notify();
                         }))
                         .w(px(280.))
-                        .max_h(px(400.).min(viewport.height - px(16.)))
+                        .max_h(px(490.).min(viewport.height - px(16.)))
                         .max_w(viewport.width - px(16.))
                         .overflow_y_scroll()
                         .child(
@@ -121,6 +123,7 @@ impl Shell {
                             )
                             .child(all_projects),
                         )
+                        .child(div().id("scope-projects").max_h(px(144.)).overflow_y_scroll()
                         .children(active_projects.iter().map(|project| {
                             let project_id = project.id.clone();
                             let project_name = project.name.clone();
@@ -135,7 +138,7 @@ impl Shell {
                             }))
                             .child(icon("folder", 14., p.muted))
                             .child(div().min_w_0().truncate().child(project_name))
-                        }))
+                        })))
                         .when(
                             self.catalogue_state.mode
                                 == super::sidebar_modes::SidebarMode::Worktree,
@@ -162,7 +165,6 @@ impl Shell {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.apply_catalogue_fold(CatalogueFold::Collapse, cx);
                                         }))
-                                        .child(icon("chevron-right", 14., p.muted))
                                         .child(if zh {
                                             "全部收起"
                                         } else {
@@ -199,7 +201,6 @@ impl Shell {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.apply_catalogue_fold(CatalogueFold::Expand, cx);
                                         }))
-                                        .child(icon("chevron-down", 14., p.muted))
                                         .child(if zh {
                                             "全部展开"
                                         } else {
@@ -227,14 +228,13 @@ impl Shell {
                             row(
                                 SharedString::from(format!("catalog-auto-settle-{days}")),
                                 label.clone(),
-                                false,
+                                selected,
                             )
                             .role(Role::RadioButton)
                             .aria_toggled(if selected { Toggled::True } else { Toggled::False })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_auto_settle_days(days, cx)
                             }))
-                            .child(div().size(px(14.)).when(selected, |slot| slot.child(icon("check", 14., p.muted))))
                             .child(label)
                         }))
                         .when(!archived_projects.is_empty(), |element| {

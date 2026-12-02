@@ -214,7 +214,6 @@ impl Render for CatalogHistory {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .bg(p.bg)
             .child(
                 div()
                     .flex_none()
@@ -226,13 +225,6 @@ impl Render for CatalogHistory {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .child(if zh { "本机历史" } else { "Native history" }),
-                            )
                             .child(div().text_size(px(11.5)).text_color(p.muted).child(
                                 if zh {
                                     "读取不会启动或恢复会话"
@@ -251,7 +243,7 @@ impl Render for CatalogHistory {
                             } else {
                                 "Reload native history"
                             })
-                            .h(px(26.))
+                            .h(px(mac::BUTTON_HEIGHT))
                             .px(px(9.))
                             .rounded(px(6.))
                             .bg(p.control)

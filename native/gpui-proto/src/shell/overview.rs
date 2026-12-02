@@ -3,6 +3,7 @@ use crate::group::model::tr;
 use crate::icons::tool_icon;
 use crate::new_session::DraftScope;
 use crate::sidebar::{ProjectRecent, WorktreeProjection};
+use crate::widgets_status::StatusWord;
 use gpui_kit::base::Button;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -139,10 +140,10 @@ impl CatalogueList {
     ) -> bool {
         let id = id.into();
         let expanded = self.view.borrow().open_folds.contains(&id);
-        let glyph = if expanded {
-            "chevron-down"
+        let text = if expanded {
+            tr(self.zh, "Collapse", "收起").to_owned()
         } else {
-            "chevron-right"
+            name.clone()
         };
         let label = if expanded {
             format!("{} {name}", tr(self.zh, "Collapse", "收起"))
@@ -152,8 +153,7 @@ impl CatalogueList {
         self.row(id, label, RowAction::Fold, 0, cx, |row| {
             row.aria_expanded(expanded)
                 .text_color(p.muted)
-                .child(icon(glyph, 16., p.muted))
-                .child(name)
+                .child(text)
         });
         expanded
     }
@@ -740,8 +740,6 @@ impl Shell {
                         t,
                         mac::ButtonKind::Primary,
                     )
-                    .h(px(30.))
-                    .min_w(px(96.))
                     .child(icon("plus", 16., t.on_accent))
                     .child(tr(zh, "New session", "新建会话"))
                     .on_click(cx.listener(move |shell, _, window, cx| {
@@ -752,7 +750,7 @@ impl Shell {
             .when(target.branch() && target.available(), |e| {
                 e.child(
                     catalogue_button("overview-terminal", tr(zh, "Open terminal", "打开终端"), t)
-                        .child(tool_icon("square-terminal", 16., p, t.surface))
+                        .child(icon("square-terminal", 16., t.text))
                         .child(tr(zh, "Open terminal", "打开终端"))
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             shell.new_terminal(
@@ -770,7 +768,7 @@ impl Shell {
                         run_anchor.track(
                             catalogue_button("overview-run", tr(zh, "Run…", "运行…"), t)
                                 .relative()
-                                .child(tool_icon("play", 16., p, t.surface))
+                                .child(icon("play", 16., t.text))
                                 .child(tr(zh, "Run…", "运行…"))
                                 .on_click(cx.listener(move |shell, _, window, cx| {
                                     shell.run_anchor = run_at.clone();
@@ -822,12 +820,9 @@ impl Shell {
             )
             .child(
                 trigger.track(
-                    catalogue_button("overview-more", tr(zh, "More actions", "更多操作"), t)
+                    mac::icon_button("overview-more", tr(zh, "More actions", "更多操作"), t, icon("ellipsis", 16., t.muted))
                         .relative()
                         .track_focus(&more_focus)
-                        .size(px(28.))
-                        .px_0()
-                        .child(icon("ellipsis", 16., t.muted))
                         .on_click(cx.listener(move |shell, event: &ClickEvent, window, cx| {
                             let at = menu_anchor
                                 .bounds()
@@ -983,8 +978,8 @@ impl Shell {
                     })
                     .collect();
                 let status = sidebar::aggregate_attention(&members);
-                let status = if status == "ended" { "quiet" } else { status };
-                let status_name = status_label(status, self.zh);
+                let status = StatusWord::from_state(if status == "ended" { "idle" } else { status });
+                let status_name = status.label(self.zh);
                 let label = format!(
                     "{} {} · {status_name}",
                     tr(self.zh, "Open group", "打开群聊"),
@@ -1065,8 +1060,8 @@ impl Shell {
     ) {
         let p = self.p;
         let id = session.id.clone();
-        let status = session_status(session);
-        let status_name = status_label(status, self.zh);
+        let status = StatusWord::display_for_session(session, self.store.read(cx));
+        let status_name = status.label(self.zh);
         let label = format!(
             "{} {} · {status_name}",
             tr(self.zh, "Open session", "打开会话"),
@@ -1151,10 +1146,11 @@ impl Shell {
         } else {
             item.attention
         };
-        let status = status_label(attention, zh);
+        let status_word = StatusWord::from_state(attention);
+        let status = status_word.label(zh);
         let missing = tree.missing.then(|| tr(zh, "Folder deleted", "目录已删除"));
         let label = if zh {
-            format!("打开分支 {title}，{count_label}，{active} 个运行中，{status}")
+            format!("打开分支 {title}，{count_label}，{active} 个进行中，{status}")
         } else {
             format!("Open branch {title}, {count_label}, {active} running, {status}")
         };
@@ -1190,7 +1186,7 @@ impl Shell {
                     .when(attention != "quiet", |row| {
                         row.child(status_mark(
                             format!("overview-tree-ring-{}", tree.id).into(),
-                            attention,
+                            status_word,
                             status,
                             p,
                         ))
@@ -1208,8 +1204,8 @@ fn catalogue_button(id: &'static str, label: &'static str, t: mac::Tokens) -> Bu
         t,
         mac::ButtonKind::Ghost,
     )
-    .h(px(28.))
-    .gap(px(6.))
+    .bg(t.hover)
+    .hover(move |style| style.bg(t.selected))
 }
 
 fn folder_name(path: &str) -> &str {
@@ -1243,36 +1239,11 @@ fn distinct_folder_suffix(path: &str, peers: &[&str]) -> String {
     path
 }
 
-fn session_status(session: &Session) -> &'static str {
-    let state = sidebar::attention(session);
-    if state == "ended" && !sidebar::ended(session) {
-        "quiet"
-    } else {
-        state
-    }
-}
-
-fn status_label(status: &str, zh: bool) -> &'static str {
-    match status {
-        "needs" => tr(zh, "Needs you", "待处理"),
-        "failed" => tr(zh, "Failed", "出错"),
-        "stalled" => tr(zh, "Interrupted", "已中断"),
-        "running" => tr(zh, "Running", "运行中"),
-        "ended" => tr(zh, "Ended", "已结束"),
-        _ => tr(zh, "Quiet", "安静"),
-    }
-}
-
-fn status_mark(id: SharedString, status: &str, label: &'static str, p: Palette) -> Div {
-    let ink = match status {
-        "needs" | "stalled" => p.warning,
-        "running" => mac::ring_ink(p.dark, p.running),
-        "failed" => p.danger,
-        _ => p.muted,
-    };
+fn status_mark(id: SharedString, status: StatusWord, label: &'static str, p: Palette) -> Div {
+    let ink = status.ink(p);
     let glyph = match status {
-        "needs" | "stalled" => "triangle-alert",
-        "failed" => "circle-x",
+        StatusWord::Answer | StatusWord::Interrupted => "triangle-alert",
+        StatusWord::Error => "circle-x",
         _ => "circle",
     };
     div()
@@ -1286,7 +1257,7 @@ fn status_mark(id: SharedString, status: &str, label: &'static str, p: Palette) 
             id,
             icon(glyph, 8., ink),
             8.,
-            (status == "running").then_some(ink),
+            (status == StatusWord::Working).then_some(ink),
         ))
         .child(label)
 }

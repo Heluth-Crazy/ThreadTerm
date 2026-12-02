@@ -1155,7 +1155,8 @@ impl TerminalsPage {
                     .aria_label(accessible_label)
                     .tab_stop(true)
                     .w_full()
-                    .h(px(if compact { 24. } else { mac::FIELD_HEIGHT }))
+                    .h(px(mac::FIELD_HEIGHT))
+                    .bg(p.fill_hover)
                     .when(open, |trigger| trigger.border_color(p.primary))
                     .gap(px(5.))
                     .cursor_pointer()
@@ -1177,8 +1178,7 @@ impl TerminalsPage {
                             .text_size(px(12.))
                             .text_color(p.text)
                             .child(visible_value),
-                    )
-                    .child(icon("chevron-down", 11., p.muted)), open)),
+                    ), open)),
             );
         if let Some(bounds) = self.menu_position.filter(|_| open) {
             let mut menu = mac::menu(tokens)
@@ -1618,7 +1618,7 @@ impl TerminalsPage {
                             .font_family(crate::MONO_FONT)
                             .text_size(px(10.5))
                             .text_color(p.muted)
-                            .child(session.worktree_path.clone().unwrap_or_else(|| "—".into())),
+                            .child(session.worktree_path.as_deref().map(crate::shell::menus::display_path).unwrap_or_else(|| "—".into())),
                     )
                     .child(div().text_size(px(11.)).text_color(p.muted).child(format!(
                         "{provider} · {} · {status}",
@@ -1965,6 +1965,7 @@ impl TerminalsPage {
                 )))
                 .accessibility_id(format!("terminal-details-{}", session.id))
                 .role(Role::Button)
+                .aria_expanded(expanded)
                 .flex_none()
                 .flex()
                 .flex_col()
@@ -1972,6 +1973,7 @@ impl TerminalsPage {
                 .text_size(px(10.5))
                 .text_color(p.muted)
                 .cursor_pointer()
+                .hover(move |row| row.bg(p.fill_hover))
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     let _ = detail_page.update(cx, |page, cx| {
@@ -1983,14 +1985,14 @@ impl TerminalsPage {
                 })
                 .child(if expanded {
                     if zh {
-                        "▾ 目录与会话信息"
+                        "收起目录与会话信息"
                     } else {
-                        "▾ Directory and session info"
+                        "Hide directory and session info"
                     }
                 } else if zh {
-                    "▸ 目录与会话信息"
+                    "目录与会话信息"
                 } else {
-                    "▸ Directory and session info"
+                    "Directory and session info"
                 })
                 .when(expanded, |details| {
                     details.child(
@@ -2006,12 +2008,12 @@ impl TerminalsPage {
                                     .font_family(crate::MONO_FONT)
                                     .text_color(p.text)
                                     .child(
-                                        session.worktree_path.clone().unwrap_or_else(|| "—".into()),
+                                        session.worktree_path.as_deref().map(crate::shell::menus::display_path).unwrap_or_else(|| "—".into()),
                                     ),
                             )
                             .child(format!(
                                 "{} · {} · {}",
-                                session.provider,
+                                provider_name(self.store.read(cx), &session.provider),
                                 if session.mode == "chat" {
                                     if zh {
                                         "结构化聊天"
@@ -2700,7 +2702,7 @@ impl Render for TerminalsPage {
                             .role(Role::Button)
                             .aria_label(label)
                             .tab_stop(true)
-                            .h(px(26.))
+                            .h(px(mac::BUTTON_HEIGHT))
                             .px(px(10.))
                             .rounded_full()
                             .border_1()
@@ -3198,7 +3200,7 @@ impl Render for TerminalsPage {
                     mac::scrim()
                         .id("catalog-history-scrim").flex()
                         .justify_center()
-                        .items_start().pt(px(mac::SHEET_TOP))
+                        .items_start().pt(px(mac::SHEET_TOP)).px(px(12.)).pb(px(12.))
                         .on_click(cx.listener(move |page, _, _, cx| {
                             page.history = None;
                             cx.notify();
@@ -3206,7 +3208,9 @@ impl Render for TerminalsPage {
                         .child(mac::sheet_slide(
                             "catalog-history-sheet-in",
                             mac::dialog("catalog-history-sheet", title, p.into())
-                                .w(px(680.)).max_w_full().h(px(620.)).max_h_full()
+                                .w(px(680.)).max_w_full().h(px(620.))
+                                .max_h((window.viewport_size().height - px(mac::SHEET_TOP + 12.)).max(px(0.)))
+                                .overflow_hidden()
                                 .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
                                     mac::dialog_header()
@@ -3350,16 +3354,13 @@ fn session_status_word(store: &Store, session: &Session) -> Option<StatusWord> {
         .filter(|item| item.session_id == session.id && store.needs_attention(item))
         .filter_map(|item| store.inbox_status_word(item));
     status_word_for_kinds(kinds)
+        .map(|kind| if kind == StatusWord::Error && session.status == "interrupted" { StatusWord::Interrupted } else { kind })
         .or_else(|| {
             store
                 .acceptance_pending(session)
                 .then_some(StatusWord::Accept)
         })
-        .or_else(|| match session.status.as_str() {
-            "waiting" => Some(StatusWord::Answer),
-            "error" | "interrupted" => Some(StatusWord::Error),
-            _ => None,
-        })
+        .or_else(|| StatusWord::for_session(session, store))
 }
 
 fn status_word_for_kinds(kinds: impl Iterator<Item = StatusWord>) -> Option<StatusWord> {
@@ -3371,7 +3372,7 @@ fn status_word_for_kinds(kinds: impl Iterator<Item = StatusWord>) -> Option<Stat
             StatusWord::Approve => approve = true,
             StatusWord::Answer => answer = true,
             StatusWord::Error => error = true,
-            StatusWord::Accept => {}
+            _ => {}
         }
     }
     if approve {
@@ -3387,7 +3388,7 @@ fn status_word_for_kinds(kinds: impl Iterator<Item = StatusWord>) -> Option<Stat
 
 fn session_status_indicator(store: &Store, session: &Session, p: Palette, zh: bool) -> AnyElement {
     if let Some(kind) = session_status_word(store, session) {
-        return status_word(kind, zh, p).into_any_element();
+        return status_word(kind.display(), zh, p).into_any_element();
     }
     // A running session shows the ring around its agent mark (`session_running`); idle and ended rows leave this
     // position quiet too.
@@ -3462,7 +3463,7 @@ fn provider_name(store: &Store, id: &str) -> String {
         .iter()
         .find(|provider| provider.id == id)
         .map(|provider| provider.name.clone())
-        .unwrap_or_else(|| id.to_owned())
+        .unwrap_or_else(|| crate::tiles::usage_provider_name(id).to_owned())
 }
 fn project_name(store: &Store, session: &Session, zh: bool) -> String {
     project_name_rows(&store.projects, session, zh)

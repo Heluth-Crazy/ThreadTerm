@@ -94,6 +94,7 @@ impl Shell {
         visibility: &'static str,
         project_id: Option<String>,
         worktree_path: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.menu = None;
@@ -112,6 +113,7 @@ impl Shell {
             busy: true,
             issue: None,
         });
+        self.dialog_cancel_focus.focus(window, cx);
         let store = self.store.clone();
         let snapshot = store.read(cx).request("runtime.snapshot", json!({}));
         cx.spawn(async move |this, cx| {

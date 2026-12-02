@@ -4,7 +4,7 @@ use crate::icon;
 use threadterm_mac as mac;
 
 impl WorkbenchLanding {
-    pub(super) fn session_summary(&self, cx: &App) -> Div {
+    pub(super) fn session_summary(&self, compact: bool, cx: &App) -> Div {
         let store = self.store.read(cx);
         let p = self.p;
         let zh = store.zh();
@@ -54,7 +54,7 @@ impl WorkbenchLanding {
                     session.title.clone(),
                     agent.to_owned(),
                     Some({
-                        let (label, color) = super::status(session, p, zh);
+                        let (label, color) = super::status(session, store, p, zh);
                         (SharedString::from(label), color)
                     }),
                     session.updated_at.clone(),
@@ -71,7 +71,7 @@ impl WorkbenchLanding {
             .when(!recent.is_empty(), |this| {
                 this.child(
                     div()
-                        .mt(px(26.))
+                        .mt(px(if compact { 16. } else { 26. }))
                         .h(px(22.))
                         .px(px(8.))
                         .text_size(px(11.5))
@@ -106,7 +106,7 @@ impl WorkbenchLanding {
                 let catalogue = self.shell.clone();
                 let add_project = self.shell.clone();
                 div()
-                    .mt(px(14.))
+                    .mt(px(if compact { 10. } else { 14. }))
                     .px(px(4.))
                     .flex()
                     .flex_wrap()
@@ -251,13 +251,8 @@ fn group_status(
     } else {
         return None;
     };
-    let color = match state {
-        "failed" => p.danger,
-        "needs_user" => p.warning,
-        "working" => p.running,
-        _ => p.muted,
-    };
-    Some((SharedString::from(crate::group::model::state_label(state, zh)), color))
+    let word = crate::widgets_status::StatusWord::from_state(state);
+    Some((SharedString::from(word.label(zh)), word.ink(p)))
 }
 
 #[cfg(test)]
@@ -268,27 +263,29 @@ mod tests {
     #[test]
     fn recent_session_status_preserves_main_workbench_state_labels() {
         let statuses = [
-            ("starting", "Starting", "正在启动"),
-            ("running", "Running", "运行中"),
+            ("starting", "Working", "进行中"),
+            ("running", "Working", "进行中"),
             ("idle", "Idle", "空闲"),
-            ("waiting", "Waiting", "等待中"),
-            ("exited", "Exited", "已退出"),
+            ("waiting", "Reply", "待回答"),
+            ("exited", "Ended", "已结束"),
             ("interrupted", "Interrupted", "已中断"),
-            ("error", "Error", "错误"),
+            ("error", "Error", "出错"),
         ];
         for (raw, english, chinese) in statuses {
             let session: Session = serde_json::from_value(serde_json::json!({
                 "id":"session", "title":"Long title", "mode":"chat", "provider":"codex", "status":raw
             }))
             .unwrap();
-            assert_eq!(super::super::status(&session, crate::palette::Palette::light(), false).0, english);
-            assert_eq!(super::super::status(&session, crate::palette::Palette::light(), true).0, chinese);
+            let store = crate::store::Store::fixture(vec![], vec![session.clone()]);
+            assert_eq!(super::super::status(&session, &store, crate::palette::Palette::light(), false).0, english);
+            assert_eq!(super::super::status(&session, &store, crate::palette::Palette::light(), true).0, chinese);
         }
         let read_only: Session = serde_json::from_value(serde_json::json!({
             "id":"history", "title":"History", "mode":"chat", "provider":"codex", "status":"exited", "readOnly":true
         }))
         .unwrap();
-        assert_eq!(super::super::status(&read_only, crate::palette::Palette::light(), false).0, "Read-only");
+        let store = crate::store::Store::fixture(vec![], vec![read_only.clone()]);
+        assert_eq!(super::super::status(&read_only, &store, crate::palette::Palette::light(), false).0, "Ended");
     }
 
     #[test]
@@ -301,11 +298,11 @@ mod tests {
         })).unwrap();
         let p = crate::palette::Palette::light();
         let label = |states: &[&str]| group_status(&group(states), false, p).map(|(label, _)| label.to_string());
-        assert_eq!(label(&["completed", "failed"]), Some("Failed".into()));
-        assert_eq!(label(&["idle", "needs_user"]), Some("Needs you".into()));
+        assert_eq!(label(&["completed", "failed"]), Some("Error".into()));
+        assert_eq!(label(&["idle", "needs_user"]), Some("Reply".into()));
         assert_eq!(label(&["completed", "working"]), Some("Working".into()));
-        assert_eq!(label(&["queued", "queued"]), Some("Queued".into()));
-        assert_eq!(label(&["replied", "replied"]), Some("Replied".into()));
-        assert_eq!(label(&["stopped", "stopped"]), Some("Stopped".into()));
+        assert_eq!(label(&["queued", "queued"]), Some("Working".into()));
+        assert_eq!(label(&["replied", "replied"]), Some("Ended".into()));
+        assert_eq!(label(&["stopped", "stopped"]), Some("Ended".into()));
     }
 }

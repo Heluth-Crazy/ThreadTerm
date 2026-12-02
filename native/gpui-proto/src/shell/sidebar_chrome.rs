@@ -186,31 +186,40 @@ impl Shell {
         let trigger = &self.machine_switcher_anchor;
 
         div()
-            .h(px(46.))
+            .h(px(if disconnected { 70. } else { 46. }))
             .flex_none()
             .px(px(10.))
             .py(px(8.))
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(4.))
             .text_size(px(12.5))
             .relative()
-            .child(
+            .when(disconnected, |footer| {
+                let reconnect = if zh { "重新连接" } else { "Reconnect" };
+                footer.child(div().w_full().flex().items_center().gap(px(5.)).text_color(p.muted)
+                    .child(crate::icon("circle-alert", 13., p.danger))
+                    .child(if zh { "运行时已断开" } else { "Runtime disconnected" }))
+                    .child(mac::button("machine-switcher", reconnect, p.into(), mac::ButtonKind::Ghost)
+                        .track_focus(&self.machine_switcher_focus.clone().tab_stop(true))
+                        .bg(p.fill_hover)
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            shell.store.update(cx, |store, cx| store.retry_connection(cx));
+                        })))
+                    .child(div().flex_1())
+            })
+            .when(!disconnected, |footer| footer.child(
                 trigger.track(mac::menu_trigger(div()
                     .id("machine-switcher")
                     .accessibility_id("machine-switcher")
                     .track_focus(&self.machine_switcher_focus.clone().tab_stop(true))
                     .tab_stop(true)
                     .role(Role::Button)
-                    .aria_label(match (disconnected, zh) {
-                        (true, true) => "运行时已断开 · 重新连接",
-                        (true, false) => "Runtime disconnected · Reconnect",
-                        (false, true) => "切换电脑",
-                        (false, false) => "Switch computer",
-                    })
+                    .aria_label(if zh { "切换电脑" } else { "Switch computer" })
                     .flex_1()
                     .min_w_0()
-                    .h(px(26.))
+                    .h(px(mac::BUTTON_HEIGHT))
                     .px(px(7.))
                     .rounded(px(7.))
                     .flex()
@@ -221,50 +230,16 @@ impl Shell {
                     .active(move |row| row.bg(p.fill_selected))
                     .focus_visible(move |row| row.border_2().border_color(p.primary))
                     .on_click(cx.listener(move |shell, _, window, cx| {
-                        if disconnected {
-                            shell
-                                .store
-                                .update(cx, |store, cx| store.retry_connection(cx));
-                        } else {
-                            shell.machine_switcher_open = !shell.machine_switcher_open;
-                            shell.machine_switcher_selection = 0;
-                            if shell.machine_switcher_open {
-                                shell.machine_switcher_focus.focus(window, cx);
-                            }
+                        shell.machine_switcher_open = !shell.machine_switcher_open;
+                        shell.machine_switcher_selection = 0;
+                        if shell.machine_switcher_open {
+                            shell.machine_switcher_focus.focus(window, cx);
                         }
                         cx.notify();
                     }))
-                    .child(if disconnected {
-                        crate::icon(
-                            "circle-alert",
-                            13.,
-                            rgb(0xff6961).into(),
-                        )
-                        .into_any_element()
-                    } else {
-                        crate::icon("monitor", 14., p.muted)
-                            .into_any_element()
-                    })
-                    .child(div().flex_1().min_w_0().truncate().child(if disconnected {
-                        if zh {
-                            "运行时已断开 · 重新连接"
-                        } else {
-                            "Runtime disconnected · Reconnect"
-                        }
-                        .into()
-                    } else {
-                        machine_name.clone()
-                    }))
-                    .child(crate::icon(
-                        if disconnected {
-                            "rotate-cw"
-                        } else {
-                            "chevron-down"
-                        },
-                        13.,
-                        p.muted,
-                    )), self.machine_switcher_open)),
-            )
+                    .child(crate::icon("monitor", 14., p.muted))
+                    .child(div().flex_1().min_w_0().truncate().child(machine_name.clone())), self.machine_switcher_open)),
+            ))
             .child(
                 sidebar_icon_button("open-usage", if zh { "用量" } else { "Usage" }, "chart-column", p)
                     .on_click(cx.listener(|shell, _, window, cx| shell.show_page(Page::Usage, window, cx))),
@@ -275,7 +250,7 @@ impl Shell {
                         shell.open_settings("appearance", window, cx)
                     })),
             )
-            .when_some(trigger.bounds().filter(|_| self.machine_switcher_open), |footer, bounds| {
+            .when_some(trigger.bounds().filter(|_| self.machine_switcher_open && !disconnected), |footer, bounds| {
                 footer.child(
                     deferred(mac::menu_above(bounds, mac::MenuAlignment::Leading).child(
                     mac::menu(p.into())

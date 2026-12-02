@@ -167,7 +167,7 @@ impl Shell {
         let hover_inset = px(if can_settle { 53. } else { 29. });
         let id = session.id.clone();
         let ended = sidebar::ended(session);
-        let status = self.session_status_word(session, cx);
+        let status = self.session_status_word(session, cx).map(StatusWord::display);
         let provider = if session.mode == "terminal" {
             session
                 .terminal_agent
@@ -218,7 +218,9 @@ impl Shell {
             .id(SharedString::from(row_id.clone()))
             .accessibility_id(row_id.clone())
             .role(Role::Button)
-            .aria_label(session.title.clone())
+            .aria_label(status.map_or_else(|| session.title.clone(), |word| {
+                format!("{} · {}", session.title, word.label(self.zh))
+            }))
             .focusable()
             .tab_stop(true)
             .focus_visible(move |s| mac::focus_ring(s, p.into()))
@@ -275,7 +277,7 @@ impl Shell {
             // The running ring sits 3 px around the mark inside a 22 px box that keeps the old 20 px slot (margin -1),
             // 2 px clear of the 28 px row's edges.
             .child(
-                mac::status_ring(
+                div().flex_none().m(px(-1.)).relative().top(px(-1.)).child(mac::status_ring(
                     SharedString::from(format!("row-ring-{}", session.id)),
                     crate::settings::terminal_icons::mark(
                         &provider,
@@ -286,11 +288,13 @@ impl Shell {
                     16.,
                     (status.is_none() && crate::sidebar::executing(session))
                         .then(|| mac::ring_ink(p.dark, p.running)),
-                )
-                .m(px(-1.))
-                .relative()
-                .top(px(-1.))
-                .when(ended, |this| this.opacity(0.55)),
+                ).when(ended, |this| this.opacity(0.55)))
+                .when_some(status, |tile, word| {
+                    tile.child(div().absolute().right(px(0.)).bottom(px(0.))
+                        .size(px(8.)).rounded_full().border_1().border_color(p.sidebar)
+                        .bg(word.ink(p))
+                        .when(!show_actions, |dot| dot.invisible().group_hover("session-row", |dot| dot.visible())))
+                }),
             )
             .child(
                 div()
@@ -308,12 +312,13 @@ impl Shell {
                         session.title.clone()
                     })),
             )
-            .when_some(status, |row, status| {
+            .when_some(status.filter(|_| !show_actions), |row, status| {
                 row.child(
                     div()
                         .flex_none()
                         .rounded_full()
                         .bg(p.sidebar.alpha(1.))
+                        .group_hover("session-row", |pill| pill.opacity(0.))
                         .child(status_word(status, self.zh, p)),
                 )
             })
@@ -377,15 +382,7 @@ impl Shell {
                                 .set(Some(format!("delegate-{key}")));
                             cx.notify();
                         }))
-                        .child(icon(
-                            if delegate_open {
-                                "chevron-down"
-                            } else {
-                                "chevron-right"
-                            },
-                            11.,
-                            if delegate_running { p.running } else { p.faint },
-                        ))
+                        .when(delegate_running, |pill| pill.child(div().size(px(5.)).rounded_full().bg(p.running)))
                         .child(div().min_w_0().truncate().child(label)),
                 )
             })
@@ -978,6 +975,7 @@ impl Shell {
                 } => row(SharedString::from(format!("delegate-{key}")), 52., contains_active)
                     .accessibility_id(format!("delegate-{key}"))
                     .role(Role::Button)
+                    .aria_expanded(open)
                     .aria_label(if open {
                         "Hide finished agents"
                     } else {
@@ -996,15 +994,6 @@ impl Shell {
                             .set(Some(format!("delegate-{key}")));
                         cx.notify();
                     }))
-                    .child(icon(
-                        if open {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        12.,
-                        p.faint,
-                    ))
                     .child(div().flex_1().text_size(px(12.)).text_color(p.muted).child(
                         SharedString::from(if zh {
                             if open {
@@ -1226,11 +1215,11 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .pb(px(23.))
-                    .children(elements)
-                    .child(self.render_settled((window.viewport_size().height - px(112.)).max(px(0.)), cx)))
+                    .children(elements))
                     .child(measure_locator)
                     .children(locator_button),
             )
+            .child(self.render_settled((window.viewport_size().height - px(112.)).max(px(0.)), cx))
             .child(self.render_sidebar_footer(cx))
             .into_any_element()
     }

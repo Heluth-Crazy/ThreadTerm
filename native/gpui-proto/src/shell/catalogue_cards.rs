@@ -490,13 +490,6 @@ impl Shell {
                             .text_color(if tree { p.muted } else { p.text })
                             .child(scope_label.to_owned()),
                     )
-                    .when(!tree || project_name.is_some(), |button| {
-                        button.child(crate::icon(
-                            "chevron-down",
-                            12.,
-                            p.faint,
-                        ))
-                    })
                     .when(self.catalogue_state.scope_open, |button| {
                         button.child(self.catalogue_scope_menu(window.viewport_size(), cx))
                     }),
@@ -597,7 +590,7 @@ impl Shell {
             self.zh,
         );
         let branch = checkout.display.clone();
-        let status = StatusWord::for_session(session, self.store.read(cx));
+        let status = StatusWord::for_session(session, self.store.read(cx)).map(StatusWord::display);
         let is_running = crate::sidebar::activity_state(session) == "running";
         let provider = if session.mode == "terminal" {
             session.terminal_agent.as_deref().unwrap_or("shell")
@@ -619,7 +612,7 @@ impl Shell {
         let state = status
             .map(|word| word.label(self.zh))
             .unwrap_or(if is_running {
-                if self.zh { "运行中" } else { "Running" }
+                StatusWord::Working.label(self.zh)
             } else {
                 ""
             });
