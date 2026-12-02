@@ -593,11 +593,19 @@ impl Island {
         let zh = self.zh;
         let waiting = self.items.iter().filter(|item| item.state == Live::Approval).count();
         let first = &self.items[0];
+        let answer = StatusWord::Answer;
+        let waiting_label = |count: usize| {
+            if zh {
+                format!("{count} 个{}", answer.label(zh))
+            } else {
+                format!("{count} {}", answer.label(zh))
+            }
+        };
         let (label, color) = match (self.items.len(), waiting) {
             (1, 0) => (first.title.clone(), hsla(0., 0., 1., 0.95)),
-            (1, _) => (if zh { "等你批准".into() } else { "Needs approval".into() }, rgb(0xff9f0a).into()),
+            (1, _) => (waiting_label(1), answer.ink(Palette::dark())),
             (n, 0) => (if zh { format!("{n} 个任务") } else { format!("{n} tasks") }, hsla(0., 0., 1., 0.95)),
-            (_, w) => (if zh { format!("{w} 个等你处理") } else { format!("{w} need you") }, rgb(0xff9f0a).into()),
+            (_, w) => (waiting_label(w), answer.ink(Palette::dark())),
         };
         let oldest = self.items.iter().map(|item| item.since).min().unwrap_or(first.since);
         div()
@@ -618,7 +626,7 @@ impl Island {
                     .pr(px(8.))
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if waiting > 0 { rgb(0xff9f0a).into() } else { p.running })
+                    .text_color(if waiting > 0 { answer.ink(Palette::dark()) } else { p.running })
                     .child(SharedString::from(clock(oldest))),
             )
     }

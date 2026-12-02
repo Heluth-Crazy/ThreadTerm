@@ -798,19 +798,12 @@ impl NewSession {
                     }
                 }))
             })
+            .max_h((bounds.origin.y - px(12.)).max(px(40.)))
+            .overflow_y_scroll()
             .when_some(group.add_menu_focus.as_ref(), |menu, focus| {
                 menu.track_focus(focus)
             })
-            .on_mouse_down_out(cx.listener(|s, event: &MouseDownEvent, w, cx| {
-                if !s
-                    .group
-                    .as_ref()
-                    .and_then(|g| g.add_anchor.bounds())
-                    .is_some_and(|b| b.contains(&event.position))
-                {
-                    s.close_group_add(false, w, cx);
-                }
-            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => s.close_group_add(true, w, cx),
@@ -821,9 +814,26 @@ impl NewSession {
                 w.prevent_default();
                 cx.stop_propagation();
             }));
-            content = content.child(deferred(
-                mac::menu_below(bounds, mac::MenuAlignment::Leading).child(popup),
-            ));
+            // This picker belongs to the composer, so it opens upward. That keeps
+            // the creation actions visible on short windows. The occluding scrim
+            // also catches clicks in the composer body, which otherwise belongs to
+            // a separately managed input element and can miss `on_mouse_down_out`.
+            let viewport = w.viewport_size();
+            content = content
+                .child(deferred(anchored().position(point(px(0.), px(0.))).child(
+                    div()
+                        .id("group-add-member-scrim")
+                        .w(viewport.width)
+                        .h(viewport.height)
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, _, w, cx| s.close_group_add(true, w, cx)),
+                        ),
+                )))
+                .child(deferred(
+                    mac::menu_above(bounds, mac::MenuAlignment::Leading).child(popup),
+                ).with_priority(1));
         }
         if let Some(member) = self.group_member() {
             let anchor = self

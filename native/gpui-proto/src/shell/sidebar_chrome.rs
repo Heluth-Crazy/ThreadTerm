@@ -182,6 +182,10 @@ impl Shell {
                     online: !disconnected,
                 }]
             });
+        let active_machine_id = self
+            .machine
+            .as_ref()
+            .map_or_else(|| "local".to_owned(), |machine| machine.id.clone());
         let hub = self.computers.clone();
         let trigger = &self.machine_switcher_anchor;
 
@@ -269,14 +273,16 @@ impl Shell {
                             let id = machine.id.clone();
                             let name = machine.name.clone();
                             let target = hub.clone();
-                            let active = index == self.machine_switcher_selection;
-                            threadterm_mac::menu_item(
+                            let selected = machine.id == active_machine_id;
+                            let keyboard_active = index == self.machine_switcher_selection;
+                            threadterm_mac::menu_choice(
                                 SharedString::from(format!("machine-choice-{id}")),
-                                name.clone(),
+                                "",
                                 p.into(),
-                                active,
-                                false,
+                                selected,
+                                keyboard_active,
                             )
+                                .aria_label(name.clone())
                                 .on_click(cx.listener(move |shell, _, _, cx| {
                                     shell.machine_switcher_open = false;
                                     if let Some(hub) = target.as_ref() {
