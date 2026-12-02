@@ -1082,16 +1082,19 @@ impl Shell {
         let room_archive = ids.first().is_some_and(|id| id.starts_with("group:"));
         let p = self.p;
         let sidebar_width = self.catalog_sidebar_width();
-        let in_sidebar = sidebar_width >= 175. && !self.sidebar_is_rail();
-        Some(
-            super::corner_notice(p)
+        let in_sidebar = settle_notice_in_sidebar(sidebar_width, self.sidebar_is_rail());
+        let notice = super::corner_notice(p)
                 .id(if room_archive { "archive-notice" } else { "settle-notice" })
                 .accessibility_id(if room_archive { "archive-notice" } else { "settle-notice" })
                 .role(Role::Status)
-                .absolute()
-                .left(px(if in_sidebar { 10. } else { sidebar_width + 10. }))
-                .bottom(px(if in_sidebar { 86. } else { 50. }))
-                .max_w(px(if in_sidebar { sidebar_width - 20. } else { 320. }))
+                .when(in_sidebar, |notice| {
+                    notice
+                        .absolute()
+                        .left(px(10.))
+                        .bottom(px(86.))
+                        .max_w(px(sidebar_width - 20.))
+                })
+                .when(!in_sidebar, |notice| notice.max_w(px(320.)))
                 .px(px(12.))
                 .py(px(7.))
                 .flex()
@@ -1105,10 +1108,27 @@ impl Shell {
                     threadterm_mac::button("settle-undo", if self.zh { "撤销" } else { "Undo" },
                         p.into(), threadterm_mac::ButtonKind::Ghost).accessibility_id("settle-undo")
                         .on_click(cx.listener(|shell, _, _, cx| shell.undo_settle(cx))),
-                )
-                .into_any_element(),
-        )
+                );
+        if in_sidebar {
+            Some(notice.into_any_element())
+        } else {
+            Some(
+                div()
+                    .absolute()
+                    .left(px(sidebar_width))
+                    .right_0()
+                    .top(px(super::SESSION_HEADER_HEIGHT + super::SESSION_TAB_BAR_HEIGHT + 12.))
+                    .flex()
+                    .justify_center()
+                    .child(notice)
+                    .into_any_element(),
+            )
+        }
     }
+}
+
+fn settle_notice_in_sidebar(sidebar_width: f32, sidebar_is_rail: bool) -> bool {
+    sidebar_width >= 175. && !sidebar_is_rail
 }
 
 fn activation_key(event: &KeyDownEvent) -> bool {
@@ -1129,7 +1149,7 @@ fn settled_roots<'a>(sessions: impl Iterator<Item = &'a Session>) -> Vec<Session
 #[cfg(test)]
 mod tests {
     use super::{ArchivedRoom, ShelfRow, auto_settle_roots, auto_settle_days, auto_settle_patch, blocked_reason,
-        group, ordered_shelf_rows, root_of, settled_roots, settled_notice, working};
+        group, ordered_shelf_rows, root_of, settle_notice_in_sidebar, settled_roots, settled_notice, working};
     use threadterm_client::protocol::Session;
 
     fn session(id: &str, extra: serde_json::Value) -> Session {
@@ -1325,5 +1345,12 @@ mod tests {
         assert_eq!(settled_notice("计划", None, true), "已收尾「计划」");
         assert_eq!(settled_notice("", Some((12, 3)), true), "已自动收尾 12 个 3 天没动静的会话");
         assert_eq!(settled_notice("Plan", None, false), "Settled “Plan”");
+    }
+
+    #[test]
+    fn settle_notice_moves_out_of_the_sidebar_when_it_is_a_rail() {
+        assert!(settle_notice_in_sidebar(244., false));
+        assert!(!settle_notice_in_sidebar(52., true));
+        assert!(!settle_notice_in_sidebar(244., true));
     }
 }
