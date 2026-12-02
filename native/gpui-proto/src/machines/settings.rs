@@ -309,7 +309,7 @@ impl Render for Computers {
                     "Paste pairing text from the other computer",
                     "粘贴另一台电脑的配对文本",
                 )))
-                .child(Input::new(&self.text))
+                .child(mac::inline_control(Input::new(&self.text)).accessibility_id("machine-pairing-text"))
                 .child(
                     div()
                         .flex()
@@ -318,13 +318,13 @@ impl Render for Computers {
                             div()
                                 .flex_1()
                                 .child(hint(t("Name", "名称")))
-                                .child(Input::new(&self.name)),
+                                .child(mac::inline_control(Input::new(&self.name))),
                         )
                         .child(
                             div()
                                 .w(px(124.))
                                 .child(hint(t("Color", "颜色")))
-                                .child(Input::new(&self.color)),
+                                .child(mac::inline_control(Input::new(&self.color))),
                         ),
                 );
             if let Some(check) = &self.checked {
@@ -348,7 +348,47 @@ impl Render for Computers {
                         )
                         .on_click(cx.listener(|s, _, _, cx| s.confirm(cx))),
                     );
-            } else {
+            }
+            if let Some(details) = &self.pairing_issue {
+                let detail_label = if self.pairing_details {
+                    t("Hide technical details", "收起技术细节")
+                } else {
+                    t("Technical details", "技术细节")
+                };
+                let copy = details.clone();
+                add = add.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(div().text_color(p.danger).child(t(
+                            "Paste the full pairing text from ThreadTerm on the other computer, then check again.",
+                            "请粘贴另一台电脑上 ThreadTerm 生成的完整配对文本，再检查一次。",
+                        )))
+                        .child(
+                            mac::button("machine-pairing-details", detail_label, p.into(), mac::ButtonKind::Default)
+                                .aria_expanded(self.pairing_details)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.pairing_details = !s.pairing_details;
+                                    cx.notify();
+                                })),
+                        )
+                        .when(self.pairing_details, |block| {
+                            block.child(
+                                div().text_size(px(12.)).text_color(p.muted).child(details.clone())
+                            ).child(mac::button(
+                                "machine-copy-pairing-details",
+                                t("Copy details", "复制细节"),
+                                p.into(),
+                                mac::ButtonKind::Default,
+                            ).on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                            }))
+                        }),
+                );
+            }
+            if self.checked.is_none() {
                 add = add.child(
                     button("check", t("Check computer", "检查电脑"), p)
                         .on_click(cx.listener(|s, _, _, cx| s.check(cx))),
