@@ -266,7 +266,6 @@ impl Browser {
                 },
             )
             .aria_selected(editor.tool == tool)
-            .h(px(26.))
             .disabled(editor.saving.is_some())
             .on_click(cx.listener(move |browser, _, _, cx| {
                 if let Some(editor) = &mut browser.design.markup {
@@ -330,7 +329,6 @@ impl Browser {
                                 tokens,
                                 mac::ButtonKind::Ghost,
                             )
-                            .h(px(26.))
                             .disabled(editor.saving.is_some() || editor.markup.marks.is_empty())
                             .on_click(
                                 cx.listener(|browser, _, _, cx| browser.undo_design_mark(cx)),

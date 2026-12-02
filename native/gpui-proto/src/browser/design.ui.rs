@@ -857,7 +857,6 @@ impl Browser {
                     mac::ButtonKind::Ghost
                 },
             )
-            .h(px(26.))
             .flex_none()
             .disabled(!pick_enabled)
             .aria_selected(selected)
@@ -895,7 +894,6 @@ impl Browser {
                 ))
                 .child(
                     mac::button("design-pending", label, tokens, mac::ButtonKind::Ghost)
-                        .h(px(26.))
                         .track_focus(&self.design.pending_focus)
                         .aria_expanded(matches!(
                             self.design.surface,
@@ -924,7 +922,6 @@ impl Browser {
                         tokens,
                         mac::ButtonKind::Ghost,
                     )
-                    .h(px(26.))
                     .on_click(
                         cx.listener(|browser, _, window, cx| browser.toggle_design(window, cx)),
                     ),

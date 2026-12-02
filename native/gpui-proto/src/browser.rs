@@ -90,6 +90,8 @@ enum PageEvent {
     Failed(String),
     Started(PageKey, String),
     Finished(PageKey, String),
+    NavigationFailed(PageKey, String, NavigationFailure),
+    NavigationCanceled(PageKey),
     Title(String),
     /// The current WebView2 page's decoded 16 px favicon. A missing or
     /// unsupported favicon deliberately leaves the panel tab on its globe.
@@ -105,6 +107,38 @@ enum PageEvent {
     SourceChanged(PageKey, String),
     AgentLife(PageLife),
     ChildFocused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavigationFailure {
+    BlockedPort,
+    NameNotResolved,
+    CannotConnect,
+    TimedOut,
+    Other,
+}
+
+impl NavigationFailure {
+    fn summary(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::BlockedPort, true) => "浏览器不允许访问此端口。",
+            (Self::BlockedPort, false) => "The browser does not allow access to this port.",
+            (Self::NameNotResolved, true) => "找不到此网站的地址。",
+            (Self::NameNotResolved, false) => "The site’s address could not be resolved.",
+            (Self::CannotConnect, true) => "无法连接到服务器。",
+            (Self::CannotConnect, false) => "Could not connect to the server.",
+            (Self::TimedOut, true) => "连接超时。",
+            (Self::TimedOut, false) => "The connection timed out.",
+            (Self::Other, true) => "请检查网址和网络连接。",
+            (Self::Other, false) => "Check the address and your network connection.",
+        }
+    }
+}
+
+#[derive(Clone)]
+enum PageError {
+    Navigation(NavigationFailure),
+    Engine(String),
 }
 
 /// The ✕ in the toolbar.
@@ -165,10 +199,11 @@ pub struct Browser {
     source: (String, String),
     feedback_enabled: bool,
     standalone_toolbar: bool,
+    panel_width: f32,
     loading: bool,
     can_back: bool,
     can_forward: bool,
-    error: Option<String>,
+    error: Option<PageError>,
     error_details: bool,
     recent: Vec<Recent>,
     servers: Vec<String>,
@@ -254,6 +289,7 @@ impl Browser {
             source: Default::default(),
             feedback_enabled: false,
             standalone_toolbar: false,
+            panel_width: f32::MAX,
             loading: false,
             can_back: false,
             can_forward: false,
@@ -312,6 +348,13 @@ impl Browser {
     pub fn set_standalone_toolbar(&mut self, standalone: bool, cx: &mut Context<Self>) {
         if self.standalone_toolbar != standalone {
             self.standalone_toolbar = standalone;
+            cx.notify();
+        }
+    }
+
+    pub fn set_panel_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if self.panel_width != width {
+            self.panel_width = width;
             cx.notify();
         }
     }
@@ -433,10 +476,9 @@ impl Browser {
             .page
             .borrow()
             .as_ref()
-            .ok_or_else(|| {
-                self.error
-                    .clone()
-                    .unwrap_or_else(|| "Browser unavailable".into())
+            .ok_or_else(|| match &self.error {
+                Some(PageError::Engine(detail)) => detail.clone(),
+                _ => "Browser unavailable".into(),
             })
             .and_then(|p| p.clear_all_browsing_data().map_err(|e| e.to_string()));
         for tx in self.clear_requests.drain(..) {
@@ -458,9 +500,11 @@ impl Browser {
         {
             if let Some(page) = self.page.borrow().as_ref() {
                 if let Err(error) = page.load_url(&url) {
-                    self.error = Some(error.to_string());
-                }
-                if window.is_window_active() {
+                    self.error = Some(PageError::Engine(error.to_string()));
+                    self.loading = false;
+                    let _ = page.set_visible(false);
+                    self.applied.set((self.applied.get().0, false));
+                } else if window.is_window_active() {
                     let _ = page.focus();
                 }
                 cx.notify();
@@ -574,7 +618,8 @@ impl Browser {
             return;
         }
         let Some(parent) = hwnd(window) else {
-            self.error = Some("no window handle".into());
+            self.error = Some(PageError::Engine("no window handle".into()));
+            self.loading = false;
             return;
         };
         self.building = true;
@@ -615,20 +660,25 @@ impl Browser {
                     );
                 }
                 #[cfg(windows)]
-                if let (Some(url), Some(page)) = (self.queued.take(), self.page.borrow().as_ref()) {
-                    let _ = page.load_url(&url);
+                if let (Some(url), Some(page)) = (self.queued.take(), self.page.borrow().as_ref())
+                    && let Err(error) = page.load_url(&url)
+                {
+                    self.error = Some(PageError::Engine(error.to_string()));
+                    self.loading = false;
                 }
             }
             PageEvent::Failed(error) => {
                 self.building = false;
                 self.loading = false;
-                self.error = Some(error);
+                self.error = Some(PageError::Engine(error));
                 #[cfg(windows)]
                 self.finish_clear();
             }
             PageEvent::Started(key, url) => {
                 self.invalidate_design_document(&key, window, cx);
                 self.loading = true;
+                self.error = None;
+                self.error_details = false;
                 self.favicon = None;
                 self.favicon_generation = self.favicon_generation.wrapping_add(1);
                 self.set_url(url);
@@ -654,7 +704,30 @@ impl Browser {
                 #[cfg(windows)]
                 self.request_favicon(self.favicon_generation);
             }
+            PageEvent::NavigationFailed(key, url, reason) => {
+                if key != self.page_fence.key() {
+                    return;
+                }
+                self.loading = false;
+                self.started = None;
+                self.title.clear();
+                self.set_url(url);
+                self.error = Some(PageError::Navigation(reason));
+                self.hide_page();
+                #[cfg(windows)]
+                self.refresh_history_state();
+                cx.emit(BrowserEvent::TabChanged);
+            }
+            PageEvent::NavigationCanceled(key) => {
+                if key != self.page_fence.key() {
+                    return;
+                }
+                self.loading = false;
+            }
             PageEvent::Title(title) => {
+                if self.error.is_some() {
+                    return;
+                }
                 let changed = self.title != title;
                 self.title = title.clone();
                 if let Some(url) = self.url.clone()
@@ -1098,6 +1171,7 @@ impl Render for Browser {
                 )
         });
         let address = mac::omnibox(tokens)
+            .h(px(mac::FIELD_HEIGHT))
             .id("browser-omnibox")
             .relative()
             .flex_1()
@@ -1133,21 +1207,15 @@ impl Render for Browser {
                         ),
                     )
                     .when_some(display_url, |el, url| {
-                        let runs = url::Url::parse(url)
-                            .ok()
-                            .filter(|parsed| parsed.as_str() == url)
-                            .map(|parsed| {
-                                let start = parsed[..url::Position::BeforeHost].len();
-                                let end = parsed[..url::Position::AfterPort].len();
-                                (start..end, HighlightStyle { color: Some(p.text), ..Default::default() })
-                            });
+                        let (host, suffix) = resting_address(url);
                         el.child(
                             div().absolute().inset_0().flex().items_center().overflow_hidden()
-                                .text_color(p.muted).child(div().truncate()
-                                    .child(StyledText::new(url.to_owned()).with_highlights(runs))),
+                                .child(div().flex_none().max_w_full().truncate().text_color(p.text).child(host))
+                                .child(div().min_w_0().truncate().text_color(p.muted).child(suffix)),
                         )
                     }),
             );
+        let compact = self.panel_width < 420. && has_page;
         let toolbar = div()
             .h(px(40.))
             .flex_none()
@@ -1193,12 +1261,17 @@ impl Render for Browser {
                         true,
                         cx,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.go(if this.loading { Step::Stop } else { Step::Reload }, cx)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.error.is_some() && let Some(url) = this.url.clone() {
+                            this.navigate(url, window, cx);
+                        } else {
+                            this.go(if this.loading { Step::Stop } else { Step::Reload }, cx);
+                        }
                     })),
                 )
             })
-            .child(address)
+            .child(address);
+        let page_tools = div().flex_none().flex().items_center().gap(px(4.))
             .child(self.annotation_button(cx))
             .children(self.agent_slot(window, cx))
             .when(has_page, |this| {
@@ -1242,6 +1315,11 @@ impl Render for Browser {
                     })
                 })
             });
+        let (toolbar, tools_row) = if compact {
+            (toolbar, Some(div().flex().justify_end().px(px(8.)).pb(px(4.)).child(page_tools)))
+        } else {
+            (toolbar.child(page_tools), None)
+        };
         let progress = div()
             .h(px(2.))
             .flex_none()
@@ -1306,11 +1384,25 @@ impl Render for Browser {
                 } else {
                     "The page could not open"
                 })
-                .child(if zh { "请检查网址并刷新页面。" } else { "Check the address and reload the page." })
-                .child(mac::button("browser-error-details", if zh { "详情" } else { "Details" }, tokens, mac::ButtonKind::Ghost)
-                    .aria_expanded(self.error_details)
-                    .on_click(cx.listener(|this, _, _, cx| { this.error_details = !this.error_details; cx.notify(); })))
-                .when(self.error_details, |el| el.child(div().text_color(p.muted).child(error)))
+                .child(match &error {
+                    PageError::Navigation(reason) => reason.summary(zh),
+                    PageError::Engine(_) => NavigationFailure::Other.summary(zh),
+                })
+                .child(mac::button("browser-retry", if zh { "重试" } else { "Retry" }, tokens, mac::ButtonKind::Ghost).bg(tokens.hover)
+                    .accessibility_id("browser-retry")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(url) = this.url.clone() {
+                            this.navigate(url, window, cx);
+                        }
+                    })))
+                .when_some(match error { PageError::Engine(detail) => Some(detail), _ => None }, |el, detail| {
+                    el.child(mac::button("browser-error-details", if zh { "技术细节" } else { "Technical details" }, tokens, mac::ButtonKind::Ghost)
+                        .aria_expanded(self.error_details)
+                        .on_click(cx.listener(|this, _, _, cx| { this.error_details = !this.error_details; cx.notify(); })))
+                    .when(self.error_details, |el| el.child(div().text_color(p.muted).child(detail.clone()))
+                        .child(mac::button("browser-error-copy", if zh { "复制" } else { "Copy" }, tokens, mac::ButtonKind::Ghost).bg(tokens.hover)
+                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(detail.clone())))))
+                })
                 .into_any_element()
         } else if !has_page {
             self.start_view(cx)
@@ -1387,6 +1479,7 @@ impl Render for Browser {
                 }
             }))
             .child(toolbar)
+            .children(tools_row)
             .child(progress)
             .when_some(source, |this, source| this.child(source))
             .when_some(tooltip, |this, tooltip| this.child(tooltip))
@@ -1443,6 +1536,14 @@ fn host(url: &str) -> String {
         .next()
         .unwrap_or(rest)
         .to_owned()
+}
+
+fn resting_address(address: &str) -> (String, String) {
+    use url::Position::{AfterPort, BeforeHost};
+    match url::Url::parse(address) {
+        Ok(url) if url.has_host() => (url[BeforeHost..AfterPort].to_owned(), url[AfterPort..].to_owned()),
+        _ => (address.to_owned(), String::new()),
+    }
 }
 
 pub(super) fn web_origin(address: &str) -> Option<url::Origin> {
@@ -1610,6 +1711,8 @@ fn make_page(
     use wry::WebViewExtWindows as _;
     use webview2_windows::core::Interface as _;
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_15;
+    let core = page.webview();
+    unsafe { core.Settings()?.SetIsBuiltInErrorPageEnabled(false)?; }
     if let Ok(core) = page.webview().cast::<ICoreWebView2_15>() {
         let favicons = events.clone();
         let changed = webview2_com::FaviconChangedEventHandler::create(Box::new(move |_, _| {
@@ -1656,6 +1759,14 @@ unsafe extern "system" fn run_jobs(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn resting_address_prioritizes_host_and_port_without_changing_edit_value() {
+        let address = "http://127.0.0.1:8123/long/path?example#part";
+        assert_eq!(super::resting_address(address), ("127.0.0.1:8123".into(), "/long/path?example#part".into()));
+        assert_eq!(super::resting_address("https://example.com/"), ("example.com".into(), "/".into()));
+        assert_eq!(super::resting_address("about:blank"), ("about:blank".into(), String::new()));
+    }
     use super::{host, normalize};
 
     #[cfg(windows)]

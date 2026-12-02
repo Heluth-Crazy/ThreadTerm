@@ -186,6 +186,7 @@ pub(super) fn connect(
         AcceleratorKeyPressedEventHandler,
         Microsoft::Web::WebView2::Win32::{
             COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+            COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN,
         },
         FocusChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
         SourceChangedEventHandler,
@@ -198,7 +199,7 @@ pub(super) fn connect(
     use wry::WebViewExtWindows as _;
 
     let core = page.webview();
-    let pending = Rc::new(Cell::new(None));
+    let pending = Rc::new(RefCell::new(None::<(u64, String)>));
     let track = pending.clone();
     let gate = fence.clone();
     let tx = events.clone();
@@ -211,7 +212,8 @@ pub(super) fn connect(
             args.Uri(&mut uri)?;
         }
         let url = take_pwstr(uri);
-        if track.replace(Some(id)) != Some(id) {
+        let previous = track.replace(Some((id, url.clone())));
+        if !previous.is_some_and(|(previous_id, _)| previous_id == id) {
             let key = gate.start();
             let _ = tx.unbounded_send(PageEvent::Started(key, url));
         }
@@ -227,23 +229,29 @@ pub(super) fn connect(
         unsafe {
             args.NavigationId(&mut id)?;
         }
-        if pending.get() != Some(id) {
+        if !pending.borrow().as_ref().is_some_and(|(pending_id, _)| *pending_id == id) {
             return Ok(());
         }
-        pending.set(None);
-        let mut uri = PWSTR::null();
+        let Some((_, attempted)) = pending.take() else { return Ok(()) };
         let mut success = BOOL(0);
         unsafe {
-            core.Source(&mut uri)?;
             args.IsSuccess(&mut success)?;
         }
-        let url = take_pwstr(uri);
-        let key = if success.as_bool() {
-            gate.finish()
+        let event = if success.as_bool() {
+            let mut uri = PWSTR::null();
+            unsafe { core.Source(&mut uri)?; }
+            PageEvent::Finished(gate.finish(), take_pwstr(uri))
         } else {
-            gate.key()
+            let mut status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+            unsafe { args.WebErrorStatus(&mut status)?; }
+            if status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                PageEvent::NavigationCanceled(gate.key())
+            } else {
+                let reason = navigation_failure(status, &attempted);
+                PageEvent::NavigationFailed(gate.key(), attempted, reason)
+            }
         };
-        let _ = tx.unbounded_send(PageEvent::Finished(key, url));
+        let _ = tx.unbounded_send(event);
         Ok(())
     }));
     let tx = events.clone();
@@ -311,9 +319,51 @@ pub(super) fn connect(
     Ok(())
 }
 
+#[cfg(windows)]
+fn navigation_failure(
+    status: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS,
+    address: &str,
+) -> super::NavigationFailure {
+    use super::NavigationFailure;
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+
+    let url = url::Url::parse(address).ok();
+    match status {
+        COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED => NavigationFailure::NameNotResolved,
+        COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT
+        | COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET
+        | COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED => NavigationFailure::CannotConnect,
+        COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT => NavigationFailure::TimedOut,
+        _ if url.as_ref().and_then(url::Url::port).is_some_and(|port| {
+            matches!(port, 1 | 7 | 9 | 11 | 13 | 15 | 17 | 19..=23 | 25 | 37 | 42..=43 | 53 | 69 | 77 | 79 | 87 | 95 | 101..=104 | 109..=111 | 113 | 115 | 117 | 119 | 123 | 135 | 137 | 139 | 143 | 161 | 179 | 389 | 427 | 465 | 512..=515 | 526 | 530..=532 | 540 | 548 | 554 | 556 | 563 | 587 | 601 | 636 | 989..=990 | 993 | 995 | 1719..=1720 | 1723 | 2049 | 3659 | 4045 | 5060..=5061 | 6000 | 6566 | 6665..=6669 | 6697 | 10080)
+        }) => NavigationFailure::BlockedPort,
+        COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN | COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR
+            if url.as_ref().and_then(url::Url::host).is_some_and(|host| match host {
+                url::Host::Ipv4(address) => address.is_loopback(),
+                url::Host::Ipv6(address) => address.is_loopback(),
+                url::Host::Domain(name) => name == "localhost",
+            }) => NavigationFailure::CannotConnect,
+        _ => NavigationFailure::Other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_navigations_get_specific_native_reasons() {
+        use super::super::NavigationFailure;
+        use webview2_com::Microsoft::Web::WebView2::Win32::*;
+        assert_eq!(navigation_failure(COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR, "http://127.0.0.1:1/"), NavigationFailure::BlockedPort);
+        assert_eq!(navigation_failure(COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED, "http://threadterm.invalid/"), NavigationFailure::NameNotResolved);
+        assert_eq!(navigation_failure(COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT, "http://127.0.0.1:8123/"), NavigationFailure::CannotConnect);
+        assert_eq!(navigation_failure(COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR, "http://[::1]:8123/"), NavigationFailure::CannotConnect);
+        assert_eq!(navigation_failure(COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR, "https://example.com/"), NavigationFailure::Other);
+    }
 
     #[test]
     fn navigation_fences_same_url_and_lifecycle_is_synchronous() {

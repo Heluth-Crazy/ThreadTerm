@@ -338,7 +338,6 @@ impl Browser {
                     )
                     .accessibility_id(SharedString::from(format!("css-property-{name}")))
                     .accessibility_label(label)
-                    .h(px(24.))
                     .line_height(px(17.))
                     .w_full()
                     .flex_none()
@@ -349,7 +348,7 @@ impl Browser {
                     .into_any_element()
                 } else {
                     div()
-                        .h(px(24.))
+                        .h(px(mac::BUTTON_HEIGHT))
                         .flex_none()
                         .text_size(px(11.))
                         .line_height(px(17.))
@@ -386,7 +385,7 @@ impl Browser {
                     .child(label),
             )
             .child(
-                mac::field(tokens).h(px(26.)).child(
+                mac::field(tokens).child(
                     Input::new(&self.design.styles.filter)
                         .accessibility_id("design-css-filter")
                         .aria_label(tr(zh, "筛选 CSS 属性", "Filter CSS properties")),
@@ -461,7 +460,7 @@ impl Browser {
                 .accessibility_id("css-value-choices")
                 .role(Role::Group)
                 .aria_label(property.to_owned())
-                .h(px(26.))
+                .h(px(mac::BUTTON_HEIGHT))
                 .flex_row()
                 .items_center()
                 .px(px(1.))
@@ -489,7 +488,6 @@ impl Browser {
                             } else {
                                 Toggled::False
                             })
-                            .h(px(24.))
                             .on_click(cx.listener(
                                 move |browser, _, _, cx| {
                                     browser.request_style_preview(Some(choice), cx);
@@ -505,7 +503,7 @@ impl Browser {
             .items_center()
             .gap(px(5.))
             .child(
-                mac::field(tokens).h(px(26.)).flex_1().min_w_0().child(
+                mac::field(tokens).flex_1().min_w_0().child(
                     Input::new(&self.design.styles.value)
                         .accessibility_id("design-css-value")
                         .aria_label(property.to_owned()),
@@ -518,7 +516,6 @@ impl Browser {
                     tokens,
                     mac::ButtonKind::Default,
                 )
-                .h(px(24.))
                 .on_click(cx.listener(|browser, _, _, cx| browser.request_style_preview(None, cx))),
             )
             .into_any_element()
