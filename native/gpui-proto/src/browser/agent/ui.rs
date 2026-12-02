@@ -22,10 +22,11 @@ impl Browser {
             Some(Access::Control) => tr(zh, "智能体：控制", "Agent: Control"),
         };
         let compact = self.agent.width < 560.;
-        let state = match access {
-            None => tr(zh, "关闭", "Off"),
-            Some(Access::Read) => tr(zh, "只读", "Read"),
-            Some(Access::Control) => tr(zh, "控制", "Control"),
+        let (icon, text) = match (compact, access) {
+            (true, None) => ("bot-off", None),
+            (true, Some(Access::Read)) => ("bot", Some(tr(zh, "只读", "Read"))),
+            (true, Some(Access::Control)) => ("bot", Some(tr(zh, "控制", "Control"))),
+            (false, _) => ("bot", Some(label)),
         };
         mac::style_button(
             Button::new("browser-agent"),
@@ -44,9 +45,20 @@ impl Browser {
         .relative()
         .text_size(px(12.))
         .line_height(px(17.))
-        .child(if compact { state } else { label })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(crate::icon(icon, 15., self.p.text))
+                .children(text),
+        )
         .child(super::super::track_pointer_bounds(self.agent.anchor_bounds.clone()))
+        .on_hover(cx.listener(move |browser, hovered: &bool, _, cx| {
+            browser.hover_tool(label, *hovered, cx);
+        }))
         .on_click(cx.listener(|browser, _, window, cx| {
+            browser.clear_tooltip(cx);
             if browser.agent.overlays_page() {
                 browser.close_agent_overlay(window, cx);
             } else {

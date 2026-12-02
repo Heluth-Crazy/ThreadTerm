@@ -7,7 +7,7 @@ export interface BrowserEvalApprovalRead {
 }
 export const PROTOCOL_VERSION = 1 as const;
 /** Semantic contract includes remote-machine peer handshakes and device profiles. Framing/HMAC still use PROTOCOL_VERSION. */
-export const PROTOCOL_CONTRACT = 26 as const;
+export const PROTOCOL_CONTRACT = 27 as const;
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 /** Largest answer the runtime writes for one request. A bigger answer is a typed
  * `response_too_large` error for that request; the connection stays open. */

@@ -10,13 +10,14 @@ use serde_json::Value;
 pub const PROTOCOL_VERSION: u32 = 1;
 /// The semantic contract (`PROTOCOL_CONTRACT` in `runtime/src/lib.rs`, `protocol/contract.json`). The runtime
 /// refuses a client of another contract, so this has to follow the runtime it talks to.
-pub const PROTOCOL_CONTRACT: u32 = 26;
+pub const PROTOCOL_CONTRACT: u32 = 27;
 /// Contracts whose methods this client uses unchanged: it answers a runtime of any of them in that runtime's contract.
 /// 22 added `pageComments.add`; 23 adds optional session handoff; 24 adds native usage queries and metrics.
 /// 25 adds stable usage trend ranks and linked request details.
 /// 26 adds the optional appearance (typography, accent, motion) and per-host worktree-preference settings.
+/// 27 adds native-session browser page access and its tab registration branch.
 /// The app feature-detects additive capabilities, so old runtimes stay usable.
-pub const SUPPORTED_CONTRACTS: [u32; 6] = [21, 22, 23, 24, 25, 26];
+pub const SUPPORTED_CONTRACTS: [u32; 7] = [21, 22, 23, 24, 25, 26, 27];
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
