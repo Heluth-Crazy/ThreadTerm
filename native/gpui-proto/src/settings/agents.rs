@@ -982,7 +982,7 @@ impl Dialog {
                 })),
         );
         let version = string(agent, "version");
-        let path = string(agent, "executablePath");
+        let path = crate::shell::menus::display_path(string(agent, "executablePath"));
         let state = sign_in_status(installed, agent["auth"].as_str(), zh);
         let mut status = card(p).child(
             row()
@@ -1016,14 +1016,7 @@ impl Dialog {
                                     .truncate(),
                                 ),
                         )
-                        .child(
-                            hint(
-                                format!("{state} · {}", if path.is_empty() { "—" } else { path }),
-                                p,
-                            )
-                            .min_w_0()
-                            .truncate(),
-                        ),
+                        .child(hint(state, p)),
                 )
                 .child(status_actions),
         );
@@ -1183,6 +1176,17 @@ impl Dialog {
         };
         let model_card = self.indexed_card(&format!("agent-default-model-{id}"), model_card);
         let arguments = display_arguments(agent);
+        let reason = string(agent, "reason");
+        let diagnostics = [
+            (tr(zh, "可执行文件", "Executable"), path.as_str()),
+            (tr(zh, "参数", "Arguments"), arguments.as_str()),
+            (tr(zh, "版本诊断", "Version diagnostics"), reason),
+        ]
+        .into_iter()
+        .filter(|(_, text)| !text.is_empty() && *text != "—")
+        .map(|(label, text)| format!("{label}\n{text}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
         let advanced = card(p)
             .child(labels(
                 tr(zh, "高级", "Advanced"),
@@ -1193,21 +1197,21 @@ impl Dialog {
                 ),
                 p,
             ))
-            .child(
-                row()
-                    .child(tr(zh, "可执行文件", "Executable"))
-                    .child(hint(string(agent, "executablePath").to_owned(), p)),
-            )
-            .child(
-                row()
-                    .child(tr(zh, "参数", "Arguments"))
-                    .child(hint(arguments, p)),
-            )
-            .child(
-                row()
-                    .child(tr(zh, "版本诊断", "Version diagnostics"))
-                    .child(hint(string(agent, "reason").to_owned(), p)),
-            );
+            .when(!diagnostics.is_empty(), |card| {
+                card.child(threadterm_mac::technical_details(
+                    "agent-version-diagnostic",
+                    diagnostics,
+                    self.agent_diagnostics_open,
+                    zh,
+                    p.into(),
+                    Some(&self.agent_diagnostics_focus),
+                    cx,
+                    cx.listener(|dialog, _, _, cx| {
+                        dialog.agent_diagnostics_open = !dialog.agent_diagnostics_open;
+                        cx.notify();
+                    }),
+                ))
+            });
         let advanced = self.indexed_card(&format!("agent-advanced-{id}"), advanced);
         page.child(model_card).child(advanced)
     }
