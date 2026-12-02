@@ -94,9 +94,8 @@ impl Browser {
                     .w(px(172.))
                     .max_w_full()
                     .child(
-                        mac::menu_item("browser-agent-off", off, tokens, access.is_none(), false)
+                        mac::menu_choice("browser-agent-off", off, tokens, access.is_none(), false)
                             .track_focus(&self.agent.menu_first)
-                            .child(off)
                             .on_click(cx.listener(|browser, _, window, cx| {
                                 browser.agent_off(cx);
                                 browser.agent.anchor.focus(window, cx);
@@ -104,27 +103,25 @@ impl Browser {
                             })),
                     )
                     .child(
-                        mac::menu_item(
+                        mac::menu_choice(
                             "browser-agent-read",
                             read,
                             tokens,
                             access == Some(Access::Read),
                             false,
                         )
-                        .child(read)
                         .on_click(cx.listener(|browser, _, window, cx| {
                             browser.choose_agent_access(Access::Read, window, cx)
                         })),
                     )
                     .child(
-                        mac::menu_item(
+                        mac::menu_choice(
                             "browser-agent-control",
                             control,
                             tokens,
                             access == Some(Access::Control),
                             false,
                         )
-                        .child(control)
                         .on_click(cx.listener(|browser, _, window, cx| {
                             browser.choose_agent_access(Access::Control, window, cx)
                         })),
