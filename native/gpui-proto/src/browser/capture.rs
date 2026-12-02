@@ -18,17 +18,20 @@ use webview2_windows::Win32::{
 };
 use wry::WebViewExtWindows as _;
 
-use super::{IssueRect, IssueTarget, PageEvent};
+use super::design::{PageKey, PageTarget, Shot};
+use super::{IssueRect, PageEvent};
 
 pub(super) fn capture_preview(
     page: &wry::WebView,
-    target: &IssueTarget,
-    generation: u64,
+    target: &PageTarget,
+    key: PageKey,
+    request: u64,
     events: UnboundedSender<PageEvent>,
 ) {
     let Ok(stream) = (unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }) else {
-        let _ = events.unbounded_send(PageEvent::IssueScreenshot(
-            generation,
+        let _ = events.unbounded_send(PageEvent::DesignScreenshot(
+            key,
+            request,
             Err("Could not create screenshot stream".into()),
         ));
         return;
@@ -36,6 +39,7 @@ pub(super) fn capture_preview(
     let target = target.clone();
     let callback_stream = stream.clone();
     let callback_events = events.clone();
+    let callback_key = key.clone();
     let callback = CapturePreviewCompletedHandler::create(Box::new(move |result| {
         let result = result
             .map_err(|error| error.to_string())
@@ -48,7 +52,11 @@ pub(super) fn capture_preview(
                     target.viewport.height,
                 )
             });
-        let _ = callback_events.unbounded_send(PageEvent::IssueScreenshot(generation, result));
+        let _ = callback_events.unbounded_send(PageEvent::DesignScreenshot(
+            callback_key,
+            request,
+            result,
+        ));
         Ok(())
     }));
     let result = unsafe {
@@ -59,8 +67,9 @@ pub(super) fn capture_preview(
         )
     };
     if let Err(error) = result {
-        let _ = events.unbounded_send(PageEvent::IssueScreenshot(
-            generation,
+        let _ = events.unbounded_send(PageEvent::DesignScreenshot(
+            key,
+            request,
             Err(error.to_string()),
         ));
     }
@@ -86,7 +95,7 @@ fn crop_png(
     rect: &IssueRect,
     viewport_width: f64,
     viewport_height: f64,
-) -> Result<String, String> {
+) -> Result<Shot, String> {
     let image = image::load_from_memory_with_format(png, ImageFormat::Png)
         .map_err(|error| error.to_string())?;
     let (width, height) = image.dimensions();
@@ -97,10 +106,15 @@ fn crop_png(
     let mut output = Cursor::new(Vec::new());
     crop.write_to(&mut output, ImageFormat::Png)
         .map_err(|error| error.to_string())?;
-    Ok(format!(
-        "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(output.into_inner())
-    ))
+    Ok(Shot {
+        id: uuid::Uuid::new_v4().to_string(),
+        png_data_url: format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(output.into_inner())
+        ),
+        width: crop_width,
+        height: crop_height,
+    })
 }
 
 /// Converts a CSS viewport rectangle into clipped screenshot pixels.
@@ -186,9 +200,13 @@ mod tests {
             width: 1.,
             height: 1.,
         };
-        let data_url = crop_png(&encoded.into_inner(), &rect, 2., 2.).unwrap();
+        let shot = crop_png(&encoded.into_inner(), &rect, 2., 2.).unwrap();
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data_url.strip_prefix("data:image/png;base64,").unwrap())
+            .decode(
+                shot.png_data_url
+                    .strip_prefix("data:image/png;base64,")
+                    .unwrap(),
+            )
             .unwrap();
         let crop = image::load_from_memory_with_format(&bytes, ImageFormat::Png)
             .unwrap()
@@ -199,5 +217,17 @@ mod tests {
         assert_eq!(crop.get_pixel(1, 0).0, [80, 0, 17, 255]);
         assert_eq!(crop.get_pixel(0, 1).0, [40, 50, 17, 255]);
         assert_eq!(crop.get_pixel(1, 1).0, [80, 50, 17, 255]);
+    }
+
+    #[test]
+    fn clips_scrolled_viewport_coordinates_at_fractional_dpi() {
+        let rect = IssueRect {
+            x: -4.,
+            y: 16.,
+            width: 32.,
+            height: 80.,
+        };
+        assert_eq!(crop_rect(&rect, 100., 80., 125, 100), Some((0, 20, 35, 80)));
+        assert_eq!(crop_rect(&rect, 100., 80., 150, 120), Some((0, 24, 42, 96)));
     }
 }

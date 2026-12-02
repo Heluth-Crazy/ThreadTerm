@@ -50,6 +50,7 @@ use threadterm_mac as mac;
 use threadterm_workbench::FileContext; // parity-p3
 
 use crate::palette::Palette;
+use crate::browser::design::{DraftBatch, DraftReceipt};
 use crate::store::{LeaseState, Store, StoreEvent, operation_id};
 use crate::turns::{self, ImageRef, Turn, TurnChanges};
 use threadterm_client::protocol::FileReference;
@@ -61,6 +62,20 @@ const MODEL_MENU: &str = "\u{0}model-menu";
 /// `chatImages.ts`: at most four images, 4 MiB of data URLs in all.
 const MAX_IMAGES: usize = 4;
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+fn browser_batch_fits(existing_count: usize, existing_bytes: usize, chosen_urls: &[String]) -> bool {
+    existing_count.saturating_add(chosen_urls.len()) <= MAX_IMAGES
+        && existing_bytes.saturating_add(chosen_urls.iter().map(String::len).sum::<usize>()) <= MAX_IMAGE_BYTES
+}
+
+fn decode_browser_screenshot(url: &str) -> Option<Arc<Image>> {
+    let encoded = url.strip_prefix("data:image/png;base64,")?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+    // GPUI's Image stores compressed bytes. Decode here so the draft
+    // transaction can still offer text only when an image is invalid.
+    image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?;
+    Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
+}
 
 /// A `data:image/…;base64,…` URL as an image GPUI can draw.
 fn decode_data_url(url: &str) -> Option<Arc<Image>> {
@@ -293,6 +308,9 @@ pub struct ChatView {
     images_pending: HashSet<(ImageRef, bool)>,
     /// Images to send with the next message (data URL, decoded).
     attachments: Vec<(String, Arc<Image>)>,
+    /// Completed browser batches are retained for this view lifetime so a
+    /// rapid double click cannot append the same text twice.
+    attached_browser_batches: HashSet<String>,
     failed_send: Option<PendingSend>,
     /// The immutable outgoing snapshot while its receipt is pending. The editor
     /// is already free for the next draft, so a receipt cannot erase new typing.
@@ -449,6 +467,7 @@ impl ChatView {
             images: HashMap::new(),
             images_pending: HashSet::new(),
             attachments: Vec::new(),
+            attached_browser_batches: HashSet::new(),
             failed_send: None,
             in_flight_message: None,
             file_contexts: stored_file_contexts, // parity-p3
@@ -600,39 +619,50 @@ impl ChatView {
         cx.notify();
     }
 
-    // ux-w2 · append to the existing session composer and attachment queue.
-    /// Adds browser feedback to the unsent composer draft. A screenshot is
-    /// optional because WebView2 preview capture may fail independently of the
-    /// selected element and its comment.
-    pub fn attach_browser_feedback(
+    /// Atomically attaches a saved browser annotation batch to this chat's
+    /// existing composer draft.  A non-`Added` receipt leaves both text and
+    /// attachments untouched, allowing the browser to offer a screenshot
+    /// choice without losing the saved notes.
+    pub fn try_attach_browser_batch(
         &mut self,
-        text: String,
-        screenshot: Option<String>,
+        batch: &DraftBatch,
+        selected_images: &[String],
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let mut image_added = false;
-        if let Some(data_url) = screenshot {
-            let used = self.attachments.iter().map(|(url, _)| url.len()).sum::<usize>();
-            if self.attachments.len() < MAX_IMAGES && used.saturating_add(data_url.len()) <= MAX_IMAGE_BYTES {
-                if let Some(image) = decode_data_url(&data_url) {
-                    self.attachments.push((data_url, image));
-                    image_added = true;
-                }
-            }
+    ) -> DraftReceipt {
+        if batch.source_session_id != self.session_id {
+            return DraftReceipt::SourceGone;
         }
+        if !self.draft_loaded || !self.writable(cx) {
+            return DraftReceipt::DraftUnavailable;
+        }
+        if self.attached_browser_batches.contains(&batch.batch_id) {
+            return DraftReceipt::Added { batch_id: batch.batch_id.clone(), note_ids: batch.note_ids() };
+        }
+
+        let chosen = batch.selected_shots(selected_images);
+        let used = self.attachments.iter().map(|(url, _)| url.len()).sum::<usize>();
+        let urls: Vec<_> = chosen.iter().map(|(_, url)| url.clone()).collect();
+        let within_capacity = browser_batch_fits(self.attachments.len(), used, &urls);
+        if !within_capacity {
+            return DraftReceipt::NeedsImageChoice { note_ids: batch.all_shot_note_ids() };
+        }
+        let decoded: Option<Vec<_>> = chosen.into_iter().map(|(_, url)| {
+            decode_browser_screenshot(&url).map(|image| (url, image))
+        }).collect();
+        let Some(images) = decoded else {
+            return DraftReceipt::NeedsImageChoice { note_ids: batch.all_shot_note_ids() };
+        };
+
+        let text = batch.notes.iter().map(|note| note.draft_text(self.zh)).collect::<Vec<_>>().join("\n\n");
         let current = self.composer.read(cx).value().to_owned();
         let draft = attachments::join_drafts(&current, &text);
         self.composer.update(cx, |composer, cx| composer.set_value(draft, window, cx));
-        if !image_added {
-            self.notice = Some(if self.zh {
-                "页面截图未添加，评论已保留在草稿中。"
-            } else {
-                "The page screenshot was not added. The comment remains in the draft."
-            }.into());
-        }
+        self.attachments.extend(images);
+        self.attached_browser_batches.insert(batch.batch_id.clone());
         self.save_draft_soon(cx);
         cx.notify();
+        DraftReceipt::Added { batch_id: batch.batch_id.clone(), note_ids: batch.note_ids() }
     }
 
     pub fn set_palette(&mut self, p: Palette, cx: &mut Context<Self>) {
@@ -2869,6 +2899,32 @@ impl ChatView {
                     s
                 }
             })
+    }
+}
+
+#[cfg(test)]
+mod browser_batch_tests {
+    use super::{MAX_IMAGE_BYTES, browser_batch_fits, decode_browser_screenshot};
+
+    #[test]
+    fn batch_capacity_counts_existing_attachments_and_exact_data_url_bytes() {
+        let fourth = vec!["x".to_owned()];
+        assert!(browser_batch_fits(3, MAX_IMAGE_BYTES - 1, &fourth));
+        assert!(!browser_batch_fits(4, 0, &fourth));
+        let one_byte_over = vec!["xx".to_owned()];
+        assert!(!browser_batch_fits(3, MAX_IMAGE_BYTES - 1, &one_byte_over));
+    }
+
+    #[test]
+    fn a_base64_payload_must_decode_as_png_before_handoff() {
+        use base64::Engine as _;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let encode = |bytes: &[u8]| format!("data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes));
+        assert!(decode_browser_screenshot(&encode(png.get_ref())).is_some());
+        assert!(decode_browser_screenshot(&encode(b"invalid image bytes")).is_none());
     }
 }
 

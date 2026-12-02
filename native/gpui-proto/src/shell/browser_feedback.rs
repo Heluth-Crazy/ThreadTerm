@@ -1,63 +1,63 @@
 use super::*;
+use crate::browser::design::DraftReceipt;
 
 impl Shell {
-    /// Routes an embedded-browser event back to the session that opened it.
-    /// The origin guard prevents a late WebView2 callback from adding feedback
-    /// to the currently selected, different session.
+    /// Browser handoff is deferred because this method is called from the
+    /// browser entity's listener. Updating that entity on this stack would
+    /// re-enter GPUI and can freeze the native window.
     pub(super) fn handle_browser_event(
         &mut self,
-        origin_id: Option<&str>,
+        browser: &Entity<Browser>,
         event: &BrowserEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
-            BrowserEvent::Feedback {
-                target,
-                comment,
-                screenshot,
+            BrowserEvent::DraftBatch {
+                batch,
+                selected_images,
             } => {
-                let Some(session_id) = origin_id else { return };
-                let Some(chat) = self.views.get(session_id).cloned() else {
-                    return;
-                };
-                let label = if target.text.trim().is_empty() {
-                    &target.selector
-                } else {
-                    &target.text
-                };
-                let text = if self.zh {
-                    format!(
-                        "页面反馈\n地址：{}\n元素：{}\n选择器：{}\n位置：{:.0}×{:.0}，坐标 ({:.0}, {:.0})\n\n{}",
-                        target.url,
-                        label,
-                        target.selector,
-                        target.rect.width,
-                        target.rect.height,
-                        target.rect.x,
-                        target.rect.y,
-                        comment,
-                    )
-                } else {
-                    format!(
-                        "Page feedback\nURL: {}\nElement: {}\nSelector: {}\nRect: {:.0}×{:.0} at ({:.0}, {:.0})\n\n{}",
-                        target.url,
-                        label,
-                        target.selector,
-                        target.rect.width,
-                        target.rect.height,
-                        target.rect.x,
-                        target.rect.y,
-                        comment,
-                    )
-                };
-                chat.update(cx, |chat, cx| {
-                    chat.attach_browser_feedback(text, screenshot.clone(), window, cx)
+                let queue = self.annotation_queue.clone();
+                let shell = cx.entity().downgrade();
+                let browser = browser.clone();
+                let batch = batch.clone();
+                let selected_images = selected_images.clone();
+                window.defer(cx, move |window, cx| {
+                    // The source can disappear after the event is posted. Read
+                    // the current shell state at execution time instead of
+                    // holding an old chat entity alive across that transition.
+                    let mut receipt = DraftReceipt::SourceGone;
+                    let _ = shell.update(cx, |shell, cx| {
+                        if let Some(chat) = shell.views.get(&batch.source_session_id).cloned() {
+                            let live = queue.borrow().batch_is_live(&batch);
+                            receipt = if live {
+                                chat.update(cx, |chat, cx| {
+                                    chat.try_attach_browser_batch(
+                                        &batch,
+                                        &selected_images,
+                                        window,
+                                        cx,
+                                    )
+                                })
+                            } else {
+                                DraftReceipt::DraftUnavailable
+                            };
+                        } else {
+                            shell
+                                .annotation_queue
+                                .borrow_mut()
+                                .mark_source_gone(&batch.source_session_id);
+                        }
+                    });
+                    if matches!(receipt, DraftReceipt::Added { .. }) {
+                        queue.borrow_mut().clear_added(&receipt);
+                    }
+                    let _ = browser.update(cx, |browser, cx| {
+                        browser.apply_draft_receipt(&batch.batch_id, &receipt, window, cx)
+                    });
                 });
             }
-            BrowserEvent::TabChanged | BrowserEvent::ServersChanged => { // ux2-a: reflect page metadata in its tab.
-                cx.notify();
-            }
+            BrowserEvent::TabChanged | BrowserEvent::ServersChanged => cx.notify(),
         }
     }
 }
