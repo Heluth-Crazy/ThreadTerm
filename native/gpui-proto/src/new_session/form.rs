@@ -378,12 +378,12 @@ impl NewSession {
                     .aria_label(text.clone())
                     .aria_selected(selected)
                     .focusable(false)
+                    .child(mac::check(selected))
                     .when_some(glyph, |el, t| el.child(t))
                     .child(div().flex_1().min_w_0().truncate().child(text))
                     .when_some(suffix, |el, s| {
                         el.child(mac::shortcut(s, p.into(), i == self.form.active))
                     })
-                    .child(mac::check(selected))
                     .on_mouse_move(cx.listener(move |s, _, _, cx| {
                         if s.form.active != i {
                             s.form.active = i;

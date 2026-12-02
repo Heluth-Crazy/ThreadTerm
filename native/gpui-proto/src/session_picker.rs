@@ -263,8 +263,7 @@ impl Shell {
                     div()
                         .flex_none()
                         .text_size(px(12.))
-                        .text_color(if selected { white() } else { p.faint })
-                        .group_hover("mac-menu-row", |s| s.text_color(white()))
+                        .text_color(p.faint)
                         .child(provider.to_owned()),
                 );
             list = list.child(row);

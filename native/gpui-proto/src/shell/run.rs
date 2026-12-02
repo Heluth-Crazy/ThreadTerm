@@ -1442,8 +1442,7 @@ impl Shell {
                                     .flex_none()
                                     .w(px(14.))
                                     .text_size(px(12.))
-                                    .text_color(if active { white() } else { color })
-                                    .group_hover("mac-menu-row", |s| s.text_color(white()))
+                                    .text_color(color)
                                     .child(mark),
                             )
                             .child(
@@ -1462,8 +1461,7 @@ impl Shell {
                                     .truncate()
                                     .font_family(crate::MONO_FONT)
                                     .text_size(px(11.))
-                                    .text_color(if active { white() } else { p.muted })
-                                    .group_hover("mac-menu-row", |s| s.text_color(white()))
+                                    .text_color(p.muted)
                                     .child(entry.command.clone()),
                             ),
                     );

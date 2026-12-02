@@ -287,8 +287,7 @@ impl Shell {
                                     cx.notify();
                                 }))
                                 .child(div().size(px(7.)).rounded_full()
-                                    .bg(if active { white() } else if machine.online { p.running } else { p.muted })
-                                    .group_hover("mac-menu-row", |s| s.bg(white())))
+                                    .bg(if machine.online { p.running } else { p.muted }))
                                 .child(div().flex_1().truncate().child(name))
                                 .child(if machine.online {
                                     ""

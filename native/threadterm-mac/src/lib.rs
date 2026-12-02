@@ -342,6 +342,11 @@ pub fn menu(t: Tokens) -> Div {
 
 /// Append the visible icon and/or label as children; icons should inherit
 /// current text colour. Disabled rows remain named but cannot activate.
+///
+/// One highlight for every menu (standard §4): the pointer's row and the keyboard's row
+/// (`active`) share the neutral selected fill, so a menu opened by the pointer shows no
+/// coloured bar before any key is pressed. A chosen value is a check on the left
+/// ([menu_choice]), never a fill.
 pub fn menu_item(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -352,11 +357,9 @@ pub fn menu_item(
     menu_row(id, label, t)
         .disabled(disabled)
         .when(!disabled, |e| e.cursor_pointer())
-        .when(active && !disabled, |e| {
-            e.bg(t.accent).text_color(white()).aria_active_descendant()
-        })
-        .hover(move |s| s.bg(t.accent).text_color(white()))
-        .active(move |s| s.bg(t.accent).text_color(white()))
+        .when(active && !disabled, |e| e.bg(t.selected).aria_active_descendant())
+        .when(!disabled, |e| e.hover(move |s| s.bg(t.selected)))
+        .active(move |s| s.bg(t.selected))
         .styles(|s| s.disabled(|s| s.opacity(0.45)))
 }
 
@@ -371,11 +374,9 @@ pub fn menu_choice(
     menu_row(id, label.clone(), t)
         .aria_selected(selected)
         .cursor_pointer()
-        .when(keyboard_active, |e| {
-            e.bg(t.accent).text_color(white()).aria_active_descendant()
-        })
-        .when(!keyboard_active, |e| e.hover(move |s| s.bg(t.selected)))
-        .active(move |s| s.bg(t.selected).text_color(t.text))
+        .when(keyboard_active, |e| e.bg(t.selected).aria_active_descendant())
+        .hover(move |s| s.bg(t.selected))
+        .active(move |s| s.bg(t.selected))
         .child(check(selected))
         .child(div().min_w_0().truncate().child(label))
 }
@@ -396,7 +397,7 @@ fn menu_row(id: impl Into<ElementId>, label: impl Into<SharedString>, t: Tokens)
         .text_size(px(13.))
         .line_height(px(18.))
         .text_color(t.text)
-        .focus_visible(move |s| s.bg(t.accent).text_color(white()))
+        .focus_visible(move |s| s.bg(t.selected))
 }
 
 pub fn menu_header(text: impl Into<SharedString>, t: Tokens) -> Div {
@@ -428,11 +429,10 @@ pub fn shortcut(text: impl Into<SharedString>, t: Tokens, active: bool) -> Div {
 }
 
 /// GPUI SVG elements need an explicit color. Use this for an icon or auxiliary
-/// label with a different resting color from its row.
-pub fn menu_ink<E: Styled + InteractiveElement>(element: E, rest: Hsla, active: bool) -> E {
-    element
-        .text_color(if active { white() } else { rest })
-        .group_hover("mac-menu-row", |s| s.text_color(white()))
+/// label with a different resting color from its row. The highlight is a neutral fill, so
+/// the ink keeps its colour on the pointer's and the keyboard's row alike.
+pub fn menu_ink<E: Styled + InteractiveElement>(element: E, rest: Hsla, _active: bool) -> E {
+    element.text_color(rest)
 }
 pub fn check(checked: bool) -> Div {
     div()
