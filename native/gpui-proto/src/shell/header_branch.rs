@@ -14,6 +14,7 @@ pub(super) struct HeaderBranchMenu {
     path: Entity<InputState>,
     start_point: Entity<InputState>,
     _branch_changes: Subscription,
+    _path_focus_changes: [Subscription; 2],
     issue: Option<String>,
     current: Option<String>,
     creating: bool,
@@ -235,6 +236,11 @@ impl Shell {
             },
         );
         let catalogue = catalogue_opener.is_some();
+        let path_focus = path.read(cx).focus_handle(cx);
+        let path_focus_changes = [
+            cx.on_focus(&path_focus, window, |_, _, cx| cx.notify()),
+            cx.on_blur(&path_focus, window, |_, _, cx| cx.notify()),
+        ];
         if create_only {
             branch.update(cx, |input, cx| input.focus(window, cx));
         }
@@ -247,6 +253,7 @@ impl Shell {
             path,
             start_point,
             _branch_changes: branch_changes,
+            _path_focus_changes: path_focus_changes,
             issue: None,
             current: None,
             creating: false,
@@ -321,6 +328,10 @@ impl Shell {
         let branches = if menu.create_only { &[][..] } else { menu.branches.as_slice() };
         let branch_input = menu.branch.clone();
         let path_input = menu.path.clone();
+        let path = path_input.read(cx);
+        let path_focus = path.focus_handle(cx);
+        let resting_path = (!path_focus.is_focused(window) && !path.value().is_empty())
+            .then(|| super::menus::display_path(path.value().as_ref()));
         let start_input = menu.start_point.clone();
         let creating = menu.creating;
         let active = menu.active;
@@ -329,6 +340,7 @@ impl Shell {
         let scroll = menu.scroll.clone();
         let height = (window.viewport_size().height - px(18.)).min(px(460.));
         let opener = menu.opener.clone();
+        let outside_opener = opener.clone();
         Some(
             div()
                 .id("header-branch-scrim")
@@ -337,8 +349,9 @@ impl Shell {
                 .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(move |this, _, window, cx| {
                         this.header_branch = None;
+                        outside_opener.focus(window, cx);
                         cx.notify();
                     }),
                 )
@@ -461,23 +474,34 @@ impl Shell {
                                 .child(labelled_field(
                                     if zh { "分支" } else { "Branch" },
                                     p,
-                                    Input::new(&branch_input)
+                                    mac::field(p.into()).child(Input::new(&branch_input)
+                                        .appearance(false).bordered(false).focus_bordered(false).px_0()
                                         .accessibility_id("header-worktree-branch")
-                                        .aria_label(if zh { "新分支名称" } else { "New branch name" }),
+                                        .aria_label(if zh { "新分支名称" } else { "New branch name" })),
                                 ))
                                 .child(labelled_field(
                                     if zh { "位置" } else { "Folder" },
                                     p,
-                                    Input::new(&path_input)
-                                        .accessibility_id("header-worktree-path")
-                                        .aria_label(if zh { "工作树完整路径" } else { "Full worktree path" }),
+                                    mac::field(p.into()).child(div().relative().flex_1().min_w_0()
+                                        .child(div().when(resting_path.is_some(), |input| input.opacity(0.)).child(
+                                            Input::new(&path_input)
+                                                .appearance(false).bordered(false).focus_bordered(false).px_0()
+                                                .accessibility_id("header-worktree-path")
+                                                .aria_label(if zh { "工作树完整路径" } else { "Full worktree path" }),
+                                        ))
+                                        .when_some(resting_path, |field, path| field.child(
+                                            div().absolute().inset_0().flex().items_center().overflow_hidden()
+                                                .child(div().min_w_0().truncate().text_ellipsis_start().text_size(px(13.))
+                                                    .line_height(px(18.)).child(path)),
+                                        ))),
                                 ))
                                 .child(labelled_field(
                                     if zh { "起点" } else { "Start" },
                                     p,
-                                    Input::new(&start_input)
+                                    mac::field(p.into()).child(Input::new(&start_input)
+                                        .appearance(false).bordered(false).focus_bordered(false).px_0()
                                         .accessibility_id("header-worktree-start")
-                                        .aria_label(if zh { "起点" } else { "Starting point" }),
+                                        .aria_label(if zh { "起点" } else { "Starting point" })),
                                 ))
                                 .child(
                                     div().px(px(6.)).text_size(px(11.)).text_color(p.muted).child(

@@ -270,6 +270,8 @@ impl Workbench {
         self.scm.surface = ScmSurface::History;
         self.scm.history = None;
         self.scm.history_detail = None;
+        self.scm.history_failed = false;
+        self.tickets.remove("commit-detail");
         self.request(
             "scm-history",
             self.client
@@ -277,6 +279,7 @@ impl Workbench {
             |this, history, _| this.scm.history = Some(history),
             cx,
         );
+        cx.notify();
     }
     pub(super) fn show_commit(&mut self, commit: String, cx: &mut Context<Self>) {
         self.scm.history_detail = None;

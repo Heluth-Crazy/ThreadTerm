@@ -420,7 +420,7 @@ impl Shell {
                     } else {
                         format!("Open terminal {title} in the side panel")
                     })
-                    .h(px(32.))
+                    .h(px(mac::BUTTON_HEIGHT))
                     .px(px(10.))
                     .rounded(px(8.))
                     .cursor_pointer()
@@ -454,7 +454,7 @@ impl Shell {
                 } else {
                     "Create terminal in side panel"
                 })
-                .h(px(30.))
+                .h(px(mac::BUTTON_HEIGHT))
                 .mt(px(4.))
                 .px(px(10.))
                 .rounded(px(7.))
@@ -1109,7 +1109,7 @@ impl Shell {
         let control = |id: &'static str, label: &'static str, icon: &'static str| {
             mac::icon_button(id, label, t, crate::icon(icon, 14., p.muted))
                 .accessibility_id(id)
-                .size(px(24.))
+                .size(px(22.))
         };
         let can_split = terminal_id.is_some() && (split.is_some() || candidates.iter().any(|candidate| {
             terminal_id.as_ref() != Some(&candidate.id) && !self.pane_keeps_visible(&candidate.id)

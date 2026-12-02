@@ -724,6 +724,7 @@ impl Workbench {
                 }
                 match result {
                     Ok(value) => apply(this, value, cx),
+                    Err(_) if key == "scm-history" => this.scm.history_failed = true,
                     Err(err) => {
                         let error = err.to_string();
                         this.issue_detail = None;

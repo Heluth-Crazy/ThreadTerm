@@ -279,6 +279,15 @@ fn default_dev_entry(entries: &[RunEntry]) -> Option<RunEntry> {
         .cloned()
 }
 
+fn run_label(name: Option<&str>, zh: bool) -> String {
+    match (name, zh) {
+        (Some(name), true) => format!("运行 {name}"),
+        (Some(name), false) => format!("Run {name}"),
+        (None, true) => "运行…".into(),
+        (None, false) => "Run…".into(),
+    }
+}
+
 fn is_live_run_session(session: &Session) -> bool {
     matches!(
         session.status.as_str(),
@@ -320,7 +329,7 @@ impl RunState {
         } else {
             self.available_catalogues.insert(scope.clone());
         }
-        if let Some(default) = default_dev_entry(entries) {
+        if let Some(default) = default_dev_entry(entries).or_else(|| entries.first().cloned()) {
             self.default_entries.insert(scope.clone(), default);
         } else {
             self.default_entries.remove(scope);
@@ -363,10 +372,8 @@ impl Shell {
             .cloned()
             .or_else(|| self.last_run_from_sessions(&scope))
             .or_else(|| self.runs.default_entries.get(&scope).cloned());
-        let name = entry
-            .as_ref()
-            .map(|entry| entry.name.as_str())
-            .unwrap_or(if zh { "dev" } else { "dev" });
+        let name = entry.as_ref().map(|entry| entry.name.as_str());
+        let command = name.unwrap_or(if zh { "命令" } else { "Command" });
         let starting = self
             .runs
             .start
@@ -390,7 +397,7 @@ impl Shell {
         let (glyph, label, tip) = if starting || controlling {
             (
                 "loader-circle",
-                if zh { "dev 启动中" } else { "dev starting" }.to_owned(),
+                if zh { format!("{command} 启动中") } else { format!("{command} starting") },
                 if zh {
                     "正在启动开发命令"
                 } else {
@@ -398,10 +405,10 @@ impl Shell {
                 }
                 .to_owned(),
             )
-        } else if let Some((_, reason)) = &failure {
+        } else if let Some((failed, reason)) = &failure {
             (
                 "circle-alert",
-                if zh { "dev 失败" } else { "dev failed" }.to_owned(),
+                if zh { format!("{} 失败", failed.name) } else { format!("{} failed", failed.name) },
                 if zh {
                     format!("查看失败原因和输出 · {reason}")
                 } else {
@@ -413,35 +420,25 @@ impl Shell {
                 "square-terminal",
                 if zh {
                     ready_port.map_or_else(
-                        || format!("{name} 运行中"),
-                        |port| format!("{name} 运行中 :{port}"),
+                        || format!("{command} 运行中"),
+                        |port| format!("{command} 运行中 :{port}"),
                     )
                 } else {
                     ready_port.map_or_else(
-                        || format!("{name} running"),
-                        |port| format!("{name} running :{port}"),
+                        || format!("{command} running"),
+                        |port| format!("{command} running :{port}"),
                     )
                 },
                 if zh {
-                    format!("查看 {name} 输出")
+                    format!("查看 {command} 输出")
                 } else {
-                    format!("View {name} output")
+                    format!("View {command} output")
                 },
             )
         } else {
             (
                 "play",
-                if entry.is_some() {
-                    if zh {
-                        format!("运行 {name}")
-                    } else {
-                        format!("Run {name}")
-                    }
-                } else if zh {
-                    "运行 dev".to_owned()
-                } else {
-                    "Run dev".to_owned()
-                },
+                run_label(name, zh),
                 if zh {
                     "运行开发命令"
                 } else {
@@ -457,29 +454,28 @@ impl Shell {
         } else {
             "Choose run command"
         };
-        let run_icon = if failure.is_some() && !starting {
-            crate::icons::tool_icon_with_ink(glyph, 16., p.danger)
-        } else {
-            crate::icons::tool_icon(glyph, 16., p, p.bg)
-        };
+        let run_icon = crate::icon(glyph, 16., p.text);
+        let show_split = entry.is_some() || failure.is_some() || live.is_some();
+        let split_runs = entry.is_some() && !starting && !controlling && failure.is_none() && live.is_none();
         let separator = div().absolute().left_0().h(px(16.)).w(px(1.)).bg(t.hairline())
             .invisible().group_hover("overview-run-menu", |style| style.visible());
         let run_anchor = &self.run_anchor;
         Some(
             div()
                 .id("overview-run")
-                .h(px(32.))
+                .h(px(mac::BUTTON_HEIGHT))
                 .w_full()
                 .flex()
                 .items_center()
                 .child(
-                    mac::menu_trigger(mac::style_button(
+                    {
+                    let main = mac::menu_trigger(mac::style_button(
                         gpui_kit::base::Button::new("overview-run-main")
                             .accessibility_id("overview-run-main")
-                            .accessibility_label(action_tip.clone()),
+                            .accessibility_label(label.clone()),
                         t, threadterm_mac::ButtonKind::Ghost,
                     )
-                    .flex_1().min_w_0().h_full().px(px(10.)).justify_start().gap(px(9.))
+                    .relative().flex_1().min_w_0().justify_start().gap(px(9.)).bg(t.hover)
                     .tooltip(move |window, cx| crate::tooltip(action_tip.clone(), window, cx))
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         if RunScope::current(shell) == Some(expected_scope.clone()) {
@@ -487,19 +483,21 @@ impl Shell {
                         }
                     }))
                     .child(run_icon)
-                    .child(div().min_w_0().truncate().child(label)), self.overview.customize_open),
+                    .child(div().min_w_0().truncate().child(label)), self.overview.customize_open || !show_split && self.runs.menu.is_some());
+                    if show_split { main } else { run_anchor.track(main.aria_expanded(self.runs.menu.is_some())) }
+                    },
                 )
-                .child(
+                .when(show_split, |row| row.child(
                     run_anchor.track(mac::menu_trigger(
-                    mac::icon_button("overview-run-menu", menu_tip, t, crate::icon("chevron-down", 14., p.muted))
+                    mac::icon_button("overview-run-menu", menu_tip, t, crate::icon(if split_runs { "chevron-down" } else { "ellipsis" }, 14., p.muted))
                         .accessibility_id("overview-run-menu")
                         .group("overview-run-menu")
-                        .relative().size(px(32.))
+                        .relative().size(px(22.))
                         .child(separator)
                         .on_click(cx.listener(|shell, _, window, cx| shell.open_run_menu(window, cx))),
                     self.runs.menu.is_some() || self.overview.customize_open,
                     )),
-                )
+                ))
                 .into_any_element(),
         )
     }
@@ -2048,7 +2046,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_run_is_available_for_a_catalogue_without_a_default_dev_command() {
+    fn branch_run_uses_an_actual_catalogue_entry_without_a_dev_command() {
         let mut runs = RunState::default();
         let folder = scope("project", "D:/build");
         let command = super::RunEntry {
@@ -2059,7 +2057,9 @@ mod tests {
         };
         runs.remember_catalogue(&folder, &[command]);
         assert!(runs.available_catalogues.contains(&folder));
-        assert!(!runs.default_entries.contains_key(&folder));
+        assert_eq!(runs.default_entries.get(&folder).unwrap().name, "Build");
+        assert_eq!(super::run_label(Some("audit"), true), "运行 audit");
+        assert_eq!(super::run_label(None, true), "运行…");
         runs.scope_changed();
         assert!(!runs.available_catalogues.contains(&folder));
     }

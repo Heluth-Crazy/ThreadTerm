@@ -225,7 +225,6 @@ impl Shell {
             Some((MenuTarget::Session(id), _)) if self.active.as_ref() == Some(id)
         );
         let crumb_focus = window.use_keyed_state("shell-session-crumb", cx, |_, cx| cx.focus_handle()).read(cx).clone();
-        let crumb_focused = crumb_focus.is_focused(window) && window.last_input_was_keyboard();
         let breadcrumb = div()
             .flex_1()
             .min_w_0()
@@ -264,9 +263,6 @@ impl Shell {
                         .group("shell-session-crumb")
                         .track_focus(&crumb_focus)
                         .child(div().min_w_0().truncate().line_height(px(21.)).child(title))
-                        .child(crate::icon("chevron-down", 14., p.muted)
-                            .text_color(if crumb_focused { p.muted } else { transparent_black() })
-                            .group_hover("shell-session-crumb", move |style| style.text_color(p.muted)))
                         .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
                             if let Some(id) = s.active.clone() {
                                 if let Some(room) = s.rooms.get(&id) {

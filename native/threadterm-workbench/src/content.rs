@@ -75,6 +75,7 @@ impl Workbench {
         match self.view {
             View::Files => self.files_tree_ui(cx),
             View::Search => self.search_ui(window, cx),
+            View::SourceControl => self.parity_scm_ui(cx),
             _ => self.content_body(window, cx),
         }
     }

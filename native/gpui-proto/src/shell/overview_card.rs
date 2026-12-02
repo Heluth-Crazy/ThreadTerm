@@ -327,7 +327,7 @@ impl Shell {
             };
             mac::list_row(id, t, false)
                 .aria_label(label.clone())
-                .h(px(32.))
+                .h(px(threadterm_mac::BUTTON_HEIGHT))
                 .w_full()
                 .px(px(10.))
                 .gap(px(9.))
@@ -486,6 +486,8 @@ impl Shell {
                             } else {
                                 "Switch branch or create worktree"
                             })
+                            .bg(p.fill_hover)
+                            .aria_expanded(self.header_branch.is_some())
                             .cursor_pointer()
                             .on_click(cx.listener(move |shell, _, window, cx| {
                                 if let Some(bounds) = shell.overview.branch_trigger.bounds() {

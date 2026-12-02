@@ -5,7 +5,6 @@
 //! active session. They are deliberately kept out of the panel layout code.
 
 use super::*;
-use gpui_kit::base::Button;
 use threadterm_client::protocol::ChatTurnReview;
 use threadterm_workbench::review::{ReviewEvent, ReviewView};
 
@@ -68,10 +67,11 @@ impl Shell {
                     cx,
                 )
             });
+            let owner = session.clone();
             let subscription = cx.subscribe_in(
                 &review,
                 window,
-                |shell, _, event: &ReviewEvent, window, cx| match event {
+                move |shell, _, event: &ReviewEvent, window, cx| match event {
                     ReviewEvent::OpenDiff { path, scope } => shell.open_content(
                         Content::Diff {
                             path: path.clone(),
@@ -80,6 +80,23 @@ impl Shell {
                         window,
                         cx,
                     ),
+                    ReviewEvent::IndexChanged { path, staged, open_diff } => {
+                        if let Some(state) = shell.content.sessions.get_mut(&owner) {
+                            state.index_changed(path, *staged);
+                            if shell.active.as_ref() == Some(&owner) && state.open {
+                                if *open_diff && state.selected() == Some(&Content::Review) {
+                                    shell.open_content(Content::Diff {
+                                        path: path.clone(),
+                                        scope: if *staged { "staged".into() } else { "unstaged".into() },
+                                    }, window, cx);
+                                } else if matches!(state.selected(), Some(Content::Diff { path: selected, .. }) if selected == path) {
+                                    shell.activate_content(None, window, cx);
+                                }
+                            }
+                            shell.persist_panel();
+                            cx.notify();
+                        }
+                    }
                     ReviewEvent::Rerun { entry_id } => shell.rerun_review(entry_id, cx),
                     ReviewEvent::ShowHistory => {
                         shell.open_review_aux(ReviewAux::History, window, cx)
@@ -145,6 +162,8 @@ impl Shell {
                 .map(|entry| entry.id.clone())
                 .collect::<Vec<_>>();
             workbench.update(cx, |workbench, cx| {
+                workbench.set_panel_host(true);
+                workbench.set_navigation_host();
                 workbench.set_project_root(root);
                 workbench.set_sessions(members, Some(session.clone()), cx);
             });
@@ -311,14 +330,10 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .child(
-                                Button::new("review-aux-back")
-                                    .h(px(30.))
-                                    .px(px(10.))
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(move |button| button.bg(p.fill_hover))
-                                    .child(crate::icon("chevron-left", 14., p.muted))
-                                    .child(label)
+                                threadterm_mac::button("review-aux-back", label, p.into(), threadterm_mac::ButtonKind::Ghost)
+                                    .accessibility_id("review-aux-back")
+                                    .text_color(p.muted)
+                                    .hover(move |button| button.text_color(p.text).underline())
                                     .on_click(cx.listener(|shell, _, _, cx| {
                                         if let Some(session) = shell.active.as_ref()
                                             && let Some(state) =

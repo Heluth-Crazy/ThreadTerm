@@ -18,6 +18,10 @@ pub enum Content {
     Details,
 }
 
+fn staged_tab_name(path: &str, zh: bool) -> String {
+    format!("{path} · {}", if zh { "已暂存" } else { "Staged" })
+}
+
 #[derive(PartialEq)]
 struct TabLayout {
     width: Pixels,
@@ -62,6 +66,27 @@ pub(super) struct SessionContent {
 }
 
 impl SessionContent {
+    pub(super) fn index_changed(&mut self, path: &str, staged: bool) {
+        let diff = |scope: &str| Content::Diff { path: path.into(), scope: scope.into() };
+        let previous = diff(if staged { "unstaged" } else { "staged" });
+        let current = diff(if staged { "staged" } else { "unstaged" });
+        if let Some(index) = self.items.iter().position(|item| item == &previous) {
+            let selected = self.current == Some(index);
+            if self.items.contains(&current) {
+                self.remove(&previous);
+                if selected {
+                    self.select(current.clone());
+                }
+            } else {
+                self.items[index] = current.clone();
+            }
+        }
+        self.recently_closed.retain(|item| item != &previous);
+        if matches!(&self.document, Some(document) if document == &previous || document == &current) {
+            self.document = None;
+        }
+    }
+
     pub(super) fn selected(&self) -> Option<&Content> {
         self.items.get(self.current?)
     }
@@ -777,6 +802,9 @@ impl Shell {
     fn panel_tab_label(&self, tab: &Content, cx: &App) -> String {
         let zh = self.zh;
         match tab {
+            Content::Diff { path, scope } if scope == "staged" => {
+                staged_tab_name(path.rsplit(['/', '\\']).next().unwrap_or(path), zh)
+            }
             Content::File { path } | Content::Diff { path, .. } => {
                 path.rsplit(['/', '\\']).next().unwrap_or(path).into()
             }
@@ -912,6 +940,10 @@ impl Shell {
             let label = label.clone();
             let preview = matches!(entry, Content::File { path } if state.preview.as_ref() == Some(path));
             let tip = match entry {
+                Content::Diff { path, scope } if scope == "staged" => staged_tab_name(path, zh),
+                Content::Diff { path, scope } if scope == "unstaged" => {
+                    format!("{path} · {}", if zh { "未暂存" } else { "Unstaged" })
+                }
                 Content::File { path } | Content::Diff { path, .. } => path.clone(),
                 Content::Browser { service } => self
                     .panel_browser_url(*service, cx)
@@ -1062,7 +1094,7 @@ impl Shell {
         let action = |id: &'static str, label: &'static str, glyph: &'static str| {
             mac::icon_button(id, label, t, crate::icon(glyph, 14., p.muted))
                 .accessibility_id(id)
-                .size(px(26.))
+                .size(px(22.))
         };
         *previous_layout = Some(layout);
         let last_tab = state.items.len().saturating_sub(1);
@@ -1109,7 +1141,7 @@ impl Shell {
                         } else {
                             "Scroll tabs to start"
                         },
-                        "chevron-left",
+                        "arrow-left",
                     )
                     .on_click(cx.listener(|shell, _, _, cx| {
                         if let Some(state) = shell.session_content() {
@@ -1126,7 +1158,7 @@ impl Shell {
                         } else {
                             "Scroll tabs to end"
                         },
-                        "chevron-right",
+                        "arrow-right",
                     )
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         if let Some(state) = shell.session_content() {
@@ -1171,7 +1203,11 @@ impl Shell {
         let item = self.selected_content().cloned();
         let body = match &item {
             None => Some(self.tool_chooser(false, cx)),
-            Some(Content::Browser { .. }) => Some(self.ensure_browser(w, cx).into_any_element()),
+            Some(Content::Browser { .. }) => {
+                let browser = self.ensure_browser(w, cx);
+                browser.update(cx, |browser, cx| browser.set_panel_width(width, cx));
+                Some(browser.into_any_element())
+            }
             Some(Content::Details) => self.render_details(w, cx),
             Some(Content::Terminal { session_id }) => {
                 Some(self.render_panel_terminal(session_id.as_deref(), w, cx))
@@ -1237,6 +1273,26 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::{Content, SessionContent, right_panel};
+
+    #[test]
+    fn changing_the_index_replaces_the_stale_scope_and_invalidates_the_diff() {
+        let mut state = SessionContent::default();
+        let diff = |scope: &str| Content::Diff { path: "src/demo.txt".into(), scope: scope.into() };
+        state.select(Content::Review);
+        state.select(diff("unstaged"));
+        state.document = Some(diff("unstaged"));
+        state.index_changed("src/demo.txt", true);
+        assert_eq!(state.selected(), Some(&diff("staged")));
+        assert!(state.document.is_none());
+        state.select(diff("unstaged"));
+        state.select(diff("staged"));
+        state.document = Some(diff("staged"));
+        state.index_changed("src/demo.txt", false);
+        assert_eq!(state.items, [Content::Review, diff("unstaged")]);
+        assert_eq!(state.selected(), Some(&diff("unstaged")));
+        assert!(state.document.is_none());
+        assert_eq!(super::staged_tab_name("demo.txt", true), "demo.txt · 已暂存");
+    }
 
     #[test]
     fn preview_replacement_keeps_files_pinned_and_dirty_tabs() {

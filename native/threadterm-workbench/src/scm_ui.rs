@@ -14,6 +14,7 @@ pub(crate) struct ScmState {
     pub change_list: std::cell::OnceCell<ListState>,
     pub surface: ScmSurface,
     pub history: Option<GitLog>,
+    pub history_failed: bool,
     pub history_detail: Option<GitCommitDetail>,
     pub stashes: Option<GitStashes>,
     pub review_agent: Option<String>,
@@ -276,14 +277,14 @@ impl Workbench {
             .into_any_element()
     }
     fn scm_history(&self, mut body: Stateful<Div>, cx: &mut Context<Self>) -> AnyElement {
-        body = body
-            .child(
+        if !self.panel_host {
+            body = body.child(
                 line().child(
                     self.text_button("history-back", self.t("Back to changes", "返回更改"))
                         .on_click(cx.listener(|this, _, _, cx| this.show_scm_changes(cx))),
                 ),
-            )
-            .child(self.note(self.t("Commit history", "提交历史")));
+            ).child(self.note(self.t("Commit history", "提交历史")));
+        }
         if let Some(detail) = &self.scm.history_detail {
             body = body
                 .child(
@@ -348,6 +349,11 @@ impl Workbench {
                         ),
                 );
             }
+        } else if self.scm.history_failed {
+            body = body
+                .child(self.note(self.t("Could not load history.", "无法读取提交历史。")))
+                .child(self.text_button("history-retry", self.t("Retry", "重试"))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_scm_history(cx))));
         } else {
             body = body.child(self.note(self.t("Loading history…", "正在加载历史…")));
         }
@@ -455,8 +461,9 @@ impl Workbench {
                             status.branch.as_deref().unwrap_or("HEAD").to_owned(),
                         )
                         .icon(glyph(Glyph::GitBranch))
-                        .h(px(24.))
-                        .child(glyph(Glyph::ChevronDown))
+                        .h(px(mac::BUTTON_HEIGHT))
+                        .bg(self.theme.hover)
+                        .aria_expanded(self.scm.branch_menu_open)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.scm.branch_menu_open = !this.scm.branch_menu_open;
                             if this.scm.branch_menu_open {

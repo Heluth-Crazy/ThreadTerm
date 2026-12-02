@@ -28,7 +28,7 @@ pub fn button(
         .role(Role::Button)
         .aria_label(name)
         .aria_selected(active)
-        .h(px(if details { 28. } else { 24. }))
+        .h(px(threadterm_mac::BUTTON_HEIGHT))
         .min_w(px(30.))
         .px(px(7.))
         .rounded(px(if details { 6. } else { 5. }))

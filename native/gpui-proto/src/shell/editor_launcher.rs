@@ -217,7 +217,7 @@ impl Shell {
     }
 
     /// T3-style split row. Its primary target opens the saved preferred
-    /// editor, while the chevron exposes installed alternatives.
+    /// editor, while the menu button exposes installed alternatives.
     pub(super) fn overview_editor_row(&self, path: String, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
@@ -266,7 +266,7 @@ impl Shell {
         let mut row = div()
             .id("overview-editor")
             .relative()
-            .h(px(32.))
+            .h(px(threadterm_mac::BUTTON_HEIGHT))
             .w_full()
             .px(px(10.))
             .rounded(px(8.))
@@ -315,8 +315,7 @@ impl Shell {
                     })
                     .focusable()
                     .tab_stop(true)
-                    .w(px(24.))
-                    .h(px(24.))
+                    .size(px(22.))
                     .rounded(px(6.))
                     .flex()
                     .items_center()
@@ -328,7 +327,7 @@ impl Shell {
                         shell.editor_launcher.menu_open = !shell.editor_launcher.menu_open;
                         cx.notify();
                     }))
-                    .child(crate::icon("chevron-down", 14., p.muted)),
+                    .child(crate::icon("ellipsis", 14., p.muted)),
             );
         }
         if self.editor_launcher.menu_open && unavailable.is_none() {
