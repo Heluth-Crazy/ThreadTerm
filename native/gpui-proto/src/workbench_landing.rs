@@ -46,6 +46,7 @@ impl Render for WorkbenchLanding {
         let store = self.store.read(cx);
         let zh = store.zh();
         let group = self.draft.read(cx).group_mode();
+        let spacious = window.viewport_size().height >= px(700.);
         let content = if store.loaded && store.projects.is_empty() && store.sessions.is_empty() && !group {
             let shell = self.shell.clone();
             let title = if zh {
@@ -69,12 +70,15 @@ impl Render for WorkbenchLanding {
                 .max_w_full()
                 .flex_none()
                 .when(group, |col| col.pt(px(56.)))
-                .when(!group, |col| col.my_auto().pt(px(32.))
-                    .pb(px(32. + f32::from(window.viewport_size().height) * 0.08)))
+                .when(!group, |col| {
+                    col.my_auto()
+                        .pt(px(if spacious { 32. } else { 12. }))
+                        .pb(px(if spacious { 64. } else { 8. }))
+                })
                 .flex()
                 .flex_col()
                 .child(self.draft.clone())
-                .when(!group, |content| content.child(self.session_summary(cx)))
+                .when(!group, |content| content.child(self.session_summary(!spacious, cx)))
         };
         div()
             .id("workbench-landing")
@@ -94,6 +98,7 @@ impl Render for WorkbenchLanding {
 
 fn recent_row(
     session: threadterm_client::protocol::Session,
+    store: &Store,
     projects: &[crate::sidebar::ProjectRow],
     shell: WeakEntity<Shell>,
     p: Palette,
@@ -112,7 +117,7 @@ fn recent_row(
                 "Unattributed".into()
             }
         });
-    let (label, color) = status(&session, p, zh);
+    let (label, color) = status(&session, store, p, zh);
     div()
         .id(SharedString::from(format!("landing-recent-{}", session.id)))
         .accessibility_id(format!("landing-recent-{}", session.id))
@@ -170,21 +175,12 @@ fn recent_row(
 
 fn status(
     session: &threadterm_client::protocol::Session,
+    store: &Store,
     p: Palette,
     zh: bool,
 ) -> (&'static str, Hsla) {
-    if session.read_only {
-        return (if zh { "只读" } else { "Read-only" }, p.muted);
-    }
-    match session.status.as_str() {
-        "starting" => (if zh { "正在启动" } else { "Starting" }, p.running),
-        "running" => (if zh { "运行中" } else { "Running" }, p.running),
-        "idle" => (if zh { "空闲" } else { "Idle" }, p.running),
-        "waiting" => (if zh { "等待中" } else { "Waiting" }, p.warning),
-        "error" => (if zh { "错误" } else { "Error" }, p.danger),
-        "interrupted" => (if zh { "已中断" } else { "Interrupted" }, p.warning),
-        _ => (if zh { "已退出" } else { "Exited" }, p.muted),
-    }
+    let word = crate::widgets_status::StatusWord::display_for_session(session, store);
+    (word.label(zh), word.ink(p))
 }
 
 fn read_recents(root: &std::path::Path) -> Vec<String> {
