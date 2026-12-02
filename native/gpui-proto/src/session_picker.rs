@@ -223,7 +223,7 @@ impl Shell {
                 .unwrap_or(match session.provider.as_str() {
                     "custom" => "Custom",
                     "shell" => "Shell",
-                    other => other,
+                    other => crate::tiles::usage_provider_name(other),
                 });
             let mark = if session.mode == "terminal" {
                 session.terminal_agent.as_deref().unwrap_or("shell")
@@ -243,7 +243,6 @@ impl Shell {
                 .role(Role::ListBoxOption)
                 .aria_selected(selected)
                 .focusable(false)
-                .h(px(31.))
                 .on_click(cx.listener(move |this, _, w, cx| this.choose_session(id.clone(), w, cx)))
                 .child(crate::settings::terminal_icons::mark(
                     mark,
@@ -263,7 +262,7 @@ impl Shell {
                     div()
                         .flex_none()
                         .text_size(px(12.))
-                        .text_color(p.faint)
+                        .text_color(p.muted)
                         .child(provider.to_owned()),
                 );
             list = list.child(row);
