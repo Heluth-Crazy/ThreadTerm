@@ -6,8 +6,8 @@
 
 use super::*;
 use crate::icon;
-use serde_json::json;
 use threadterm_mac as mac;
+use super::settle::{AUTO_SETTLE_CHOICES, AUTO_SETTLE_KEY, auto_settle_days, auto_settle_patch, quiet_days_label};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CatalogueFold {
@@ -53,15 +53,7 @@ impl Shell {
             (false, true) => "全部项目",
             (false, false) => "All projects",
         };
-        let auto_settle_days = self
-            .store
-            .read(cx)
-            .settings
-            .extra
-            .get("sessions.autoSettleDays")
-            .and_then(serde_json::Value::as_i64)
-            .filter(|days| [0, 3, 7, 14, 30].contains(days))
-            .unwrap_or(7);
+        let current_days = auto_settle_days(self.store.read(cx).settings.extra.get(AUTO_SETTLE_KEY));
 
         let row = move |id: SharedString, label: String, selected: bool| {
             mac::menu_item(id.clone(), label.clone(), p.into(), selected, false)
@@ -219,28 +211,25 @@ impl Shell {
                                 .text_size(px(11.))
                                 .text_color(p.muted)
                                 .child(if zh {
-                                    "自动归档"
+                                    "自动收尾"
                                 } else {
-                                    "Archive automatically"
+                                    "Settle automatically"
                                 }),
                         )
-                        .children([3_i64, 7, 14, 30, 0].into_iter().map(|days| {
-                            let label = if days == 0 {
-                                if zh { "从不".into() } else { "Never".into() }
-                            } else if zh {
-                                format!("{days} 天没动静")
-                            } else {
-                                format!("After {days} quiet days")
-                            };
+                        .children(AUTO_SETTLE_CHOICES.into_iter().map(|days| {
+                            let label = quiet_days_label(days, zh);
+                            let selected = current_days == days;
                             row(
                                 SharedString::from(format!("catalog-auto-settle-{days}")),
                                 label.clone(),
-                                auto_settle_days == days,
+                                false,
                             )
+                            .role(Role::RadioButton)
+                            .aria_toggled(if selected { Toggled::True } else { Toggled::False })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_auto_settle_days(days, cx)
                             }))
-                            .child(icon("clock", 14., p.muted))
+                            .child(div().size(px(14.)).when(selected, |slot| slot.child(icon("check", 14., p.muted))))
                             .child(label)
                         }))
                         .when(!archived_projects.is_empty(), |element| {
@@ -346,15 +335,13 @@ impl Shell {
         cx.notify();
     }
 
-    /// Persists the desktop-compatible preference. The runtime currently stores
-    /// this value, but does not expose a desktop-equivalent background scheduler;
-    /// choosing a value must therefore not promise automatic processing.
     fn set_auto_settle_days(&mut self, days: i64, cx: &mut Context<Self>) {
+        let Some(patch) = auto_settle_patch(days) else { return };
         let store = self.store.clone();
         let revision = store.read(cx).settings.revision;
         let request = store
             .read(cx)
-            .update_settings(json!({"sessions.autoSettleDays": days}), revision);
+            .update_settings(patch, revision);
         self.catalogue_state.scope_open = false;
         cx.spawn(async move |this, cx| {
             let result = request.await;

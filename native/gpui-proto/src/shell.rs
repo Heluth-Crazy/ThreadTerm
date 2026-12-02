@@ -60,7 +60,7 @@ pub mod menus;
 mod overview;
 mod preview_servers;
 mod run;
-mod settle;
+pub(crate) mod settle;
 mod workspace;
 
 pub use command::OpenCommand;
@@ -867,7 +867,7 @@ impl Shell {
             }
         }
         self.check_draft_remedy(cx); // ux-w3
-        self.archive_upkeep(cx);
+        self.settle_upkeep(cx);
         cx.notify();
     }
 
@@ -2210,7 +2210,7 @@ impl Render for Shell {
             })
             .when_some(self.render_config(window, cx), |this, config| this.child(config))
             .when_some(self.render_progress(cx), |el, notice| el.child(notice)) // ux-w1
-            .when_some(self.archive_notice(cx), |el, notice| el.child(notice)) // ux-w1
+            .when_some(self.render_settle_notice(cx), |el, notice| el.child(notice))
             .when_some(issue, |this, issue| this.child(issue))
             .when_some(self.render_workspace_menu(window, cx), |this, menu| {
                 this.child(menu)
