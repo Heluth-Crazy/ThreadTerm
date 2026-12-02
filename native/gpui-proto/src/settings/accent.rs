@@ -1,5 +1,6 @@
 use super::*;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
+use gpui_kit::component::Sizable;
 
 const SWATCH_NAMES: [(&str, &str); 9] = [
     ("蓝色", "Blue"),
@@ -201,14 +202,18 @@ impl Dialog {
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.))
-                            .child(ColorPicker::new(&picker).accessibility_label(tr(
-                                zh,
-                                "自定义强调色选色器",
-                                "Custom accent colour picker",
-                            )))
+                            .child(
+                                ColorPicker::new(&picker)
+                                    .with_size(px(mac::FIELD_HEIGHT))
+                                    .accessibility_label(tr(
+                                        zh,
+                                        "自定义强调色选色器",
+                                        "Custom accent colour picker",
+                                    )),
+                            )
                             .child(
                                 div().w(px(92.)).child(
-                                    Input::new(&field)
+                                    mac::inline_control(Input::new(&field))
                                         .accessibility_id("accent-hex")
                                         .aria_label(tr(
                                             zh,
@@ -279,7 +284,7 @@ impl Dialog {
                                     .child(tr(zh, "链接", "Link")),
                             )
                             .child(
-                                mac::focus_ring(mac::field(t).h(px(26.)).px(px(8.)), t)
+                                mac::focus_ring(mac::field(t), t)
                                     .child(tr(zh, "焦点", "Focus")),
                             ),
                     ),

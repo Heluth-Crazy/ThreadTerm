@@ -142,7 +142,7 @@ impl Dialog {
             .to_owned();
         let window = w.window_handle();
         let mut c=card(p).child(labels(tr(zh,"Windows 本地终端","Windows local terminal"),tr(zh,"选择本地目录后才会创建 Shell 终端。","Create a Shell terminal only after choosing a local directory."),p))
-            .child(row().child(tr(zh,"工作目录","Working directory")).child(div().flex_1().min_w_0().child(Input::new(&field).accessibility_id("tool-cwd"))).child(button("tool-folder",tr(zh,"选择目录","Choose folder"),p).on_click(cx.listener(move|_,_,_,cx|{
+            .child(row().child(tr(zh,"工作目录","Working directory")).child(div().flex_1().min_w_0().child(threadterm_mac::inline_control(Input::new(&field)).accessibility_id("tool-cwd"))).child(button("tool-folder",tr(zh,"选择目录","Choose folder"),p).on_click(cx.listener(move|_,_,_,cx|{
                 let path=cx.prompt_for_paths(PathPromptOptions{files:false,directories:true,multiple:false,prompt:None});
                 cx.spawn(async move|this,cx|{if let Ok(Ok(Some(paths)))=path.await && let Some(path)=paths.first(){
                     let _=window.update(cx,|_,w,cx|{let _=this.update(cx,|s,cx|s.fields["tool-cwd"].update(cx,|v,cx|v.set_value(path.display().to_string(),w,cx)));});

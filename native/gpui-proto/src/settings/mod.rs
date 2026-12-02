@@ -940,6 +940,7 @@ pub struct Dialog {
     _subscriptions: Vec<Subscription>,
     popup: Option<String>,
     popup_index: usize,
+    popup_keyboard: bool,
     popup_position: Option<Bounds<Pixels>>,
     popup_scroll: ScrollHandle,
     popup_focus: FocusHandle,
@@ -1074,6 +1075,7 @@ impl Dialog {
             _subscriptions: subs,
             popup: None,
             popup_index: 0,
+            popup_keyboard: false,
             popup_position: None,
             popup_scroll: ScrollHandle::new(),
             popup_focus: cx.focus_handle(),
@@ -1967,6 +1969,7 @@ impl Render for Dialog {
                             let key = e.keystroke.key.as_str();
                             if key == "escape" {
                                 if let Some(id) = s.popup.take() {
+                                    s.popup_position = None;
                                     if let Some(focus) = s.popup_triggers.get(&id) {
                                         focus.focus(w, cx);
                                     }

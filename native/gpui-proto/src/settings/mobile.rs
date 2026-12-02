@@ -385,7 +385,7 @@ impl Dialog {
                 let input = self.field(&key, string(&device, "name"), w, cx);
                 let id = id.to_owned();
                 let cancel = key.clone();
-                c=c.child(hint(tr(zh, "设备名称", "Device name"), p)).child(row().child(Input::new(&input).accessibility_id("phone-rename-value"))
+                c=c.child(hint(tr(zh, "设备名称", "Device name"), p)).child(row().child(threadterm_mac::inline_control(Input::new(&input)).accessibility_id("phone-rename-value"))
                 .child(button("phone-rename-cancel",tr(zh,"取消","Cancel"),p).on_click(cx.listener(move|s,_,_,cx|{s.fields.remove(&cancel);s.draft["renamePhone"]=Value::Null;cx.notify()})))
                 .child(button("phone-rename-save",tr(zh,"保存","Save"),p).on_click(cx.listener(move|s,_,_,cx|{
                     let name=s.value(&key,cx);if !name.trim().is_empty() && name.trim().encode_utf16().count()<=80{s.run("device.rename",json!({"deviceId":id,"name":name.trim(),"operationId":operation_id()}),"phone-device",|s,_,cx|{s.fields.retain(|k,_|!k.starts_with("phone-name-"));s.draft["renamePhone"]=Value::Null;s.load("device.list",cx)},cx)}
