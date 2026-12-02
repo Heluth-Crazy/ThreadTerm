@@ -8082,6 +8082,12 @@
         },
         "recommended": {
           "type": "boolean"
+        },
+        "modelOptions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ChatSessionOption"
+          }
         }
       },
       "required": [

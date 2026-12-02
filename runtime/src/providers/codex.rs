@@ -2705,6 +2705,15 @@ fn codex_settings_params(
             if let Some(effort) = effort_for_model(ui, value) {
                 params["effort"] = json!(effort);
             }
+            if let Some(state) = ui {
+                if let Some(tier) = state.status.thread_settings["serviceTier"].as_str().filter(|tier| *tier != "default") {
+                    if codex_catalog_model(&state.catalog, value)
+                        .is_some_and(|model| !codex_model_tiers(model).any(|(id, _)| id == tier))
+                    {
+                        params["serviceTier"] = Value::Null;
+                    }
+                }
+            }
             Some(params)
         }
         "thinking" => Some(json!({"threadId":thread_id,"effort":value})),
@@ -2743,6 +2752,16 @@ fn codex_settings_params(
             };
             Some(json!({"threadId":thread_id,"serviceTier":tier}))
         }
+        "speed" => {
+            let tier = if value == "default" {
+                Value::Null
+            } else if codex_service_tiers(ui).iter().any(|tier| tier == value) {
+                json!(value)
+            } else {
+                return None;
+            };
+            Some(json!({"threadId":thread_id,"serviceTier":tier}))
+        }
         "reviewer" if matches!(value, "user" | "auto_review" | "guardian_subagent") => {
             Some(json!({"threadId":thread_id,"approvalsReviewer":value}))
         }
@@ -2752,22 +2771,27 @@ fn codex_settings_params(
 
 /// The model's selectable non-default service tier, when the catalog lists one.
 fn codex_fast_tier(ui: Option<&CodexUiState>) -> Option<String> {
-    let state = ui?;
-    let model = option_value(Some(state), "model")?;
-    let entry = state
-        .catalog
-        .get("data")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(model.as_str()))?;
-    let default = entry.get("defaultServiceTier").and_then(Value::as_str);
-    entry
-        .get("serviceTiers")
-        .and_then(Value::as_array)?
-        .iter()
-        .filter_map(|tier| tier.get("id").and_then(Value::as_str))
-        .find(|id| Some(*id) != default)
-        .map(ToOwned::to_owned)
+    codex_service_tiers(ui).into_iter().next()
+}
+
+fn codex_catalog_model<'a>(catalog: &'a Value, model: &str) -> Option<&'a Value> {
+    catalog["data"].as_array()?.iter().find(|entry| entry["id"] == model)
+}
+
+/// Non-default service tiers in the order supplied by the model catalogue.
+fn codex_model_tiers(model: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    let default = model["defaultServiceTier"].as_str();
+    model["serviceTiers"].as_array().into_iter().flatten().filter_map(move |tier| {
+        let id = tier["id"].as_str().filter(|id| !id.is_empty() && *id != "default")?;
+        (Some(id) != default).then_some((id, tier))
+    })
+}
+
+fn codex_service_tiers(ui: Option<&CodexUiState>) -> Vec<String> {
+    let Some(state) = ui else { return Vec::new() };
+    let Some(model) = option_value(Some(state), "model") else { return Vec::new() };
+    codex_catalog_model(&state.catalog, &model).into_iter()
+        .flat_map(codex_model_tiers).map(|(id, _)| id.to_owned()).collect()
 }
 
 fn option_value(ui: Option<&CodexUiState>, id: &str) -> Option<String> {
@@ -3513,6 +3537,52 @@ fn merge_codex_commands(skills: &[CodexSkill]) -> Vec<Value> {
     commands
 }
 
+fn codex_effort_option(model: &Value, current: &str, draft: bool) -> Option<Value> {
+    let choices = model["supportedReasoningEfforts"].as_array()?.iter().filter_map(|effort| {
+        let value = effort["reasoningEffort"].as_str()?;
+        Some(json!({"value":value,"name":capitalize(value)}))
+    }).collect::<Vec<_>>();
+    let first = choices.first()?["value"].as_str()?;
+    let default = model["defaultReasoningEffort"].as_str()
+        .filter(|default| choices.iter().any(|choice| choice["value"] == *default))
+        .unwrap_or(first);
+    let value = if draft && !choices.iter().any(|choice| choice["value"] == current) {
+        default
+    } else {
+        current
+    };
+    Some(json!({
+        "id":"thinking","name":"Thinking","category":"thinking","value":value,"choices":choices,"recommended":default,
+    }))
+}
+
+fn codex_speed_option(model: &Value, current_tier: Option<&str>) -> Option<Value> {
+    let tiers = codex_model_tiers(model).collect::<Vec<_>>();
+    match tiers.as_slice() {
+        [] => None,
+        [(tier, _)] => Some(json!({
+            "id":"fast","name":"Fast mode","kind":"boolean",
+            "value":if current_tier == Some(*tier) {"true"} else {"false"},
+            "choices":[{"value":"true","name":"On"},{"value":"false","name":"Off"}]
+        })),
+        _ => {
+            let current = current_tier
+                .filter(|current| tiers.iter().any(|(tier, _)| tier == current))
+                .unwrap_or("default");
+            let mut choices = vec![json!({"value":"default","name":"Standard"})];
+            choices.extend(tiers.into_iter().map(|(id, tier)| json!({
+                "value":id,
+                "name":tier["name"].as_str().unwrap_or(id),
+                "description":tier["description"].as_str().unwrap_or_default(),
+            })));
+            Some(json!({
+                "id":"speed","name":"Speed","category":"other","kind":"select",
+                "value":current,"choices":choices
+            }))
+        }
+    }
+}
+
 fn codex_options_from_catalog(catalog: &Value, thread: &Value) -> Vec<Value> {
     let current_model = thread_model(thread);
     let models = catalog
@@ -3527,7 +3597,6 @@ fn codex_options_from_catalog(catalog: &Value, thread: &Value) -> Vec<Value> {
             model.get("hidden").and_then(Value::as_bool) != Some(true) || id == current_model
         })
         .collect();
-    let current_effort = thread_effort(thread);
     let current_mode = thread_mode(thread);
     let model_choices: Vec<Value> = visible
         .iter()
@@ -3538,7 +3607,11 @@ fn codex_options_from_catalog(catalog: &Value, thread: &Value) -> Vec<Value> {
                 .and_then(Value::as_str)
                 .unwrap_or(value);
             Some({
-                let mut choice = json!({"value":value,"name":name});
+                let derived = [
+                    codex_effort_option(model, &thread_effort(thread), true),
+                    codex_speed_option(model, thread["serviceTier"].as_str()),
+                ].into_iter().flatten().collect::<Vec<_>>();
+                let mut choice = json!({"value":value,"name":name,"modelOptions":derived});
                 if model.get("isDefault").and_then(Value::as_bool) == Some(true) {
                     choice["recommended"] = json!(true);
                 }
@@ -3546,31 +3619,12 @@ fn codex_options_from_catalog(catalog: &Value, thread: &Value) -> Vec<Value> {
             })
         })
         .collect();
-    let efforts = visible
-        .iter()
-        .find(|model| model.get("id").and_then(Value::as_str) == Some(current_model.as_str()))
-        .and_then(|model| {
-            model
-                .get("supportedReasoningEfforts")
-                .and_then(Value::as_array)
-        })
-        .map(|efforts| {
-            efforts
-                .iter()
-                .filter_map(|effort| {
-                    let value = effort.get("reasoningEffort").and_then(Value::as_str)?;
-                    Some(json!({"value":value,"name":capitalize(value)}))
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let model = codex_catalog_model(catalog, &current_model);
     let mut options = vec![json!({
         "id":"model","name":"Model","value":current_model,"choices":model_choices
     })];
-    if !efforts.is_empty() {
-        options.push(json!({
-            "id":"thinking","name":"Thinking","value":current_effort,"choices":efforts
-        }));
+    if let Some(effort) = model.and_then(|model| codex_effort_option(model, &thread_effort(thread), false)) {
+        options.push(effort);
     }
     options.push(json!({
         "id":"collaboration","name":"Collaboration","value":current_mode,
@@ -3599,32 +3653,8 @@ fn codex_options_from_catalog(catalog: &Value, thread: &Value) -> Vec<Value> {
         "id":"sandbox","name":"Sandbox","value":sandbox,
         "choices":[{"value":"read-only","name":"Read only"},{"value":"workspace-write","name":"Workspace write"},{"value":"danger-full-access","name":"Full access"}]
     }));
-    // Fast mode is a boolean over the model's non-default service tier. Only
-    // expose it when the catalog actually lists a selectable fast tier, so the
-    // control can never stay permanently disabled.
-    let fast_tier = visible
-        .iter()
-        .find(|model| model.get("id").and_then(Value::as_str) == Some(current_model.as_str()))
-        .and_then(|model| {
-            let default = model.get("defaultServiceTier").and_then(Value::as_str);
-            model
-                .get("serviceTiers")
-                .and_then(Value::as_array)
-                .and_then(|tiers| {
-                    tiers
-                        .iter()
-                        .filter_map(|tier| tier.get("id").and_then(Value::as_str))
-                        .find(|id| Some(*id) != default)
-                        .map(ToOwned::to_owned)
-                })
-        });
-    if let Some(fast_tier) = fast_tier {
-        let fast = thread.get("serviceTier").and_then(Value::as_str) == Some(fast_tier.as_str());
-        options.push(json!({
-            "id":"fast","name":"Fast mode","kind":"boolean",
-            "value":if fast {"true"} else {"false"},
-            "choices":[{"value":"true","name":"On"},{"value":"false","name":"Off"}]
-        }));
+    if let Some(speed) = model.and_then(|model| codex_speed_option(model, thread["serviceTier"].as_str())) {
+        options.push(speed);
     }
     if let Some(reviewer) = thread
         .get("approvalsReviewer")
@@ -7508,6 +7538,7 @@ process.on('exit', () => clearTimeout(timeout));
 
         adopt_codex_settings(&mut ui, &json!({"effort":null}));
         assert_eq!(option_value(Some(&ui), "thinking"), None);
+        assert_eq!(ui.options[0]["choices"][0]["modelOptions"][0]["value"], "medium");
     }
 
     #[test]
@@ -7586,6 +7617,59 @@ process.on('exit', () => clearTimeout(timeout));
             json!({"threadId":"thr","approvalsReviewer":"auto_review"})
         );
         assert!(codex_settings_params("reviewer", "thr", "nonsense", Some(&ui)).is_none());
+    }
+
+    #[test]
+    fn multiple_service_tiers_use_speed_and_refuse_unknown_tiers() {
+        let catalog = json!({"data":[{
+            "id":"gpt-6.2-sol","displayName":"GPT-6.2-Sol","hidden":false,
+            "defaultServiceTier":"standard",
+            "serviceTiers":[
+                {"id":"standard","name":"Standard","description":"Balanced service"},
+                {"id":"priority","name":"Fast","description":"2x speed"},
+                {"id":"ultrafast","name":"Ultrafast","description":"Fastest"}
+            ]
+        }, {
+            "id":"one-tier",
+            "serviceTiers":[{"id":"priority"}]
+        }]});
+        let thread = json!({"model":"gpt-6.2-sol","serviceTier":"ultrafast"});
+        let options = codex_options_from_catalog(
+            &catalog,
+            &thread,
+        );
+        assert!(!options.iter().any(|option| option["id"] == "fast"));
+        let speed = options.iter().find(|option| option["id"] == "speed").unwrap();
+        assert_eq!(speed["kind"], "select");
+        assert_eq!(speed["value"], "ultrafast");
+        assert_eq!(speed["choices"].as_array().unwrap().len(), 3);
+        assert_eq!(speed["choices"][0], json!({"value":"default","name":"Standard"}));
+        assert_eq!(speed["choices"][1]["description"], "2x speed");
+
+        let ui = CodexUiState {
+            catalog,
+            options,
+            status: CodexStatusState { thread_settings: thread, ..Default::default() },
+            ..CodexUiState::default()
+        };
+        assert_eq!(ui.options[0]["choices"][1]["modelOptions"][0]["id"], "fast");
+        assert_eq!(
+            codex_settings_params("model", "thr", "one-tier", Some(&ui)).unwrap(),
+            json!({"threadId":"thr","model":"one-tier","serviceTier":null})
+        );
+        assert_eq!(
+            codex_settings_params("speed", "thr", "default", Some(&ui)).unwrap(),
+            json!({"threadId":"thr","serviceTier":null})
+        );
+        assert_eq!(
+            codex_settings_params("speed", "thr", "priority", Some(&ui)).unwrap(),
+            json!({"threadId":"thr","serviceTier":"priority"})
+        );
+        assert_eq!(
+            codex_settings_params("speed", "thr", "ultrafast", Some(&ui)).unwrap(),
+            json!({"threadId":"thr","serviceTier":"ultrafast"})
+        );
+        assert!(codex_settings_params("speed", "thr", "unknown", Some(&ui)).is_none());
     }
 
     #[test]
@@ -8070,10 +8154,11 @@ process.on('exit', () => clearTimeout(timeout));
             &json!({"data":[{"id":"hidden-current","hidden":true,"supportedReasoningEfforts":[{"reasoningEffort":"high"}]},{"id":"hidden-other","hidden":true}]}),
             &json!({"model":"hidden-current","effort":"high"}),
         );
-        assert_eq!(
-            options[0]["choices"],
-            json!([{"value":"hidden-current","name":"hidden-current"}])
-        );
+        let choices = options[0]["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0]["value"], "hidden-current");
+        assert_eq!(choices[0]["name"], "hidden-current");
+        assert_eq!(choices[0]["modelOptions"][0]["id"], "thinking");
         assert_eq!(options[1]["id"], "thinking");
     }
 

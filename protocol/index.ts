@@ -348,7 +348,7 @@ export interface SubagentInfo {
  review?:CodeReviewSummary;
 }
 export interface SubagentTranscriptRead { items:ChatItem[]; rev:number; truncated:boolean; source:SubagentTranscript; error?:string }
-export interface ChatSessionChoice { value:string; name:string; description?:string; group?:string; recommended?:boolean }
+export interface ChatSessionChoice { value:string; name:string; description?:string; group?:string; recommended?:boolean; modelOptions?:ChatSessionOption[] }
 export interface ChatSessionOption { id:string; name:string; value:string; choices:ChatSessionChoice[]; kind?:'select'|'boolean'; category?:'mode'|'model'|'thinking'|'other'; description?:string; recommended?:string }
 export interface ChatSlashCommand { name:string; description?:string }
 /** A provider skill that can be invoked by text (provider-matrix §E3). */
