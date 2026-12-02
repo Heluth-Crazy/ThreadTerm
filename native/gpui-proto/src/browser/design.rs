@@ -61,6 +61,8 @@ pub struct Annotation {
     pub screenshot: Option<Shot>,
     pub stale: bool,
     pub source_gone: bool,
+    #[serde(default)]
+    pub(super) style_edits: Vec<super::styles::StyleEdit>,
 }
 
 impl Annotation {
@@ -70,7 +72,7 @@ impl Annotation {
         } else {
             &self.target.text
         };
-        if zh {
+        let mut draft = if zh {
             format!(
                 "页面批注 #{}\n地址：{}\n目标：{}\n选择器：{}\n位置：{:.0}×{:.0}，坐标 ({:.0}, {:.0})\n\n{}",
                 self.number,
@@ -96,7 +98,15 @@ impl Annotation {
                 self.target.rect.y,
                 self.comment
             )
+        };
+        if !self.style_edits.is_empty() {
+            draft.push_str(if zh { "\n\nCSS 属性" } else { "\n\nCSS properties" });
+            for edit in &self.style_edits {
+                use std::fmt::Write as _;
+                let _ = write!(draft, "\n{}: {} → {}", edit.property, edit.before_computed, edit.after);
+            }
         }
+        draft
     }
 }
 
@@ -256,6 +266,15 @@ impl AnnotationQueue {
             notes,
         }
     }
+    /// Replace a saved preview only while the same image remains its source.
+    pub(super) fn replace_screenshot(&mut self, id: &str, source_id: &str, shot: Shot) {
+        if let Some(note) = self.notes.get_mut(id)
+            && note.screenshot.as_ref().is_some_and(|image| image.id == source_id)
+        {
+            note.screenshot = Some(shot);
+        }
+    }
+
     pub fn remove(&mut self, id: &str) -> Option<Annotation> {
         let note = self.notes.remove(id)?;
         self.order.retain(|known| known != id);
@@ -353,6 +372,7 @@ mod tests {
             screenshot: None,
             stale: false,
             source_gone: false,
+            style_edits: Vec::new(),
         }
     }
     #[test]

@@ -32,6 +32,7 @@ pub(super) struct PageFence {
     source: String,
     tab: String,
     generation: Cell<u64>,
+    location_revision: Cell<u64>,
     ready: Cell<bool>,
     pub(super) listener: RefCell<Option<PageLifeListener>>,
 }
@@ -42,6 +43,7 @@ impl PageFence {
             source,
             tab,
             generation: Cell::new(0),
+            location_revision: Cell::new(0),
             ready: Cell::new(false),
             listener: RefCell::new(None),
         }
@@ -76,6 +78,16 @@ impl PageFence {
     pub(super) fn invalidate(&self) {
         self.ready.set(false);
         self.generation.set(self.generation.get().wrapping_add(1));
+        self.advance_location();
+    }
+
+    /// Invalidates editor callbacks on location changes without redefining a same-document PageKey.
+    pub(super) fn location_revision(&self) -> u64 {
+        self.location_revision.get()
+    }
+
+    fn advance_location(&self) {
+        self.location_revision.set(self.location_revision().wrapping_add(1));
     }
 
     pub(super) fn emit(&self, event: PageLife) {
@@ -120,6 +132,12 @@ pub(super) enum Message {
     CaptureVisibility,
     #[serde(rename = "design.checkedNodes")]
     CheckedNodes { missing: Vec<String> },
+    #[serde(rename = "design.styles", rename_all = "camelCase")]
+    Styles { node_ref: String, properties: Vec<super::styles::StyleProperty> },
+    #[serde(rename = "design.styleResult")]
+    StyleResult { #[serde(flatten)] result: super::styles::StyleResult },
+    #[serde(rename = "design.reverted", rename_all = "camelCase")]
+    Reverted { txn_id: u64 },
     #[serde(rename = "design.focusChrome")]
     FocusChrome { backwards: bool },
 }
@@ -237,6 +255,7 @@ pub(super) fn connect(
             unsafe {
                 core.Source(&mut uri)?;
             }
+            fence.advance_location();
             fence.emit(PageLife::SameDocumentChanged(key.clone()));
             let _ = tx.unbounded_send(PageEvent::SourceChanged(key, take_pwstr(uri)));
         }
@@ -290,13 +309,25 @@ mod tests {
         let sink = events.clone();
         *fence.listener.borrow_mut() = Some(Rc::new(move |event| sink.borrow_mut().push(event)));
         let first = fence.finish();
+        let first_location = fence.location_revision();
         let second = fence.start();
         assert_ne!(first, second);
+        assert_ne!(first_location, fence.location_revision());
         assert_eq!(fence.ready_key(), None);
         assert_eq!(
             events.borrow().last(),
             Some(&PageLife::NavigationStarting(second))
         );
+    }
+
+    #[test]
+    fn same_document_location_invalidates_editor_work_without_changing_page_identity() {
+        let fence = PageFence::new("session".into(), "tab".into());
+        let key = fence.finish();
+        let location = fence.location_revision();
+        fence.advance_location();
+        assert_ne!(location, fence.location_revision());
+        assert_eq!(fence.ready_key(), Some(key));
     }
 
     #[test]

@@ -4,15 +4,26 @@ use design_bridge::{Message, PickMode};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use serde_json::{Value, json};
 
+#[path = "styles.ui.rs"]
+mod styles_ui;
+#[path = "markup.ui.rs"]
+mod markup_ui;
+
+use markup_ui::MarkupEditor;
+use styles_ui::StylePanel;
+
 pub(super) struct Design {
     pub(super) queue: Rc<RefCell<AnnotationQueue>>,
     pub(super) open: bool,
     input: Entity<TextareaState>,
+    styles: StylePanel,
+    markup: Option<MarkupEditor>,
     annotate: FocusHandle,
     page_entry: FocusHandle,
     pending_focus: FocusHandle,
     close_focus: FocusHandle,
     side_card: Rc<Cell<bool>>,
+    pane_height: Rc<Cell<Pixels>>,
     surface: Option<Surface>,
     page: Option<PageKey>,
     install_request: Option<u64>,
@@ -75,11 +86,14 @@ impl Design {
         Self {
             queue,
             input,
+            styles: StylePanel::new(window, cx),
+            markup: None,
             page_entry,
             annotate: cx.focus_handle(),
             pending_focus: cx.focus_handle(),
             close_focus: cx.focus_handle(),
             side_card: Default::default(),
+            pane_height: Default::default(),
             open: false,
             surface: None,
             page: None,
@@ -271,7 +285,8 @@ impl Browser {
         });
         #[cfg(windows)]
         if let Some(view) = self.page.borrow().as_ref() {
-            let _ = view.evaluate_script(&format!("{}({options})", design_bridge::SCRIPT));
+            let script = design_bridge::SCRIPT.replace("STYLE_INSPECTOR", include_str!("styles.js"));
+            let _ = view.evaluate_script(&format!("{script}({options})"));
         }
     }
 
@@ -342,6 +357,8 @@ impl Browser {
     }
 
     fn stop_design_interaction(&mut self, exit: bool) {
+        self.revert_design_styles();
+        self.design.markup = None;
         self.design.want_pick = false;
         self.design.pick = None;
         let capture = self.design.capture.take();
@@ -385,6 +402,7 @@ impl Browser {
                 screenshot: None,
                 stale: false,
                 source_gone: false,
+                style_edits: Vec::new(),
             },
             false,
         ));
@@ -505,6 +523,12 @@ impl Browser {
                     }
                 }
             }
+            Message::Styles { node_ref, properties } => {
+                self.apply_style_properties(&key, request, &node_ref, properties, cx);
+            }
+            Message::StyleResult { result } => {
+                self.accept_style_result(&key, request, result, cx);
+            }
             Message::FocusChrome { backwards } if current_pin_request => {
                 self.take_keyboard();
                 if backwards {
@@ -605,7 +629,9 @@ impl Browser {
         if !self.design.open {
             return false;
         }
-        if matches!(self.design.surface, Some(Surface::Choose { .. })) {
+        if self.design.markup.is_some() {
+            self.cancel_design_markup(window, cx);
+        } else if matches!(self.design.surface, Some(Surface::Choose { .. })) {
             self.show_pending(window, cx);
         } else if self.design.surface.is_some() {
             self.close_design_surface(true, window, cx);
@@ -629,13 +655,20 @@ impl Browser {
             return;
         }
         let comment = self.design.input.read(cx).value().trim().to_owned();
-        if comment.is_empty() || self.design.capture.is_some() {
+        if comment.is_empty() || self.design.capture.is_some() || self.design.styles.is_pending() {
             return;
         }
         if let Some(mut note) = self.design.edit().cloned()
             && !note.source_gone
         {
             note.comment = comment;
+            for edit in self.design.styles.edits() {
+                if let Some(previous) = note.style_edits.iter_mut().find(|style| style.property == edit.property) {
+                    *previous = edit.clone();
+                } else {
+                    note.style_edits.push(edit.clone());
+                }
+            }
             self.design.queue.borrow_mut().save(note);
             self.close_design_surface(true, window, cx);
             self.sync_pins();
@@ -898,7 +931,10 @@ impl Browser {
         .on_click(cx.listener(|browser, _, window, cx| {
             browser.design_escape(window, cx);
         }));
-        let (id, title, content) = match self.design.surface.as_ref()? {
+        let (id, title, content) = if let Some(markup) = self.render_design_markup(cx) {
+            ("design-markup-card", tr(zh, "标绘截图", "Mark up screenshot").to_owned(), markup)
+        } else {
+            match self.design.surface.as_ref()? {
             Surface::Edit(note, failed) => (
                 "design-card",
                 if zh {
@@ -918,6 +954,7 @@ impl Browser {
                 tr(zh, "选择截图", "Choose screenshots").to_owned(),
                 self.render_image_choice(offered, selected, close, cx),
             ),
+            }
         };
         Some(
             mac::group(tokens)
@@ -983,6 +1020,7 @@ impl Browser {
         let note_id = note.id.clone();
         let comment = note.comment.clone();
         let editable = !note.source_gone;
+        let css_open = self.design.styles.is_open();
         div()
             .flex()
             .flex_col()
@@ -1016,14 +1054,20 @@ impl Browser {
                     "Source session is unavailable",
                 )))
             })
-            .child(
-                div()
+            .when(!css_open, |el| {
+                el.child(div()
                     .text_size(px(11.))
                     .text_color(self.p.muted)
-                    .child(screenshot),
-            )
+                    .child(screenshot))
+            })
             .when(editable, |el| {
-                el.child(
+                el.child(self.render_design_styles(note, cx))
+                    .when(!css_open, |el| el.child(mac::button("design-markup", tr(zh, "标绘截图", "Mark up screenshot"), tokens, mac::ButtonKind::Default)
+                        .disabled(note.screenshot.is_none())
+                        .when(note.screenshot.is_none(), |button| button.aria_description(
+                            tr(zh, "请先获取截图", "Capture a screenshot first")))
+                        .on_click(cx.listener(|browser, _, window, cx| browser.open_design_markup(window, cx)))))
+                    .child(
                     Textarea::new(&self.design.input)
                         .accessibility_id("design-comment")
                         .aria_label(tr(zh, "说明", "Comment")),
@@ -1062,6 +1106,7 @@ impl Browser {
                                 tokens,
                                 mac::ButtonKind::Primary,
                             )
+                            .disabled(self.design.styles.is_pending())
                             .on_click(cx.listener(
                                 |browser, _, window, cx| browser.save_design_note(window, cx),
                             )),
@@ -1293,6 +1338,7 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let side_card = self.design.side_card.clone();
+        let pane_height = self.design.pane_height.clone();
         let side = side_card.get();
         let browser = cx.entity().downgrade();
         let page = div()
@@ -1317,8 +1363,10 @@ impl Browser {
             .min_w_0()
             .flex()
             .when(!side, |row| row.flex_col());
+        let css_open = self.design.styles.is_open();
         let layout = if let Some(card) = card {
             let card = div()
+                .id("design-reserved-card")
                 .flex_none()
                 .min_h_0()
                 .p(px(6.))
@@ -1328,6 +1376,9 @@ impl Browser {
                 })
                 .when(!side, |region| {
                     region.w_full().border_b_1().border_color(self.p.border)
+                })
+                .when(css_open && !side, |region| {
+                    region.max_h(relative(0.76)).overflow_y_scroll()
                 });
             if side {
                 layout.child(page).child(card)
@@ -1341,7 +1392,8 @@ impl Browser {
         let observe = canvas(
             move |bounds, window, cx| {
                 let use_side = bounds.size.width >= px(640.);
-                if side_card.replace(use_side) != use_side {
+                let height_changed = pane_height.replace(bounds.size.height) != bounds.size.height;
+                if side_card.replace(use_side) != use_side || (css_open && height_changed) {
                     let browser = browser.clone();
                     window.defer(cx, move |_, cx| {
                         let _ = browser.update(cx, |_, cx| cx.notify());

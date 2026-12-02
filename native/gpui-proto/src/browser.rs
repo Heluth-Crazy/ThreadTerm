@@ -29,6 +29,8 @@ use crate::palette::Palette;
 mod capture;
 pub(crate) mod design;
 mod design_bridge;
+mod markup;
+mod styles;
 #[path = "browser/design.ui.rs"]
 mod design_ui;
 
@@ -440,6 +442,7 @@ impl Browser {
     }
 
     pub fn navigate(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.revert_design_styles();
         self.error = None;
         self.error_details = false;
         self.url = Some(url.clone());
@@ -722,6 +725,9 @@ impl Browser {
     }
 
     fn go(&mut self, step: Step, cx: &mut Context<Self>) {
+        if !matches!(step, Step::Stop) {
+            self.revert_design_styles();
+        }
         if matches!(step, Step::Stop) {
             self.loading = false;
         }
@@ -1551,7 +1557,7 @@ fn make_page(
             wry::NewWindowResponse::Deny
         })
         .with_ipc_handler(move |request| {
-            if request.body().len() > 32_768 {
+            if request.body().len() > 65_536 {
                 return;
             }
             if let Ok(envelope) = serde_json::from_str::<Envelope>(request.body()) {

@@ -48,6 +48,7 @@
     }
     return refs.get(element);
   };
+  const handleStyle = STYLE_INSPECTOR({node, send});
   const selector = element => {
     const parts = [];
     for (let el = element; el && parts.length < 5; el = el.parentElement) {
@@ -233,6 +234,11 @@
         if (hidden) requestAnimationFrame(() => requestAnimationFrame(() => {
           if (hidden) send('design.captureVisibility', id);
         }));
+        break;
+      case 'design.inspect':
+      case 'design.previewStyle':
+      case 'design.revertStyles':
+        handleStyle(command);
         break;
       case 'design.destroy':
         cleanup();
