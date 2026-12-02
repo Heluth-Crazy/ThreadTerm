@@ -304,6 +304,10 @@ pub fn field(t: Tokens) -> Div {
         .focus_visible(move |s| focus_ring(s, t))
 }
 
+pub fn inline_control<E: Styled>(element: E) -> E {
+    element.h(px(FIELD_HEIGHT))
+}
+
 /// The browser address field follows the 32 px pill used in browser-chrome.css.
 pub fn omnibox(t: Tokens) -> Div {
     field(t).h(px(32.)).rounded_full()
@@ -343,9 +347,40 @@ pub fn menu_item(
     active: bool,
     disabled: bool,
 ) -> Button {
+    menu_row(id, label, t)
+        .disabled(disabled)
+        .when(!disabled, |e| e.cursor_pointer())
+        .when(active && !disabled, |e| {
+            e.bg(t.accent).text_color(white()).aria_active_descendant()
+        })
+        .hover(move |s| s.bg(t.accent).text_color(white()))
+        .active(move |s| s.bg(t.accent).text_color(white()))
+        .styles(|s| s.disabled(|s| s.opacity(0.45)))
+}
+
+pub fn menu_choice(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    t: Tokens,
+    selected: bool,
+    keyboard_active: bool,
+) -> Button {
+    let label = label.into();
+    menu_row(id, label.clone(), t)
+        .aria_selected(selected)
+        .cursor_pointer()
+        .when(keyboard_active, |e| {
+            e.bg(t.accent).text_color(white()).aria_active_descendant()
+        })
+        .when(!keyboard_active, |e| e.hover(move |s| s.bg(t.selected)))
+        .active(move |s| s.bg(t.selected).text_color(t.text))
+        .child(check(selected))
+        .child(div().min_w_0().truncate().child(label))
+}
+
+fn menu_row(id: impl Into<ElementId>, label: impl Into<SharedString>, t: Tokens) -> Button {
     named_button(id, label)
         .role(Role::MenuItem)
-        .disabled(disabled)
         .group("mac-menu-row")
         .flex_none()
         .h(px(MENU_ITEM_HEIGHT))
@@ -359,14 +394,7 @@ pub fn menu_item(
         .text_size(px(13.))
         .line_height(px(18.))
         .text_color(t.text)
-        .when(!disabled, |e| e.cursor_pointer())
-        .when(active && !disabled, |e| {
-            e.bg(t.accent).text_color(white()).aria_active_descendant()
-        })
-        .hover(move |s| s.bg(t.accent).text_color(white()))
-        .active(move |s| s.bg(t.accent).text_color(white()))
         .focus_visible(move |s| s.bg(t.accent).text_color(white()))
-        .styles(|s| s.disabled(|s| s.opacity(0.45)))
 }
 
 pub fn menu_header(text: impl Into<SharedString>, t: Tokens) -> Div {
