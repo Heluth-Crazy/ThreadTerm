@@ -401,7 +401,7 @@ impl Workbench {
             .child(
                 self.icon(
                     "collapse-all",
-                    Glyph::ChevronsUpDown,
+                    Glyph::Minus,
                     self.t("Collapse all", "全部折叠"),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.collapse_all_dirs(cx))),
@@ -590,11 +590,6 @@ impl Workbench {
                             } else {
                                 Glyph::Folder
                             };
-                            let chevron = if this.tree.expanded.contains(&path) {
-                                Glyph::ChevronDown
-                            } else {
-                                Glyph::ChevronRight
-                            };
                             let owner = entity.clone();
                             let key_owner = owner.clone();
                             let double_click_owner = owner.clone();
@@ -639,11 +634,6 @@ impl Workbench {
                                     row.bg(this.theme.selected)
                                 })
                                 .pl(px(8. + *depth as f32 * 14.))
-                                .child(
-                                    div()
-                                        .w(px(12.))
-                                        .when(dir, |cell| cell.child(glyph(chevron))),
-                                )
                                 .child(if dir {
                                     glyph(icon).relative().top(px(2.5)).into_any_element()
                                 } else {
@@ -860,9 +850,9 @@ impl Workbench {
 
     fn explorer_toggle(&self, cx: &mut Context<Self>) -> gpui_kit::base::Button {
         let (label, icon) = if self.panel_explorer_collapsed {
-            (self.t("Show file explorer", "显示文件资源管理器"), Glyph::ChevronRight)
+            (self.t("Show file explorer", "显示文件资源管理器"), Glyph::PanelLeftOpen)
         } else {
-            (self.t("Hide file explorer", "隐藏文件资源管理器"), Glyph::ChevronLeft)
+            (self.t("Hide file explorer", "隐藏文件资源管理器"), Glyph::PanelLeftClose)
         };
         mac::icon_button("panel-files-collapse", label, (&self.theme).into(), glyph(icon))
             .accessibility_id("panel-files-collapse")
@@ -1023,7 +1013,7 @@ impl Workbench {
         } else {
             toolbar = toolbar.children(secondary.into_iter().flatten().map(|action| {
                 self.icon(action.id, action.icon, action.label)
-                    .h(px(26.))
+                    .h(px(mac::BUTTON_HEIGHT)).w(px(mac::BUTTON_HEIGHT))
                     .selected(action.selected)
                     .when(action.id == "comment-file", |button| button.tooltip(self.t(
                         "Comment on the selection, or on the whole file if nothing is selected",
@@ -1043,7 +1033,7 @@ impl Workbench {
                     "Send to the active conversation (Ctrl+L sends selected lines)",
                     "发送到当前会话（Ctrl+L 发送选中行）",
                 ))
-                .h(px(26.))
+                .h(px(mac::BUTTON_HEIGHT)).w(px(mac::BUTTON_HEIGHT))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.begin_file_context(cx);
                 })),

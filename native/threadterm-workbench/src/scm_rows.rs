@@ -202,11 +202,6 @@ impl Workbench {
                 .aria_expanded(!closed)
                 .text_size(px(11.))
                 .text_color(self.theme.muted)
-                .child(glyph(if closed {
-                    Glyph::ChevronRight
-                } else {
-                    Glyph::ChevronDown
-                }))
                 .child(div().truncate().child(label))
                 .child(
                     div()

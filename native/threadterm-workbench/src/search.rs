@@ -1,7 +1,6 @@
 use super::*;
-use crate::ui::{column, glyph, line, toggle};
+use crate::ui::{column, line, toggle};
 use gpui_kit::{
-    assets::IconName as Glyph,
     component::{Sizable, input::Input},
     prelude::FluentBuilder,
 };
@@ -373,12 +372,11 @@ impl Workbench {
                     })),
             );
         }
-        let frame = |state: &Entity<InputState>, label: &'static str, height: f32| {
+        let frame = |state: &Entity<InputState>, label: &'static str| {
             let focused =
                 state.focus_handle(cx).is_focused(window) && window.last_input_was_keyboard();
             mac::field(tokens)
                 .w_full()
-                .h(px(height))
                 .flex_none()
                 .pl(px(10.))
                 .pr(px(4.))
@@ -399,7 +397,6 @@ impl Workbench {
         let field = frame(
             &self.query,
             self.t("Search current worktree", "搜索当前工作树的文件内容"),
-            32.,
         )
         .child(toggles);
         let mut controls = column()
@@ -410,20 +407,14 @@ impl Workbench {
             .gap(px(6.))
             .child(field)
             .child(
-                line().h(px(24.)).flex_none().child(
+                line().h(px(mac::BUTTON_HEIGHT)).flex_none().child(
                     mac::button(
                         "filters",
                         self.t("Files to include / exclude", "包含 / 排除的文件"),
                         tokens,
                         mac::ButtonKind::Ghost,
                     )
-                    .h(px(24.))
                     .px(px(4.))
-                    .child(glyph(if self.filters {
-                        Glyph::ChevronDown
-                    } else {
-                        Glyph::ChevronRight
-                    }))
                     .aria_expanded(self.filters)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.filters = !this.filters;
@@ -436,7 +427,7 @@ impl Workbench {
                 (&self.include, self.t("Files to include", "包含的文件")),
                 (&self.exclude, self.t("Files to exclude", "排除的文件")),
             ] {
-                controls = controls.child(frame(input, label, 30.));
+                controls = controls.child(frame(input, label));
             }
         }
         let mut content = column()
@@ -567,11 +558,6 @@ impl Workbench {
                 .gap(px(9.))
                 .pl(px(2.))
                 .pr(px(6.))
-                .child(glyph(if closed {
-                    Glyph::ChevronRight
-                } else {
-                    Glyph::ChevronDown
-                }))
                 .child(crate::icons::optical::file_row_icon(
                     &path,
                     name,

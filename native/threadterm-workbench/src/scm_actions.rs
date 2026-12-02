@@ -139,8 +139,8 @@ impl Workbench {
             self.t("Commit actions", "提交操作"),
         )
         .primary()
-        .w(px(24.))
-        .h(px(24.))
+        .w(px(22.))
+        .h(px(22.))
         .bg(self.theme.accent)
         .text_color(rgb(0xffffff))
         .disabled(self.busy)

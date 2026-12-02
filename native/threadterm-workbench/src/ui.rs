@@ -130,26 +130,26 @@ impl Workbench {
                     .child(
                         self.icon(
                             "first",
-                            Glyph::ChevronsLeft,
+                            Glyph::ArrowLeftToLine,
                             self.t("Start of file", "文件开头"),
                         )
                         .disabled(page.start == 0)
                         .on_click(cx.listener(|this, _, _, cx| this.read_page(0, cx))),
                     )
                     .child(
-                        self.icon("prev", Glyph::ChevronLeft, self.t("Previous", "上一页"))
+                        self.icon("prev", Glyph::ArrowLeft, self.t("Previous", "上一页"))
                             .disabled(page.start == 0)
                             .on_click(cx.listener(move |this, _, _, cx| this.read_page(prev, cx))),
                     )
                     .child(
-                        self.icon("next", Glyph::ChevronRight, self.t("Next", "下一页"))
+                        self.icon("next", Glyph::ArrowRight, self.t("Next", "下一页"))
                             .disabled(page.end >= page.size)
                             .on_click(cx.listener(move |this, _, _, cx| this.read_page(next, cx))),
                     )
                     .child(
                         self.icon(
                             "last",
-                            Glyph::ChevronsRight,
+                            Glyph::ArrowRightToLine,
                             self.t("End of file", "文件末尾"),
                         )
                         .disabled(page.end >= page.size)

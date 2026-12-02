@@ -18,7 +18,6 @@ use gpui_kit::{
         Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
         input::{InputEvent, Textarea, TextareaState},
-        menu::{DropdownMenu, PopupMenuItem},
     },
     *,
 };
@@ -56,6 +55,7 @@ pub struct Verification {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewEvent {
     OpenDiff { path: String, scope: String },
+    IndexChanged { path: String, staged: bool, open_diff: bool },
     Rerun { entry_id: String },
     ShowHistory,
     Sync,
@@ -95,6 +95,51 @@ struct BranchSummary {
     added: usize,
     removed: usize,
     binary: bool,
+}
+
+struct StageMove {
+    previous: Change,
+    staged: bool,
+    open_diff: bool,
+}
+
+impl StageMove {
+    fn project(&self, change: &mut Change) {
+        if self.staged {
+            change.index_status = match (change.index_status.as_str(), change.worktree_status.as_str()) {
+                ("A", "D") => " ".into(),
+                ("A", _) => "A".into(),
+                _ if change.untracked => "A".into(),
+                (_, working) => working.into(),
+            };
+            change.worktree_status = " ".into();
+            change.untracked = false;
+        } else {
+            if change.index_status == "A" && change.worktree_status == "D" {
+                change.worktree_status = " ".into();
+            } else if change.worktree_status == " " {
+                change.worktree_status = change.index_status.clone();
+            }
+            change.untracked = change.index_status == "A" && change.worktree_status != " ";
+            change.index_status = " ".into();
+        }
+    }
+
+    fn scope(staged: bool) -> &'static str {
+        if staged { "staged" } else { "unstaged" }
+    }
+}
+
+fn working_diff_scope(change: &Change, preferred: &str) -> Option<&'static str> {
+    let groups = change.groups();
+    let staged = groups.contains(&Group::Staged);
+    let working = groups.iter().any(|group| *group != Group::Staged);
+    match (staged, working) {
+        (true, true) => Some(StageMove::scope(preferred == "staged")),
+        (true, false) => Some("staged"),
+        (false, true) => Some("unstaged"),
+        (false, false) => None,
+    }
 }
 
 /// A live GPUI entity. It owns all Git reads and mutations for the sidebar;
@@ -137,6 +182,7 @@ pub struct ReviewView {
     row_scroll: ScrollHandle,
     focus: FocusHandle,
     busy: bool,
+    stage_move: Option<StageMove>,
     sequence: u64,
     tickets: HashMap<String, u64>,
     error: Option<GitError>,
@@ -144,6 +190,9 @@ pub struct ReviewView {
     checkpoint_error: Option<GitError>,
     show_checkpoint_details: bool,
     review_menu_open: bool,
+    review_menu_anchor: mac::MenuTrigger,
+    review_menu_opener: FocusHandle,
+    review_menu_items: [FocusHandle; 2],
     _subscriptions: Vec<Subscription>,
 }
 
@@ -212,6 +261,7 @@ impl ReviewView {
             row_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             busy: false,
+            stage_move: None,
             sequence: 0,
             tickets: HashMap::new(),
             error: None,
@@ -219,6 +269,9 @@ impl ReviewView {
             checkpoint_error: None,
             show_checkpoint_details: false,
             review_menu_open: false,
+            review_menu_anchor: mac::MenuTrigger::default(),
+            review_menu_opener: cx.focus_handle(),
+            review_menu_items: [cx.focus_handle(), cx.focus_handle()],
             _subscriptions: subscriptions,
         };
         view.refresh(cx);
@@ -502,6 +555,13 @@ impl ReviewView {
                 match result {
                     Ok(value) => apply(this, value, cx),
                     Err(error) => {
+                        if let Some(stage_move) = this.stage_move.take()
+                            && let Some(change) = this.status.as_mut().and_then(|status| {
+                                status.changes.iter_mut().find(|change| change.path == stage_move.previous.path)
+                            })
+                        {
+                            *change = stage_move.previous;
+                        }
                         let detail = error.to_string();
                         if let Some(summary) = crate::git::stale_commit_notice(&detail, this.lang) {
                             this.refresh(cx);
@@ -564,7 +624,17 @@ impl ReviewView {
             "status",
             "git.status",
             self.params(json!({})),
-            |this, status: Status, cx| {
+            |this, mut status: Status, cx| {
+                if let Some(stage_move) = &this.stage_move
+                    && let Some(change) = status.changes.iter_mut().find(|change| change.path == stage_move.previous.path)
+                    && change.groups().iter().any(|group| match group {
+                        Group::Staged => !stage_move.staged,
+                        Group::Changes | Group::Untracked => stage_move.staged,
+                        Group::Conflicts => false,
+                    })
+                {
+                    stage_move.project(change);
+                }
                 let paths = status
                     .changes
                     .iter()
@@ -847,14 +917,41 @@ impl ReviewView {
             })
         };
         if let Some((path, scope)) = selected {
+            self.open_diff(path, scope, cx);
+        }
+    }
+
+    fn open_diff(&mut self, path: String, scope: String, cx: &mut Context<Self>) {
+        if let Some(stage_move) = self.stage_move.as_mut().filter(|stage_move| {
+            stage_move.previous.path == path && matches!(scope.as_str(), "staged" | "unstaged")
+        }) {
+            stage_move.open_diff = true;
+            return;
+        }
+        if matches!(scope.as_str(), "staged" | "unstaged") {
+            let Some(current) = self.status.as_ref()
+                .and_then(|status| status.changes.iter().find(|change| change.path == path))
+                .and_then(|change| working_diff_scope(change, &scope)) else { return; };
+            cx.emit(ReviewEvent::OpenDiff { path, scope: current.into() });
+        } else {
             cx.emit(ReviewEvent::OpenDiff { path, scope });
         }
     }
 
     fn stage(&mut self, path: String, currently_staged: bool, cx: &mut Context<Self>) {
-        if self.selected_scope != ReviewScope::WorkingTree || !self.status_fresh {
+        if self.busy || self.selected_scope != ReviewScope::WorkingTree || !self.status_fresh {
             return;
         }
+        let Some((index, change)) = self.status.as_mut().and_then(|status| {
+            status.changes.iter_mut().enumerate().find(|(_, change)| change.path == path)
+        }) else { return; };
+        let stage_move = StageMove { previous: change.clone(), staged: !currently_staged, open_diff: false };
+        stage_move.project(change);
+        self.active_row = index;
+        if let Some(group) = change.groups().first() {
+            self.active_group = *group;
+        }
+        self.stage_move = Some(stage_move);
         let method = if currently_staged {
             "git.unstage"
         } else {
@@ -866,7 +963,16 @@ impl ReviewView {
                 "paths": [path],
                 "operationId": uuid::Uuid::new_v4().to_string()
             })),
-            |this, _, cx| this.refresh(cx),
+            |this, _, cx| {
+                if let Some(stage_move) = this.stage_move.take() {
+                    cx.emit(ReviewEvent::IndexChanged {
+                        path: stage_move.previous.path,
+                        staged: stage_move.staged,
+                        open_diff: stage_move.open_diff,
+                    });
+                }
+                this.refresh(cx);
+            },
             cx,
         );
     }
@@ -1108,6 +1214,7 @@ impl ReviewView {
         )
         .accessibility_id(id)
         .accessibility_label(action)
+        .size(px(22.))
         .disabled(self.busy || !self.status_fresh || !enabled)
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
@@ -1137,7 +1244,7 @@ impl ReviewView {
         } else {
             Toggled::False
         })
-        .w(px(26.))
+        .size(px(22.))
         .px_0()
         .on_click(cx.listener(move |this, _, _, cx| {
             if !this.selected_staged.remove(&path) {
@@ -1337,14 +1444,7 @@ impl ReviewView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_row = index;
                         this.active_group = group;
-                        cx.emit(ReviewEvent::OpenDiff {
-                            path: open_path.clone(),
-                            scope: if group == Group::Staged {
-                                "staged".into()
-                            } else {
-                                "unstaged".into()
-                            },
-                        });
+                        this.open_diff(open_path.clone(), StageMove::scope(staged).into(), cx);
                     }));
                 section = section.child(row);
             }
@@ -1359,6 +1459,42 @@ impl ReviewView {
             .text_size(px(12.))
             .text_color(self.theme.muted)
             .child(text.into())
+    }
+
+    fn close_review_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.review_menu_open = false;
+        window.focus(&self.review_menu_opener, cx);
+        cx.notify();
+    }
+
+    fn review_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let bounds = self.review_menu_anchor.bounds().filter(|_| self.review_menu_open)?;
+        let tokens: mac::Tokens = (&self.theme).into();
+        let mut menu = mac::menu(tokens)
+            .id("review-menu")
+            .accessibility_id("review-menu")
+            .role(Role::Menu)
+            .w(px(150.))
+            .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                if !bounds.contains(&event.position) {
+                    this.close_review_menu(window, cx);
+                }
+            }));
+        for (index, (id, label, event)) in [
+            ("review-menu-history", self.t("History", "历史"), ReviewEvent::ShowHistory),
+            ("review-menu-sync", self.t("Sync", "同步"), ReviewEvent::Sync),
+        ].into_iter().enumerate() {
+            menu = menu.child(mac::menu_item(id, label, tokens, false, false)
+                .accessibility_id(id)
+                .hover(move |row| row.bg(tokens.selected).text_color(tokens.text))
+                .track_focus(&self.review_menu_items[index])
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.close_review_menu(window, cx);
+                    cx.emit(event.clone());
+                })));
+        }
+        Some(deferred(mac::menu_below(bounds, mac::MenuAlignment::Trailing).child(menu)).into_any_element())
     }
 }
 
@@ -1392,10 +1528,7 @@ impl Render for ReviewView {
             .font_family(self.theme.ui_font.clone())
             .text_size(px(13.));
 
-        let owner = cx.weak_entity();
-        let history_label = self.t("History", "历史");
-        let sync_label = self.t("Sync", "同步");
-        let review_menu_state = owner.clone();
+        let tokens: mac::Tokens = (&self.theme).into();
         let branch = self
             .status
             .as_ref()
@@ -1434,38 +1567,27 @@ impl Render for ReviewView {
                     |header| header.child(div().flex_1()),
                 )
                 .child(
-                    mac::menu_trigger(
-                        Button::new("review-more")
-                        .accessibility_id("review-more")
-                        .accessibility_label(self.t("More Git actions", "更多 Git 操作"))
-                        .ghost()
-                        .small()
-                        .child(Icon::new(IconName::Ellipsis).with_size(px(15.)))
-                        .tooltip(self.t("More Git actions", "更多 Git 操作")),
-                        self.review_menu_open,
+                    self.review_menu_anchor.track(mac::menu_trigger(mac::icon_button(
+                        "review-more", self.t("More Git actions", "更多 Git 操作"), tokens,
+                        Icon::new(IconName::Ellipsis).with_size(px(15.)),
                     )
-                        .dropdown_menu(move |menu, _, _| {
-                            let history = owner.clone();
-                            let sync = owner.clone();
-                            menu.item(PopupMenuItem::new(history_label).on_click(
-                                move |_, _, cx| {
-                                    let _ = history
-                                        .update(cx, |_, cx| cx.emit(ReviewEvent::ShowHistory));
-                                },
-                            ))
-                            .item(
-                                PopupMenuItem::new(sync_label).on_click(move |_, _, cx| {
-                                    let _ = sync.update(cx, |_, cx| cx.emit(ReviewEvent::Sync));
-                                }),
-                            )
-                        })
-                        .on_open_change(move |open, _, cx| {
-                            let open = *open;
-                            let _ = review_menu_state.update(cx, |this, cx| {
-                                this.review_menu_open = open;
-                                cx.notify();
-                            });
-                        }),
+                    .relative()
+                    .accessibility_id("review-more")
+                    .aria_expanded(self.review_menu_open)
+                    .track_focus(&self.review_menu_opener)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.review_menu_open {
+                            this.close_review_menu(window, cx);
+                        } else {
+                            this.review_menu_open = true;
+                            if window.last_input_was_keyboard() {
+                                window.focus(&this.review_menu_items[0], cx);
+                            } else {
+                                window.focus(&this.review_menu_opener, cx);
+                            }
+                            cx.notify();
+                        }
+                    })), self.review_menu_open)),
                 ),
         );
 
@@ -1851,9 +1973,22 @@ impl Render for ReviewView {
                 }
             }
         }
-        body.track_scroll(&self.row_scroll)
+        let menu = self.review_menu(cx);
+        body.children(menu).track_scroll(&self.row_scroll)
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.review_menu_open {
+                    match event.keystroke.key.as_str() {
+                        "escape" => this.close_review_menu(window, cx),
+                        "up" | "down" => {
+                            let first = this.review_menu_items[0].is_focused(window);
+                            window.focus(&this.review_menu_items[usize::from(first)], cx);
+                        }
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if !this.focus.is_focused(window) {
                     return;
                 }
@@ -2089,6 +2224,22 @@ pub(crate) fn checkpoint_git_error(review: &Review) -> Option<GitError> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn stage_then_unstage_routes_a_stale_row_to_the_post_operation_diff() {
+        let mut change: super::Change = serde_json::from_value(serde_json::json!({
+            "path": "src/demo.txt", "indexStatus": " ", "worktreeStatus": "M", "untracked": false
+        })).unwrap();
+        super::StageMove { previous: change.clone(), staged: true, open_diff: false }.project(&mut change);
+        assert_eq!(change.groups(), [super::Group::Staged]);
+        assert_eq!(super::working_diff_scope(&change, "unstaged"), Some("staged"));
+        change.worktree_status = "M".into();
+        assert_eq!(super::working_diff_scope(&change, "staged"), Some("staged"));
+        assert_eq!(super::working_diff_scope(&change, "unstaged"), Some("unstaged"));
+        super::StageMove { previous: change.clone(), staged: false, open_diff: true }.project(&mut change);
+        assert_eq!(change.groups(), [super::Group::Changes]);
+        assert_eq!(super::working_diff_scope(&change, "staged"), Some("unstaged"));
+    }
     use super::{
         CheckpointRange, ReviewScope, active_turn_range, checkpoint_end, checkpoint_git_error,
         checkpoint_ranges, checkpoint_scope_unavailable, commit_action_available, commit_request,
