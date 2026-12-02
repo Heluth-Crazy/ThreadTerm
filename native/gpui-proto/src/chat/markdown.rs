@@ -244,13 +244,17 @@ fn configure(markdown: MarkdownView, typography: &mac::Typography) -> TextView {
         })
         .code_block_actions(move |block, _, _| {
             let code = block.code().clone();
-            div().flex().justify_end().items_center().gap(px(6.)).child(
+            let language = block.lang().unwrap_or_else(|| if zh { "纯文本" } else { "Plain text" }.into());
+            div().w_full().min_w_0().flex().justify_between().items_center().gap(px(6.))
+                .child(div().min_w_0().truncate().text_size(px(12.)).text_color(p.muted).child(language))
+                .child(
                 mac::button(
                     "copy-code",
                     if zh { "复制" } else { "Copy" },
                     tokens,
                     mac::ButtonKind::Ghost,
                 )
+                .accessibility_id("copy-code")
                 .opacity(0.)
                 .group_hover("chat-code", |s| s.opacity(1.))
                 .focus_visible(move |s| mac::focus_ring(s, tokens).opacity(1.))
@@ -420,7 +424,6 @@ pub(super) fn summary_fold(
     .py(px(3.))
     .justify_start()
     .aria_expanded(expanded)
-    .child(if expanded { "▾" } else { "▸" })
     .child(secondary_text(div().min_w_0().whitespace_normal(), typography).child(label))
 }
 
@@ -461,12 +464,7 @@ fn render_fold(
     let focus = window.use_keyed_state(("markdown-fold-focus", key), cx, |_, cx| cx.focus_handle());
     let focus = focus.read(cx).clone();
     let t = p.into();
-    let button = match fold {
-        Fold::Details { summary, .. } if !summary.is_empty() => {
-            summary_fold("toggle".into(), label.into(), expanded, t, &mac::Typography::current(cx))
-        }
-        _ => mac::markdown_fold("toggle", label.into(), expanded, t),
-    };
+    let button = summary_fold("toggle".into(), label.into(), expanded, t, &mac::Typography::current(cx));
     mac::group(t)
         .id(("markdown-disclosure", key))
         .flex()

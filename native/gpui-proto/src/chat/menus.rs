@@ -666,8 +666,7 @@ impl ChatView {
                                 cx.notify();
                             }))
                             .child(mac::menu_ink(icon("sparkles", 14., p.muted), p.muted, false))
-                            .child(div().flex_1().child(if zh { "快捷消息" } else { "Quick messages" }))
-                            .child(mac::menu_ink(icon("chevron-right", 12., p.faint), p.faint, false)),
+                            .child(div().flex_1().child(if zh { "快捷消息" } else { "Quick messages" })),
                     )
                     .child(
                         action_row("slash-commands", if zh { "斜杠命令" } else { "Slash commands" })

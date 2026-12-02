@@ -461,7 +461,7 @@ pub(crate) fn trigger<H: Host>(
     let control = threadterm_mac::style_button(
         Button::new(H::TRIGGER_ID),
         p.into(),
-        threadterm_mac::ButtonKind::Ghost,
+        threadterm_mac::ButtonKind::Default,
     )
         .when(open, |el| el.key_context("ChatModelKeys"))
         .track_focus(host.menu().focus(cx))
@@ -475,7 +475,7 @@ pub(crate) fn trigger<H: Host>(
         .role(Role::Button)
         .accessibility_label(description)
         .aria_expanded(open)
-        .h(px(28.))
+        .bg(p.fill_hover)
         .flex()
         .items_center()
         .min_w_0()
@@ -523,13 +523,7 @@ pub(crate) fn trigger<H: Host>(
                     .relative()
                     .top(offset),
             )
-        })
-        .child(
-            icon("chevron-down", 10., p.faint)
-                .flex_none()
-                .relative()
-                .top(offset),
-        );
+        });
     host.menu()
         .trigger_bounds
         .track(threadterm_mac::menu_trigger(control, open))
@@ -1068,11 +1062,7 @@ fn model_row<H: Host>(
             .role(Role::Switch)
             .aria_toggled(if on { Toggled::True } else { Toggled::False })
             .child(threadterm_mac::switch(p.into(), on));
-    } else if matches!(row.action, Action::Open(_)) {
-        if !embedded {
-            el = el.child(threadterm_mac::menu_ink(icon("chevron-right", 14., p.muted), p.muted, active));
-        }
-    } else {
+    } else if !matches!(row.action, Action::Open(_)) {
         el = el.role(Role::RadioButton).aria_toggled(if row.selected {
             Toggled::True
         } else {

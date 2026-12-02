@@ -502,11 +502,11 @@ fn error_source(
         .child(secondary_text(div().min_w_0(), &typography).text_color(p.danger).child(error))
         .when_some(detail, |el, detail| {
             let tokens = p.into();
-            let label = if zh { "详情" } else { "Details" };
+            let label = if zh { "技术细节" } else { "Technical details" };
             let state = window.use_keyed_state("extra-error-detail", cx, |_, _| false);
             let open = *state.read(cx);
             el.child(
-                mac::markdown_fold("render-error-detail", label.into(), open, tokens).on_click(
+                super::summary_fold("render-error-detail".into(), label.into(), open, tokens, &typography).on_click(
                     move |_, _, cx| {
                         state.update(cx, |open, cx| {
                             *open = !*open;

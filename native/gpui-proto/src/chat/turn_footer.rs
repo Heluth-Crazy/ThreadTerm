@@ -1,21 +1,23 @@
 use super::*;
 use crate::MONO_FONT;
 
-fn footer_button(id: String, label: &str, p: Palette, focus: FocusHandle) -> Stateful<Div> {
+fn footer_button(id: String, label: &str, p: Palette, focus: FocusHandle, link: bool) -> Stateful<Div> {
     div()
         .id(SharedString::from(id.clone()))
         .accessibility_id(id)
         .role(Role::Button)
         .aria_label(label.to_owned())
         .track_focus(&focus)
-        .h(px(24.))
+        .h(px(mac::BUTTON_HEIGHT))
         .px(px(6.))
         .rounded(px(5.))
         .flex()
         .items_center()
         .gap(px(5.))
         .cursor_pointer()
-        .hover(move |s| s.bg(p.fill_hover))
+        .hover(move |style| {
+            if link { style.text_color(p.text).underline() } else { style.bg(p.fill_hover) }
+        })
         .active(move |s| s.bg(p.fill_selected))
         .focus_visible(move |s| s.border_2().border_color(p.primary))
 }
@@ -70,7 +72,7 @@ impl ChatView {
             format!("{} files changed this turn", range.file_count)
         };
         let control = |id: String, label: String| {
-            footer_button(id.clone(), &label, p, self.control_focus(&id, cx))
+            footer_button(id.clone(), &label, p, self.control_focus(&id, cx), false)
         };
         let toggle_key = key.clone();
         let mut card = div()
@@ -115,7 +117,6 @@ impl ChatView {
         let summary = control(key.clone(), spoken)
             .flex_1()
             .min_w_0()
-            .h(px(32.))
             .gap(px(9.))
             .aria_expanded(expanded)
             .child(
@@ -128,15 +129,6 @@ impl ChatView {
             )
             .child(line_counts(totals.0, totals.1, p))
             .child(div().flex_1())
-            .child(icon(
-                if expanded {
-                    "chevron-down"
-                } else {
-                    "chevron-right"
-                },
-                15.,
-                p.muted,
-            ))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.open_folds.remove(&toggle_key) {
                     this.open_folds.insert(toggle_key.clone());
@@ -273,18 +265,8 @@ impl ChatView {
                     };
                     let mut folder_row = control(folder_key, format!("{folder_action} {label}"))
                         .w_full()
-                        .h(px(32.))
                         .gap(px(9.))
                         .aria_expanded(folder_open)
-                        .child(icon(
-                            if folder_open {
-                                "chevron-down"
-                            } else {
-                                "chevron-right"
-                            },
-                            14.,
-                            p.muted,
-                        ))
                         .child(icon("folder", 14., p.faint))
                         .child(
                             div()
@@ -325,7 +307,6 @@ impl ChatView {
                             },
                         )
                         .w_full()
-                        .h(px(32.))
                         .pl(px(24.))
                         .gap(px(9.))
                         .child(crate::icons::file_type_icon(&file.path, 14., &p))
@@ -360,7 +341,7 @@ impl ChatView {
         let p = self.p;
         let control = |id: String, label: &str| {
             let focus = self.control_focus(&id, cx);
-            footer_button(id, label, p, focus)
+            footer_button(id, label, p, focus, false)
         };
         let zh = self.zh;
         let details = turn
@@ -384,18 +365,10 @@ impl ChatView {
         if !details.is_empty() {
             let label = if zh { "用量详情" } else { "Usage details" };
             row = row.child(
-                control(key.clone(), label)
+                    footer_button(key.clone(), label, p, self.control_focus(&key, cx), true)
                     .aria_expanded(expanded)
+                    .text_color(p.muted)
                     .child(label)
-                    .child(icon(
-                        if expanded {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        12.,
-                        p.muted,
-                    ))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if !s.open_folds.remove(&key) {
                             s.open_folds.insert(key.clone());
