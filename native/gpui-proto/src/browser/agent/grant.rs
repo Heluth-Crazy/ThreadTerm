@@ -67,12 +67,14 @@ impl PageClock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Access {
     Read,
+    Control,
 }
 
 impl Access {
     pub fn wire(self) -> &'static str {
         match self {
             Self::Read => "read",
+            Self::Control => "control",
         }
     }
 }
@@ -117,6 +119,7 @@ pub(super) enum State {
     Confirming(Intent),
     Attaching(Intent),
     Read(Intent, Registered),
+    Control(Intent, Registered),
 }
 
 pub(super) struct PageGrant {
@@ -145,15 +148,20 @@ impl PageGrant {
     pub fn intent(&self) -> Option<&Intent> {
         match &self.state {
             State::Off => None,
-            State::Confirming(intent) | State::Attaching(intent) | State::Read(intent, _) => {
-                Some(intent)
-            }
+            State::Confirming(intent)
+            | State::Attaching(intent)
+            | State::Read(intent, _)
+            | State::Control(intent, _) => Some(intent),
         }
     }
 
-    pub fn read(&self) -> Option<(&Intent, &Registered)> {
+    pub fn active(&self) -> Option<(&Intent, &Registered)> {
         match &self.state {
-            State::Read(intent, registered) if intent.alive() => Some((intent, registered)),
+            State::Read(intent, registered) | State::Control(intent, registered)
+                if intent.alive() =>
+            {
+                Some((intent, registered))
+            }
             _ => None,
         }
     }
@@ -164,7 +172,7 @@ impl PageGrant {
             intent.token.store(false, Ordering::Release);
         }
         match std::mem::replace(&mut self.state, State::Off) {
-            State::Read(_, registered) => Some(registered),
+            State::Read(_, registered) | State::Control(_, registered) => Some(registered),
             _ => None,
         }
     }

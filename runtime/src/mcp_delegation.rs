@@ -723,7 +723,13 @@ fn definite_action_rejection(error: &Value) -> bool {
     // input, so they deliberately do not belong to this allowlist.
     matches!(
         error.pointer("/error/code").and_then(Value::as_str),
-        Some("browser_turn_inactive" | "browser_busy" | "browser_tab_not_found")
+        Some(
+            "browser_turn_inactive"
+                | "browser_busy"
+                | "browser_tab_not_found"
+                | "browser_control_required"
+                | "browser_navigation_rejected"
+        )
     )
 }
 
@@ -2173,6 +2179,8 @@ mod tests {
             "browser_turn_inactive",
             "browser_busy",
             "browser_tab_not_found",
+            "browser_control_required",
+            "browser_navigation_rejected",
             "browser_unauthorized",
             "browser_worker_stale",
             "browser_request_failed",
@@ -2204,6 +2212,8 @@ mod tests {
             "browser_turn_inactive",
             "browser_busy",
             "browser_tab_not_found",
+            "browser_control_required",
+            "browser_navigation_rejected",
         ] {
             let cancelled = CallCancellation::default();
             cancelled.cancel();

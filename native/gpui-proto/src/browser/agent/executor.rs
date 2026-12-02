@@ -43,6 +43,7 @@ pub struct SnapshotRef {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
+    pub isolated_context_id: i64,
     pub refs: Vec<SnapshotRef>,
     pub outline: String,
 }
@@ -227,6 +228,7 @@ pub fn parse_snapshot(result: &Value) -> Result<Snapshot, String> {
         });
     }
     Ok(Snapshot {
+        isolated_context_id: 0,
         refs,
         outline: clip(raw.outline, MAX_TEXT_BYTES),
     })
@@ -276,7 +278,14 @@ const SNAPSHOT_PROGRAM: &str = r#"(() => {
       if (text) summary.push(text);
     }
   }
-  const refs = nodes.map((node, index) => ({ref:'r' + (index + 1), role:role(node), name:name(node)}));
+  const bytes = crypto.getRandomValues(new Uint32Array(3));
+  const nonce = [...bytes].map(value => value.toString(36)).join('_');
+  const references = globalThis.__threadtermAgentRefs = new Map();
+  const refs = nodes.map((node, index) => {
+    const ref = 'r_' + nonce + '_' + (index + 1);
+    references.set(ref, node);
+    return {ref, role:role(node), name:name(node)};
+  });
   const outline = [...summary, ...refs.map(item => item.ref + ' ' + item.role + ' ' + item.name)].join('\n').slice(0, textCap);
   return JSON.stringify({refs, outline});
 })()"#;
@@ -358,7 +367,12 @@ pub fn start(
                             &fence,
                             &complete,
                             parse_snapshot(&parsed)
-                                .map(ReadReply::Snapshot)
+                                .map(|mut snapshot| {
+                                    snapshot.isolated_context_id = command.parameters["contextId"]
+                                        .as_i64()
+                                        .unwrap_or_default();
+                                    ReadReply::Snapshot(snapshot)
+                                })
                                 .unwrap_or_else(ReadReply::Failed),
                         );
                         None
@@ -779,5 +793,295 @@ mod tests {
             ),
             None
         );
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionOperation {
+    /// The Browser host handles navigation after validating the exact origin.
+    Navigate {
+        url: String,
+    },
+    Click {
+        reference: String,
+    },
+    Type {
+        reference: String,
+        text: String,
+    },
+    Hover {
+        reference: String,
+    },
+    PressKey {
+        reference: String,
+        key: String,
+    },
+    SelectOption {
+        reference: String,
+        values: Vec<String>,
+    },
+}
+
+/// Native-only capability created by a successful snapshot. It is never sent
+/// through the provider protocol. A new snapshot replaces this lease.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotLease {
+    pub fence: Fence,
+    pub isolated_context_id: i64,
+    pub references: std::collections::HashSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionRequest {
+    pub lease: SnapshotLease,
+    pub operation: ActionOperation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionReply {
+    Completed,
+    Refused(String),
+    Failed(String),
+}
+
+/// Builds a fixed isolated-world action program. Values are a JSON data
+/// argument, never executable program text. The host must fence the current
+/// snapshot, page origin and active turn before issuing this command.
+pub fn action_command(action: &ActionRequest) -> Result<DevToolsCommand, String> {
+    let data = match &action.operation {
+        ActionOperation::Navigate { url } => serde_json::json!({"op":"navigate","url":url}),
+        ActionOperation::Click { reference } => serde_json::json!({"op":"click","ref":reference}),
+        ActionOperation::Type { reference, text } => {
+            serde_json::json!({"op":"type","ref":reference,"value":text})
+        }
+        ActionOperation::Hover { reference } => serde_json::json!({"op":"hover","ref":reference}),
+        ActionOperation::PressKey { reference, key } => {
+            serde_json::json!({"op":"pressKey","ref":reference,"value":key})
+        }
+        ActionOperation::SelectOption { reference, values } => {
+            serde_json::json!({"op":"selectOption","ref":reference,"values":values})
+        }
+    };
+    let encoded = serde_json::to_string(&data).map_err(|_| "Invalid browser action".to_owned())?;
+    Ok(DevToolsCommand {
+        method: "Runtime.evaluate",
+        parameters: serde_json::json!({
+            "contextId": action.lease.isolated_context_id,
+            "expression": format!("({ACTION_PROGRAM})({encoded})"),
+            "returnByValue": true,
+            "awaitPromise": true,
+            "userGesture": false,
+        }),
+    })
+}
+
+// The Read snapshot program must replace its final refs creation with:
+// const store = globalThis.__threadtermAgentRefs = new Map();
+// const bytes = new Uint32Array(2); crypto.getRandomValues(bytes);
+// const nonce = [...bytes].map(value => value.toString(36)).join('');
+// const refs = nodes.map((node, index) => { const ref=`r_${nonce}_${index + 1}`; store.set(ref,node); return {ref,role:role(node),name:name(node)}; });
+const ACTION_PROGRAM: &str = r#"action => {
+  const rejected = reason => JSON.stringify({status:'refused',reason});
+  const ok = () => JSON.stringify({status:'completed'});
+  const map = globalThis.__threadtermAgentRefs;
+  if (action.op === 'navigate') return rejected('navigation is host-owned');
+  if (!map || typeof action.ref !== 'string') return rejected('stale_ref');
+  const element = map.get(action.ref);
+  if (!(element instanceof Element) || !element.isConnected) return rejected('stale_ref');
+  if (element.matches('iframe,frame,object,embed')) return rejected('frame_control');
+  const kind = (element.getAttribute('type') || '').toLowerCase();
+  if (kind === 'password' || kind === 'file') return rejected('sensitive_field');
+  if (action.op === 'click') {
+    if (element.matches(':disabled,[aria-disabled="true"]') || !element.getClientRects().length) return rejected('unavailable');
+    const anchor = element.closest('a[href],area[href]');
+    const form = (element instanceof HTMLButtonElement && element.type === 'submit'
+      || element instanceof HTMLInputElement && ['submit','image'].includes(kind)) ? element.form : null;
+    const destination = anchor?.href || (form && (element.getAttribute('formaction') || form.action));
+    if (destination) {
+      const url = new URL(destination, location.href);
+      const target = anchor?.target || element.getAttribute('formtarget') || form?.target || '';
+      if (url.origin !== location.origin || !['http:','https:'].includes(url.protocol)
+          || url.username || url.password || target && target !== '_self' || anchor?.hasAttribute('download')) {
+        return rejected('cross_origin_navigation');
+      }
+    }
+    const picker = element.closest('label')?.control;
+    if (picker?.matches('input[type="file"],input[type="password"]')) return rejected('sensitive_field');
+    element.click();
+    return ok();
+  }
+  if (action.op === 'hover') { element.dispatchEvent(new MouseEvent('mouseover',{bubbles:true,view:window})); return ok(); }
+  if (action.op === 'type') {
+    if (!('value' in element) || element.matches('[readonly],[disabled]')) return rejected('not_editable');
+    element.focus(); element.value = String(action.value || '');
+    element.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:String(action.value || '')}));
+    element.dispatchEvent(new Event('change',{bubbles:true})); return ok();
+  }
+  if (action.op === 'selectOption') {
+    if (!(element instanceof HTMLSelectElement) || element.disabled) return rejected('not_select');
+    const wanted = new Set(Array.isArray(action.values) ? action.values.map(String) : []);
+    for (const option of element.options) option.selected = wanted.has(option.value);
+    element.dispatchEvent(new Event('input',{bubbles:true})); element.dispatchEvent(new Event('change',{bubbles:true})); return ok();
+  }
+  if (action.op === 'pressKey') {
+    const allowed = new Set(['Enter','Tab','Escape','Backspace','Delete','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End','PageUp','PageDown','Space']);
+    if (!allowed.has(action.value)) return rejected('system_key');
+    element.focus(); element.dispatchEvent(new KeyboardEvent('keydown',{key:action.value,bubbles:true,cancelable:true}));
+    element.dispatchEvent(new KeyboardEvent('keyup',{key:action.value,bubbles:true})); return ok();
+  }
+  return rejected('unsupported_action');
+}"#;
+
+#[cfg(windows)]
+pub fn start_action(
+    webview: &wry::WebView,
+    fence: Fence,
+    is_current: impl Fn(&Fence) -> bool + Send + Sync + 'static,
+    action: ActionRequest,
+    callback: impl FnOnce(ActionReply) + Send + 'static,
+) -> Result<(), String> {
+    use webview2_com::{
+        CallDevToolsProtocolMethodCompletedHandler, Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    };
+    use webview2_windows::core::{HSTRING, Interface as _, PCWSTR};
+    use wry::WebViewExtWindows as _;
+
+    if action.lease.fence != fence || !is_current(&fence) {
+        callback(ActionReply::Refused("stale_ref".into()));
+        return Ok(());
+    }
+    if matches!(action.operation, ActionOperation::Navigate { .. }) {
+        callback(ActionReply::Refused("navigation is host-owned".into()));
+        return Ok(());
+    }
+    let reference = match &action.operation {
+        ActionOperation::Click { reference }
+        | ActionOperation::Type { reference, .. }
+        | ActionOperation::Hover { reference }
+        | ActionOperation::PressKey { reference, .. }
+        | ActionOperation::SelectOption { reference, .. } => reference,
+        ActionOperation::Navigate { .. } => unreachable!(),
+    };
+    if !action.lease.references.contains(reference) {
+        callback(ActionReply::Refused("stale_ref".into()));
+        return Ok(());
+    }
+    let command = action_command(&action)?;
+    let core = webview
+        .webview()
+        .cast::<ICoreWebView2>()
+        .map_err(|error| error.to_string())?;
+    let current = Arc::new(is_current);
+    let completed = Arc::new(Mutex::new(Some(
+        Box::new(callback) as Box<dyn FnOnce(ActionReply) + Send>
+    )));
+    let callback_fence = fence.clone();
+    let handler =
+        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, response| {
+            if !current(&callback_fence) {
+                return Ok(());
+            }
+            let reply = if status.is_err() {
+                ActionReply::Failed("WebView2 action request failed".into())
+            } else {
+                let response = response;
+                let value = serde_json::from_str::<serde_json::Value>(&response)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .pointer("/result/value")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|result| {
+                                serde_json::from_str::<serde_json::Value>(result).ok()
+                            })
+                    });
+                match value {
+                    Some(value)
+                        if value.get("status").and_then(serde_json::Value::as_str)
+                            == Some("completed") =>
+                    {
+                        ActionReply::Completed
+                    }
+                    Some(value)
+                        if value.get("status").and_then(serde_json::Value::as_str)
+                            == Some("refused") =>
+                    {
+                        ActionReply::Refused(
+                            value
+                                .get("reason")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("page refused the action")
+                                .chars()
+                                .take(160)
+                                .collect(),
+                        )
+                    }
+                    _ => ActionReply::Failed("WebView2 returned an invalid action receipt".into()),
+                }
+            };
+            if let Some(callback) = completed.lock().expect("action callback lock").take() {
+                callback(reply);
+            }
+            Ok(())
+        }));
+    let method = HSTRING::from(command.method);
+    let parameters = HSTRING::from(command.parameters.to_string());
+    unsafe {
+        core.CallDevToolsProtocolMethod(
+            PCWSTR(method.as_ptr()),
+            PCWSTR(parameters.as_ptr()),
+            &handler,
+        )
+    }
+    .map_err(|error| format!("Could not start WebView2 action: {error}"))
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    fn action(operation: ActionOperation) -> ActionRequest {
+        ActionRequest {
+            lease: SnapshotLease {
+                fence: Fence {
+                    page: DocumentKey {
+                        source_session_id: "a".into(),
+                        tab_id: "tab".into(),
+                        document_generation: 2,
+                    },
+                    grant_generation: 3,
+                },
+                isolated_context_id: 17,
+                references: ["r_opaque".into()].into_iter().collect(),
+            },
+            operation,
+        }
+    }
+
+    #[test]
+    fn action_command_uses_the_snapshot_isolated_world_and_json_data() {
+        let command = action_command(&action(ActionOperation::Type {
+            reference: "r_opaque".into(),
+            text: "$(not code)".into(),
+        }))
+        .unwrap();
+        assert_eq!(command.method, "Runtime.evaluate");
+        assert_eq!(command.parameters["contextId"], 17);
+        assert!(
+            command.parameters["expression"]
+                .as_str()
+                .unwrap()
+                .contains("$(not code)")
+        );
+        assert!(ACTION_PROGRAM.contains("__threadtermAgentRefs"));
+        assert!(ACTION_PROGRAM.contains("sensitive_field"));
+    }
+
+    #[test]
+    fn program_checks_origin_and_rejects_system_keys_and_sensitive_fields() {
+        assert!(ACTION_PROGRAM.contains("cross_origin_navigation"));
+        assert!(ACTION_PROGRAM.contains("system_key"));
+        assert!(ACTION_PROGRAM.contains("url.origin !== location.origin"));
+        assert!(ACTION_PROGRAM.contains("frame_control"));
     }
 }

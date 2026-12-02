@@ -19,8 +19,9 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use threadterm_client::browser::{BrowserClient, Execute, Fence, Incoming, Method};
+use threadterm_client::browser::{BrowserClient, Execute, Fence, Incoming, Method, Registration};
 
+mod control;
 pub(super) mod executor;
 mod grant;
 mod ui;
@@ -44,6 +45,9 @@ pub(super) struct BrowserAgent {
     width: f32,
     error: Option<&'static str>,
     pending: HashMap<String, Pending>,
+    action_in_flight: Option<String>,
+    snapshot_in_flight: Option<String>,
+    snapshot: Option<(u64, executor::SnapshotLease)>,
     last_sequence: u64,
     console: Arc<Mutex<executor::ConsoleBuffer>>,
     #[cfg(windows)]
@@ -66,6 +70,9 @@ impl BrowserAgent {
             width: 0.,
             error: None,
             pending: HashMap::new(),
+            action_in_flight: None,
+            snapshot_in_flight: None,
+            snapshot: None,
             last_sequence: 0,
             console: Arc::default(),
             #[cfg(windows)]
@@ -92,6 +99,8 @@ impl BrowserAgent {
     }
 
     fn cancel_operations(&mut self) {
+        self.snapshot = None;
+        self.snapshot_in_flight = None;
         for (_, (_, token)) in self.pending.drain() {
             token.store(false, Ordering::Release);
         }
@@ -129,8 +138,11 @@ impl Browser {
         self.agent.store = Some(store);
     }
 
-    pub(crate) fn set_browser_agent_width(&mut self, width: f32) {
-        self.agent.width = width;
+    pub(crate) fn set_browser_agent_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if self.agent.width != width {
+            self.agent.width = width;
+            cx.notify();
+        }
     }
 
     pub(crate) fn current_page_key(&self) -> Option<PageKey> {
@@ -219,7 +231,7 @@ impl Browser {
         if self
             .agent
             .grant
-            .read()
+            .active()
             .is_some_and(|(i, _)| i.access == access)
         {
             self.close_agent_overlay(window, cx);
@@ -304,7 +316,10 @@ impl Browser {
                 }
                 match registered.take().expect("one grant result") {
                     Ok(registered) if registered.client.is_connected() => {
-                        browser.agent.grant.state = State::Read(intent.clone(), registered);
+                        browser.agent.grant.state = match intent.access {
+                            Access::Read => State::Read(intent.clone(), registered),
+                            Access::Control => State::Control(intent.clone(), registered),
+                        };
                         browser.agent.last_sequence = 0;
                         browser.agent.restore_focus = true;
                         browser.install_agent_console(cx);
@@ -334,7 +349,7 @@ impl Browser {
                         return true;
                     }
                     match event {
-                        Incoming::Execute(request) => browser.execute_agent_read(request, cx),
+                        Incoming::Execute(request) => browser.execute_agent_request(request, cx),
                         Incoming::Cancel(fence) => {
                             if browser.agent.pending.get(&fence.operation_id).is_some_and(|(old, _)| *old == fence)
                                 && let Some((_, token)) = browser.agent.pending.remove(&fence.operation_id)
@@ -391,7 +406,7 @@ impl Browser {
 
     fn install_agent_console(&mut self, cx: &mut Context<Self>) {
         #[cfg(windows)]
-        if let Some((intent, registered)) = self.agent.grant.read() {
+        if let Some((intent, registered)) = self.agent.grant.active() {
             let fence = Self::executor_fence(intent);
             let buffer = self.agent.console.clone();
             if let Ok(mut console) = buffer.lock() {
@@ -442,8 +457,8 @@ impl Browser {
         let _ = cx;
     }
 
-    fn execute_agent_read(&mut self, request: Execute, cx: &mut Context<Self>) {
-        let Some((intent, registered)) = self.agent.grant.read() else {
+    fn execute_agent_request(&mut self, request: Execute, cx: &mut Context<Self>) {
+        let Some((intent, registered)) = self.agent.grant.active() else {
             return;
         };
         let Some(url) = self
@@ -472,6 +487,10 @@ impl Browser {
             return;
         };
         self.agent.last_sequence = sequence;
+        if control::is_action(&request.tool) {
+            self.execute_agent_action(request, intent.clone(), registered.clone(), url, budget, cx);
+            return;
+        }
         let provenance = json!({
             "url":url,"title":clip(&self.title, 512),"origin":intent.origin,"tabId":registered.tab,
             "documentGeneration":intent.page.document_generation,"operationId":request.fence.operation_id,
@@ -512,6 +531,19 @@ impl Browser {
             );
             return;
         }
+        let is_snapshot = request.tool == "browser_snapshot";
+        if is_snapshot && self.agent.snapshot_in_flight.is_some() {
+            submit_reply(
+                &registered.client,
+                &request.fence,
+                read_error("browser_busy"),
+                cx,
+            );
+            return;
+        }
+        if is_snapshot {
+            self.agent.snapshot = None;
+        }
         let intent = intent.clone();
         let connected = registered.client.connection_fence();
         let revision = self.agent.grant.clock.revision.clone();
@@ -534,17 +566,23 @@ impl Browser {
             match request.tool.as_str() {
                 "browser_snapshot" => executor::start(view, fence, current, executor::ReadRequest::Snapshot, move |reply| {
                     let result = match reply {
-                        executor::ReadReply::Snapshot(snapshot) => read_result(json!({
-                            "refs":snapshot.refs, "outline":snapshot.outline, "provenance":provenance
-                        })),
-                        _ => read_error("browser_read_failed"),
+                        executor::ReadReply::Snapshot(snapshot) => {
+                            let context = snapshot.isolated_context_id;
+                            let refs = snapshot.refs.iter().map(|element| element.reference.clone()).collect();
+                            let result = read_result(json!({
+                                "refs":snapshot.refs, "outline":snapshot.outline, "provenance":provenance
+                            }));
+                            let lease = (context > 0 && result["isError"] != true).then_some((context, refs));
+                            (result, lease)
+                        }
+                        _ => (read_error("browser_read_failed"), None),
                     };
                     let _ = tx.send(result);
                 }),
                 "browser_screenshot" => executor::capture_screenshot(view, fence, current, move |result| {
                     let result = result.ok().and_then(|shot| screenshot_result(&shot.png_data_url, provenance))
                         .unwrap_or_else(|| read_error("browser_read_failed"));
-                    let _ = tx.send(result);
+                    let _ = tx.send((result, None));
                 }),
                 _ => Err("Unsupported read".into()),
             }
@@ -555,7 +593,7 @@ impl Browser {
             false
         };
         if !started {
-            if let Some((_, registered)) = self.agent.grant.read() {
+            if let Some((_, registered)) = self.agent.grant.active() {
                 submit_reply(
                     &registered.client,
                     &request.fence,
@@ -566,6 +604,9 @@ impl Browser {
             return;
         }
         let fence = request.fence;
+        if is_snapshot {
+            self.agent.snapshot_in_flight = Some(fence.operation_id.clone());
+        }
         self.agent
             .pending
             .insert(fence.operation_id.clone(), (fence.clone(), valid.clone()));
@@ -576,18 +617,32 @@ impl Browser {
                 _ => None,
             };
             let _ = this.update(cx, |browser, cx| {
+                if browser.agent.snapshot_in_flight.as_deref() == Some(fence.operation_id.as_str())
+                {
+                    browser.agent.snapshot_in_flight = None;
+                }
                 if browser.agent.pending.remove(&fence.operation_id).is_none() {
                     return;
                 }
                 let valid = valid.swap(false, Ordering::AcqRel);
-                if let Some(result) = result
+                if let Some((result, snapshot)) = result
                     && valid
                     && Instant::now() < until
                     && browser.agent.grant.clock.mark() == mark
                     && browser.agent_scope_matches(&intent, cx)
-                    && let Some((_, registered)) = browser.agent.grant.read()
+                    && let Some((_, registered)) = browser.agent.grant.active()
                     && registered.client.is_connected()
                 {
+                    if let Some((isolated_context_id, references)) = snapshot {
+                        browser.agent.snapshot = Some((
+                            mark,
+                            executor::SnapshotLease {
+                                fence: Self::executor_fence(&intent),
+                                isolated_context_id,
+                                references,
+                            },
+                        ));
+                    }
                     submit_reply(&registered.client, &fence, result, cx);
                 }
             });
@@ -620,7 +675,16 @@ async fn register(client: BrowserClient, intent: &Intent) -> Result<Registered, 
     })).await;
     let tab = result
         .ok()
-        .and_then(|result| result["tabId"].as_str().map(str::to_owned));
+        .and_then(|result| serde_json::from_value::<Registration>(result).ok())
+        .filter(|tab| {
+            !tab.tab_id.is_empty()
+                && tab.source_tab_id == intent.page.tab_id
+                && tab.attachment_id == attachment.attachment_id
+                && tab.attachment_generation == attachment.attachment_generation
+                && tab.runtime_epoch == attachment.runtime_epoch
+                && tab.view_generation == attachment.view_generation
+        })
+        .map(|tab| tab.tab_id);
     let Some(tab) = tab else {
         detach(&client, &attachment).await;
         return Err("registration");

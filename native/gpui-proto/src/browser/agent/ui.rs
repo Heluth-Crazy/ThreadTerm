@@ -15,23 +15,23 @@ impl Browser {
     ) -> AnyElement {
         let tokens = self.p.into();
         let zh = self.zh;
-        let on = self.agent.grant.read().is_some();
-        let label = if on {
-            tr(zh, "智能体：只读", "Agent: Read")
-        } else {
-            tr(zh, "智能体：关闭", "Agent: Off")
+        let access = self.agent.grant.active().map(|(intent, _)| intent.access);
+        let label = match access {
+            None => tr(zh, "智能体：关闭", "Agent: Off"),
+            Some(Access::Read) => tr(zh, "智能体：只读", "Agent: Read"),
+            Some(Access::Control) => tr(zh, "智能体：控制", "Agent: Control"),
         };
         let compact = self.agent.width < 560.;
-        let state = if on {
-            tr(zh, "只读", "Read")
-        } else {
-            tr(zh, "关闭", "Off")
+        let state = match access {
+            None => tr(zh, "关闭", "Off"),
+            Some(Access::Read) => tr(zh, "只读", "Read"),
+            Some(Access::Control) => tr(zh, "控制", "Control"),
         };
         let bounds = self.agent.anchor_bounds.clone();
         mac::style_button(
             Button::new("browser-agent"),
             tokens,
-            if on {
+            if access.is_some() {
                 mac::ButtonKind::Default
             } else {
                 mac::ButtonKind::Ghost
@@ -75,9 +75,10 @@ impl Browser {
             State::Confirming(intent) => self.agent_confirmation(intent, false, cx),
             State::Attaching(intent) => self.agent_confirmation(intent, true, cx),
             _ if self.agent.menu_open => {
-                let on = self.agent.grant.read().is_some();
+                let access = self.agent.grant.active().map(|(intent, _)| intent.access);
                 let off = tr(zh, "关闭", "Off");
                 let read = tr(zh, "只读", "Read");
+                let control = tr(zh, "控制", "Control");
                 mac::menu(tokens)
                     .id("browser-agent-menu")
                     .accessibility_id("browser-agent-menu")
@@ -86,7 +87,7 @@ impl Browser {
                     .w(px(172.))
                     .max_w_full()
                     .child(
-                        mac::menu_item("browser-agent-off", off, tokens, !on, false)
+                        mac::menu_item("browser-agent-off", off, tokens, access.is_none(), false)
                             .track_focus(&self.agent.menu_first)
                             .child(off)
                             .on_click(cx.listener(|browser, _, window, cx| {
@@ -96,11 +97,30 @@ impl Browser {
                             })),
                     )
                     .child(
-                        mac::menu_item("browser-agent-read", read, tokens, on, false)
-                            .child(read)
-                            .on_click(cx.listener(|browser, _, window, cx| {
-                                browser.choose_agent_access(Access::Read, window, cx)
-                            })),
+                        mac::menu_item(
+                            "browser-agent-read",
+                            read,
+                            tokens,
+                            access == Some(Access::Read),
+                            false,
+                        )
+                        .child(read)
+                        .on_click(cx.listener(|browser, _, window, cx| {
+                            browser.choose_agent_access(Access::Read, window, cx)
+                        })),
+                    )
+                    .child(
+                        mac::menu_item(
+                            "browser-agent-control",
+                            control,
+                            tokens,
+                            access == Some(Access::Control),
+                            false,
+                        )
+                        .child(control)
+                        .on_click(cx.listener(|browser, _, window, cx| {
+                            browser.choose_agent_access(Access::Control, window, cx)
+                        })),
                     )
                     .into_any_element()
             }
@@ -162,11 +182,18 @@ impl Browser {
         let title = if attaching {
             tr(zh, "正在授权…", "Granting access…")
         } else {
-            tr(
-                zh,
-                "允许此会话读取此页？",
-                "Allow this session to read this page?",
-            )
+            match intent.access {
+                Access::Read => tr(
+                    zh,
+                    "允许此会话读取此页？",
+                    "Allow this session to read this page?",
+                ),
+                Access::Control => tr(
+                    zh,
+                    "允许此会话点击、输入和导航？",
+                    "Allow this session to click, type and navigate?",
+                ),
+            }
         };
         let name = self
             .agent

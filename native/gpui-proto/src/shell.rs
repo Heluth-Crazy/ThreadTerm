@@ -1785,7 +1785,7 @@ impl Render for Shell {
 
             let feedback_enabled = self.active_chat().is_some();
             browser.update(cx, |browser, cx| {
-                browser.set_browser_agent_width(width); // bd-j wiring
+                browser.set_browser_agent_width(width, cx); // bd-j wiring
                 browser.set_source(source, cx);
                 browser.set_project_preview_urls(servers, cx);
                 browser.set_standalone_toolbar(false, cx);
