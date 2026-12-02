@@ -740,7 +740,7 @@ impl Room {
                         t,
                         icon("x", 12., p.muted),
                         mac::RoundButtonKind::Ghost,
-                        26.,
+                        mac::BUTTON_HEIGHT,
                     )
                     .accessibility_id("cancel-name")
                     .on_click(cx.listener(|s, _, _, cx| {
@@ -801,7 +801,7 @@ impl Room {
                             t,
                             icon("ellipsis", 14., p.muted),
                             mac::RoundButtonKind::Ghost,
-                            26.,
+                            mac::BUTTON_HEIGHT,
                         )
                             .accessibility_id("group-more")
                             .track_focus(&self.more_trigger_focus)

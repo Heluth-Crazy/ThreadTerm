@@ -390,7 +390,8 @@ impl Room {
                 tr(zh, "Possibly changed", "可能已更改")
             };
             out = out.child(
-                button(id.clone(), format!("{label} ({}) ⌄", rows.len()), p, true).on_click(cx.listener({
+                button(id.clone(), format!("{label} ({})", rows.len()), p, true)
+                    .aria_expanded(self.expanded.contains(&id)).on_click(cx.listener({
                     let id = id.clone();
                     move |s, _, _, cx| {
                         if !s.expanded.remove(&id) {
@@ -474,7 +475,6 @@ impl Room {
         let message_action = |id: String, label: &'static str, enabled: bool| {
             mac::button(id.clone(), label, p.into(), mac::ButtonKind::Ghost)
                 .accessibility_id(id)
-                .h(px(22.))
                 .px(px(8.))
                 .disabled(!enabled)
         };
@@ -482,7 +482,8 @@ impl Room {
             let shell = self.shell.clone();
             actions = actions.child(
                 message_action(format!("open-{}", m.id), tr(zh, "Open chat", "打开对话"), true)
-                    .child(icon("external-link", 12., p.muted))
+                    .text_color(p.muted)
+                    .hover(move |style| style.text_color(p.text).underline())
                     .on_click(move |_, w, cx| {
                         let _ = shell.update(cx, |s, cx| s.open_session(id.clone(), w, cx));
                     }),
@@ -492,7 +493,8 @@ impl Room {
             let id = m.id.clone();
             actions = actions.child(
                 message_action(format!("handoff-{id}"), tr(zh, "Hand off to…", "交接给…"), writable)
-                    .child(icon("chevron-down", 12., p.muted))
+                    .bg(p.fill_hover)
+                    .aria_expanded(self.handoff.as_deref() == Some(id.as_str()))
                     .when(writable, |b| {
                     b.on_click(cx.listener(move |s, _, _, cx| {
                         s.handoff = if s.handoff.as_ref() == Some(&id) {
