@@ -229,7 +229,7 @@ pub(crate) fn mode_row(
                 .flex_none()
                 .text_size(px(12.))
                 .text_color(p.muted)
-                .child(tr(zh, "Permission", "权限")),
+                .child(tr(zh, "Group mode", "群聊模式")),
         )
         .child(
             mac::segment_track(tokens)
