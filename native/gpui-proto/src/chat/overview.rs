@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use threadterm_client::protocol::{ChatItem, ChatTurnReview, RuntimeEvent, Session};
 use threadterm_workbench::View as WbView;
 
-use super::ChatView;
+use super::{ChatView, body_text};
 use crate::icon;
 use crate::island::parse_utc;
 use crate::palette::Palette;
@@ -480,6 +480,7 @@ impl ChatView {
             return None;
         }
         let p = self.p;
+        let typography = threadterm_mac::Typography::current(cx);
         let zh = self.zh;
         let now = SystemTime::now();
         let delegates = self.delegates(cx);
@@ -925,11 +926,7 @@ impl ChatView {
                                 .items_center()
                                 .gap(px(6.))
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.))
+                                    body_text(div().flex_1().min_w_0(), &typography)
                                         .text_color(p.text)
                                         .child(SharedString::from(text)),
                                 )
@@ -958,9 +955,7 @@ impl ChatView {
                         .gap(px(6.))
                         .child(div().pt(px(2.)).child(icon(mark, 12., color)))
                         .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(12.))
+                            body_text(div().flex_1().min_w_0(), &typography)
                                 .text_color(if status == "completed" {
                                     p.muted
                                 } else {
@@ -1142,6 +1137,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.p;
+        let typography = threadterm_mac::Typography::current(cx);
         let zh = self.zh;
         let selected = self
             .overview
@@ -1188,7 +1184,7 @@ impl ChatView {
                     .accessibility_id(format!("overview-message-{item_index}"))
                     .role(Role::ListBoxOption)
                     .aria_selected(position == selected)
-                    .h(px(60.))
+                    .min_h(px(60.))
                     .px(px(8.))
                     .py(px(5.))
                     .rounded(px(7.))
@@ -1223,11 +1219,7 @@ impl ChatView {
                                     .child(SharedString::from(format!("{}.", position + 1))),
                             )
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.5))
+                                body_text(div().flex_1().min_w_0(), &typography)
                                     .text_color(p.text)
                                     .child(SharedString::from(label)),
                             ),

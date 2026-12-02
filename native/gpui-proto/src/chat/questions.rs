@@ -315,6 +315,7 @@ impl ChatView {
         enabled: bool,
         cx: &App,
     ) -> AnyElement {
+        let typography = mac::Typography::current(cx);
         let editor = &self.question_drafts[approval].editors[field];
         let id = format!("question-input-{approval}-{field}");
         let label = label.to_owned();
@@ -322,11 +323,14 @@ impl ChatView {
         let frame = mac::field(tokens)
             .track_focus(&editor.focus(cx))
             .w_full()
-            .text_size(px(13.));
+            .h_auto()
+            .min_h(px(mac::FIELD_HEIGHT))
+            .py(px(4.));
         match editor {
             Editor::Line(input, secret) => frame
                 .child(
-                    Input::new(input)
+                    composer_text(
+                        Input::new(input)
                         .appearance(false)
                         .bordered(false)
                         .disabled(!enabled)
@@ -336,25 +340,24 @@ impl ChatView {
                         .accessibility_id(id)
                         .aria_label(label)
                         .w_full()
-                        .px_0()
-                        .text_size(px(13.)),
+                        .px_0(),
+                        &typography,
+                    ),
                 )
                 .into_any_element(),
             Editor::Multiline(input) => frame
-                .h_auto()
-                .min_h(px(mac::FIELD_HEIGHT))
-                .py(px(4.))
                 .child(
-                    Textarea::new(input)
+                    composer_text(
+                        Textarea::new(input)
                         .appearance(false)
                         .bordered(false)
                         .disabled(!enabled)
                         .accessibility_id(id)
                         .aria_label(label)
                         .w_full()
-                        .px_0()
-                        .line_height(px(18.))
-                        .text_size(px(13.)),
+                        .px_0(),
+                        &typography,
+                    ),
                 )
                 .into_any_element(),
         }
@@ -370,6 +373,7 @@ impl ChatView {
         cx: &App,
     ) -> Stateful<Div> {
         let tokens: mac::Tokens = self.p.into();
+        let typography = mac::Typography::current(cx);
         mac::style_button(
             div()
                 .id(SharedString::from(id.clone()))
@@ -390,6 +394,9 @@ impl ChatView {
         )
         .w_full()
         .min_w_0()
+        .h_auto()
+        .min_h(px(mac::BUTTON_HEIGHT))
+        .py(px(3.))
         .justify_start()
         .when(selected, |row| row.bg(tokens.selected))
         .when(enabled, |row| row.track_focus(&self.control_focus(&id, cx)))
@@ -414,19 +421,19 @@ impl ChatView {
                 tokens.muted
             },
         )))
-        .child(div().min_w_0().truncate().child(label.to_owned()))
+        .child(body_text(div().min_w_0().whitespace_normal(), &typography).child(label.to_owned()))
     }
 
     fn question_heading(&self, id: String, title: &str, cx: &App) -> Stateful<Div> {
         let tokens = self.p.into();
-        div()
+        let typography = mac::Typography::current(cx);
+        body_text(div(), &typography)
             .id(SharedString::from(id.clone()))
             .role(Role::Heading)
             .aria_label(title.to_owned())
             .track_focus(&self.control_focus(&id, cx))
             .focus_visible(move |style| mac::focus_ring(style, tokens))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_size(px(13.))
             .child(title.to_owned())
     }
 
@@ -604,12 +611,13 @@ impl ChatView {
         let id = &field.id;
         let zh = self.zh;
         let tokens: mac::Tokens = self.p.into();
+        let typography = mac::Typography::current(cx);
         let title = if field.required {
             format!("{} · {}", field.title, tr(zh, "必填", "Required"))
         } else {
             field.title.clone()
         };
-        let row = div()
+        let row = body_text(div(), &typography)
             .min_w_0()
             .flex()
             .flex_col()
@@ -617,13 +625,16 @@ impl ChatView {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(13.))
-                    .child(title.clone()),
+                    .flex().flex_wrap().items_baseline().gap_x(px(6.))
+                    .child(div().min_w_0().child(field.title.clone()))
+                    .when(field.required, |row| row.child(
+                        div().text_size(px(12.)).line_height(px(18.))
+                            .text_color(tokens.muted).child(tr(zh, "必填", "Required")),
+                    )),
             )
             .when(!field.description.is_empty(), |row| {
                 row.child(
-                    div()
-                        .text_size(px(12.))
+                    secondary_text(div().min_w_0(), &typography)
                         .text_color(tokens.muted)
                         .child(field.description.clone()),
                 )
@@ -727,7 +738,8 @@ impl ChatView {
         let approval = request.approval_id.as_str();
         let zh = self.zh;
         let tokens: mac::Tokens = self.p.into();
-        let mut body = mac::group(tokens)
+        let typography = mac::Typography::current(cx);
+        let mut body = body_text(mac::group(tokens), &typography)
             .id(SharedString::from(format!("request-{approval}")))
             .accessibility_id(format!("request-{approval}"))
             .role(Role::Group)
@@ -797,14 +809,14 @@ impl ChatView {
             }
         }
         if !card.blocking {
-            body = body.child(div().text_size(px(12.)).text_color(tokens.muted).child(tr(
+            body = body.child(secondary_text(div(), &typography).text_color(tokens.muted).child(tr(
                 zh,
                 "可以稍后回答。",
                 "You can answer later.",
             )));
         }
         if card.auto_resolution_ms.is_some() {
-            body = body.child(div().text_size(px(12.)).text_color(tokens.muted).child(tr(
+            body = body.child(secondary_text(div(), &typography).text_color(tokens.muted).child(tr(
                 zh,
                 "此请求会自动结束。",
                 "This request closes automatically.",
@@ -886,6 +898,7 @@ impl ChatView {
                             div()
                                 .min_w_0()
                                 .text_size(px(12.))
+                                .line_height(px(18.))
                                 .text_color(tokens.muted)
                                 .truncate()
                                 .child(url.clone()),
@@ -1007,8 +1020,7 @@ impl ChatView {
                 }),
                 |body, issue| {
                     body.child(
-                        div()
-                            .text_size(px(12.))
+                        secondary_text(div().min_w_0(), &typography)
                             .text_color(tokens.muted)
                             .child(issue.to_owned()),
                     )

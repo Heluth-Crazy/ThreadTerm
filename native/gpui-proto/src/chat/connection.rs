@@ -55,6 +55,7 @@ impl ChatView {
     /// A single, compact recovery surface directly above the composer. Raw runtime
     /// errors remain available on demand, rather than turning the whole chat red.
     pub(super) fn recovery_bar(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let typography = mac::Typography::current(cx);
         let stopped = self.stopped(cx);
         let session = self.store.read(cx).session(&self.session_id).cloned()?;
         let released = session.released;
@@ -138,17 +139,16 @@ impl ChatView {
                 .mx(px(12.))
                 .mb(px(8.))
                 .px(px(14.))
-                .h(px(40.))
+                .min_h(px(40.)).py(px(4.))
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(8.))
                 .rounded(px(8.))
                 .bg(p.warning.opacity(if p.dark { 0.18 } else { 0.12 }))
-                .text_size(px(12.))
                 .text_color(p.text)
                 .child(icon("circle-alert", 15., p.warning))
-                .child(div().flex_1().min_w_0().truncate().child(message))
+                .child(secondary_text(div().flex_1().min_w_0(), &typography).child(message))
                 .when(matches!(kind, RecoveryKind::ReloadHistory | RecoveryKind::SignIn) || self.writable(cx) && self.busy.is_none(), |s| {
                     s.child(
                         mac::button("recovery-action", action, p.into(), mac::ButtonKind::Primary)
@@ -224,9 +224,9 @@ impl ChatView {
                                 cx.notify();
                             }
                         }))
-                        .child(div().id("recovery-error-text").min_h_0()
-                            .max_h((viewport.height * 0.45).min(px(300.))).overflow_y_scroll()
-                            .font_family(crate::MONO_FONT).child(raw_details.clone()))
+                        .child(code_text(div().id("recovery-error-text").min_h_0()
+                            .max_h((viewport.height * 0.45).min(px(300.))).overflow_y_scroll(), &typography)
+                            .child(raw_details.clone()))
                         .child(mac::button("copy-recovery-error", if zh { "复制错误" } else { "Copy error" }, p.into(), mac::ButtonKind::Default)
                             .accessibility_id("copy-recovery-error").mt(px(6.))
                             .track_focus(&self.control_focus("copy-recovery-error", cx))

@@ -18,7 +18,7 @@ use threadterm_mac as mac;
 
 use crate::palette::Palette;
 
-use super::generated_ui::InsertText;
+use super::{body_text, generated_ui::InsertText, secondary_text};
 
 mod extras;
 mod extras_renderer;
@@ -218,9 +218,7 @@ fn configure(markdown: MarkdownView, typography: &mac::Typography) -> TextView {
         });
     let extensions = extras::renderers(extensions, p, zh, insert);
 
-    Styled::font(view, mac::Typography::font(typography.ui_family.clone()))
-        .text_size(body_size)
-        .line_height(body_size * 1.65)
+    body_text(view, typography)
         .selectable(true)
         .style(style)
         .markdown_extensions(extensions)
@@ -404,6 +402,28 @@ fn parse_details(html: &str) -> Option<Fold> {
     })
 }
 
+pub(super) fn summary_fold(
+    id: ElementId,
+    label: SharedString,
+    expanded: bool,
+    tokens: mac::Tokens,
+    typography: &mac::Typography,
+) -> base::Button {
+    mac::style_button(
+        base::Button::new(id).accessibility_label(label.clone()),
+        tokens,
+        mac::ButtonKind::Ghost,
+    )
+    .max_w_full()
+    .h_auto()
+    .min_h(px(mac::BUTTON_HEIGHT))
+    .py(px(3.))
+    .justify_start()
+    .aria_expanded(expanded)
+    .child(if expanded { "▾" } else { "▸" })
+    .child(secondary_text(div().min_w_0().whitespace_normal(), typography).child(label))
+}
+
 fn render_fold(
     node: &MarkdownNode,
     p: Palette,
@@ -438,13 +458,36 @@ fn render_fold(
     };
     let state = window.use_keyed_state(("markdown-fold", key), cx, |_, _| open);
     let expanded = *state.read(cx);
+    let focus = window.use_keyed_state(("markdown-fold-focus", key), cx, |_, cx| cx.focus_handle());
+    let focus = focus.read(cx).clone();
     let t = p.into();
+    let button = match fold {
+        Fold::Details { summary, .. } if !summary.is_empty() => {
+            summary_fold("toggle".into(), label.into(), expanded, t, &mac::Typography::current(cx))
+        }
+        _ => mac::markdown_fold("toggle", label.into(), expanded, t),
+    };
     mac::group(t)
         .id(("markdown-disclosure", key))
         .flex()
         .flex_col()
+        .when(expanded, |fold| fold.on_key_down({
+            let state = state.clone();
+            let focus = focus.clone();
+            move |event, window, cx| {
+                if event.keystroke.key == "escape" {
+                    state.update(cx, |open, cx| {
+                        *open = false;
+                        cx.notify();
+                    });
+                    focus.focus(window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }
+        }))
         .child(
-            mac::markdown_fold("toggle", label.into(), expanded, t).on_click(move |_, _, cx| {
+            button.track_focus(&focus).on_click(move |_, _, cx| {
                 state.update(cx, |open, cx| {
                     *open = !*open;
                     cx.notify();

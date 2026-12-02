@@ -197,6 +197,7 @@ impl ChatView {
             return None;
         }
         let (p, zh) = (self.p, self.zh);
+        let typography = mac::Typography::current(cx);
         let say = |en, cn| if zh { cn } else { en };
         let enabled = self.writable(cx) && self.queue_controls.busy.is_none();
         let paused = self.queue.paused;
@@ -215,13 +216,13 @@ impl ChatView {
             .items_center()
             .gap(px(6.))
             .min_h(px(22.))
-            .child(div().font_weight(FontWeight::BOLD).child(if zh {
+            .child(div().flex_none().font_weight(FontWeight::BOLD).child(if zh {
                 format!("队列中（{}）", self.queue.items.len())
             } else {
                 format!("Queued ({})", self.queue.items.len())
             }))
             .when_some(reason, |s, reason| {
-                s.child(div().text_size(px(12.)).text_color(p.muted).child(reason))
+                s.child(secondary_text(div(), &typography).text_color(p.muted).child(reason))
             })
             .when(paused, |header| {
                 header.child(self.queue_button(
@@ -257,7 +258,7 @@ impl ChatView {
                     base.flex()
                         .flex_col()
                         .gap(px(6.))
-                        .child(Textarea::new(editor))
+                        .child(composer_text(Textarea::new(editor), &typography))
                         .child(div().flex().gap(px(6.)).child(save).child(cancel)),
                 );
                 continue;
@@ -317,22 +318,13 @@ impl ChatView {
                     move |s, _, cx| s.change_queue("send", id.clone(), json!({}), cx),
                 ));
             }
-            let mut summary = item.text.lines().next().unwrap_or_default().trim().to_string();
-            if summary.is_empty() {
-                summary = say("Images only", "仅图片").into();
-            }
-            if !item.images.is_empty() {
-                summary.push_str(&if zh {
-                    format!(" · {} 张图片", item.images.len())
-                } else {
-                    format!(" · {} image(s)", item.images.len())
-                });
-            }
-            let status = failed.map(|(_, reason)| reason.as_str()).or_else(|| match item.state.as_str() {
+            let summary = item.text.lines().next().unwrap_or_default().trim();
+            let reason = failed.map(|(_, reason)| reason.as_str()).or(item.error.as_deref().filter(|_| item.state == "failed"));
+            let status = match item.state.as_str() {
                 "sending" => Some(say("Sending…", "正在发送…")),
-                "failed" => Some(item.error.as_deref().unwrap_or(say("Send failed", "发送失败"))),
+                "failed" if reason.is_none() => Some(say("Send failed", "发送失败")),
                 _ => None,
-            });
+            };
             rows = rows.child(
                 base.flex()
                     .items_end()
@@ -343,9 +335,23 @@ impl ChatView {
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .child(div().truncate().child(summary))
+                            .when(!summary.is_empty(), |row| {
+                                row.child(body_text(div().min_w_0(), &typography).child(summary.to_owned()))
+                            })
+                            .when(summary.is_empty(), |row| row.child(say("Images only", "仅图片")))
+                            .when(!item.images.is_empty(), |row| row.child(
+                                div().text_size(px(11.)).line_height(px(16.)).text_color(p.muted).child(if zh {
+                                    format!("{} 张图片", item.images.len())
+                                } else {
+                                    format!("{} image(s)", item.images.len())
+                                }),
+                            ))
                             .when_some(status, |s, msg| {
                                 s.child(div().text_size(px(11.)).text_color(p.danger).child(msg.to_owned()))
+                            })
+                            .when_some(reason, |row, reason| {
+                                row.child(secondary_text(div().min_w_0(), &typography)
+                                    .text_color(p.danger).child(reason.to_owned()))
                             }),
                     )
                     .child(actions),
@@ -367,6 +373,7 @@ impl ChatView {
                 .py(px(8.))
                 .mb(px(8.))
                 .text_size(px(13.))
+                .line_height(px(19.))
                 .text_color(p.text)
                 .child(header)
                 .child(rows)

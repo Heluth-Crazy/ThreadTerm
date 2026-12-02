@@ -168,7 +168,7 @@ fn provider_retry(data: &Value) -> Option<ProviderRetry> {
 }
 
 impl ChatView {
-    fn render_provider_retry(&self, retry: &ProviderRetry) -> AnyElement {
+    fn render_provider_retry(&self, retry: &ProviderRetry, typography: &mac::Typography) -> AnyElement {
         let p = self.p;
         let zh = self.zh;
         let (icon_name, color) = match retry.state.as_str() {
@@ -233,7 +233,11 @@ impl ChatView {
                     .flex_col()
                     .gap(px(4.))
                     .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
-                    .when(!body.is_empty(), |this| this.child(div().text_size(px(12.)).line_height(px(18.)).text_color(p.muted).child(body)))
+                    .when(!body.is_empty(), |this| this.child(
+                        secondary_text(div().min_w_0(), typography)
+                            .text_color(p.muted)
+                            .child(body),
+                    ))
                     .when_some(retry.next.clone(), |this, next| {
                         this.child(div().text_size(px(12.)).text_color(p.muted).child(format!(
                             "{}: {next}",
@@ -244,9 +248,9 @@ impl ChatView {
             .into_any_element()
     }
 
-    pub(super) fn render_status_card(&self, data: &Value) -> AnyElement {
+    pub(super) fn render_status_card(&self, data: &Value, typography: &mac::Typography) -> AnyElement {
         if let Some(retry) = provider_retry(data) {
-            return self.render_provider_retry(&retry);
+            return self.render_provider_retry(&retry, typography);
         }
         let p = self.p;
         let unavailable = if self.zh { "不可用" } else { "Unavailable" };
@@ -472,7 +476,7 @@ impl ChatView {
                 limits = limits.child(rate_row);
             }
         } else {
-            limits = limits.child(div().text_size(px(12.)).text_color(p.muted).child(if self.zh {
+            limits = limits.child(secondary_text(div(), typography).text_color(p.muted).child(if self.zh {
                 "服务提供方返回账户快照前，用量限制不可用。"
             } else {
                 "Usage limits are unavailable until the provider returns an account snapshot."
@@ -487,13 +491,12 @@ impl ChatView {
                 .join("; ");
             if !warning.is_empty() {
                 card = card.child(
-                    div()
+                    secondary_text(div().min_w_0(), typography)
                         .px(px(10.))
                         .py(px(8.))
                         .border_l_1()
                         .border_color(rgb(0xff453a))
                         .bg(rgb(0xff453a).opacity(0.07))
-                        .text_size(px(11.))
                         .text_color(rgb(0xff453a))
                         .child(warning),
                 );
