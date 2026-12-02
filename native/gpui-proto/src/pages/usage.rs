@@ -16,6 +16,7 @@ use std::{
     sync::LazyLock,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+use threadterm_client::protocol::ProviderCapability;
 
 use crate::palette::Palette;
 use crate::shell::Shell;
@@ -44,6 +45,14 @@ enum Metric {
 }
 
 impl Metric {
+    fn label(self, zh: bool) -> &'static str {
+        match self {
+            Self::Tokens => localized(zh, "词元", "Tokens"),
+            Self::Requests => localized(zh, "请求", "Requests"),
+            Self::Cost => localized(zh, "成本", "Cost"),
+        }
+    }
+
     fn axis_label(self, amount: f64) -> String {
         match self {
             Self::Cost => money(Some(amount)),
@@ -105,6 +114,14 @@ impl TrendGrain {
 
 fn localized(zh: bool, chinese: &'static str, english: &'static str) -> &'static str {
     if zh { chinese } else { english }
+}
+
+fn provider_display_name<'a>(id: &'a str, catalogue: &'a [ProviderCapability]) -> &'a str {
+    catalogue
+        .iter()
+        .find(|provider| provider.id == id && !provider.name.trim().is_empty())
+        .map(|provider| provider.name.as_str())
+        .unwrap_or_else(|| crate::tiles::usage_provider_name(id))
 }
 
 fn range_label(range: &str, zh: bool) -> &'static str {
@@ -271,16 +288,6 @@ fn source_found(source: &Value) -> bool {
     source["found"]
         .as_bool()
         .unwrap_or_else(|| matches!(source["status"].as_str(), Some("ready" | "partial")))
-}
-
-fn middle_path(path: &str) -> String {
-    let mut chars = path.chars();
-    if chars.clone().count() <= 47 {
-        return path.to_owned();
-    }
-    let prefix = chars.by_ref().take(20).collect::<String>();
-    let suffix = chars.rev().take(26).collect::<Vec<_>>();
-    format!("{prefix}…{}", suffix.iter().rev().collect::<String>())
 }
 
 fn quota_text(quota: &Value, zh: bool) -> Option<String> {
@@ -488,7 +495,8 @@ pub struct UsagePage {
     refreshing: bool,
     scan_id: Option<String>,
     scan_notice: Option<Value>,
-    sources_open: bool,
+    source_buttons: [FocusHandle; 2],
+    source_opener: Option<FocusHandle>,
     selected_source: Option<String>,
     generation: u64,
     custom_error: Option<String>,
@@ -620,7 +628,8 @@ impl UsagePage {
             refreshing: false,
             scan_id: None,
             scan_notice: None,
-            sources_open: false,
+            source_buttons: std::array::from_fn(|_| cx.focus_handle()),
+            source_opener: None,
             selected_source: None,
             generation: 0,
             custom_error: None,
@@ -1115,17 +1124,17 @@ impl UsagePage {
                     .children(pair)
             }))
     }
-    fn provider_name(id: &str) -> &str {
-        crate::tiles::usage_provider_name(id)
+    fn provider_name<'a>(&self, id: &'a str, cx: &'a App) -> &'a str {
+        provider_display_name(id, &self.store.read(cx).providers)
     }
 
-    fn sync_notice(&self, zh: bool) -> String {
+    fn sync_notice(&self, zh: bool, cx: &App) -> String {
         let prefix = localized(zh, "会话记录", "Session records");
         if self.refreshing {
             let notice = self.scan_notice.as_ref().unwrap_or(&Value::Null);
             let provider = notice["provider"]
                 .as_str()
-                .map(Self::provider_name)
+                .map(|id| self.provider_name(id, cx))
                 .unwrap_or("");
             let read = notice["stats"]["filesRead"].as_i64().unwrap_or(0);
             let found = notice["stats"]["filesFound"].as_i64().unwrap_or(0);
@@ -1247,7 +1256,7 @@ impl UsagePage {
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .child(Self::provider_name(provider).to_owned()),
+                                        .child(self.provider_name(provider, cx).to_owned()),
                                 ),
                         )
                         .child(
@@ -1275,7 +1284,7 @@ impl UsagePage {
                     let agent = self.tab == Tab::Agents;
                     let key = value["key"].as_str().unwrap_or_default().to_owned();
                     let title = if agent {
-                        Self::provider_name(&key).to_owned()
+                        self.provider_name(&key, cx).to_owned()
                     } else if key.is_empty() {
                         localized(zh, "未知模型", "Unknown model").to_owned()
                     } else {
@@ -1399,7 +1408,7 @@ impl UsagePage {
             .text_size(px(11.))
             .text_color(self.p.muted);
         let requests = label("请求", "Requests");
-        let tokens = "Tokens".to_owned();
+        let tokens = Metric::Tokens.label(zh).to_owned();
         let cost = label("成本", "Cost");
         let p = self.p;
         // Most rows show — here: Codex and Claude Code logs carry no generation time (owner 11-30 asked why).
@@ -1563,18 +1572,14 @@ impl UsagePage {
             Metric::Cost => money(amount),
             _ => Self::fmt(amount.map(|value| value as i64)),
         };
-        let metric_name = match metric {
-            Metric::Tokens => "Tokens",
-            Metric::Requests => localized(zh, "请求", "Requests"),
-            Metric::Cost => localized(zh, "成本", "Cost"),
-        };
+        let metric_name = metric.label(zh);
         let shades = p.usage_trend();
         let keys = self.trend_keys();
         let mut labels = keys
             .iter()
             .map(|key| {
                 if self.trend_stack == "provider" {
-                    Self::provider_name(key).to_owned()
+                    self.provider_name(key, cx).to_owned()
                 } else if key.is_empty() {
                     localized(zh, "未知模型", "Unknown model").to_owned()
                 } else {
@@ -1840,11 +1845,6 @@ impl UsagePage {
             })
             .collect();
         let max = points.values().copied().flatten().fold(1., f64::max);
-        let metric_name = |metric| match metric {
-            Metric::Tokens => "Tokens",
-            Metric::Requests => localized(zh, "请求", "Requests"),
-            Metric::Cost => localized(zh, "成本", "Cost"),
-        };
         let legend_side = px(9.);
         let label_width = px(if zh { 26. } else { 30. });
         let week_gap = px(3.);
@@ -1861,23 +1861,6 @@ impl UsagePage {
                 .flex_col()
                 .gap(week_gap)
                 .pt(px(17.));
-            if let Some((_, date)) = labels.iter().find(|(index, _)| *index == column) {
-                let month = if zh {
-                    format!("{}月", date.month())
-                } else {
-                    date.format("%b").to_string()
-                };
-                cells = cells.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .text_size(px(10.))
-                        .text_color(p.muted)
-                        .whitespace_nowrap()
-                        .child(month),
-                );
-            }
             for row in 0..7 {
                 let day = start + Duration::days((column * 7 + row) as i64);
                 if day < first || day > today {
@@ -1893,7 +1876,7 @@ impl UsagePage {
                     Metric::Cost => money(value),
                     _ => Self::fmt(Some(value.unwrap_or_default() as i64)),
                 };
-                let tip = format!("{label} · {} {formatted}", metric_name(self.heat_metric));
+                let tip = format!("{label} · {} {formatted}", self.heat_metric.label(zh));
                 let identity = if day == today {
                     "usage-heatmap-cell".to_owned()
                 } else {
@@ -1925,7 +1908,7 @@ impl UsagePage {
             .map(|(metric, id)| {
                 mac::segment(
                     id,
-                    metric_name(metric),
+                    metric.label(zh),
                     p.into(),
                     self.heat_metric == metric,
                 )
@@ -1970,7 +1953,47 @@ impl UsagePage {
                         .child(div().w_full().aspect_ratio(weeks / 7.)),
                 )
         } else {
-            grid.gap(week_gap).child(weekdays).children(columns)
+            let months = labels.into_iter().map(|(column, date)| {
+                let month = if zh {
+                    format!("{}月", date.month())
+                } else {
+                    date.format("%b").to_string()
+                };
+                // Each label starts at its week. Only the spacer shrinks if the label needs
+                // the remaining space, so the label's right edge stops at the grid edge.
+                let fraction = column as f32 / weeks;
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .child(
+                        div()
+                            .w(relative(fraction))
+                            .min_w_0()
+                            .ml(week_gap * fraction)
+                            .flex_shrink(1.),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.))
+                            .text_color(p.muted)
+                            .whitespace_nowrap()
+                            .child(month),
+                    )
+            });
+            grid.gap(week_gap).child(weekdays).child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(week_gap)
+                    .children(columns)
+                    .children(months),
+            )
         };
         mac::group(p.into())
             .flex_none()
@@ -2038,16 +2061,16 @@ impl UsagePage {
             .aria_label(localized(zh, "用量工具", "Usage tools"))
             .flex_wrap()
             .child(
-                mac::segment(
+                mac::inline_control(mac::segment(
                     "usage-tool-all",
                     localized(zh, "全部", "All"),
                     p.into(),
                     self.provider.is_none(),
-                )
+                ))
                 .on_click(cx.listener(|page, _, _, cx| page.apply_picker(Picker::Agent, None, cx))),
             )
             .children(used.map(|provider| {
-                let name = Self::provider_name(provider).to_owned();
+                let name = self.provider_name(provider, cx).to_owned();
                 let key = provider.to_owned();
                 mac::icon_button(
                     format!("usage-tool-{provider}"),
@@ -2065,7 +2088,7 @@ impl UsagePage {
         let identity = self
             .provider
             .as_deref()
-            .map(Self::provider_name)
+            .map(|id| self.provider_name(id, cx))
             .map(str::to_owned);
         let model = self.model.as_deref().map(|value| {
             if value.is_empty() {
@@ -2130,7 +2153,7 @@ impl UsagePage {
                 .map(|item| {
                     let key = item["key"].as_str().unwrap_or_default();
                     let display = if picker == Picker::Agent {
-                        Self::provider_name(key)
+                        self.provider_name(key, cx)
                     } else if key.is_empty() {
                         localized(zh, "未知模型", "Unknown model")
                     } else {
@@ -2151,12 +2174,22 @@ impl UsagePage {
             .max_h(px(320.))
             .overflow_y_scroll()
             .children(items.enumerate().map(|(index, (label, key))| {
-                mac::menu_choice(
+                let content = div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .when_some(key.as_deref().filter(|_| picker == Picker::Agent), |row, id| {
+                        row.child(tile(id, 16., &p))
+                    })
+                    .child(div().min_w_0().truncate().child(label.clone()));
+                mac::menu_choice_with_content(
                     format!("usage-picker-item-{index}"),
                     label,
                     p.into(),
                     selected == key.as_ref(),
                     false,
+                    content,
                 )
                 .role(Role::ListBoxOption)
                 .on_click(cx.listener(move |page, _, window, cx| {
@@ -2173,8 +2206,9 @@ impl UsagePage {
         let available = source_found(source);
         let key = id.clone();
         let state = source_state(source, zh);
-        let tip = source["root"].as_str().unwrap_or_default().to_owned();
-        let path = middle_path(&tip);
+        let path = crate::shell::menus::display_path(source["root"].as_str().unwrap_or_default());
+        let tip = path.clone();
+        let name = self.provider_name(&id, cx).to_owned();
         let requests = source["stats"]["facts"].as_i64().unwrap_or(0);
         let files = source["stats"]["filesRead"].as_i64().unwrap_or(0);
         let found = source["stats"]["filesFound"].as_i64().unwrap_or(0);
@@ -2199,7 +2233,7 @@ impl UsagePage {
             }
         }
         let row = mac::list_row(format!("usage-source-{id}"), p.into(), selected)
-            .aria_label(format!("{} · {state}", Self::provider_name(&id)))
+            .aria_label(format!("{name} · {state}"))
             .h(px(44.))
             .text_color(if available { p.text } else { p.muted })
             .child(
@@ -2213,12 +2247,13 @@ impl UsagePage {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .child(Self::provider_name(&id).to_owned())
+                    .child(name)
                     .child(
                         div()
                             .id("source-path")
                             .min_w_0()
-                            .truncate()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
                             .text_size(px(11.))
                             .text_color(p.muted)
                             .tooltip(move |_, cx| mac::tip(tip.clone(), p.into(), cx))
@@ -2391,7 +2426,7 @@ impl UsagePage {
                             .items_center()
                             .gap(px(8.))
                             .child(tile(provider, 22., &p))
-                            .child(Self::provider_name(provider).to_owned())
+                            .child(self.provider_name(provider, cx).to_owned())
                             .child(
                                 div()
                                     .id("usage-detail-model")
@@ -2485,20 +2520,29 @@ impl UsagePage {
         zh: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let focus = self.source_buttons[usize::from(id == "usage-empty-sources")].clone();
         mac::button(
             id,
             localized(zh, "数据来源", "Data sources"),
             self.p.into(),
             mac::ButtonKind::Default,
         )
-        .on_click(cx.listener(|page, _, _, cx| {
-            if !page.sources_open {
-                page.sources_scroll = ScrollHandle::new();
-                page.selected_source = None;
-            }
-            page.sources_open = !page.sources_open;
+        .track_focus(&focus)
+        .aria_expanded(self.source_opener.as_ref() == Some(&focus))
+        .on_click(cx.listener(move |page, _, window, cx| {
+            page.close_filter_menu(window, cx);
+            page.sources_scroll = ScrollHandle::new();
+            page.selected_source = None;
+            page.source_opener = Some(focus.clone());
             cx.notify();
         }))
+    }
+
+    fn close_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(opener) = self.source_opener.take() {
+            opener.focus(window, cx);
+            cx.notify();
+        }
     }
 
     fn empty_dashboard(&self, zh: bool, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -2546,6 +2590,7 @@ impl UsagePage {
         mac::dialog("usage-sources-sheet", label, p.into())
             .w(px(620.))
             .max_w_full()
+            .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 mac::dialog_header().child(label).child(
                     mac::icon_button(
@@ -2554,10 +2599,7 @@ impl UsagePage {
                         p.into(),
                         icon("x", 15., p.text),
                     )
-                    .on_click(cx.listener(|page, _, _, cx| {
-                        page.sources_open = false;
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|page, _, window, cx| page.close_sources(window, cx))),
                 ),
             )
             .child(
@@ -2611,7 +2653,7 @@ impl UsagePage {
                 "",
             ),
             self.metric(
-                "Tokens",
+                Metric::Tokens.label(zh),
                 Self::compact_count(summary["tokens"]["total"].as_i64()),
                 "",
             ),
@@ -2871,7 +2913,7 @@ impl Render for UsagePage {
                 div()
                     .text_size(px(11.))
                     .text_color(p.muted)
-                    .child(self.sync_notice(zh)),
+                    .child(self.sync_notice(zh, cx)),
             )
             .child(self.sync_button("usage-refresh", zh, mac::ButtonKind::Default, cx))
             .child(self.sources_button("usage-sources", zh, cx));
@@ -2901,12 +2943,12 @@ impl Render for UsagePage {
                         })
                     })
                     .child(
-                        mac::segment(
+                        mac::inline_control(mac::segment(
                             format!("usage-scope-{id}"),
                             scope_label(scope),
                             p.into(),
                             active_scope == scope,
-                        )
+                        ))
                         .disabled(disabled)
                         .on_click(cx.listener(move |page, _, _, cx| {
                             page.scope = scope;
@@ -3097,8 +3139,8 @@ impl Render for UsagePage {
                     row.child(div().text_size(px(11.)).text_color(p.danger).child(message))
                 })
         });
-        let sources_dialog = self
-            .sources_open
+        let sources_open = self.source_opener.is_some();
+        let sources_dialog = sources_open
             .then(|| self.sources_sheet(zh, window.viewport_size().height, cx));
         let modal = sources_dialog.or_else(|| {
             self.request_detail
@@ -3134,17 +3176,17 @@ impl Render for UsagePage {
             .relative()
             .on_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape"
-                    && (page.sources_open
+                    && (page.source_opener.is_some()
                         || page.request_detail.is_some()
                         || page.picker.is_some()
                         || page.range_open)
                 {
                     if page.picker.is_some() || page.range_open {
                         page.close_filter_menu(window, cx);
-                    } else if page.request_detail.is_some() {
-                        page.request_detail = None;
+                    } else if page.source_opener.is_some() {
+                        page.close_sources(window, cx);
                     } else {
-                        page.sources_open = false;
+                        page.request_detail = None;
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -3187,6 +3229,12 @@ impl Render for UsagePage {
             .when_some(modal, |page, sheet| {
                 page.child(
                     mac::scrim()
+                        .id("usage-scrim")
+                        .when(sources_open, |scrim| {
+                            scrim.on_click(cx.listener(|page, _, window, cx| {
+                                page.close_sources(window, cx)
+                            }))
+                        })
                         .flex()
                         .justify_center()
                         .items_start()
@@ -3201,9 +3249,33 @@ impl Render for UsagePage {
 
 #[cfg(test)]
 mod tests {
-    use super::{Metric, TrendGrain, cost_detail, heatmap_calendar, inclusive_days, quota_text};
+    use super::{
+        Metric, TrendGrain, cost_detail, heatmap_calendar, inclusive_days, provider_display_name,
+        quota_text,
+    };
     use chrono::{Datelike, NaiveDate};
     use serde_json::json;
+
+    #[test]
+    fn usage_names_prefer_the_catalogue_and_fall_back_for_missing_names() {
+        let catalogue = serde_json::from_value::<Vec<_>>(json!([
+            {"id": "claude", "name": "Claude from catalogue"},
+            {"id": "gemini", "name": " "}
+        ]))
+        .unwrap();
+        assert_eq!(
+            provider_display_name("claude", &catalogue),
+            "Claude from catalogue"
+        );
+        assert_eq!(provider_display_name("gemini", &catalogue), "Gemini");
+        assert_eq!(provider_display_name("kimi", &catalogue), "Kimi");
+    }
+
+    #[test]
+    fn usage_tokens_have_a_localized_metric_name() {
+        assert_eq!(Metric::Tokens.label(true), "词元");
+        assert_eq!(Metric::Tokens.label(false), "Tokens");
+    }
 
     #[test]
     fn monthly_trend_uses_calendar_series_and_inclusive_end_labels() {
