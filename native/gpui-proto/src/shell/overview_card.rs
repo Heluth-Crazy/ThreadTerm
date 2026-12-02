@@ -306,7 +306,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.overview_visible() || self.page != Page::Session || self.catalogue_scope.is_some()
+        // Without an open session every row is hidden; an empty card would float over the
+        // 「从左侧选择一个会话」 placeholder.
+        if !self.overview_visible()
+            || self.page != Page::Session
+            || self.catalogue_scope.is_some()
+            || self.active.is_none()
         {
             return None;
         }

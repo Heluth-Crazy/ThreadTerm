@@ -1512,7 +1512,6 @@ impl InboxPage {
         let details = diagnostic.map_or_else(|| item.session_id.clone(), |raw| {
             format!("{}\n{}", item.session_id, raw)
         });
-        let copy = details.clone();
         let expanded = self.notice_technical_open;
         let title = if zh { "记录详情" } else { "Record details" };
         deferred(crate::fade_overlay(
@@ -1547,36 +1546,18 @@ impl InboxPage {
                                         .text_color(p.text)
                                         .child(summary),
                                 )
-                                .child(
-                                    mac::button("inbox-error-technical", match (expanded, zh) {
-                                        (false, true) => "技术细节",
-                                        (true, true) => "收起技术细节",
-                                        (false, false) => "Technical details",
-                                        (true, false) => "Hide technical details",
-                                    }, p.into(), mac::ButtonKind::Ghost)
-                                        .justify_start()
-                                        .aria_expanded(expanded)
-                                        .on_click(cx.listener(|page, _, _, cx| {
-                                            page.notice_technical_open = !page.notice_technical_open;
-                                            cx.notify();
-                                        })),
-                                )
-                                .when(expanded, |body| {
-                                    body.child(
-                                        div()
-                                            .id("inbox-error-diagnostic")
-                                            .max_h(px(180.))
-                                            .overflow_y_scroll()
-                                            .p(px(8.))
-                                            .bg(p.soft)
-                                            .text_size(px(12.))
-                                            .text_color(p.text)
-                                            .child(details),
-                                    )
-                                    .child(mac::button("inbox-error-copy", if zh { "复制技术细节" } else { "Copy technical details" },
-                                        p.into(), mac::ButtonKind::Default)
-                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))
-                                }),
+                                .child(mac::technical_details(
+                                    "inbox-error-technical",
+                                    details,
+                                    expanded,
+                                    zh,
+                                    p.into(),
+                                    cx,
+                                    cx.listener(|page, _, _, cx| {
+                                        page.notice_technical_open = !page.notice_technical_open;
+                                        cx.notify();
+                                    }),
+                                )),
                         )
                         .child(
                             mac::dialog_footer().child(

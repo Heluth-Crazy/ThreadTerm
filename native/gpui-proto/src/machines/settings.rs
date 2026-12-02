@@ -350,12 +350,6 @@ impl Render for Computers {
                     );
             }
             if let Some(details) = &self.pairing_issue {
-                let detail_label = if self.pairing_details {
-                    t("Hide technical details", "收起技术细节")
-                } else {
-                    t("Technical details", "技术细节")
-                };
-                let copy = details.clone();
                 add = add.child(
                     div()
                         .flex()
@@ -366,26 +360,18 @@ impl Render for Computers {
                             "Paste the full pairing text from ThreadTerm on the other computer, then check again.",
                             "请粘贴另一台电脑上 ThreadTerm 生成的完整配对文本，再检查一次。",
                         )))
-                        .child(
-                            mac::button("machine-pairing-details", detail_label, p.into(), mac::ButtonKind::Default)
-                                .aria_expanded(self.pairing_details)
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.pairing_details = !s.pairing_details;
-                                    cx.notify();
-                                })),
-                        )
-                        .when(self.pairing_details, |block| {
-                            block.child(
-                                div().text_size(px(12.)).text_color(p.muted).child(details.clone())
-                            ).child(mac::button(
-                                "machine-copy-pairing-details",
-                                t("Copy details", "复制细节"),
-                                p.into(),
-                                mac::ButtonKind::Default,
-                            ).on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                            }))
-                        }),
+                        .child(mac::technical_details(
+                            "machine-pairing-details",
+                            details.clone(),
+                            self.pairing_details,
+                            zh,
+                            p.into(),
+                            cx,
+                            cx.listener(|s, _, _, cx| {
+                                s.pairing_details = !s.pairing_details;
+                                cx.notify();
+                            }),
+                        )),
                 );
             }
             if self.checked.is_none() {

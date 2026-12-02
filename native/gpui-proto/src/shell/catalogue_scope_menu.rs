@@ -185,7 +185,6 @@ impl Shell {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.apply_catalogue_fold(CatalogueFold::Current, cx);
                                         }))
-                                        .child(icon("target", 14., p.muted))
                                         .child(if zh {
                                             "只展开当前"
                                         } else {

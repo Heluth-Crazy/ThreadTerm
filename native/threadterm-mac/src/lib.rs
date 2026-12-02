@@ -32,6 +32,8 @@ mod placement;
 pub use placement::*;
 mod status;
 pub use status::*;
+mod details;
+pub use details::*;
 
 use gpui_kit::{base::Button, prelude::FluentBuilder as _, *};
 
