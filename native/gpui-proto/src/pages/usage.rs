@@ -92,6 +92,15 @@ impl TrendGrain {
             .and_then(|date| date.pred_opt());
         end.map_or_else(|| start.to_owned(), |date| format!("{start} – {date}"))
     }
+
+    /// The axis label under a bar: the month itself for 按月, the period's first day otherwise.
+    fn tick(self, point: &Value) -> String {
+        let start = point["start"].as_str().unwrap_or_default();
+        match self {
+            Self::Month => start.get(..7).unwrap_or(start).to_owned(),
+            Self::Day | Self::Week => start.to_owned(),
+        }
+    }
 }
 
 fn localized(zh: bool, chinese: &'static str, english: &'static str) -> &'static str {
@@ -1640,6 +1649,7 @@ impl UsagePage {
         }
 
         const PLOT_HEIGHT: f64 = 96.;
+        const TREND_BAR_MAX_WIDTH: f32 = 40.;
         let chart =
             div()
                 .relative()
@@ -1700,46 +1710,72 @@ impl UsagePage {
                     let proportional =
                         (PLOT_HEIGHT * total / peak.max(f64::MIN_POSITIVE) - gaps - count).max(0.);
                     segments.reverse();
+                    // The slot is the hover target; the bar inside keeps a readable width when a
+                    // range has only a few periods (按月 over 30 days draws two).
                     div()
                         .id(("usage-trend-bar", index))
                         .accessibility_id(format!("usage-trend-bar-{index}"))
                         .role(Role::Group)
                         .aria_label(tip.label.clone())
                         .flex()
-                        .flex_col()
-                        .justify_end()
+                        .justify_center()
+                        .items_end()
                         .flex_1()
                         .min_w(px(1.))
                         .h_full()
-                        .gap(px(1.))
                         .tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
-                        .children(segments.into_iter().enumerate().map(
-                            |(index, (slot, amount))| {
-                                div()
-                                    .flex_none()
-                                    .w_full()
-                                    .h(px((1. + proportional * amount / total) as f32))
-                                    .bg(shades[slot])
-                                    .when(index == 0, |top| {
-                                        top.rounded_t(px(mac::radius::CHART_BAR))
-                                    })
-                            },
-                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .justify_end()
+                                .w_full()
+                                .max_w(px(TREND_BAR_MAX_WIDTH))
+                                .h_full()
+                                .gap(px(1.))
+                                .children(segments.into_iter().enumerate().map(
+                                    |(index, (slot, amount))| {
+                                        div()
+                                            .flex_none()
+                                            .w_full()
+                                            .h(px((1. + proportional * amount / total) as f32))
+                                            .bg(shades[slot])
+                                            .when(index == 0, |top| {
+                                                top.rounded_t(px(mac::radius::CHART_BAR))
+                                            })
+                                    },
+                                )),
+                        )
                 }));
         let last = points.len() - 1;
         let tick_count = points.len().min(6);
-        let ticks = div()
-            .flex()
-            .justify_between()
-            .text_size(px(10.))
-            .text_color(p.muted)
-            .children((0..tick_count).map(|tick| {
-                let index = (tick * last + (tick_count - 1) / 2) / (tick_count - 1).max(1);
-                points[index]["start"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned()
-            }));
+        let grain = self.trend_grain;
+        // Few periods: one label centred under each bar. Many: six labels spread along the axis.
+        let ticks = if points.len() <= 6 {
+            div()
+                .flex()
+                .gap(px(2.))
+                .text_size(px(10.))
+                .text_color(p.muted)
+                .children(points.iter().map(|point| {
+                    div()
+                        .flex_1()
+                        .min_w(px(1.))
+                        .flex()
+                        .justify_center()
+                        .child(grain.tick(point))
+                }))
+        } else {
+            div()
+                .flex()
+                .justify_between()
+                .text_size(px(10.))
+                .text_color(p.muted)
+                .children((0..tick_count).map(|tick| {
+                    let index = (tick * last + (tick_count - 1) / 2) / (tick_count - 1).max(1);
+                    grain.tick(&points[index])
+                }))
+        };
         let axis_label = metric.axis_label(peak);
         card.child(
             div().id("usage-trend-plot").overflow_x_scroll().child(
@@ -3176,6 +3212,8 @@ mod tests {
         assert_eq!(TrendGrain::Month.label(true), "按月");
         assert_eq!(TrendGrain::Month.period(&point), "2026-02-01 – 2026-02-28");
         assert_eq!(TrendGrain::Day.period(&point), "2026-02-01");
+        assert_eq!(TrendGrain::Month.tick(&point), "2026-02");
+        assert_eq!(TrendGrain::Day.tick(&point), "2026-02-01");
     }
 
     #[test]
