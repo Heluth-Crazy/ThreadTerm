@@ -1,5 +1,6 @@
 use super::*;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
+use gpui_kit::component::Sizable;
 use threadterm_client::protocol::Settings;
 
 const ROLES: [(&str, &str, &str); 8] = [
@@ -530,14 +531,14 @@ impl Dialog {
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.))
-                    .child(ColorPicker::new(&picker).accessibility_label(tr(
+                    .child(ColorPicker::new(&picker).with_size(px(mac::FIELD_HEIGHT)).accessibility_label(tr(
                         zh,
                         "主题颜色选色器",
                         "Theme colour picker",
                     )))
                     .child(
                         div().w(px(100.)).child(
-                            Input::new(&field)
+                            mac::inline_control(Input::new(&field))
                                 .accessibility_id("color-role-hex")
                                 .aria_label(tr(zh, "角色十六进制值", "Colour role hex value")),
                         ),

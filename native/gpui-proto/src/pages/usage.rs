@@ -57,6 +57,52 @@ enum Picker {
     Model,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrendGrain {
+    Day,
+    Week,
+    Month,
+}
+
+impl TrendGrain {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+        }
+    }
+
+    fn label(self, zh: bool) -> &'static str {
+        match self {
+            Self::Day => localized(zh, "按日", "Day"),
+            Self::Week => localized(zh, "按周", "Week"),
+            Self::Month => localized(zh, "按月", "Month"),
+        }
+    }
+
+    fn period(self, point: &Value) -> String {
+        let start = point["start"].as_str().unwrap_or("—");
+        if self == Self::Day {
+            return start.to_owned();
+        }
+        let end = point["end"]
+            .as_str()
+            .and_then(|date| NaiveDate::parse_from_str(date, "%F").ok())
+            .and_then(|date| date.pred_opt());
+        end.map_or_else(|| start.to_owned(), |date| format!("{start} – {date}"))
+    }
+
+    /// The axis label under a bar: the month itself for 按月, the period's first day otherwise.
+    fn tick(self, point: &Value) -> String {
+        let start = point["start"].as_str().unwrap_or_default();
+        match self {
+            Self::Month => start.get(..7).unwrap_or(start).to_owned(),
+            Self::Day | Self::Week => start.to_owned(),
+        }
+    }
+}
+
 fn localized(zh: bool, chinese: &'static str, english: &'static str) -> &'static str {
     if zh { chinese } else { english }
 }
@@ -165,7 +211,7 @@ fn cost_detail(summary: &Value, zh: bool) -> String {
         format!("{:.0}%", share * 100.)
     };
     if zh {
-        format!("按 API 价格估算 · {percent} tokens 无价格")
+        format!("按 API 价格估算 · {percent} 词元无价格")
     } else {
         format!("API-equivalent · {percent} of tokens unpriced")
     }
@@ -449,9 +495,12 @@ pub struct UsagePage {
     heat_metric: Metric,
     more_metrics: bool,
     trend_stack: &'static str,
-    trend_weekly: bool,
+    trend_grain: TrendGrain,
     picker: Option<Picker>,
     range_open: bool,
+    filter_anchor: Option<(Bounds<Pixels>, FocusHandle)>,
+    filter_focus: [FocusHandle; 3],
+    filter_menu_focus: FocusHandle,
     picker_items: Value,
     table_scroll: ScrollHandle,
     issue: Option<String>,
@@ -578,9 +627,12 @@ impl UsagePage {
             heat_metric: Metric::Tokens,
             more_metrics: false,
             trend_stack: "provider",
-            trend_weekly: false,
+            trend_grain: TrendGrain::Day,
             picker: None,
             range_open: false,
+            filter_anchor: None,
+            filter_focus: std::array::from_fn(|_| cx.focus_handle()),
+            filter_menu_focus: cx.focus_handle(),
             picker_items: Value::Null,
             table_scroll: ScrollHandle::new(),
             issue: None,
@@ -691,6 +743,7 @@ impl UsagePage {
         self.breakdowns.clear();
         self.picker = None;
         self.range_open = false;
+        self.filter_anchor = None;
         let (_, outside) = self.labels(cx);
         let filters = self.filters(outside, cx);
         self.request(
@@ -708,7 +761,7 @@ impl UsagePage {
             p.ledger_settings = v;
             if outside != p.labels(cx).1 {
                 p.load(cx);
-            } else if p.trend_weekly && week != p.week_start(zh) {
+            } else if p.trend_grain == TrendGrain::Week && week != p.week_start(zh) {
                 p.load_trend(cx);
             }
         });
@@ -839,7 +892,8 @@ impl UsagePage {
         }
         let (zh, outside) = self.labels(cx);
         let filters = self.filters(outside, cx);
-        let granularity = if self.trend_weekly { "week" } else { "day" };
+        let grain = self.trend_grain;
+        let granularity = grain.key();
         let week = self.week_start(zh);
         let stack = self.trend_stack;
         let params = json!({"filters":filters,"granularity":granularity,"stack":stack,
@@ -847,8 +901,8 @@ impl UsagePage {
         self.series = Value::Null;
         self.request("usage.ledger.series", params, cx, move |page, value, _| {
             if page.trend_stack == stack
-                && (if page.trend_weekly { "week" } else { "day" }) == granularity
-                && page.week_start(zh) == week
+                && page.trend_grain == grain
+                && (grain != TrendGrain::Week || page.week_start(zh) == week)
             {
                 page.series = value;
             }
@@ -870,11 +924,6 @@ impl UsagePage {
     }
 
     fn open_picker(&mut self, picker: Picker, cx: &mut Context<Self>) {
-        if self.picker == Some(picker) {
-            self.picker = None;
-            cx.notify();
-            return;
-        }
         self.picker = Some(picker);
         self.picker_items = Value::Null;
         let (_, outside) = self.labels(cx);
@@ -904,6 +953,15 @@ impl UsagePage {
         }
         self.picker = None;
         self.load(cx);
+    }
+
+    fn close_filter_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = None;
+        self.range_open = false;
+        if let Some((_, trigger)) = self.filter_anchor.take() {
+            trigger.focus(window, cx);
+        }
+        cx.notify();
     }
     /// The aggregate cards are always cheap. A request log or one breakdown is
     /// fetched only for the visible tab, avoiding four large table reads after
@@ -1035,8 +1093,8 @@ impl UsagePage {
             .when(!detail.is_empty(), |card| {
                 card.child(
                     div()
-                        .text_size(px(11.))
-                        .text_color(self.p.faint)
+                        .text_size(px(12.))
+                        .text_color(self.p.muted)
                         .child(detail.to_owned()),
                 )
             })
@@ -1484,24 +1542,17 @@ impl UsagePage {
             }),
         );
         let interval = mac::segment_track(p.into()).children(
-            [
-                (false, localized(zh, "按日", "Day")),
-                (true, localized(zh, "按周", "Week")),
-            ]
+            [TrendGrain::Day, TrendGrain::Week, TrendGrain::Month]
             .into_iter()
-            .map(|(weekly, label)| {
+            .map(|grain| {
                 mac::segment(
-                    if weekly {
-                        "usage-trend-week"
-                    } else {
-                        "usage-trend-day"
-                    },
-                    label,
+                    format!("usage-trend-{}", grain.key()),
+                    grain.label(zh),
                     p.into(),
-                    self.trend_weekly == weekly,
+                    self.trend_grain == grain,
                 )
                 .on_click(cx.listener(move |page, _, _, cx| {
-                    page.trend_weekly = weekly;
+                    page.trend_grain = grain;
                     page.load_trend(cx);
                     cx.notify();
                 }))
@@ -1598,6 +1649,7 @@ impl UsagePage {
         }
 
         const PLOT_HEIGHT: f64 = 96.;
+        const TREND_BAR_MAX_WIDTH: f32 = 40.;
         let chart =
             div()
                 .relative()
@@ -1616,17 +1668,7 @@ impl UsagePage {
                 )
                 .children(bars.iter().enumerate().map(|(index, slots)| {
                     let point = &points[index];
-                    let start = point["start"].as_str().unwrap_or("—");
-                    let date = if self.trend_weekly {
-                        let until = point["end"]
-                            .as_str()
-                            .and_then(|end| NaiveDate::parse_from_str(end, "%F").ok())
-                            .and_then(|end| end.pred_opt())
-                            .map_or_else(|| start.to_owned(), |end| end.to_string());
-                        format!("{start} – {until}")
-                    } else {
-                        start.to_owned()
-                    };
+                    let date = self.trend_grain.period(point);
                     let total = if metric == Metric::Cost && cost(&point["cost"]).is_none() {
                         None
                     } else {
@@ -1668,46 +1710,72 @@ impl UsagePage {
                     let proportional =
                         (PLOT_HEIGHT * total / peak.max(f64::MIN_POSITIVE) - gaps - count).max(0.);
                     segments.reverse();
+                    // The slot is the hover target; the bar inside keeps a readable width when a
+                    // range has only a few periods (按月 over 30 days draws two).
                     div()
                         .id(("usage-trend-bar", index))
                         .accessibility_id(format!("usage-trend-bar-{index}"))
                         .role(Role::Group)
                         .aria_label(tip.label.clone())
                         .flex()
-                        .flex_col()
-                        .justify_end()
+                        .justify_center()
+                        .items_end()
                         .flex_1()
                         .min_w(px(1.))
                         .h_full()
-                        .gap(px(1.))
                         .tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
-                        .children(segments.into_iter().enumerate().map(
-                            |(index, (slot, amount))| {
-                                div()
-                                    .flex_none()
-                                    .w_full()
-                                    .h(px((1. + proportional * amount / total) as f32))
-                                    .bg(shades[slot])
-                                    .when(index == 0, |top| {
-                                        top.rounded_t(px(mac::radius::CHART_BAR))
-                                    })
-                            },
-                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .justify_end()
+                                .w_full()
+                                .max_w(px(TREND_BAR_MAX_WIDTH))
+                                .h_full()
+                                .gap(px(1.))
+                                .children(segments.into_iter().enumerate().map(
+                                    |(index, (slot, amount))| {
+                                        div()
+                                            .flex_none()
+                                            .w_full()
+                                            .h(px((1. + proportional * amount / total) as f32))
+                                            .bg(shades[slot])
+                                            .when(index == 0, |top| {
+                                                top.rounded_t(px(mac::radius::CHART_BAR))
+                                            })
+                                    },
+                                )),
+                        )
                 }));
         let last = points.len() - 1;
         let tick_count = points.len().min(6);
-        let ticks = div()
-            .flex()
-            .justify_between()
-            .text_size(px(10.))
-            .text_color(p.muted)
-            .children((0..tick_count).map(|tick| {
-                let index = (tick * last + (tick_count - 1) / 2) / (tick_count - 1).max(1);
-                points[index]["start"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned()
-            }));
+        let grain = self.trend_grain;
+        // Few periods: one label centred under each bar. Many: six labels spread along the axis.
+        let ticks = if points.len() <= 6 {
+            div()
+                .flex()
+                .gap(px(2.))
+                .text_size(px(10.))
+                .text_color(p.muted)
+                .children(points.iter().map(|point| {
+                    div()
+                        .flex_1()
+                        .min_w(px(1.))
+                        .flex()
+                        .justify_center()
+                        .child(grain.tick(point))
+                }))
+        } else {
+            div()
+                .flex()
+                .justify_between()
+                .text_size(px(10.))
+                .text_color(p.muted)
+                .children((0..tick_count).map(|tick| {
+                    let index = (tick * last + (tick_count - 1) / 2) / (tick_count - 1).max(1);
+                    grain.tick(&points[index])
+                }))
+        };
         let axis_label = metric.axis_label(peak);
         card.child(
             div().id("usage-trend-plot").overflow_x_scroll().child(
@@ -2073,20 +2141,28 @@ impl UsagePage {
         );
         mac::menu(p.into())
             .id("usage-picker-menu")
+            .accessibility_id("usage-picker-menu")
+            .role(Role::ListBox)
+            .aria_label(match picker {
+                Picker::Agent => localized(zh, "智能体", "Agent"),
+                Picker::Model => localized(zh, "模型", "Model"),
+            })
             .w(px(265.))
             .max_h(px(320.))
             .overflow_y_scroll()
             .children(items.enumerate().map(|(index, (label, key))| {
-                let active = selected == key.as_ref();
-                let mut row = mac::list_row(("usage-picker-item", index), p.into(), active)
-                    .aria_label(label.clone())
-                    .child(div().flex_1().min_w_0().truncate().child(label));
-                if active {
-                    row = row.child(icon("check", 13., p.text));
-                }
-                Self::activate_row(row, cx, move |page, _, cx| {
-                    page.apply_picker(picker, key.clone(), cx)
-                })
+                mac::menu_choice(
+                    format!("usage-picker-item-{index}"),
+                    label,
+                    p.into(),
+                    selected == key.as_ref(),
+                    false,
+                )
+                .role(Role::ListBoxOption)
+                .on_click(cx.listener(move |page, _, window, cx| {
+                    page.close_filter_menu(window, cx);
+                    page.apply_picker(picker, key.clone(), cx);
+                }))
             }))
     }
 
@@ -2548,21 +2624,16 @@ impl UsagePage {
         let more = div().flex().justify_end().child(
             mac::button(
                 "usage-more-metrics",
-                localized(zh, "更多指标", "More metrics"),
+                if self.more_metrics {
+                    localized(zh, "收起指标", "Show fewer metrics")
+                } else {
+                    localized(zh, "更多指标", "More metrics")
+                },
                 p.into(),
                 mac::ButtonKind::Ghost,
             )
             .aria_expanded(self.more_metrics)
             .text_color(p.muted)
-            .child(icon(
-                if self.more_metrics {
-                    "chevron-up"
-                } else {
-                    "chevron-down"
-                },
-                12.,
-                p.muted,
-            ))
             .on_click(cx.listener(|page, _, _, cx| {
                 page.more_metrics = !page.more_metrics;
                 cx.notify();
@@ -2868,47 +2939,74 @@ impl Render for UsagePage {
                     ),
                 ]
                 .into_iter()
-                .map(|(picker, id, label)| {
-                    mac::button(id, label, p.into(), mac::ButtonKind::Default)
-                        .child(icon("chevron-down", 12., p.muted))
-                        .on_click(cx.listener(move |page, _, _, cx| {
+                .enumerate()
+                .map(|(index, (picker, id, label))| {
+                    let trigger = mac::MenuTrigger::default();
+                    let focus = self.filter_focus[index].clone();
+                    let opened = self.picker == Some(picker);
+                    trigger.track(mac::menu_trigger(
+                        mac::button(id, label, p.into(), mac::ButtonKind::Default)
+                            .bg(p.fill_hover)
+                            .track_focus(&focus)
+                            .aria_expanded(opened),
+                        opened,
+                    ))
+                    .on_click(cx.listener(move |page, _, window, cx| {
+                        if page.picker == Some(picker) {
+                            page.close_filter_menu(window, cx);
+                        } else if let Some(position) = trigger.bounds() {
                             page.range_open = false;
+                            page.filter_anchor = Some((position, focus.clone()));
+                            page.filter_menu_focus.focus(window, cx);
                             page.open_picker(picker, cx);
-                        }))
+                        }
+                    }))
                 }),
             )
-            .child(
-                mac::button(
+            .child({
+                let trigger = mac::MenuTrigger::default();
+                let focus = self.filter_focus[2].clone();
+                trigger.track(mac::menu_trigger(mac::button(
                     "usage-range-picker",
                     range_label(self.range, zh),
                     p.into(),
                     mac::ButtonKind::Default,
-                )
-                .child(icon("chevron-down", 12., p.muted))
-                .on_click(cx.listener(|page, _, _, cx| {
-                    page.picker = None;
-                    page.range_open = !page.range_open;
-                    cx.notify();
-                })),
-            );
+                ).bg(p.fill_hover).track_focus(&focus).aria_expanded(self.range_open), self.range_open))
+                .on_click(cx.listener(move |page, _, window, cx| {
+                    if page.range_open {
+                        page.close_filter_menu(window, cx);
+                    } else if let Some(position) = trigger.bounds() {
+                        page.picker = None;
+                        page.range_open = true;
+                        page.filter_anchor = Some((position, focus.clone()));
+                        page.filter_menu_focus.focus(window, cx);
+                        cx.notify();
+                    }
+                }))
+            });
         let range_menu = self.range_open.then(|| {
             mac::menu(p.into())
                 .id("usage-range-menu")
+                .accessibility_id("usage-range-menu")
+                .role(Role::ListBox)
+                .aria_label(localized(zh, "日期范围", "Date range"))
                 .w(px(160.))
                 .children(
                     ["today", "7d", "30d", "90d", "year", "custom"]
                         .into_iter()
                         .map(|range| {
-                            mac::segment(
+                            mac::menu_choice(
                                 format!("usage-range-{range}"),
                                 range_label(range, zh),
                                 p.into(),
                                 self.range == range,
+                                false,
                             )
+                            .role(Role::ListBoxOption)
                             .on_click(cx.listener(
-                                move |page, _, _, cx| {
+                                move |page, _, window, cx| {
+                                    page.close_filter_menu(window, cx);
                                     page.range = range;
-                                    page.range_open = false;
                                     page.custom_error = None;
                                     if range == "custom" {
                                         cx.notify();
@@ -3034,17 +3132,20 @@ impl Render for UsagePage {
             .aria_label(localized(zh, "用量", "Usage"))
             .track_focus(&self.focus)
             .relative()
-            .on_key_down(cx.listener(|page, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape"
                     && (page.sources_open
                         || page.request_detail.is_some()
                         || page.picker.is_some()
                         || page.range_open)
                 {
-                    page.sources_open = false;
-                    page.request_detail = None;
-                    page.picker = None;
-                    page.range_open = false;
+                    if page.picker.is_some() || page.range_open {
+                        page.close_filter_menu(window, cx);
+                    } else if page.request_detail.is_some() {
+                        page.request_detail = None;
+                    } else {
+                        page.sources_open = false;
+                    }
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -3068,8 +3169,20 @@ impl Render for UsagePage {
             )
             .child(content)
             .when_some(
-                range_menu.or_else(|| self.picker.map(|picker| self.picker_menu(picker, zh, cx))),
-                |page, menu| page.child(div().absolute().top(px(104.)).right(px(24.)).child(menu)),
+                self.filter_anchor.as_ref().and_then(|(position, _)| {
+                    range_menu.or_else(|| self.picker.map(|picker| self.picker_menu(picker, zh, cx)))
+                        .map(|menu| (*position, menu))
+                }),
+                |page, (position, menu)| page.child(deferred(
+                    mac::menu_below(position, mac::MenuAlignment::Trailing).child(
+                        menu.track_focus(&self.filter_menu_focus)
+                            .on_mouse_down_out(cx.listener(move |page, event: &MouseDownEvent, window, cx| {
+                                if !position.contains(&event.position) {
+                                    page.close_filter_menu(window, cx);
+                                }
+                            })),
+                    ),
+                ).with_priority(2)),
             )
             .when_some(modal, |page, sheet| {
                 page.child(
@@ -3088,9 +3201,26 @@ impl Render for UsagePage {
 
 #[cfg(test)]
 mod tests {
-    use super::{Metric, heatmap_calendar, inclusive_days, quota_text};
+    use super::{Metric, TrendGrain, cost_detail, heatmap_calendar, inclusive_days, quota_text};
     use chrono::{Datelike, NaiveDate};
     use serde_json::json;
+
+    #[test]
+    fn monthly_trend_uses_calendar_series_and_inclusive_end_labels() {
+        let point = json!({"start":"2026-02-01", "end":"2026-03-01"});
+        assert_eq!(TrendGrain::Month.key(), "month");
+        assert_eq!(TrendGrain::Month.label(true), "按月");
+        assert_eq!(TrendGrain::Month.period(&point), "2026-02-01 – 2026-02-28");
+        assert_eq!(TrendGrain::Day.period(&point), "2026-02-01");
+        assert_eq!(TrendGrain::Month.tick(&point), "2026-02");
+        assert_eq!(TrendGrain::Day.tick(&point), "2026-02-01");
+    }
+
+    #[test]
+    fn chinese_price_coverage_line_uses_localized_token_units() {
+        let summary = json!({"cost":{"pricedTokens":82,"unpricedTokens":18}});
+        assert_eq!(cost_detail(&summary, true), "按 API 价格估算 · 18% 词元无价格");
+    }
 
     #[test]
     fn trend_scale_uses_the_active_metric_format() {

@@ -126,7 +126,7 @@ pub(crate) fn toggle(
         .aria_label(label.to_string())
         .flex_none()
         .w(px(32.))
-        .h(px(19.))
+        .h(px(mac::FIELD_HEIGHT))
         .cursor_pointer()
         .flex()
         .items_center()
@@ -162,9 +162,6 @@ impl Dialog {
             .track_focus(&focus)
             .focus_visible(move |d| mac::focus_ring(d, tokens))
             .anchor_scroll(Some(anchor))
-            // The desktop switch control is 24 px tall. Together with the
-            // card's 12 px rhythm, this preserves its 36 px row cadence.
-            .h(px(24.))
             .items_center()
             .when(highlighted, |d| {
                 d.bg(self.p.primary.opacity(0.28))
@@ -207,6 +204,7 @@ impl Dialog {
             .position(|(key, _)| key == value)
             .unwrap_or(0);
         let popup_index = self.popup_index.min(options.len().saturating_sub(1));
+        let popup_keyboard = self.popup_keyboard;
         let trigger_focus = self.popup_trigger_focus(&id, cx);
         let popup_focus = self.popup_focus.clone();
         let tokens: mac::Tokens = p.into();
@@ -215,6 +213,7 @@ impl Dialog {
             .accessibility_id(id.clone())
             .role(Role::Button)
             .tab_stop(true)
+            .aria_expanded(opened)
             .aria_label(active.clone())
             .child(div().min_w_0().truncate().child(active));
         div()
@@ -233,9 +232,7 @@ impl Dialog {
                     .anchor_scroll(Some(anchor))
                     .gap(px(8.))
                     .min_w(px(if id == "default-shell" { 132. } else { 52. }))
-                    .when(id == "settings-theme", |control| {
-                        control.w(px(160.)).h(px(28.))
-                    })
+                    .when(id == "settings-theme", |control| control.w(px(160.)))
                     .justify_between()
                     .child(icon("chevrons-up-down", 12., p.muted))
                     .when(highlighted, |d| {
@@ -243,10 +240,11 @@ impl Dialog {
                             .border_2()
                             .border_color(p.primary)
                     })
-                    .on_click(cx.listener(move |s, _, w, cx| {
+                    .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
                         s.popup_position = bounds.bounds();
                         s.popup = (!opened).then(|| trigger.clone());
                         s.popup_index = selected_index;
+                        s.popup_keyboard = event.is_keyboard();
                         if s.popup.is_some() {
                             s.popup_scroll = ScrollHandle::new();
                             s.popup_scroll.scroll_to_item(selected_index);
@@ -259,6 +257,7 @@ impl Dialog {
             )
             .when_some(popup_position, |d, position| {
                 let keyboard_id = id.clone();
+                let outside_id = id.clone();
                 let keyboard_options = options.clone();
                 let keyboard_pick = pick.clone();
                 d.child(
@@ -266,11 +265,21 @@ impl Dialog {
                         mac::menu_below(position, mac::MenuAlignment::Trailing).child(
                             mac::menu(p.into())
                                 .id(SharedString::from(format!("{id}-options")))
+                                .accessibility_id(format!("{id}-options"))
+                                .role(Role::ListBox)
                                 .track_focus(&self.popup_focus)
                                 .min_w(px(192.))
                                 .max_h(px(244.))
                                 .overflow_y_scroll()
                                 .track_scroll(&self.popup_scroll)
+                                .on_mouse_down_out(cx.listener(move |s, event: &MouseDownEvent, w, cx| {
+                                    if s.popup.as_ref() == Some(&outside_id) && !position.contains(&event.position) {
+                                        s.popup = None;
+                                        s.popup_position = None;
+                                        s.popup_trigger_focus(&outside_id, cx).focus(w, cx);
+                                        cx.notify();
+                                    }
+                                }))
                                 .capture_key_down(cx.listener(
                                     move |s, event: &KeyDownEvent, w, cx| {
                                         let key = event.keystroke.key.as_str();
@@ -284,7 +293,7 @@ impl Dialog {
                                                     .focus(w, cx);
                                                 None
                                             }
-                                            "enter" => {
+                                            "enter" if !keyboard_options.is_empty() => {
                                                 let value = keyboard_options[current].0.clone();
                                                 s.popup = None;
                                                 keyboard_pick(s, &value, w, cx);
@@ -302,6 +311,7 @@ impl Dialog {
                                             return;
                                         }
                                         if let Some(index) = next {
+                                            s.popup_keyboard = true;
                                             s.popup_index = index;
                                             s.popup_scroll.scroll_to_item(index);
                                         }
@@ -313,21 +323,17 @@ impl Dialog {
                                     |(index, (key, label))| {
                                         let pick = pick.clone();
                                         let trigger_id = id.clone();
-                                        mac::menu_item(
+                                        mac::menu_choice(
                                             format!("{id}-{key}"),
                                             label.clone(),
                                             p.into(),
-                                            index == popup_index,
-                                            false,
+                                            key == selected_value,
+                                            popup_keyboard && index == popup_index,
                                         )
                                         .accessibility_id(format!("{id}-option-{key}"))
                                         .role(Role::ListBoxOption)
-                                        .aria_selected(key == selected_value)
                                         .focusable(false)
                                         .w_full()
-                                        .justify_start()
-                                        .child(mac::check(key == selected_value))
-                                        .child(label)
                                         .on_click(
                                             cx.listener(move |s, _, w, cx| {
                                                 s.popup = None;

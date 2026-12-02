@@ -270,7 +270,7 @@ impl Dialog {
                         .min_w_0()
                         .flex_1()
                         .child(hint(tr(zh, cn, en), p))
-                        .child(Input::new(&field).accessibility_id(key)),
+                        .child(threadterm_mac::inline_control(Input::new(&field)).accessibility_id(key)),
                 )
             }
             prices = prices.child(line)
@@ -278,7 +278,7 @@ impl Dialog {
         prices = prices
             .child(
                 row()
-                    .child(Input::new(&model_input).accessibility_id("usage-model"))
+                    .child(threadterm_mac::inline_control(Input::new(&model_input)).accessibility_id("usage-model"))
                     .child(
                         button("add-price", tr(zh, "添加模型", "Add model"), p).on_click(
                             cx.listener(|s, _, w, cx| {

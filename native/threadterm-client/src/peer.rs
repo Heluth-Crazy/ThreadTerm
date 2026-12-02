@@ -374,6 +374,10 @@ pub struct Checked {
     confirm: oneshot::Sender<Confirm>,
 }
 impl Checked {
+    pub fn validate_text(text: &str) -> Result<()> {
+        Descriptor::parse(text).map(|_| ())
+    }
+
     /// Keep the checked socket on its I/O runtime. Dropping this handle cancels the offer.
     pub async fn prepare(text: String, local: Endpoint) -> Result<Self> {
         let (d, url) = Descriptor::parse(&text)?;
@@ -472,6 +476,16 @@ async fn pair(stream: Stream, d: &Descriptor, name: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_text_validation_rejects_empty_and_invalid_text_without_connecting() {
+        assert!(Checked::validate_text("").is_err());
+        assert!(Checked::validate_text("not pairing text").is_err());
+        assert!(Checked::validate_text("threadterm://pair?data=AA").is_err());
+        let descriptor = json!({"v":1,"serverUrl":"https://localhost:42","pairingId":"24837155-fa99-45a5-8f4e-281932cbcc39","code":"ab".repeat(16),"tlsFingerprint":"ef".repeat(32)});
+        assert!(Checked::validate_text(&offer(&descriptor)).is_ok());
+    }
+
     fn offer(d: &Value) -> String {
         format!(
             "threadterm://pair?data={}",

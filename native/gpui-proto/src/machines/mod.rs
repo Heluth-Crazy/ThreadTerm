@@ -100,6 +100,8 @@ pub struct Computers {
     checked: Option<Checked>,
     busy: bool,
     confirm_reset: bool,
+    pairing_issue: Option<String>,
+    pairing_details: bool,
     issue: Option<String>,
     notice: Option<String>,
     generation: u64,
@@ -159,6 +161,8 @@ impl Computers {
                     this.generation += 1;
                     this.busy = false;
                     this.checked = None;
+                    this.pairing_issue = None;
+                    this.pairing_details = false;
                     this.confirm_reset = false;
                     this.offer = None;
                     this.status = Value::Null;
@@ -174,6 +178,8 @@ impl Computers {
             cx.subscribe(&text, |this, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
                     this.checked = None;
+                    this.pairing_issue = None;
+                    this.pairing_details = false;
                     cx.notify();
                 }
             }),
@@ -198,6 +204,8 @@ impl Computers {
             checked: None,
             busy: false,
             confirm_reset: false,
+            pairing_issue: None,
+            pairing_details: false,
             issue,
             notice: None,
             generation: 0,
@@ -593,6 +601,17 @@ impl Computers {
         );
     }
     fn check(&mut self, cx: &mut Context<Self>) {
+        if self.busy || !self.enabled {
+            return;
+        }
+        self.pairing_details = false;
+        let text = self.text.read(cx).value().to_string();
+        self.pairing_issue = Checked::validate_text(&text).err().map(|error| format!("{error:#}"));
+        if self.pairing_issue.is_some() {
+            self.issue = None;
+            cx.notify();
+            return;
+        }
         if let Err(error) = self
             .registry
             .as_ref()
@@ -604,7 +623,6 @@ impl Computers {
             return;
         }
         let local = self.store.read(cx).endpoint();
-        let text = self.text.read(cx).value().to_string();
         self.run(
             async move {
                 let check =

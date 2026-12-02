@@ -537,6 +537,12 @@ fn row(narrow: bool) -> Div {
     mac::group_row().when(narrow, |row| row.flex_col().items_start())
 }
 
+fn font_list_height(position: Bounds<Pixels>, viewport: Pixels) -> Pixels {
+    let available = position.top().max(viewport - position.bottom());
+    let chrome = mac::FIELD_HEIGHT + mac::MENU_PADDING * 2. + 4. + 12.;
+    (available - px(chrome)).clamp(px(mac::MENU_ITEM_HEIGHT), px(164.))
+}
+
 impl Dialog {
     fn font_picker(
         &mut self,
@@ -551,6 +557,8 @@ impl Dialog {
         let t = p.into();
         let label = tr(zh, field.title.0, field.title.1);
         let opened = self.popup.as_deref() == Some(field.id);
+        let position = self.popup_position.filter(|_| opened);
+        let bounds = mac::MenuTrigger::default();
         let focus = self.popup_trigger_focus(field.id, cx);
         let chosen = values.get(field.key).and_then(Value::as_str);
         let missing = chosen.is_some_and(|chosen| !chosen.eq_ignore_ascii_case(resolved.as_ref()));
@@ -579,10 +587,9 @@ impl Dialog {
             .min_w_0()
             .max_w_full()
             .child(
-                button(field.id, actual.clone(), p)
+                bounds.track(mac::menu_trigger(button(field.id, actual.clone(), p), opened))
                     .aria_label(format!("{label} · {actual}"))
                     .aria_expanded(opened)
-                    .h(px(28.))
                     .w(px(200.))
                     .max_w_full()
                     .justify_between()
@@ -591,8 +598,10 @@ impl Dialog {
                     .on_click(cx.listener(move |dialog, _, window, cx| {
                         if opened {
                             dialog.popup = None;
+                            dialog.popup_position = None;
                             trigger_focus.focus(window, cx);
                         } else {
+                            dialog.popup_position = bounds.bounds();
                             dialog.popup = Some(field.id.into());
                             trigger_search.update(cx, |search, cx| {
                                 search.set_value("", window, cx);
@@ -613,7 +622,7 @@ impl Dialog {
         if chosen.is_some_and(|chosen| !chosen.eq_ignore_ascii_case(default)) {
             control = control.child(self.typography_reset(field.id, field.key, json!(default), zh, cx));
         }
-        if opened {
+        if let Some(position) = position {
             let query = search.read(cx).value().to_lowercase();
             let families = if field.mono {
                 mono_fonts(cx)
@@ -627,11 +636,13 @@ impl Dialog {
                 .collect();
             let first = matches.first().cloned();
             let enter_focus = focus.clone();
+            let outside_focus = focus.clone();
             let mut list = div()
                 .id(SharedString::from(format!("{}-options", field.id)))
+                .accessibility_id(format!("{}-options", field.id))
                 .role(Role::ListBox)
                 .aria_label(label)
-                .max_h(px(164.))
+                .max_h(font_list_height(position, w.viewport_size().height))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col();
@@ -639,33 +650,38 @@ impl Dialog {
                 let option = SharedString::from(family.clone());
                 let return_focus = focus.clone();
                 list = list.child(
-                    mac::style_button(
-                        div()
-                            .id(option.clone())
-                            .role(Role::ListBoxOption)
-                            .aria_label(option.clone())
-                            .focusable()
-                            .tab_stop(true),
+                    mac::menu_choice(
+                        option.clone(),
+                        option.clone(),
                         t,
-                        mac::ButtonKind::Ghost,
+                        family.eq_ignore_ascii_case(actual.as_ref()),
+                        false,
                     )
-                    .justify_start()
+                    .role(Role::ListBoxOption)
                     .font(mac::Typography::font(option.clone()))
-                    .child(div().truncate().child(option))
                     .on_click(cx.listener(move |dialog, _, window, cx| {
                         update(cx, |state, cx| state.enqueue(field.key, json!(family), cx));
                         dialog.popup = None;
+                        dialog.popup_position = None;
                         return_focus.focus(window, cx);
                         cx.notify();
                     })),
                 );
             }
-            control = control.child(
-                mac::group(t)
+            let menu = mac::menu(t)
+                    .id(SharedString::from(format!("{}-menu", field.id)))
                     .w(px(220.))
-                    .max_w_full()
-                    .p(px(6.))
+                    .max_w(w.viewport_size().width - px(16.))
                     .gap(px(4.))
+                    .on_mouse_down_out(cx.listener(move |dialog, event: &MouseDownEvent, window, cx| {
+                        if dialog.popup.as_deref() == Some(field.id) && !position.contains(&event.position) {
+                            dialog.popup = None;
+                            dialog.popup_position = None;
+                            outside_focus.focus(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
                     .capture_key_down(cx.listener(
                         move |dialog, event: &KeyDownEvent, window, cx| {
                             if event.keystroke.key == "enter"
@@ -674,6 +690,7 @@ impl Dialog {
                             {
                                 update(cx, |state, cx| state.enqueue(field.key, json!(family), cx));
                                 dialog.popup = None;
+                                dialog.popup_position = None;
                                 enter_focus.focus(window, cx);
                                 cx.stop_propagation();
                                 cx.notify();
@@ -689,7 +706,10 @@ impl Dialog {
                                 .px(px(6.)),
                         ),
                     )
-                    .child(list),
+                    .child(list);
+            control = control.child(
+                deferred(mac::menu_below(position, mac::MenuAlignment::Trailing).child(menu))
+                    .with_priority(2),
             );
         }
         control
@@ -776,6 +796,7 @@ impl Dialog {
             .child(
                 Slider::new(&state)
                     .w(px(128.))
+                    .h(px(mac::FIELD_HEIGHT))
                     .flex_none()
                     .accessibility_label(title),
             )
@@ -892,7 +913,6 @@ impl Dialog {
                         id,
                         row(narrow).child(labels(label, "", p)).child(
                             toggle(id, label, hidden, p)
-                                .h(px(26.))
                                 .focusable()
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     update(cx, |state, cx| state.enqueue(key, json!(!hidden), cx));
@@ -1152,8 +1172,17 @@ fn terminal_sample(
 
 #[cfg(test)]
 mod tests {
-    use super::{CHAT_SIZE, CODE_SIZE, COMPOSER_SIZE, Fields, TERMINAL_SIZE, UI_SIZE, replay, size_value};
+    use super::{CHAT_SIZE, CODE_SIZE, COMPOSER_SIZE, Fields, TERMINAL_SIZE, UI_SIZE, font_list_height, replay, size_value};
+    use gpui_kit::{Bounds, point, px, size};
     use serde_json::json;
+
+    #[test]
+    fn font_list_fits_on_the_roomier_side_and_caps_tall_lists() {
+        let trigger = |top| Bounds::new(point(px(12.), px(top)), size(px(200.), px(28.)));
+        assert_eq!(font_list_height(trigger(440.), px(500.)), px(164.));
+        assert_eq!(font_list_height(trigger(12.), px(500.)), px(164.));
+        assert_eq!(font_list_height(trigger(100.), px(250.)), px(68.));
+    }
 
     #[test]
     fn replay_merges_unrelated_edits_and_returns_same_field_conflicts() {
