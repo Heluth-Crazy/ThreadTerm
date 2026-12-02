@@ -22,6 +22,9 @@ pub(super) struct Design {
     page_entry: FocusHandle,
     pending_focus: FocusHandle,
     close_focus: FocusHandle,
+    annotate_bounds: Rc<Cell<Bounds<Pixels>>>,
+    toolbar_bounds: Rc<Cell<Bounds<Pixels>>>,
+    surface_bounds: Rc<Cell<Bounds<Pixels>>>,
     side_card: Rc<Cell<bool>>,
     pane_height: Rc<Cell<Pixels>>,
     surface: Option<Surface>,
@@ -92,6 +95,9 @@ impl Design {
             annotate: cx.focus_handle(),
             pending_focus: cx.focus_handle(),
             close_focus: cx.focus_handle(),
+            annotate_bounds: Rc::default(),
+            toolbar_bounds: Rc::default(),
+            surface_bounds: Rc::default(),
             side_card: Default::default(),
             pane_height: Default::default(),
             open: false,
@@ -160,14 +166,22 @@ impl Browser {
 
     /// The listener runs synchronously on the STA for navigation fencing.
     /// Listeners needing GPUI state must schedule a deferred update.
-    #[allow(dead_code)]
     pub(crate) fn set_page_life_listener(&self, listener: Option<PageLifeListener>) {
         *self.page_fence.listener.borrow_mut() = listener;
     }
 
     /// Address-bar insertion point for per-page agent access.
-    pub(super) fn agent_slot(&self, _: &mut Window, _: &mut Context<Self>) -> Option<AnyElement> {
-        None
+    pub(super) fn agent_slot(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        Some(self.render_agent_slot(self.current_page_key(), window, cx))
+    }
+
+    pub(super) fn design_chrome_contains(&self, position: Point<Pixels>) -> bool {
+        let design = &self.design;
+        design.annotate_bounds.get().contains(&position)
+            || (design.open && design.toolbar_bounds.get().contains(&position))
+            || (design.surface.is_some()
+                && design.capture.is_none()
+                && design.surface_bounds.get().contains(&position))
     }
 
     pub(crate) fn page_closed(&mut self, source_gone: bool, cx: &mut Context<Self>) {
@@ -782,6 +796,8 @@ impl Browser {
         )
         .track_focus(&self.design.annotate)
         .flex_none()
+        .relative()
+        .child(track_pointer_bounds(self.design.annotate_bounds.clone()))
         .disabled(reason.is_some())
         .aria_selected(self.design.open)
         .when_some(reason, |button, reason| button.aria_description(reason))
@@ -855,6 +871,8 @@ impl Browser {
                 .accessibility_id("design-toolbar")
                 .role(Role::Group)
                 .aria_label(tr(zh, "标注工具栏", "Annotation toolbar"))
+                .relative()
+                .child(track_pointer_bounds(self.design.toolbar_bounds.clone()))
                 .flex()
                 .items_center()
                 .h(px(32.))
@@ -962,13 +980,17 @@ impl Browser {
                 .accessibility_id(id)
                 .role(Role::Group)
                 .aria_label(title.clone())
+                .relative()
                 .flex()
                 .flex_col()
                 .gap(px(8.))
                 .p(px(10.))
                 .min_h_0()
-                .on_mouse_down_out(cx.listener(|browser, _, window, cx| {
-                    if browser.open && !browser.covered {
+                .child(track_pointer_bounds(self.design.surface_bounds.clone()))
+                .on_mouse_down_out(cx.listener(|browser, event: &MouseDownEvent, window, cx| {
+                    if browser.open && !browser.covered
+                        && !browser.agent.contains_pointer(event.position)
+                    {
                         browser.close_design_surface(true, window, cx);
                     }
                 }))

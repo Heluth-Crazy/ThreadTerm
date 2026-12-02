@@ -1508,7 +1508,11 @@ impl Shell {
         let source_session_id = scope.0.session_id().unwrap_or_default().to_owned();
         let queue = self.annotation_queue.clone();
         let browser = cx.new(|cx| Browser::new(p, zh, root, source_session_id, queue, window, cx));
-        browser.update(cx,|b,cx|b.set_retained(true,cx));
+        let store = self.store.clone();
+        browser.update(cx, |browser, cx| {
+            browser.bind_browser_agent(store, cx);
+            browser.set_retained(true, cx);
+        });
         let source = self.browser_source_line(cx);
         let feedback = self.active_chat().is_some();
         browser.update(cx, |browser, cx| {
@@ -1811,6 +1815,7 @@ impl Render for Shell {
 
             let feedback_enabled = self.active_chat().is_some();
             browser.update(cx, |browser, cx| {
+                browser.set_browser_agent_width(width, cx);
                 browser.set_source(source, cx);
                 browser.set_project_preview_urls(servers, cx);
                 browser.set_standalone_toolbar(false, cx);

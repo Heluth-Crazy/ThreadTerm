@@ -25,6 +25,7 @@ use threadterm_mac as mac;
 
 use crate::palette::Palette;
 
+mod agent;
 #[cfg(windows)]
 mod capture;
 pub(crate) mod design;
@@ -102,6 +103,8 @@ enum PageEvent {
     ToggleDesign,
     FocusAddress,
     SourceChanged(PageKey, String),
+    AgentLife(PageLife),
+    ChildFocused,
 }
 
 /// The ✕ in the toolbar.
@@ -141,6 +144,7 @@ pub struct Browser {
     zh: bool,
     address: Entity<InputState>,
     design: Design,
+    agent: agent::BrowserAgent,
     page_fence: Rc<PageFence>,
     /// Text for the address field, applied while drawing (setting it needs the window); the placeholder after a
     /// language change, likewise.
@@ -233,6 +237,7 @@ impl Browser {
             zh,
             address,
             design,
+            agent: agent::BrowserAgent::new(cx),
             page_fence,
             address_text: None,
             address_hovered: false,
@@ -358,9 +363,7 @@ impl Browser {
         }
         let was_open = self.open;
         if was_open && !self.covered && (!open || covered) {
-            if let Some(key) = self.page_fence.ready_key() {
-                self.page_fence.emit(PageLife::Hidden(key));
-            }
+            self.page_fence.emit(PageLife::Hidden(self.page_fence.key()));
         }
         (self.open, self.covered) = (open, covered);
         if !open {
@@ -594,6 +597,8 @@ impl Browser {
 
     fn on_page(&mut self, event: PageEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            PageEvent::AgentLife(event) => self.on_page_life(event, cx),
+            PageEvent::ChildFocused => self.agent_child_focus(cx),
             PageEvent::Ready => {
                 self.building = false;
                 #[cfg(windows)]
@@ -1007,8 +1012,34 @@ enum Step {
     Stop,
 }
 
+fn track_pointer_bounds(bounds: Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement {
+    canvas(move |rect, _, _| bounds.set(rect), |_, _, _, _| {})
+        .absolute()
+        .size_full()
+}
+
+impl Browser {
+    pub(crate) fn browser_escape(
+        &mut self,
+        held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.open || self.covered {
+            return false;
+        }
+        if held {
+            return self.design_active() || self.agent.overlays_page();
+        }
+        (self.agent.layer_focused(window, cx) && self.agent_escape(window, cx))
+            || self.design_escape(window, cx)
+            || self.agent_escape(window, cx)
+    }
+}
+
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.agent.restore_focus(window, cx);
         if std::mem::take(&mut self.relabel) {
             let text = placeholder(self.zh);
             self.address
@@ -1255,6 +1286,7 @@ impl Render for Browser {
                 .bg(p.bg)
                 .child(mac::tooltip(tokens).child(text))
         });
+        let agent_layer = self.render_agent_layer(cx);
         let design_toolbar = self.design_toolbar(cx);
         let card = self.design_surface(cx);
         let body: AnyElement = if let Some(error) = self.error.clone() {
@@ -1338,7 +1370,9 @@ impl Render for Browser {
             .bg(p.bg)
             .text_color(p.text)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.design_escape(window, cx) {
+                if event.keystroke.key == "escape"
+                    && this.browser_escape(event.is_held, window, cx)
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -1357,6 +1391,7 @@ impl Render for Browser {
             .when_some(source, |this, source| this.child(source))
             .when_some(tooltip, |this, tooltip| this.child(tooltip))
             .children(design_toolbar)
+            .children(agent_layer)
             .child(self.design_layout(body, card, cx))
     }
 }

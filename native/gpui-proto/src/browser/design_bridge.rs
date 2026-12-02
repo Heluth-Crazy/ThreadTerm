@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
 use serde::{Deserialize, Serialize};
 
@@ -32,7 +33,7 @@ pub(super) struct PageFence {
     source: String,
     tab: String,
     generation: Cell<u64>,
-    location_revision: Cell<u64>,
+    location_revision: Arc<AtomicU64>,
     ready: Cell<bool>,
     pub(super) listener: RefCell<Option<PageLifeListener>>,
 }
@@ -43,7 +44,7 @@ impl PageFence {
             source,
             tab,
             generation: Cell::new(0),
-            location_revision: Cell::new(0),
+            location_revision: Arc::default(),
             ready: Cell::new(false),
             listener: RefCell::new(None),
         }
@@ -83,11 +84,16 @@ impl PageFence {
 
     /// Invalidates editor callbacks on location changes without redefining a same-document PageKey.
     pub(super) fn location_revision(&self) -> u64 {
-        self.location_revision.get()
+        self.location_revision.load(Ordering::Acquire)
+    }
+
+    /// Shares the same location fence with asynchronous agent page operations.
+    pub(super) fn location_token(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.location_revision)
     }
 
     fn advance_location(&self) {
-        self.location_revision.set(self.location_revision().wrapping_add(1));
+        self.location_revision.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(super) fn emit(&self, event: PageLife) {
@@ -181,7 +187,8 @@ pub(super) fn connect(
         Microsoft::Web::WebView2::Win32::{
             COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
         },
-        NavigationCompletedEventHandler, NavigationStartingEventHandler, SourceChangedEventHandler,
+        FocusChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+        SourceChangedEventHandler,
         take_pwstr,
     };
     use webview2_windows::core::{BOOL, PWSTR};
@@ -261,6 +268,11 @@ pub(super) fn connect(
         }
         Ok(())
     }));
+    let focus_events = events.clone();
+    let focus = FocusChangedEventHandler::create(Box::new(move |_, _| {
+        let _ = focus_events.unbounded_send(PageEvent::ChildFocused);
+        Ok(())
+    }));
     let shortcut = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
         let Some(args) = args else { return Ok(()) };
         let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
@@ -294,6 +306,7 @@ pub(super) fn connect(
         core.add_SourceChanged(&changed, &mut token)?;
         page.controller()
             .add_AcceleratorKeyPressed(&shortcut, &mut token)?;
+        let _ = page.controller().add_GotFocus(&focus, &mut token);
     }
     Ok(())
 }

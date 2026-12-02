@@ -110,7 +110,7 @@ impl Shell {
             && self.browser_open
             && let Some((browser, _)) = &self.browser
             && browser.update(cx, |browser, cx| {
-                browser.design_active() && (event.is_held || browser.design_escape(window, cx))
+                browser.browser_escape(event.is_held, window, cx)
             })
         {
             cx.stop_propagation();
