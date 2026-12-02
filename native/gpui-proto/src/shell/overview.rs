@@ -673,7 +673,6 @@ impl Shell {
             .role(Role::Heading)
             .aria_label(title.clone())
             .track_focus(focus)
-            .focus_visible(move |e| mac::focus_ring(e, t))
             .flex_1()
             .min_w_0()
             .flex()

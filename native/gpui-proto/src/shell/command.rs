@@ -20,7 +20,8 @@ use gpui_kit::*;
 use threadterm_client::protocol::{Session, group::GroupSummary};
 
 use super::{Page, Shell};
-use crate::{icon, sidebar};
+use crate::icon;
+use crate::widgets_status::{StatusWord, status_word};
 use threadterm_mac as mac;
 
 actions!(threadterm, [OpenCommand]);
@@ -76,7 +77,7 @@ struct Entry {
     detail: String,
     glyph: &'static str,
     provider: Option<String>,
-    tone: Option<Hsla>,
+    status: Option<StatusWord>,
     action: Action,
 }
 
@@ -196,7 +197,7 @@ impl Shell {
             },
             glyph: "external-link",
             provider: None,
-            tone: None,
+            status: None,
             action: Action::SessionLink { session, target },
         }
     }
@@ -263,7 +264,7 @@ impl Shell {
                 detail: self.browser_design_disabled(cx).unwrap_or("Ctrl+Shift+D").into(),
                 glyph: "pencil",
                 provider: None,
-                tone: None,
+                status: None,
                 action: Action::DesignMode,
             },
             Entry {
@@ -273,7 +274,7 @@ impl Shell {
                 detail: t("Start a draft", "打开会话草稿").into(),
                 glyph: "plus",
                 provider: None,
-                tone: None,
+                status: None,
                 action: Action::NewSession,
             },
             Entry {
@@ -283,7 +284,7 @@ impl Shell {
                 detail: t("Work with several agents", "与多个智能体协作").into(),
                 glyph: "users",
                 provider: None,
-                tone: None,
+                status: None,
                 action: Action::NewGroup,
             },
             Entry {
@@ -294,7 +295,7 @@ impl Shell {
                 // The sidebar's 全部会话 glyph: this page lists sessions, not terminals.
                 glyph: "layers",
                 provider: None,
-                tone: None,
+                status: None,
                 action: Action::Terminals,
             },
             Entry {
@@ -308,7 +309,7 @@ impl Shell {
                 },
                 glyph: "inbox",
                 provider: None,
-                tone: None,
+                status: None,
                 action: Action::Inbox,
             },
             Entry {
@@ -318,7 +319,7 @@ impl Shell {
                 detail: t("Local preferences", "本地偏好").into(),
                 glyph: "settings",
                 provider: None,
-                tone: None,
+                status: None,
                 action: Action::Settings,
             },
             Entry {
@@ -328,7 +329,7 @@ impl Shell {
                 detail: t("Usage statistics", "用量统计").into(),
                 glyph: "chart-column",
                 provider: None,
-                tone: None,
+                status: None,
                 action: Action::Usage,
             },
         ];
@@ -353,7 +354,7 @@ impl Shell {
                 detail: String::new(),
                 glyph,
                 provider: None,
-                tone: None,
+                status: None,
                 action: Action::Sidebar(mode),
             });
         }
@@ -418,7 +419,7 @@ impl Shell {
                     detail: shortcut.into(),
                     glyph,
                     provider: None,
-                    tone: None,
+                    status: None,
                     action,
                 });
             }
@@ -431,7 +432,7 @@ impl Shell {
                 detail: crate::shell::menus::display_path(&project.path),
                 glyph: "folder",
                 provider: None,
-                tone: None,
+                status: None,
                 action: Action::Project(project.id.clone()),
             });
         }
@@ -448,7 +449,7 @@ impl Shell {
                 detail: t("Group chat", "群聊").into(),
                 glyph: "users",
                 provider: None,
-                tone: None,
+                status: None,
                 action: Action::Group(group.id.clone()),
             });
         }
@@ -460,38 +461,24 @@ impl Shell {
                 && s.group.is_none()
                 && self.store.read(cx).page_visibility(s) != "removed"
         });
-        let providers = &self.store.read(cx).providers;
-        let (needs, failed) = (Hsla::from(rgb(0xff9f0a)), Hsla::from(rgb(0xff453a)));
+        let providers = &store.providers;
         for session in sessions {
             let provider_name = providers
                 .iter()
                 .find(|p| p.id == session.provider)
                 .map(|p| p.name.clone())
-                .unwrap_or_else(|| session.provider.clone());
-            let attention = sidebar::attention(session);
-            let state = match attention {
-                "needs" => t("Needs you", "等待你处理"),
-                "running" => t("Working", "工作中"),
-                "failed" => t("Failed", "失败"),
-                _ if sidebar::ended(session) => t("Ended", "已结束"),
-                _ => t("Idle", "空闲"),
-            };
+                .unwrap_or_else(|| crate::tiles::usage_provider_name(&session.provider).into());
+            let status = StatusWord::display_for_session(session, store);
             let project = self
                 .projects
                 .iter()
                 .find(|p| Some(&p.id) == session.project_id.as_ref())
                 .map(|p| p.name.clone());
-            let detail = [Some(provider_name), Some(state.to_owned()), project]
+            let detail = [Some(provider_name), project]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · ");
-            let tone = match attention {
-                "needs" => Some(needs),
-                "running" => Some(self.p.running),
-                "failed" => Some(failed),
-                _ => None,
-            };
             let provider = if session.mode == "terminal" {
                 session
                     .terminal_agent
@@ -507,7 +494,7 @@ impl Shell {
                 detail,
                 glyph: "square-terminal",
                 provider: Some(provider),
-                tone,
+                status: Some(status),
                 action: Action::Session(session.id.clone()),
             });
         }
@@ -579,7 +566,11 @@ impl Shell {
                             "Recent sessions"
                         };
                     }
-                } else if !format!("{} {} {}", entry.label, entry.detail, entry.group)
+                } else if !format!(
+                    "{} {} {} {}",
+                    entry.label, entry.detail, entry.group,
+                    entry.status.map_or("", |status| status.label(self.zh)),
+                )
                     .to_lowercase()
                     .contains(&query)
                 {
@@ -600,7 +591,7 @@ impl Shell {
                 detail: String::new(),
                 glyph: "search",
                 provider: None,
-                tone: None,
+                status: None,
                 action: Action::SearchMessages(raw_query.to_owned()),
             });
         }
@@ -802,7 +793,10 @@ impl Shell {
                 .then(|| self.browser_design_disabled(cx)).flatten();
             let disabled = action_disabled(&action) || design_reason.is_some();
             // `cmd-<key>` for UI Automation (the group probe and screen readers find rows by it).
-            let name = SharedString::from(format!("{} · {}", entry.label, entry.detail));
+            let name = SharedString::from(match entry.status {
+                Some(status) => format!("{} · {} · {}", entry.label, entry.detail, status.label(zh)),
+                None => format!("{} · {}", entry.label, entry.detail),
+            });
             list = list.child(
                 gpui_kit::base::Button::new(SharedString::from(format!("command-{}", entry.key)))
                     .accessibility_id(SharedString::from(format!("cmd-{}", entry.key)))
@@ -906,9 +900,6 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .when_some(entry.tone, |this, tone| {
-                                this.child(div().flex_none().size(px(6.)).rounded_full().bg(tone))
-                            })
                             .child(
                                 div()
                                     .min_w_0()
@@ -916,7 +907,8 @@ impl Shell {
                                     .text_size(px(12.))
                                     .text_color(if selected { selection_fg } else { p.muted })
                                     .child(SharedString::from(entry.detail)),
-                            ),
+                            )
+                            .when_some(entry.status, |row, status| row.child(status_word(status, zh, p))),
                     ),
             );
         }
