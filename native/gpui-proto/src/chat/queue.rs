@@ -28,6 +28,39 @@ pub(super) struct Controls {
     remove_error: Option<(String, String)>,
 }
 
+/// What 立即发送 does while a turn runs (#87).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SendNow {
+    /// Into the running turn as extra input; the turn goes on.
+    Insert,
+    /// A note the agent reads at its next check; the turn goes on.
+    Note,
+    /// The turn stops, then the message goes as the next one.
+    StopAndSend,
+}
+
+impl SendNow {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Note => "note",
+            Self::StopAndSend => "stop-send",
+        }
+    }
+
+    /// The button and the sentence saying what it does to the running turn.
+    fn words(self, zh: bool) -> (&'static str, &'static str) {
+        match (self, zh) {
+            (Self::Insert, true) => ("立即插入", "作为补充交给正在进行的这一轮，不会停止它"),
+            (Self::Insert, false) => ("Insert now", "Give it to the running turn as extra input; the turn goes on"),
+            (Self::Note, true) => ("作为备注发送", "代理下次检查备注时读到，不会停止这一轮"),
+            (Self::Note, false) => ("Send as note", "The agent reads it at its next check; the turn goes on"),
+            (Self::StopAndSend, true) => ("停止并发送", "先停止正在进行的这一轮，再发送这条消息"),
+            (Self::StopAndSend, false) => ("Stop and send", "Stop the running turn, then send this message"),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum RemoveFailure {
     Retry,
@@ -191,6 +224,101 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// How a queued message can go now while a turn runs (#87), as the provider allows: into the turn (native steer,
+    /// `chat.steer` with the queue item), as a note it reads at its next check, or after stopping the turn.
+    fn send_now_action(&self) -> SendNow {
+        match self.ui.steer.as_str() {
+            "native" => SendNow::Insert,
+            "note" => SendNow::Note,
+            _ => SendNow::StopAndSend,
+        }
+    }
+
+    /// Sends one queued message during the live turn. The row stays until the runtime has taken it; a failure keeps
+    /// it with the reason under it.
+    fn send_queued_now(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.writable(cx) || self.queue_controls.busy.is_some() {
+            return;
+        }
+        let Some(epoch) = self.epoch(cx) else { return };
+        let Some(item) = self.queue.items.iter().find(|item| item.id == id).cloned() else { return };
+        let Some(turn_id) = self.active_turn(cx).and_then(|turn| turn.turn_id.clone()) else {
+            // The turn ended meanwhile: an ordinary send.
+            return self.change_queue("send", id, json!({}), cx);
+        };
+        let zh = self.zh;
+        let action = self.send_now_action();
+        if action == SendNow::Note && (item.text.chars().count() > 4000 || !item.images.is_empty()) {
+            self.queue_controls.remove_error = Some((id, if zh {
+                "备注只能是 4,000 字以内的文字，不能带图片。".into()
+            } else {
+                "A note is text of at most 4,000 characters, without images.".into()
+            }));
+            cx.notify();
+            return;
+        }
+        self.queue_controls.generation += 1;
+        self.queue_controls.busy = Some((action.key().into(), id.clone()));
+        self.queue_controls.remove_error = None;
+        let store = self.store.clone();
+        let session = self.session_id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = match action {
+                SendNow::Insert => store.read_with(cx, |store, _| store.request("chat.steer", json!({
+                    "sessionId": session, "turnId": turn_id, "text": item.text, "queueItemId": item.id,
+                    "operationId": operation_id(), "leaseEpoch": epoch,
+                }))).await,
+                SendNow::Note => match store.read_with(cx, |store, _| store.request("chat.feedback.add", json!({
+                    "sessionId": session, "turnId": turn_id, "text": item.text, "operationId": operation_id(), "leaseEpoch": epoch,
+                }))).await {
+                    Ok(_) => store.read_with(cx, |store, _| store.request("chat.queue.remove", json!({
+                        "sessionId": session, "itemId": item.id, "operationId": operation_id(), "leaseEpoch": epoch,
+                    }))).await,
+                    Err(error) => Err(error),
+                },
+                SendNow::StopAndSend => match store.read_with(cx, |store, _| store.request("chat.cancel", json!({"sessionId": session, "turnId": turn_id, "leaseEpoch": epoch}))).await {
+                    Ok(_) => {
+                        // Wait for the turn to end (15 s at most), then send this message first.
+                        let mut ended = false;
+                        for _ in 0..75 {
+                            ended = this.update(cx, |this, cx| this.active_turn(cx).is_none()).unwrap_or(true);
+                            if ended {
+                                break;
+                            }
+                            cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+                        }
+                        if ended {
+                            store.read_with(cx, |store, _| store.request("chat.queue.send", json!({
+                                "sessionId": session, "itemId": item.id, "operationId": operation_id(), "leaseEpoch": epoch,
+                            }))).await
+                        } else {
+                            Err(threadterm_client::RequestError {
+                                code: Some("turn_still_running".into()),
+                                message: if zh { "这一轮没有停下，消息仍在队列中。".into() } else { "The turn did not stop; the message is still queued.".into() },
+                            })
+                        }
+                    }
+                    Err(error) => Err(error),
+                },
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.queue_controls.busy = None;
+                if let Err(error) = outcome {
+                    let message = if error.code.as_deref() == Some("turn_changed") || error.message.contains("turn_changed") {
+                        if zh { "这一轮在插入前已经结束，消息仍在队列中。".into() } else { "The turn ended before the message was inserted; it is still queued.".into() }
+                    } else {
+                        error.message
+                    };
+                    this.queue_controls.remove_error = Some((item.id.clone(), message));
+                }
+                this.read_queue(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn render_queue(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.queue.items.is_empty() {
             return None;
@@ -316,6 +444,24 @@ impl ChatView {
                     cx,
                     move |s, _, cx| s.change_queue("send", id.clone(), json!({}), cx),
                 ));
+            } else if self.active_turn(cx).is_some() {
+                // #87: during the turn the message can still go now; the button says how, its tip what it does.
+                let action = self.send_now_action();
+                let (label, tip) = action.words(zh);
+                let busy_here = self.queue_controls.busy.as_ref().is_some_and(|(_, busy)| *busy == item.id);
+                let id = item.id.clone();
+                actions = actions.child(
+                    div()
+                        .id(SharedString::from(format!("send-now-tip-{id}")))
+                        .tooltip(move |w, cx| crate::tooltip(tip, w, cx))
+                        .child(self.queue_button(
+                            format!("send-now-{id}"),
+                            if busy_here { say("Sending…", "正在发送…") } else { label },
+                            can_change,
+                            cx,
+                            move |s, w, cx| s.send_queued_now(id.clone(), w, cx),
+                        )),
+                );
             }
             let summary = item.text.lines().next().unwrap_or_default().trim();
             let reason = failed.map(|(_, reason)| reason.as_str()).or(item.error.as_deref().filter(|_| item.state == "failed"));
