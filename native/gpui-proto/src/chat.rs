@@ -2118,7 +2118,13 @@ impl ChatView {
                     };
                     row.child(label.child(detail.to_owned()))
                 }))
-            .when_some(status_icon, |this, name| this.child(step_icon(name, 14., status_color)));
+            .when_some(status_icon, |this, name| {
+                this.child(if name == "loader" {
+                    crate::spinner(SharedString::from(format!("spin-{id}")), step_icon(name, 14., status_color))
+                } else {
+                    step_icon(name, 14., status_color).into_any_element()
+                })
+            });
         if !expanded {
             return row.into_any_element();
         }
@@ -2579,7 +2585,7 @@ impl ChatView {
                                 .text_size(px(12.5))
                                 .line_height(px(18.))
                                 .text_color(p.muted)
-                                .child(icon("loader", 14., p.primary))
+                                .child(crate::spinner(SharedString::from(format!("working-spin-{key}")), icon("loader", 14., p.primary)))
                                 .child(div().min_w_0().truncate().child(word)),
                         )
                     })
@@ -2615,11 +2621,11 @@ impl ChatView {
                                     this.list.remeasure_items(index..index + 1);
                                     cx.notify();
                                 }))
-                                .child(icon(
-                                    if live { "loader" } else { "check" },
-                                    14.,
-                                    if live { p.primary } else { p.muted },
-                                ))
+                                .child(if live {
+                                    crate::spinner(SharedString::from(format!("fold-spin-{key}")), icon("loader", 14., p.primary))
+                                } else {
+                                    icon("check", 14., p.muted).into_any_element()
+                                })
                                 .when_some(lead, |s, lead| {
                                     s.child(
                                         div().min_w_0().truncate().child(SharedString::from(lead)),
@@ -2967,7 +2973,11 @@ impl ChatView {
                     })
                     .child(
                         mac::round_icon_button("send", submit_label, p.into(),
-                            icon(if self.busy.as_deref() == Some("send") { "loader" } else { submit_icon }, 15., p.on_accent),
+                            if self.busy.as_deref() == Some("send") {
+                                crate::spinner("send-spin", icon("loader", 15., p.on_accent))
+                            } else {
+                                icon(submit_icon, 15., p.on_accent).into_any_element()
+                            },
                             mac::RoundButtonKind::Accent, 28.)
                             .accessibility_id("composer-send")
                             .disabled(!can_send || empty)
@@ -3371,7 +3381,7 @@ impl Render for ChatView {
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
-                                    .child(icon("loader", 12., p.primary))
+                                    .child(crate::spinner("in-flight-spin", icon("loader", 12., p.primary)))
                                     .child(div().min_w_0().truncate().child(format!(
                                         "{}{}",
                                         if zh { "发送中：" } else { "Sending: " },

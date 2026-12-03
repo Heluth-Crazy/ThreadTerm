@@ -167,6 +167,22 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
         .text_color(color)
 }
 
+/// A loader that turns while work goes on (#80): one turn per 900 ms, every spinner in step, at most 12 frames a
+/// second. It follows the status rings' motion policy and holds still under reduced motion. `glyph` is the icon
+/// already styled for its place; it stops when its row goes away.
+pub fn spinner(id: impl Into<ElementId>, glyph: Svg) -> AnyElement {
+    if !threadterm_mac::status_ring_turns() {
+        return glyph.into_any_element();
+    }
+    glyph
+        .with_animation(
+            id,
+            Animation::new(std::time::Duration::from_millis(900)).repeat_synced().with_max_fps(12.),
+            |glyph, progress| glyph.with_transformation(Transformation::rotate(radians(progress * std::f32::consts::TAU))),
+        )
+        .into_any_element()
+}
+
 use tiles::tile;
 
 /// A hover tip on an icon-only button (the desktop app's `HoverTip`: no icon-only button without one).

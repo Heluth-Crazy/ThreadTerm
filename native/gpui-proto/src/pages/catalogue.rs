@@ -3439,19 +3439,7 @@ fn group_status_indicator(
 }
 
 fn running_spinner(id: &str, p: Palette) -> AnyElement {
-    icon("loader", 12., p.muted)
-        .with_animation(
-            SharedString::from(format!("catalogue-running-{id}")),
-            Animation::new(Duration::from_millis(900))
-                .repeat_synced()
-                .with_max_fps(12.),
-            |spinner, progress| {
-                spinner.with_transformation(Transformation::rotate(radians(
-                    progress * std::f32::consts::TAU,
-                )))
-            },
-        )
-        .into_any_element()
+    crate::spinner(SharedString::from(format!("catalogue-running-{id}")), icon("loader", 12., p.muted))
 }
 fn provider_name(store: &Store, id: &str) -> String {
     store

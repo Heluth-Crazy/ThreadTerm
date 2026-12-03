@@ -237,7 +237,11 @@ impl ChatView {
             .flex()
             .items_start()
             .gap(px(12.))
-            .child(mac::alert_icon(color, icon(icon_name, 18., color)))
+            .child(mac::alert_icon(color, if icon_name == "loader" {
+                crate::spinner("provider-retry-spin", icon(icon_name, 18., color))
+            } else {
+                icon(icon_name, 18., color).into_any_element()
+            }))
             .child(
                 div()
                     .flex_1()

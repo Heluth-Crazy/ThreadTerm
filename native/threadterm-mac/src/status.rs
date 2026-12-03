@@ -22,6 +22,11 @@ pub fn set_status_ring_turns(turn: bool) {
     STATUS_RING_TURNS.store(turn, Ordering::Relaxed);
 }
 
+/// Whether repeated "still working" motion may run (status rings, loaders): the same policy for every surface.
+pub fn status_ring_turns() -> bool {
+    STATUS_RING_TURNS.load(Ordering::Relaxed)
+}
+
 /// The ring's outer size around a mark of `size` px: the box `status_ring` takes.
 pub fn ring_box(size: f32) -> f32 {
     size + 2. * (RING_GAP + RING_STROKE)
