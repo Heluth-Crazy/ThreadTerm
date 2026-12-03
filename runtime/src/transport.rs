@@ -316,6 +316,8 @@ fn request_lane(method: &str) -> Lane {
         // The cached option state; the provider's catalogue refresh it starts never blocks the reply,
         // and the view drops a reply that a newer `chat.ui` event already replaced.
         "chat.options" => Lane::Concurrent,
+        // #82: answered from the adapter's cached state; it must not wait behind the turn's own requests.
+        "chat.command" => Lane::Concurrent,
         // More reads a view needs to render, moved out of the ordered lane (11-25: "worktree.list timed
         // out" behind an agent start). `worktree.list` re-registers what Git lists with idempotent upserts.
         "worktree.list" | "group.list" | "group.read" | "provider.list" | "plugin.list"

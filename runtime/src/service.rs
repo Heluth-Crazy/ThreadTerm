@@ -2735,6 +2735,19 @@ impl RuntimeService {
                     Ok(result)
                 }
                 "chat.projectTrust.set" => self.set_pi_project_trust(principal, &request.params),
+                "chat.command" => {
+                    // #82: a read-only command answered now, even while a turn runs; nothing is recorded or sent.
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                    struct ChatCommand {
+                        session_id: String,
+                        text: String,
+                    }
+                    let p: ChatCommand = parse(&request.params)?;
+                    self.providers
+                        .chat_read_only_command(&p.session_id, &p.text)
+                        .map_err(anyhow::Error::from)
+                }
                 "chat.options" => {
                     let p: ChatRead = parse(&request.params)?;
                     let mut state = permission_modes::options(&self.db, &self.providers, &p.session_id)?;

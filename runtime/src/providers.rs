@@ -509,6 +509,10 @@ pub trait ProviderRuntime: Send + Sync {
         operation_id: &str,
     ) -> Result<(), ProviderError>;
     fn chat_options(&self, session_id: &str) -> Result<Value, ProviderError>;
+    /// `chat.command` (#82): a read-only command answered now, outside any turn.
+    fn chat_read_only_command(&self, _session_id: &str, _text: &str) -> Result<Value, ProviderError> {
+        Err(ProviderError::new("not_read_only", "This command is not answered outside a turn"))
+    }
     fn chat_background_tasks(&self, session_id: &str) -> Result<Value, ProviderError>;
     fn chat_background_task_stop(
         &self,
@@ -829,6 +833,11 @@ pub(crate) trait ChatSession: Send {
     /// from `steer` when the provider rejects the insert.
     fn steer_turn_ready(&self, _turn_id: &str) -> Result<(), ProviderError> {
         Ok(())
+    }
+    /// A slash command answered from the adapter's own state, with no model call and no turn (#82): it may run while
+    /// a turn is live and leaves that turn alone. `None` when `text` is not one of `read_only_commands`.
+    fn read_only_command(&self, _text: &str) -> Option<Result<Value, ProviderError>> {
+        None
     }
     fn steer(
         &mut self,
@@ -3020,6 +3029,14 @@ impl ProviderRuntime for Providers {
             .lock()
             .map_err(|_| ProviderError::new("provider_internal", "session worker lock poisoned"))?;
         guard.stop()
+    }
+
+    fn chat_read_only_command(&self, session_id: &str, text: &str) -> Result<Value, ProviderError> {
+        self.chat(session_id, |chat| {
+            chat.read_only_command(text).unwrap_or_else(|| {
+                Err(ProviderError::new("not_read_only", "This command is not answered outside a turn"))
+            })
+        })
     }
 
     fn chat_options(&self, session_id: &str) -> Result<Value, ProviderError> {

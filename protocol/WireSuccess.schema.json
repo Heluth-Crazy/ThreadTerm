@@ -7959,9 +7959,16 @@
                 "native",
                 "note"
               ]
+            },
+            "readOnlyCommands": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "description": "`readOnlyCommands` (#82): command names `chat.command` answers now, even during a turn."
         },
         "loadState": {
           "$ref": "#/definitions/ChatOptionsLoadState"
@@ -8256,6 +8263,42 @@
     },
     "RequestResult<\"chat.options\">": {
       "$ref": "#/definitions/ChatUiState"
+    },
+    "RequestResult<\"chat.command\">": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "status": {
+          "type": "object",
+          "additionalProperties": {}
+        },
+        "localizedText": {
+          "type": "object",
+          "properties": {
+            "en": {
+              "type": "string"
+            },
+            "zh-CN": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "en",
+            "zh-CN"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "command",
+        "text"
+      ],
+      "additionalProperties": false
     },
     "RequestResult<\"chat.backgroundTasks.list\">": {
       "type": "object",
@@ -16378,6 +16421,32 @@
         },
         "result": {
           "$ref": "#/definitions/RequestResult%3C%22chat.options%22%3E"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "method",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "number",
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "const": "chat.command"
+        },
+        "result": {
+          "$ref": "#/definitions/RequestResult%3C%22chat.command%22%3E"
         }
       },
       "required": [

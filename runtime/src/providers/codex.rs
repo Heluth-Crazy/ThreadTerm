@@ -1188,6 +1188,15 @@ impl ChatSession for CodexChat {
         self.start_turn(operation_id, input)
     }
 
+    fn read_only_command(&self, text: &str) -> Option<Result<Value, ProviderError>> {
+        let active_turn = {
+            let (active, _) = &*self.active_turn;
+            active.lock().ok().and_then(|turn| turn.clone())
+        };
+        let ui = self.ui.lock().ok();
+        codex_read_only_reply(text, &self.native_id, &self.cwd, ui.as_deref(), active_turn.as_ref()).map(Ok)
+    }
+
     fn send(&mut self, text: &str, operation_id: &str) -> Result<Value, ProviderError> {
         validate_native_id(operation_id)?;
         self.validate_send(text)?;
@@ -2321,7 +2330,7 @@ struct CodexSkill {
 
 impl CodexUiState {
     fn wire(&self) -> Value {
-        let mut wire = json!({"options":self.options.clone(),"commands":self.commands.clone(),"inputCapabilities":{"images":true,"steer":"native"}});
+        let mut wire = json!({"options":self.options.clone(),"commands":self.commands.clone(),"inputCapabilities":{"images":true,"steer":"native","readOnlyCommands":CODEX_READ_ONLY_COMMANDS}});
         wire["backgroundTasks"] = json!(self.background_tasks);
         if let Some(error) = &self.options_error {
             wire["loadState"] = json!("error");
@@ -2474,6 +2483,34 @@ fn parse_slash(text: &str) -> Option<(&str, &str)> {
         Some((name, args)) => Some((name, args.trim())),
         None => Some((rest, "")),
     }
+}
+
+/// Commands Codex Chat answers from its own state, never the model, and that change nothing (#82): they may run
+/// while a turn is live. `/init` and `/undo` also only reply with guidance here, but stay with the turn as the
+/// write commands they are.
+const CODEX_READ_ONLY_COMMANDS: &[&str] = &["status", "usage", "help", "skills", "mcp", "memory", "diff"];
+
+/// The answer to a read-only command, as `chat.command` returns it: `text`, with a `status` report for /status and
+/// /usage, or `localizedText` for the others.
+fn codex_read_only_reply(
+    text: &str,
+    native_id: &str,
+    cwd: &str,
+    ui: Option<&CodexUiState>,
+    active_turn: Option<&ActiveCodexTurn>,
+) -> Option<Value> {
+    let (name, args) = parse_slash(text.trim())?;
+    if !args.is_empty() || !CODEX_READ_ONLY_COMMANDS.contains(&name) {
+        return None;
+    }
+    Some(if matches!(name, "status" | "usage") {
+        let mut status = codex_status_report(native_id, cwd, ui, active_turn);
+        status["kind"] = json!(name);
+        json!({"command":name,"text":codex_status_text_from_report(&status),"status":status})
+    } else {
+        let (en, zh) = codex_local_command_text(name, ui);
+        json!({"command":name,"text":en,"localizedText":{"en":en,"zh-CN":zh}})
+    })
 }
 
 fn is_codex_local_command(name: &str) -> bool {
@@ -7745,6 +7782,22 @@ process.on('exit', () => clearTimeout(timeout));
                 json!({"type":"text","text":"now"})
             ]
         );
+    }
+
+    /// #82: the read-only commands are answered from local state; anything else stays a message or a turn.
+    #[test]
+    fn read_only_commands_are_answered_without_a_turn() {
+        let status = codex_read_only_reply("/status", "native", "D:\\work", None, None).unwrap();
+        assert_eq!(status["command"], "status");
+        assert_eq!(status["status"]["kind"], "status");
+        assert!(status["text"].as_str().is_some_and(|text| !text.is_empty()));
+        let help = codex_read_only_reply("  /help ", "native", "D:\\work", None, None).unwrap();
+        assert!(help["localizedText"]["zh-CN"].as_str().is_some_and(|text| text.starts_with("聊天命令")));
+        for text in ["/compact", "/review", "/model gpt", "/status now", "/init", "/undo", "hello", "/plan"] {
+            assert!(codex_read_only_reply(text, "native", "D:\\work", None, None).is_none(), "{text}");
+        }
+        let wire = CodexUiState::default().wire();
+        assert_eq!(wire["inputCapabilities"]["readOnlyCommands"], json!(CODEX_READ_ONLY_COMMANDS));
     }
 
     #[test]

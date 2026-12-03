@@ -13,6 +13,7 @@
 //! lease (another window controls the session) everything reads, nothing writes.
 
 mod attachments;
+mod command_result;
 mod connection;
 mod generated_ui;
 mod mention_context;
@@ -215,6 +216,8 @@ struct Ui {
     commands: Vec<(String, String)>,
     skills: Vec<(String, String, String)>,
     steer: String,
+    /// `inputCapabilities.readOnlyCommands` (#82): commands `chat.command` answers now, even during a turn.
+    read_only: Vec<String>,
 }
 
 impl Ui {
@@ -246,7 +249,12 @@ impl Ui {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        Self { options, commands, skills, steer }
+        let read_only = value
+            .pointer("/inputCapabilities/readOnlyCommands")
+            .and_then(Value::as_array)
+            .map(|names| names.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
+        Self { options, commands, skills, steer, read_only }
     }
 }
 
@@ -381,6 +389,10 @@ pub struct ChatView {
     /// A sent message whose turn has not started yet (#85): the chat says 思考中 from the receipt on, so there is no
     /// silent gap before the runtime reports the turn (`ChatView.tsx` firstResponseWait).
     awaiting_turn: Option<AwaitingTurn>,
+    /// The answer to a read-only command run during a turn (#82), above the composer until dismissed.
+    command_result: Option<command_result::CommandResult>,
+    /// `chat.command` refused the last one: send it the usual way (the queue).
+    read_only_fallback: bool,
     file_contexts: Vec<FileContext>, // parity-p3
     ui: Ui,
     ui_revision: u64,
@@ -550,6 +562,8 @@ impl ChatView {
             failed_send: None,
             in_flight_message: None,
             awaiting_turn: None,
+            command_result: None,
+            read_only_fallback: false,
             file_contexts: stored_file_contexts, // parity-p3
             ui: Ui::default(),
             ui_revision: 0,
@@ -1637,6 +1651,9 @@ impl ChatView {
             return;
         }
         if self.handle_native_slash_preflight(&raw_text, cx) {
+            return;
+        }
+        if self.try_read_only_command(&raw_text, window, cx) {
             return;
         }
         let serialized = mention_context::serialize_submission(&raw_text, &self.mention_context);
@@ -3442,6 +3459,9 @@ impl Render for ChatView {
                             .child(SharedString::from(notice)),
                     ),
                 )
+            })
+            .when_some(self.render_command_result(cx), |this, result| {
+                this.child(div().px(px(CHAT_GUTTER)).flex().justify_center().child(result))
             })
             .when_some(self.render_queue(cx), |this, above| {
                 this.child(
