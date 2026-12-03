@@ -1436,6 +1436,18 @@ impl ChatView {
         }
     }
 
+    /// Folds a turn's activity from the 收起 row at its bottom (#89). When the turn's top has scrolled out of view, the
+    /// list moves back to it, so its folded header and the reply under it are where the reader continues.
+    fn collapse_fold_from_bottom(&mut self, key: &str, index: usize, cx: &mut Context<Self>) {
+        self.open_folds.remove(key);
+        let top = self.list.logical_scroll_top();
+        self.list.remeasure_items(index..index + 1);
+        if top.item_ix == index && top.offset_in_item > px(0.) {
+            self.list.scroll_to(gpui_kit::ListOffset { item_ix: index, offset_in_item: px(0.) });
+        }
+        cx.notify();
+    }
+
     /// Whether `turn` is the one the agent is working on.
     fn turn_live(&self, turn: &Turn, cx: &App) -> bool {
         self.active_turn(cx).is_some_and(|live| live.key == turn.key)
@@ -2739,6 +2751,23 @@ impl ChatView {
                                 }))
                                 .children(resolved_approvals),
                         )
+                        // #89: fold it again from the bottom of a long list, without scrolling back up for the header.
+                        .child({
+                            let fold_key = key.clone();
+                            let label = if zh { "收起" } else { "Collapse" };
+                            mac::list_row(SharedString::from(format!("fold-bottom-{key}")), p.into(), false)
+                                .accessibility_id(format!("fold-bottom-{key}"))
+                                .aria_label(if zh { "收起工具详情" } else { "Collapse the activity" })
+                                .mt(px(2.))
+                                .pl_0()
+                                .pr(px(8.))
+                                .gap(px(6.))
+                                .text_size(px(12.))
+                                .text_color(p.muted)
+                                .on_click(cx.listener(move |this, _, _, cx| this.collapse_fold_from_bottom(&fold_key, index, cx)))
+                                .child(icon("chevron-up", 14., p.muted))
+                                .child(label)
+                        })
                     })
                     .children(pending_approvals)
                     .when_some(turn.status_card.as_ref(), |this, status| this.child(self.render_status_card(status, &typography)))
