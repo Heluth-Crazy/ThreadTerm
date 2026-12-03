@@ -77,17 +77,42 @@ const AWAY_CLOSE: Duration = Duration::from_millis(1500);
 
 struct Finished {
     item: Item,
-    /// The `inbox.created` notice behind it, read elsewhere (待处理) to clear it.
+    /// The session has read as idle since the card was made. The reply notice comes while its activity still says
+    /// running, so only work after that (a reply) puts the card away.
+    settled: bool,
+    /// An error's `inbox.created` notice, read elsewhere (待处理) to clear it. A reply's notice is born read: none.
     inbox_id: Option<String>,
 }
 
-/// The finished cards still unseen (#83): a card goes when its session works or waits again (it is among the live
-/// `items`) or when its 待处理 notice has been read.
-fn keep_unseen(cards: &mut Vec<Finished>, items: &[Item], read: &std::collections::HashSet<String>) {
+/// When the island started showing `id` working, if it did: live now, or stopped at most `RECENT` ago (#83). Older
+/// entries are dropped on the way.
+fn shown_working(
+    live: &HashMap<String, SystemTime>,
+    ended: &mut HashMap<String, (SystemTime, std::time::Instant)>,
+    id: &str,
+    now: std::time::Instant,
+) -> Option<SystemTime> {
+    ended.retain(|_, (_, at)| now.duration_since(*at) <= RECENT);
+    live.get(id).copied().or_else(|| ended.get(id).map(|(since, _)| *since))
+}
+
+/// How long a session that stopped being live still gets its finished card when the notice comes late.
+const RECENT: Duration = Duration::from_secs(120);
+
+/// The finished cards still unseen (#83): a card goes when its session works or waits again after it was idle (it is
+/// among the live `items` once settled) or when its error notice has been read in 待处理. Right after the notice the
+/// session's activity may still say running: that live row is the finished turn and gives way to the card.
+fn keep_unseen(cards: &mut Vec<Finished>, items: &mut Vec<Item>, read: &std::collections::HashSet<String>) {
+    let live = |items: &[Item], id: &str| items.iter().any(|item| item.session_id == id);
     cards.retain(|card| {
-        !items.iter().any(|live| live.session_id == card.item.session_id)
-            && card.inbox_id.as_ref().is_none_or(|id| !read.contains(id))
+        !(card.settled && live(items, &card.item.session_id)) && card.inbox_id.as_ref().is_none_or(|id| !read.contains(id))
     });
+    for card in cards.iter_mut() {
+        if !live(items, &card.item.session_id) {
+            card.settled = true;
+        }
+    }
+    items.retain(|item| !cards.iter().any(|card| !card.settled && card.item.session_id == item.session_id));
 }
 
 /// ThreadTerm is in front: the card of the session the main window shows has been seen. `shown` is `None` without the
@@ -120,6 +145,9 @@ pub struct Island {
     archived: Vec<String>,
     /// When each live session was first seen live (a turn already running at launch starts at its `updatedAt`).
     since: HashMap<String, SystemTime>,
+    /// Sessions that stopped being live, with when they started and when they stopped (#83). The turn's activity goes
+    /// idle before its reply notice arrives, so the notice looks here for the session the island showed working.
+    ended: HashMap<String, (SystemTime, std::time::Instant)>,
     /// Finished results not seen yet (#83). A card goes when its session works or waits again, when 查看 opens it,
     /// when ThreadTerm is in front showing that session, when its 待处理 notice is read, or when it is dismissed.
     finished: Vec<Finished>,
@@ -225,6 +253,7 @@ impl Island {
             projects: Vec::new(),
             archived: Vec::new(),
             since: HashMap::new(),
+            ended: HashMap::new(),
             finished: Vec::new(),
             announced: std::collections::HashSet::new(),
             auto_close: None,
@@ -359,7 +388,12 @@ impl Island {
                     Some("error") => Live::Failed,
                     _ => return,
                 };
-                let Some(since) = self.since.get(&id).copied() else { return };
+                let shown = shown_working(&self.since, &mut self.ended, &id, std::time::Instant::now());
+                if std::env::var_os("THREADTERM_GPUI_DEBUG").is_some() {
+                    eprintln!("island notice: {id} state={} shown_working={} known={}", if state == Live::Done { "done" } else { "failed" },
+                        shown.is_some(), self.sessions.iter().any(|s| s.id == id));
+                }
+                let Some(since) = shown else { return };
                 let Some(session) = self.sessions.iter().find(|s| s.id == id) else { return };
                 let item = Item {
                     session_id: id.clone(),
@@ -370,8 +404,10 @@ impl Island {
                     since,
                 };
                 self.finished.retain(|old| old.item.session_id != id);
-                let inbox_id = data.get("id").and_then(Value::as_str).map(str::to_owned);
-                self.finished.push(Finished { item, inbox_id });
+                // Only an error's notice starts unread in 待处理 (the runtime stores a reply's as already read, so
+                // that an ordinary finished turn is nothing to decide): only an error card goes when its notice is read.
+                let inbox_id = (state == Live::Failed).then(|| data.get("id").and_then(Value::as_str).map(str::to_owned)).flatten();
+                self.finished.push(Finished { item, inbox_id, settled: false });
                 self.announce(ANNOUNCE, window, cx);
                 self.derive_items(window, cx);
             }
@@ -395,7 +431,9 @@ impl Island {
                 continue;
             }
             let Some(state) = live_state(session) else {
-                self.since.remove(&session.id);
+                if let Some(since) = self.since.remove(&session.id) {
+                    self.ended.insert(session.id.clone(), (since, std::time::Instant::now()));
+                }
                 continue;
             };
             if state == Live::Running && (session.delegation.is_some() || session.code_review.is_some()) {
@@ -415,8 +453,11 @@ impl Island {
         let read: std::collections::HashSet<String> = self._store.as_ref()
             .map(|store| store.read(cx).inbox_items.iter().filter(|notice| notice.read).map(|notice| notice.id.clone()).collect())
             .unwrap_or_default();
-        keep_unseen(&mut self.finished, &items, &read);
+        keep_unseen(&mut self.finished, &mut items, &read);
         items.extend(self.finished.iter().map(|card| card.item.clone()));
+        if std::env::var_os("THREADTERM_GPUI_DEBUG").is_some() {
+            eprintln!("island items: {} ({} finished)", items.len(), self.finished.len());
+        }
         // Waiting for the user first, then finished cards, then the longest-running.
         let rank = |state: Live| match state {
             Live::Approval => 0,
@@ -749,6 +790,14 @@ impl Island {
     fn render_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let zh = self.zh;
         let running = self.items.iter().filter(|item| item.state == Live::Running).count();
+        let finished = self.items.iter().filter(|item| matches!(item.state, Live::Done | Live::Failed)).count();
+        // #83: with only finished results the header names them rather than "进行中 0".
+        let running_ink: Hsla = rgb(0x30d158).into();
+        let (title, count, tint) = if running == 0 && finished > 0 {
+            (StatusWord::Ended.label(zh), finished, hsla(0., 0., 1., 0.55))
+        } else {
+            (StatusWord::Working.label(zh), running, running_ink)
+        };
         div()
             .id("panel")
             .size_full()
@@ -777,8 +826,8 @@ impl Island {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(hsla(0., 0., 1., 0.95)).child(StatusWord::Working.label(zh)))
-                    .child(div().px(px(7.)).rounded_full().bg(rgb(0x30d158).opacity(0.18)).text_size(px(11.)).text_color(rgb(0x30d158)).child(SharedString::from(running.to_string())))
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(hsla(0., 0., 1., 0.95)).child(title))
+                    .child(div().px(px(7.)).rounded_full().bg(tint.opacity(0.18)).text_size(px(11.)).text_color(tint).child(SharedString::from(count.to_string())))
                     .child(div().flex_1())
                     .child(div().text_size(px(12.)).text_color(hsla(0., 0., 1., 0.55)).child(if zh { "点一项查看" } else { "Click to open" }))
                     .child(crate::icon("chevron-up", 14., hsla(0., 0., 1., 0.55))),
@@ -1033,11 +1082,24 @@ mod win {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's glob brings its own `test` attribute along.
-    use super::{Finished, Item, Live, StatusWord, UNIX_EPOCH, drop_seen_in_front, island_provider_name, keep_unseen, parse_utc};
-    use std::collections::HashSet;
+    use super::{Finished, Item, Live, RECENT, StatusWord, UNIX_EPOCH, drop_seen_in_front, island_provider_name, keep_unseen, parse_utc, shown_working};
+    use std::collections::{HashMap, HashSet};
+    use std::time::{Duration, Instant};
+
+    /// #83: the reply notice comes after the activity went idle; the card must still be made.
+    #[test]
+    fn a_late_notice_still_finds_the_session_shown_working() {
+        let start = Instant::now();
+        let live = HashMap::new();
+        let mut ended = HashMap::from([("a".to_owned(), (UNIX_EPOCH, start))]);
+        assert_eq!(shown_working(&live, &mut ended, "a", start + Duration::from_secs(1)), Some(UNIX_EPOCH));
+        assert_eq!(shown_working(&live, &mut ended, "b", start), None, "never shown working");
+        assert_eq!(shown_working(&live, &mut ended, "a", start + RECENT + Duration::from_secs(1)), None);
+        assert!(ended.is_empty(), "old entries are dropped");
+    }
 
     fn card(session: &str, inbox: Option<&str>) -> Finished {
-        Finished { item: item(session, Live::Done), inbox_id: inbox.map(str::to_owned) }
+        Finished { item: item(session, Live::Done), inbox_id: inbox.map(str::to_owned), settled: false }
     }
 
     fn item(session: &str, state: Live) -> Item {
@@ -1047,12 +1109,18 @@ mod tests {
     /// #83: a finished result stays until it is seen, however long that takes.
     #[test]
     fn finished_cards_stay_until_seen() {
+        // The notice arrives while b's activity still says running: the card stays and that stale row goes.
         let mut cards = vec![card("a", Some("n-a")), card("b", Some("n-b")), card("c", None)];
-        keep_unseen(&mut cards, &[], &HashSet::new());
-        assert_eq!(cards.len(), 3, "no timeout");
-        // b works again (a reply); a's notice was read in 待处理.
-        keep_unseen(&mut cards, &[item("b", Live::Running)], &HashSet::from(["n-a".to_owned()]));
+        let mut items = vec![item("b", Live::Running)];
+        keep_unseen(&mut cards, &mut items, &HashSet::new());
+        assert_eq!(cards.len(), 3, "no timeout, and b's own finished turn does not count as new work");
+        assert!(items.is_empty());
+        // b goes idle, then works again (a reply); a's notice was read in 待处理.
+        keep_unseen(&mut cards, &mut Vec::new(), &HashSet::new());
+        let mut items = vec![item("b", Live::Running)];
+        keep_unseen(&mut cards, &mut items, &HashSet::from(["n-a".to_owned()]));
         assert_eq!(cards.iter().map(|c| c.item.session_id.as_str()).collect::<Vec<_>>(), ["c"]);
+        assert_eq!(items.len(), 1, "the new work shows");
     }
 
     #[test]
