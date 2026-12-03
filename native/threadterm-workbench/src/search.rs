@@ -172,7 +172,9 @@ impl Workbench {
                 .map(std::path::Path::new)
                 .or(self.project_root.as_deref());
             if let Some(location) = root.and_then(|root| scoped_location(root, path)) {
-                cx.reveal_path(&location);
+                if let Err(error) = crate::reveal::reveal(&location) {
+                    self.issue = Some(format!("{}: {error}", self.t("Explorer did not open", "无法打开资源管理器")));
+                }
             } else {
                 self.issue = Some(
                     self.t("Could not locate this file.", "无法定位此文件。")

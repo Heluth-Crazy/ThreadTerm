@@ -1824,7 +1824,10 @@ impl Workbench {
             }
         };
         if let Some(location) = location {
-            cx.reveal_path(&location);
+            if let Err(error) = crate::reveal::reveal(&location) {
+                self.issue = Some(format!("{}: {error}", self.t("Explorer did not open", "无法打开资源管理器")));
+                cx.notify();
+            }
         } else {
             self.issue = Some(
                 self.t(
@@ -1853,7 +1856,10 @@ impl Workbench {
             file.starts_with(&root).then_some(file)
         });
         if let Some(location) = location {
-            cx.reveal_path(&location);
+            if let Err(error) = crate::reveal::reveal(&location) {
+                self.issue = Some(format!("{}: {error}", self.t("Explorer did not open", "无法打开资源管理器")));
+                cx.notify();
+            }
         } else {
             self.issue = Some(
                 self.t(

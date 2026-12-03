@@ -8,6 +8,7 @@ pub mod icons;
 mod model;
 mod office;
 pub mod panel_size;
+pub mod reveal;
 pub mod review;
 mod scm_actions;
 mod scm_compare;

@@ -178,7 +178,13 @@ impl Shell {
             );
             return;
         }
-        cx.reveal_path(&folder);
+        // #90: GPUI's reveal_path fails silently; this starts Explorer and says when it cannot.
+        if let Err(error) = threadterm_workbench::reveal::reveal(&folder) {
+            self.show_issue(
+                if self.zh { format!("无法打开资源管理器：{error}") } else { format!("Explorer did not open: {error}") },
+                cx,
+            );
+        }
     }
 
     fn launch_editor(&mut self, editor: InstalledEditor, path: String, cx: &mut Context<Self>) {
