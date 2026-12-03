@@ -72,6 +72,8 @@ fn island_provider_name(id: &str) -> &str {
 /// alertHold 5.5). The card itself stays until seen.
 const ANNOUNCE: Duration = Duration::from_millis(5200);
 const APPROVAL_HOLD: Duration = Duration::from_millis(5500);
+/// How long a panel the user opened waits after the pointer has left it (#86): the desktop island's leave delay.
+const AWAY_CLOSE: Duration = Duration::from_millis(1500);
 
 struct Finished {
     item: Item,
@@ -128,6 +130,12 @@ pub struct Island {
     open: bool,
     hovering: bool,
     leave: Option<Task<()>>,
+    /// The panel was opened by a click (#86), not by an announcement: it closes once the pointer has been away.
+    user_open: bool,
+    #[cfg(windows)]
+    window_hwnd: Option<isize>,
+    /// Since when the pointer has been off a panel the user opened.
+    away_since: Option<std::time::Instant>,
     ticker: Option<Task<()>>,
     refresh: Option<Task<()>>,
     shown: Option<bool>,
@@ -224,6 +232,10 @@ impl Island {
             open: false,
             hovering: false,
             leave: None,
+            user_open: false,
+            #[cfg(windows)]
+            window_hwnd: None,
+            away_since: None,
             ticker: None,
             refresh: None,
             shown: None,
@@ -427,6 +439,7 @@ impl Island {
     /// Opens the panel for `hold`, then closes it unless the pointer is on it.
     fn announce(&mut self, hold: Duration, window: &mut Window, cx: &mut Context<Self>) {
         self.open = true;
+        self.user_open = false;
         self.auto_close = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(hold).await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -476,6 +489,11 @@ impl Island {
     /// Shows or hides the window and shapes its region to the island's current box.
     fn place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(windows)]
+        {
+            self.window_hwnd = win::raw(window);
+        }
+        self.close_when_left();
+        #[cfg(windows)]
         let in_front = win::app_in_front();
         #[cfg(not(windows))]
         let in_front = false;
@@ -484,8 +502,10 @@ impl Island {
             self.derive_items(window, cx);
             return;
         }
+        // THREADTERM_QA_ISLAND_IGNORE_BUSY (test only): a private QA desktop is never the input desktop, and Windows
+        // reports "busy" to it, so the full-screen check would hide the island there for good.
         #[cfg(windows)]
-        let blocked = in_front || win::fullscreen_app();
+        let blocked = in_front || (std::env::var_os("THREADTERM_QA_ISLAND_IGNORE_BUSY").is_none() && win::fullscreen_app());
         #[cfg(not(windows))]
         let blocked = false;
         let show = !self.items.is_empty() && (self.demo || !blocked);
@@ -517,8 +537,35 @@ impl Island {
 
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open = !self.open;
+        self.user_open = self.open;
+        self.away_since = None;
         self.leave = None;
         self.place(window, cx);
+    }
+
+    /// #86: a panel the user opened stays while the pointer is on it and closes 1.5 s after it has left. The pointer
+    /// is read on the island's 1 s tick (`WindowFromPoint` honours the window's region), because a region-shaped
+    /// window that never activates gets no reliable leave event.
+    fn close_when_left(&mut self) {
+        if !self.open || !self.user_open || self.demo {
+            self.away_since = None;
+            return;
+        }
+        // Not `hovering`: it is what stays stale when the leave event never comes.
+        #[cfg(windows)]
+        let over = self.window_hwnd.is_some_and(win::pointer_over);
+        #[cfg(not(windows))]
+        let over = self.hovering;
+        let now = std::time::Instant::now();
+        if over {
+            self.away_since = None;
+        } else if self.away_since.is_some_and(|since| now.duration_since(since) >= AWAY_CLOSE) {
+            self.open = false;
+            self.user_open = false;
+            self.away_since = None;
+        } else if self.away_since.is_none() {
+            self.away_since = Some(now);
+        }
     }
 
     fn hovered(&mut self, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -713,7 +760,19 @@ impl Island {
             .flex_col()
             .on_hover(cx.listener(|this, hovered: &bool, window, cx| this.hovered(*hovered, window, cx)))
             .child(
+                // #86: the header folds the panel back into the pill.
                 div()
+                    .id("panel-header")
+                    .accessibility_id("island-collapse")
+                    .role(Role::Button)
+                    .aria_label(if zh { "收起任务岛" } else { "Collapse the island" })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open = false;
+                        this.user_open = false;
+                        this.away_since = None;
+                        this.place(window, cx);
+                    }))
                     .h(px(30.))
                     .flex()
                     .items_center()
@@ -721,7 +780,8 @@ impl Island {
                     .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(hsla(0., 0., 1., 0.95)).child(StatusWord::Working.label(zh)))
                     .child(div().px(px(7.)).rounded_full().bg(rgb(0x30d158).opacity(0.18)).text_size(px(11.)).text_color(rgb(0x30d158)).child(SharedString::from(running.to_string())))
                     .child(div().flex_1())
-                    .child(div().text_size(px(12.)).text_color(hsla(0., 0., 1., 0.55)).child(if zh { "点一项查看" } else { "Click to open" })),
+                    .child(div().text_size(px(12.)).text_color(hsla(0., 0., 1., 0.55)).child(if zh { "点一项查看" } else { "Click to open" }))
+                    .child(crate::icon("chevron-up", 14., hsla(0., 0., 1., 0.55))),
             )
             .children(self.items.iter().take(5).map(|item| {
                 let id = item.session_id.clone();
@@ -859,6 +919,20 @@ mod win {
         GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, MA_NOACTIVATE,
         SW_HIDE, SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
     };
+
+    /// The window's handle as a plain number, kept between ticks.
+    pub fn raw(window: &Window) -> Option<isize> {
+        hwnd(window).map(|hwnd| hwnd as isize)
+    }
+
+    /// The pointer is on the island's shape (its region), not on what lies below it.
+    pub fn pointer_over(raw: isize) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
+        unsafe {
+            let mut point = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut point) != 0 && WindowFromPoint(point) as isize == raw
+        }
+    }
 
     fn hwnd(window: &Window) -> Option<HWND> {
         match HasWindowHandle::window_handle(window).ok()?.as_raw() {
