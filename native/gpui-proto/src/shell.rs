@@ -1592,12 +1592,13 @@ impl Shell {
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let theme = self.p.terminal;
         let session = id.to_owned();
+        let ended = session.clone();
         let view = cx.new(|cx| TerminalView::new(session.clone(), client, endpoint, std::sync::Arc::new(TermHost(tx)), theme, window, cx));
-        cx.subscribe_in(&view,window,|s,_,event:&threadterm_terminal::TerminalEvent,w,cx|match event {
+        cx.subscribe_in(&view,window,move |s,_,event:&threadterm_terminal::TerminalEvent,w,cx|match event {
             threadterm_terminal::TerminalEvent::OpenLink(url)=>s.open_link(url.clone(),w,cx),
             threadterm_terminal::TerminalEvent::PreviewServer(url)=>s.preview_web(url.clone(),w,cx),
             threadterm_terminal::TerminalEvent::Resumed(live) => { s.store.update(cx, |store, cx| { if let Some(old) = store.sessions.iter_mut().find(|old| old.id == live.id) { *old = live.clone(); } store.reload_soon(cx); }); cx.notify(); } // parity-p3
-            threadterm_terminal::TerminalEvent::Reran(new) => { s.store.update(cx, |store, cx| { if store.session(&new.id).is_none() { store.sessions.push(new.clone()); } store.reload_soon(cx); }); s.created(new.id.clone(), cx); } // parity-p3
+            threadterm_terminal::TerminalEvent::Reran(new) => { s.store.update(cx, |store, cx| { if store.session(&new.id).is_none() { store.sessions.push(new.clone()); } store.reload_soon(cx); }); s.rerun_in_place(&ended, new.id.clone(), w, cx); } // parity-p3
         }).detach();
         let store = self.store.clone();
         let task = cx.spawn(async move |_, cx| {
@@ -1668,6 +1669,33 @@ impl Shell {
         self.draft_visit += 1; // ux-w3
         self.picker = None;
         cx.notify();
+    }
+
+    /// "Run again" on an ended terminal starts a new session with the same launch (#84). It takes the ended one's
+    /// place: its workspace tab, or its panel and drawer entries, instead of opening beside it. The ended session
+    /// stays in the session list.
+    fn rerun_in_place(&mut self, ended: &str, new: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync(cx);
+        let mut replaced = false;
+        if let Some(at) = self.tabs.iter().position(|tab| tab == ended) {
+            if !self.tabs.contains(&new) {
+                self.tabs.insert(at, new.clone());
+            }
+            self.open_session(new.clone(), window, cx);
+            self.close_tab(ended, window, cx);
+            replaced = true;
+        }
+        if self.content.replace_terminal(ended, &new) {
+            if self.terminals.remove(ended).is_some() {
+                self.store.update(cx, |store, cx| store.release(ended, cx));
+            }
+            replaced = true;
+        }
+        if replaced {
+            cx.notify();
+        } else {
+            self.created(new, cx);
+        }
     }
 
     /// A session was created: show it.

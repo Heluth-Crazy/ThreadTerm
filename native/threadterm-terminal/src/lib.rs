@@ -857,37 +857,42 @@ impl Render for TerminalView {
             } else {
                 "Run again"
             };
-            root = root.child(
-                div()
-                    .id("terminal-ended-banner")
-                    .h(px(38.))
-                    .flex_none()
-                    // The desktop banner is asymmetric: 16px left for its status
-                    // content and 10px right so the action lands at x=1345.
-                    .pl(px(16.))
-                    .pr(px(10.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .border_t_1()
-                    .border_color(rgb(chrome.footer_edge))
-                    .bg(rgb(chrome.footer))
-                    .text_size(px(12.))
-                    .when(
-                        show_status,
-                        |this| {
+            // #84: a compact notice, not a bar across the view. It sits on the terminal's text column (16 px, the
+            // canvas's own inset) and is as wide as its words and action, so its edges follow the output above it
+            // whatever narrows the view (the overview dock, a split). Technical details open inside it.
+            let mut card = mac::edge_fill(div(), mac::radius::GROUP, 0., mac::Edge::All)
+                .id("terminal-ended-banner")
+                .accessibility_id("terminal-ended-banner")
+                .role(Role::Status)
+                .aria_label(SharedString::from(format!("{title} {detail}")))
+                .flex_none()
+                .max_w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .border_1()
+                .border_color(rgb(chrome.footer_edge))
+                .bg(rgb(chrome.footer))
+                .text_size(px(12.))
+                .child(
+                    div()
+                        .min_h(px(36.))
+                        .pl(px(12.))
+                        .pr(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .when(show_status, |this| {
                             this.child(
                                 div()
-                                    .flex_1()
                                     .min_w_0()
                                     .flex()
-                                    .flex_wrap()
+                                    .items_center()
                                     .gap_x(px(8.))
                                     .line_height(px(16.))
-                                    .child(div().max_w_full().truncate().font_weight(FontWeight::SEMIBOLD)
+                                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(chrome.text)).child(title))
-                                    .child(div().id("terminal-ended-detail").truncate()
-                                        .flex_1().flex_basis(px(160.)).min_w_0()
+                                    .child(div().id("terminal-ended-detail").truncate().min_w_0()
                                         .accessibility_id("terminal-ended-detail")
                                         .role(Role::Label)
                                         .aria_label(detail)
@@ -895,30 +900,26 @@ impl Render for TerminalView {
                                         .tooltip(move |_, cx| mac::tip(detail, tokens, cx))
                                         .child(detail)),
                             )
-                        },
-                    )
-                    .when(
-                        !show_status,
-                        |this| this.child(div().flex_1()),
-                    )
-                    .when(self.action != FooterAction::None, |this| {
-                        this.child(
-                            mac::button("terminal-rerun", action, tokens, mac::ButtonKind::Default)
-                                .flex_none()
-                                .disabled(self.rerunning)
-                                .on_click(cx.listener(|view, _, _, cx| view.continue_session(cx))),
-                        )
-                    }),
-            )
-            .when_some(diagnostic, |root, error| {
-                root.child(div().flex_none().px(px(16.)).bg(rgb(chrome.footer)).child(
+                        })
+                        .when(self.action != FooterAction::None, |this| {
+                            this.child(
+                                mac::button("terminal-rerun", action, tokens, mac::ButtonKind::Default)
+                                    .flex_none()
+                                    .disabled(self.rerunning)
+                                    .on_click(cx.listener(|view, _, _, cx| view.continue_session(cx))),
+                            )
+                        }),
+                );
+            if let Some(error) = diagnostic {
+                card = card.child(div().px(px(12.)).pb(px(8.)).child(
                     mac::technical_details("terminal-footer-technical", error, self.footer_details_open,
                         self.zh, tokens, None, cx, cx.listener(|view, _, _, cx| {
                             view.footer_details_open = !view.footer_details_open;
                             cx.notify();
                         })),
-                ))
-            });
+                ));
+            }
+            root = root.child(div().flex_none().flex().px(px(16.)).pt(px(4.)).pb(px(12.)).child(card));
         }
         if let Some(position) = self.context_menu {
             let copy = if self.zh { "复制" } else { "Copy" };

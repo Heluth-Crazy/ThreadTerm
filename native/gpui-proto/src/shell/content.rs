@@ -266,6 +266,30 @@ impl ContentState {
         self.sessions.insert(id.to_owned(), state);
     }
 
+    /// A rerun's new terminal session takes the ended one's place in every panel and drawer that shows it (#84).
+    /// Saves each changed chat's panel; true when any entry changed.
+    pub(super) fn replace_terminal(&mut self, old: &str, new: &str) -> bool {
+        let mut changed = Vec::new();
+        for (chat, state) in &mut self.sessions {
+            let mut hit = false;
+            for item in &mut state.items {
+                if let Content::Terminal { session_id } = item
+                    && session_id.as_deref() == Some(old)
+                {
+                    *session_id = Some(new.to_owned());
+                    hit = true;
+                }
+            }
+            if hit {
+                changed.push(chat.clone());
+            }
+        }
+        for chat in &changed {
+            self.save(chat);
+        }
+        !changed.is_empty()
+    }
+
     fn save(&self, id: &str) {
         let (Some(path), Some(state)) = (self.path(id), self.sessions.get(id)) else {
             return;
