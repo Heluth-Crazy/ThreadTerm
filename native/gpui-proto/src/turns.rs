@@ -151,6 +151,27 @@ pub struct Fold {
     pub commentary: usize,
     /// The newest activity is the agent's thinking, so a live turn says 思考中 rather than 正在处理.
     pub thinking_last: bool,
+    /// The newest activity in one line (`运行 npm test`, the thinking's first line), shown while the turn is live.
+    pub latest: Option<String>,
+}
+
+/// The first non-empty line of `text`, at most 160 characters.
+fn first_line(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut short: String = line.chars().take(160).collect();
+    if short.len() < line.len() {
+        short.push('…');
+    }
+    Some(short)
+}
+
+/// One line for a step: its action and target (`运行 npm test`), or the action alone.
+fn step_line(step: &Step) -> Option<String> {
+    match step.detail.as_deref().and_then(first_line) {
+        Some(detail) if !step.title.is_empty() => Some(format!("{} {detail}", step.title)),
+        Some(detail) => Some(detail),
+        None => (!step.title.is_empty()).then(|| step.title.clone()),
+    }
 }
 
 impl Fold {
@@ -629,7 +650,9 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
                     if let Some((_, latest)) = tool_indices.next_if(|(row, _)| *row == part_index) {
                         let updated = &item.parts[latest];
                         count_tool(updated, &mut fold, &mut read, &mut edited);
-                        steps.push(tool_step(updated, &item.id, latest, zh));
+                        let step = tool_step(updated, &item.id, latest, zh);
+                        fold.latest = step_line(&step).or(fold.latest.take());
+                        steps.push(step);
                     }
                 }
                 "thinking" => {
@@ -637,6 +660,7 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
                     fold.thinking += 1;
                     fold.thinking_last = true;
                     last_process = Some(index);
+                    fold.latest = part.text.as_deref().and_then(first_line).or(fold.latest.take());
                     if let Some(text) = part.text.as_deref().filter(|t| !t.trim().is_empty()) {
                         steps.push(Step { kind: "thinking", title: if zh { "思考".into() } else { "Thinking".into() }, detail: Some(text.trim().to_owned()), status: None, tool_name: None, tool_source: None });
                     }
@@ -646,6 +670,7 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
                     last_process = Some(index);
                     fold.thinking_last = false;
                     if let Some(request) = approval(item, part, zh) {
+                        fold.latest = first_line(&request.title).or(fold.latest.take());
                         approvals.retain(|old| old.approval_id != request.approval_id);
                         approvals.push(request);
                     }
@@ -923,6 +948,22 @@ mod tests {
             item(json!({"id":"r","role":"assistant","turnId":"t","parts":[{"type":"thinking","text":"next","status":"streaming"}]})),
         ];
         assert!(segment(&tool_then_thinking, true)[0].fold.as_ref().unwrap().thinking_last);
+    }
+
+    /// Issue #85: a live turn shows its newest activity in one line.
+    #[test]
+    fn the_newest_activity_is_one_line() {
+        let mut items = vec![
+            item(json!({"id":"r","role":"assistant","turnId":"t","parts":[{"type":"thinking","text":"\n  Planning which files\nsecond line","status":"streaming"}]})),
+        ];
+        assert_eq!(segment(&items, true)[0].fold.as_ref().unwrap().latest.as_deref(), Some("Planning which files"));
+        items.push(item(json!({"id":"c","role":"assistant","turnId":"t","parts":[{"type":"tool","toolName":"commandExecution","status":"inProgress","data":{"command":"npm test\n--watch"}}]})));
+        assert_eq!(segment(&items, true)[0].fold.as_ref().unwrap().latest.as_deref(), Some("运行 npm test"));
+        let long = "x".repeat(400);
+        items.push(item(json!({"id":"r2","role":"assistant","turnId":"t","parts":[{"type":"thinking","text":long}]})));
+        let latest = segment(&items, true)[0].fold.as_ref().unwrap().latest.clone().unwrap();
+        assert_eq!(latest.chars().count(), 161);
+        assert!(latest.ends_with('…'));
     }
 
     #[test]

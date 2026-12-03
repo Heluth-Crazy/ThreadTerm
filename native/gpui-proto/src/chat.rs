@@ -272,6 +272,14 @@ struct PendingSend {
     error: String,
 }
 
+/// The turn a sent message asked for, until it starts or the session settles without it.
+struct AwaitingTurn {
+    /// From the `chat.send` receipt.
+    turn_id: Option<String>,
+    /// The session's `updatedAt` at the receipt: a later change to a settled status ends the wait.
+    updated_at: String,
+}
+
 #[derive(Clone)]
 enum TurnChangesState {
     Loading,
@@ -370,6 +378,9 @@ pub struct ChatView {
     /// The immutable outgoing snapshot while its receipt is pending. The editor
     /// is already free for the next draft, so a receipt cannot erase new typing.
     in_flight_message: Option<String>,
+    /// A sent message whose turn has not started yet (#85): the chat says 思考中 from the receipt on, so there is no
+    /// silent gap before the runtime reports the turn (`ChatView.tsx` firstResponseWait).
+    awaiting_turn: Option<AwaitingTurn>,
     file_contexts: Vec<FileContext>, // parity-p3
     ui: Ui,
     ui_revision: u64,
@@ -538,6 +549,7 @@ impl ChatView {
             attached_browser_batches: HashSet::new(),
             failed_send: None,
             in_flight_message: None,
+            awaiting_turn: None,
             file_contexts: stored_file_contexts, // parity-p3
             ui: Ui::default(),
             ui_revision: 0,
@@ -771,7 +783,10 @@ impl ChatView {
                     self.read_draft(window, cx);
                 }
             }
-            StoreEvent::Changed => cx.notify(),
+            StoreEvent::Changed => {
+                self.settle_awaiting_turn(cx);
+                cx.notify()
+            }
             _ => {}
         }
     }
@@ -989,6 +1004,7 @@ impl ChatView {
             }
         }
         self.reconcile_questions(false);
+        self.settle_awaiting_turn(cx);
         cx.notify();
     }
 
@@ -1405,6 +1421,21 @@ impl ChatView {
         self.live_index(cx).map(|index| &self.turns[index])
     }
 
+    /// Ends the wait for a sent message's turn once the turn shows (the live turn speaks for itself from then on),
+    /// or once the session settles after the receipt without it (a refused or empty turn).
+    fn settle_awaiting_turn(&mut self, cx: &App) {
+        let Some(awaiting) = self.awaiting_turn.as_ref() else { return };
+        let session = self.store.read(cx).session(&self.session_id);
+        let started = self.live_index(cx).is_some()
+            || awaiting.turn_id.as_ref().is_some_and(|id| self.turns.iter().any(|turn| turn.turn_id.as_ref() == Some(id)));
+        let settled = session.is_none_or(|session| {
+            session.updated_at != awaiting.updated_at && !matches!(session.status.as_str(), "running" | "waiting")
+        });
+        if started || settled || self.ended(cx) {
+            self.awaiting_turn = None;
+        }
+    }
+
     /// Whether `turn` is the one the agent is working on.
     fn turn_live(&self, turn: &Turn, cx: &App) -> bool {
         self.active_turn(cx).is_some_and(|live| live.key == turn.key)
@@ -1690,10 +1721,17 @@ impl ChatView {
         self.busy = None;
         self.in_flight_message = None;
         match outcome {
-            Ok(_) => {
+            Ok(receipt) => {
                 self.resume = false;
                 FileContext::complete_send(&self.session_id, &mut self.file_contexts, &pending.context_ids); // parity-p3
                 self.save_draft(cx);
+                if !pending.queued {
+                    self.awaiting_turn = Some(AwaitingTurn {
+                        turn_id: receipt.get("turnId").and_then(Value::as_str).map(str::to_owned),
+                        updated_at: self.store.read(cx).session(&self.session_id).map(|s| s.updated_at.clone()).unwrap_or_default(),
+                    });
+                    self.settle_awaiting_turn(cx);
+                }
             }
             Err(error) => {
                 use crate::new_session::{SendRetryOperation, send_retry_operation};
@@ -2355,9 +2393,18 @@ impl ChatView {
             return div().into_any_element();
         };
         let turn_live = self.turn_live(&turn, cx);
+        // A sent message whose turn has not started yet: its turn (the newest) already says 思考中 (#85).
+        let awaiting = !turn_live
+            && self.awaiting_turn.is_some()
+            && self.in_flight_message.is_none()
+            && index + 1 == self.turns.len()
+            && turn.user.is_some()
+            && turn.fold.is_none()
+            && turn.answer.is_empty();
         // A record with nothing to show (a usage-only or empty completion record of its own turn) takes no space.
         // The live turn always shows that the agent is working.
         if !turn_live
+            && !awaiting
             && turn.user.is_none()
             && turn.fold.is_none()
             && turn.answer.is_empty()
@@ -2438,11 +2485,13 @@ impl ChatView {
             // "思考中 · 思考" would say one thing twice.
             let only_thought = steps.iter().all(|step| matches!(step.kind, "thinking" | "commentary"));
             let counts = if live && thinking && only_thought { String::new() } else { counts };
-            (lead, counts)
+            // While live, the newest activity in one line keeps changing as the agent works (#85).
+            let latest = if live { turn.fold.as_ref().and_then(|fold| fold.latest.clone()) } else { None };
+            (lead, counts, latest)
         });
         // A live turn with no activity yet (or only its reply) still says that the agent is at work, where the
         // activity fold will be. A pending question speaks for itself.
-        let working_row = (turn_live
+        let working_row = ((turn_live || awaiting)
             && fold_label.is_none()
             && !turn.approvals.iter().any(|request| request.status == "pending"))
         .then(|| working_word(turn.answer.is_empty(), zh));
@@ -2589,10 +2638,11 @@ impl ChatView {
                                 .child(div().min_w_0().truncate().child(word)),
                         )
                     })
-                    .when_some(fold_label, |this, (lead, counts)| {
+                    .when_some(fold_label, |this, (lead, counts, latest)| {
                         let has_lead = lead.is_some();
                         let label = [
                             lead.as_deref(),
+                            latest.as_deref(),
                             (!counts.is_empty()).then_some(counts.as_str()),
                         ]
                         .into_iter()
@@ -2627,14 +2677,23 @@ impl ChatView {
                                     icon("check", 14., p.muted).into_any_element()
                                 })
                                 .when_some(lead, |s, lead| {
+                                    s.child(div().flex_none().child(SharedString::from(lead)))
+                                })
+                                .when_some(latest, |s, latest| {
                                     s.child(
-                                        div().min_w_0().truncate().child(SharedString::from(lead)),
+                                        div()
+                                            .id(SharedString::from(format!("fold-latest-{key}")))
+                                            .accessibility_id(format!("fold-latest-{key}"))
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(SharedString::from(format!("· {latest}"))),
                                     )
                                 })
                                 .when(!counts.is_empty(), |s| {
                                     s.child(
                                         div()
                                             .min_w_0()
+                                            .when(has_lead, |d| d.flex_none())
                                             .truncate()
                                             .text_color(if has_lead { p.faint } else { p.muted })
                                             .child(SharedString::from(if has_lead {
