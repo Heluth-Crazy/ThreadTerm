@@ -1713,6 +1713,11 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The task island reads which session the main window shows (#83); no notification, nothing renders from it.
+        let shown = (self.page == Page::Session && self.catalogue_scope.is_none()).then(|| self.active.clone()).flatten();
+        if self.store.read(cx).shown_session != shown {
+            self.store.update(cx, |store, _| store.shown_session = shown);
+        }
         if self.page != Page::Usage || self.catalogue_scope.is_some() {
             self.usage_page.take();
             self.usage_project = None;

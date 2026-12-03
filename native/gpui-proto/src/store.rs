@@ -117,6 +117,9 @@ pub struct Store {
     pub inbox: usize,
     pub(crate) inbox_receipts: crate::pages::InboxReceipts, // parity-p4
     pub inbox_items: Vec<threadterm_client::protocol::InboxItem>,
+    /// The session the main window shows (its session page), kept by the shell; the task island drops a finished
+    /// card once its session has been seen there (#83).
+    pub shown_session: Option<String>,
     pub(crate) supervision: crate::pages::SupervisionMonitor, // parity-p4
     pub trees: HashMap<String, Vec<Worktree>>,
     pub(crate) worktree_details: HashMap<String, WorktreeDetails>,
@@ -264,6 +267,7 @@ impl Store {
             // `peer` attach the receipts to their own profile before connecting.
             inbox_receipts: Default::default(),
             inbox_items: Vec::new(),
+            shown_session: None,
             supervision: Default::default(), // parity-p4
             trees: HashMap::new(),
             worktree_details: HashMap::new(),

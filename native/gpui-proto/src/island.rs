@@ -40,7 +40,8 @@ const WINDOW: (f32, f32) = (PANEL_WIDTH, 58. + MAX_ROWS as f32 * ROW_HEIGHT + 14
 enum Live {
     Running,
     Approval,
-    /// A turn the island showed working ended with a reply (`inbox.created` kind `reply`) or an error; shown once.
+    /// A turn the island showed working ended with a reply (`inbox.created` kind `reply`) or an error. It stays until
+    /// it has been seen (#83): see `Island::finished`.
     Done,
     Failed,
 }
@@ -67,9 +68,36 @@ fn island_provider_name(id: &str) -> &str {
     }
 }
 
-/// How long a finished card and an approval stay open on their own (`taskIsland.ts`, alert on: 5.2 s; alertHold 5.5).
+/// How long the panel stays open on its own for a new finished card and an approval (`taskIsland.ts`, alert on: 5.2 s;
+/// alertHold 5.5). The card itself stays until seen.
 const ANNOUNCE: Duration = Duration::from_millis(5200);
 const APPROVAL_HOLD: Duration = Duration::from_millis(5500);
+
+struct Finished {
+    item: Item,
+    /// The `inbox.created` notice behind it, read elsewhere (待处理) to clear it.
+    inbox_id: Option<String>,
+}
+
+/// The finished cards still unseen (#83): a card goes when its session works or waits again (it is among the live
+/// `items`) or when its 待处理 notice has been read.
+fn keep_unseen(cards: &mut Vec<Finished>, items: &[Item], read: &std::collections::HashSet<String>) {
+    cards.retain(|card| {
+        !items.iter().any(|live| live.session_id == card.item.session_id)
+            && card.inbox_id.as_ref().is_none_or(|id| !read.contains(id))
+    });
+}
+
+/// ThreadTerm is in front: the card of the session the main window shows has been seen. `shown` is `None` without the
+/// app's store (the standalone island), where any ThreadTerm in front counts for every card. True when a card went.
+fn drop_seen_in_front(cards: &mut Vec<Finished>, shown: Option<Option<&str>>) -> bool {
+    let before = cards.len();
+    match shown {
+        Some(shown) => cards.retain(|card| Some(card.item.session_id.as_str()) != shown),
+        None => cards.clear(),
+    }
+    cards.len() != before
+}
 
 #[derive(Clone)]
 struct Item {
@@ -90,8 +118,9 @@ pub struct Island {
     archived: Vec<String>,
     /// When each live session was first seen live (a turn already running at launch starts at its `updatedAt`).
     since: HashMap<String, SystemTime>,
-    /// Finished cards still announced, until their time.
-    finished: Vec<(Item, std::time::Instant)>,
+    /// Finished results not seen yet (#83). A card goes when its session works or waits again, when 查看 opens it,
+    /// when ThreadTerm is in front showing that session, when its 待处理 notice is read, or when it is dismissed.
+    finished: Vec<Finished>,
     /// The approval sessions already announced, so each opens the panel once.
     announced: std::collections::HashSet<String>,
     auto_close: Option<Task<()>>,
@@ -328,8 +357,9 @@ impl Island {
                     state,
                     since,
                 };
-                self.finished.retain(|(old, _)| old.session_id != id);
-                self.finished.push((item, std::time::Instant::now() + ANNOUNCE));
+                self.finished.retain(|old| old.item.session_id != id);
+                let inbox_id = data.get("id").and_then(Value::as_str).map(str::to_owned);
+                self.finished.push(Finished { item, inbox_id });
                 self.announce(ANNOUNCE, window, cx);
                 self.derive_items(window, cx);
             }
@@ -369,10 +399,12 @@ impl Island {
                 since,
             });
         }
-        // Finished cards stay for their announcement, unless the session works or waits again.
-        let instant = std::time::Instant::now();
-        self.finished.retain(|(item, until)| *until > instant && !items.iter().any(|live| live.session_id == item.session_id));
-        items.extend(self.finished.iter().map(|(item, _)| item.clone()));
+        // Finished cards stay until seen, unless the session works or waits again (a reply).
+        let read: std::collections::HashSet<String> = self._store.as_ref()
+            .map(|store| store.read(cx).inbox_items.iter().filter(|notice| notice.read).map(|notice| notice.id.clone()).collect())
+            .unwrap_or_default();
+        keep_unseen(&mut self.finished, &items, &read);
+        items.extend(self.finished.iter().map(|card| card.item.clone()));
         // Waiting for the user first, then finished cards, then the longest-running.
         let rank = |state: Live| match state {
             Live::Approval => 0,
@@ -444,7 +476,16 @@ impl Island {
     /// Shows or hides the window and shapes its region to the island's current box.
     fn place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(windows)]
-        let blocked = win::app_in_front() || win::fullscreen_app();
+        let in_front = win::app_in_front();
+        #[cfg(not(windows))]
+        let in_front = false;
+        if in_front && self.seen_in_front(cx) {
+            // `derive_items` places the island again with the card gone.
+            self.derive_items(window, cx);
+            return;
+        }
+        #[cfg(windows)]
+        let blocked = in_front || win::fullscreen_app();
         #[cfg(not(windows))]
         let blocked = false;
         let show = !self.items.is_empty() && (self.demo || !blocked);
@@ -495,7 +536,26 @@ impl Island {
         }));
     }
 
+    /// ThreadTerm is in front: a finished card whose session the main window shows has been seen (#83). Without the
+    /// app's store (the standalone island) any ThreadTerm in front counts. True when a card went.
+    fn seen_in_front(&mut self, cx: &App) -> bool {
+        if self.demo {
+            return false;
+        }
+        let shown = self._store.as_ref().map(|store| store.read(cx).shown_session.clone());
+        drop_seen_in_front(&mut self.finished, shown.as_ref().map(Option::as_deref))
+    }
+
+    /// The × on a finished card: put it away without opening the session.
+    fn dismiss(&mut self, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.finished.retain(|card| card.item.session_id != session_id);
+        self.derive_items(window, cx);
+    }
+
     fn present(&mut self, session_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Opening the result is seeing it.
+        self.finished.retain(|card| card.item.session_id != session_id);
+        self.derive_items(window, cx);
         self.open = false;
         self.place(window, cx);
         if let Some(open) = self.open_session.clone() {
@@ -607,7 +667,15 @@ impl Island {
             (n, 0) => (if zh { format!("{n} 个任务") } else { format!("{n} tasks") }, hsla(0., 0., 1., 0.95)),
             (_, w) => (waiting_label(w), answer.ink(Palette::dark())),
         };
-        let oldest = self.items.iter().map(|item| item.since).min().unwrap_or(first.since);
+        // The clock counts live work only; an island holding just finished results says how they ended (#83).
+        let oldest = self.items.iter().filter(|item| matches!(item.state, Live::Running | Live::Approval)).map(|item| item.since).min();
+        let (tail, tail_ink) = match oldest {
+            Some(oldest) => (clock(oldest), if waiting > 0 { answer.ink(Palette::dark()) } else { p.running }),
+            None => {
+                let status = self.item_status(first);
+                (status.label(zh).to_owned(), status.ink(Palette::dark()))
+            }
+        };
         div()
             .id("pill")
             .size_full()
@@ -626,8 +694,8 @@ impl Island {
                     .pr(px(8.))
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if waiting > 0 { answer.ink(Palette::dark()) } else { p.running })
-                    .child(SharedString::from(clock(oldest))),
+                    .text_color(tail_ink)
+                    .child(SharedString::from(tail)),
             )
     }
 
@@ -694,6 +762,30 @@ impl Island {
                             .text_color(status.ink(Palette::dark()))
                             .child(SharedString::from(note)),
                     )
+                    .when(matches!(item.state, Live::Done | Live::Failed), |row| {
+                        // A finished card stays until seen (#83); × puts it away without opening the session.
+                        let dismiss = item.session_id.clone();
+                        let label = if zh { "移出任务岛" } else { "Remove from the island" };
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("dismiss-{}", item.session_id)))
+                                .accessibility_id(format!("island-dismiss-{}", item.session_id))
+                                .role(Role::Button)
+                                .aria_label(label)
+                                .flex_none()
+                                .size(px(22.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(hsla(0., 0., 1., 0.14)))
+                                .child(crate::icon("x", 12., hsla(0., 0., 1., 0.6)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.dismiss(&dismiss, window, cx);
+                                })),
+                        )
+                    })
             }))
     }
 }
@@ -867,7 +959,39 @@ mod win {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's glob brings its own `test` attribute along.
-    use super::{Live, StatusWord, UNIX_EPOCH, island_provider_name, parse_utc};
+    use super::{Finished, Item, Live, StatusWord, UNIX_EPOCH, drop_seen_in_front, island_provider_name, keep_unseen, parse_utc};
+    use std::collections::HashSet;
+
+    fn card(session: &str, inbox: Option<&str>) -> Finished {
+        Finished { item: item(session, Live::Done), inbox_id: inbox.map(str::to_owned) }
+    }
+
+    fn item(session: &str, state: Live) -> Item {
+        Item { session_id: session.into(), title: session.into(), provider: "codex".into(), project: None, state, since: UNIX_EPOCH }
+    }
+
+    /// #83: a finished result stays until it is seen, however long that takes.
+    #[test]
+    fn finished_cards_stay_until_seen() {
+        let mut cards = vec![card("a", Some("n-a")), card("b", Some("n-b")), card("c", None)];
+        keep_unseen(&mut cards, &[], &HashSet::new());
+        assert_eq!(cards.len(), 3, "no timeout");
+        // b works again (a reply); a's notice was read in 待处理.
+        keep_unseen(&mut cards, &[item("b", Live::Running)], &HashSet::from(["n-a".to_owned()]));
+        assert_eq!(cards.iter().map(|c| c.item.session_id.as_str()).collect::<Vec<_>>(), ["c"]);
+    }
+
+    #[test]
+    fn a_card_goes_once_its_session_is_shown_in_front() {
+        let mut cards = vec![card("a", None), card("b", None)];
+        assert!(!drop_seen_in_front(&mut cards, Some(None)), "in front on another page");
+        assert!(!drop_seen_in_front(&mut cards, Some(Some("x"))), "in front on another session");
+        assert!(drop_seen_in_front(&mut cards, Some(Some("b"))));
+        assert_eq!(cards.len(), 1);
+        // The standalone island cannot tell which session the app shows.
+        assert!(drop_seen_in_front(&mut cards, None));
+        assert!(cards.is_empty());
+    }
 
     #[test]
     fn island_subtitles_use_provider_display_names() {
