@@ -2998,8 +2998,21 @@ impl ChatView {
             .child(
                 div()
                     .min_h(px(54.))
-                    .when_some(chooser_keys, |el, keys| el.key_context(keys))
+                    .key_context(chooser_keys.map_or_else(|| "ChatComposer".to_owned(), |keys| format!("{keys} ChatComposer")).as_str())
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        let keys = &event.keystroke;
+                        if keys.key == "v"
+                            && keys.modifiers.control
+                            && !keys.modifiers.alt
+                            && !keys.modifiers.shift
+                            && !keys.modifiers.platform
+                            && this.composer.read(cx).focus_handle(cx).is_focused(window)
+                        {
+                            this.paste_into_composer(window, cx);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
                         if model_menu::key(this, event, window, cx)
                             || (this.composer.read(cx).focus_handle(cx).is_focused(window) && this.menu_key(event, window, cx))
                         {
