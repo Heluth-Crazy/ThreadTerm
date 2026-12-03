@@ -625,7 +625,11 @@ impl Shell {
                     self.open_session(id, window, cx);
                 }
             }
-            DesktopEvent::Quit => cx.quit(),
+            DesktopEvent::Quit => {
+                #[cfg(windows)]
+                desktop::show_window(window);
+                self.request_quit(window, cx);
+            }
         }
     }
 

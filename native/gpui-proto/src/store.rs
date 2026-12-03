@@ -130,6 +130,8 @@ pub struct Store {
     /// Bumped on every new connection, so work started for an old one is dropped.
     generation: u64,
     started_runtime: bool,
+    /// Quit stopped the runtime (#81): a closed connection is the end, not a reason to reconnect or start it again.
+    pub(crate) quitting: bool,
     reload: Option<Task<()>>,
     debounce: Option<Task<()>>,
     connecting: Option<Task<()>>,
@@ -279,6 +281,7 @@ impl Store {
             reload: None,
             debounce: None,
             connecting: None,
+            quitting: false,
             loaded: false,
         }
     }
@@ -332,6 +335,9 @@ impl Store {
     // ── Connection ──────────────────────────────────────────────────────────────────────────────
 
     fn connect(&mut self, cx: &mut Context<Self>) {
+        if self.quitting {
+            return;
+        }
         let endpoint = match self
             .endpoint
             .clone()
@@ -511,6 +517,10 @@ impl Store {
     fn on_closed(&mut self, reason: String, cx: &mut Context<Self>) {
         eprintln!("runtime connection closed: {reason}");
         self.client = None;
+        if self.quitting {
+            cx.notify();
+            return;
+        }
         // ux-w1: a previously bootstrapped runtime can be started again after it exits.
         self.started_runtime = false;
         self.link = Link::Failed {

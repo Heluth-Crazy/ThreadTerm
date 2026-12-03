@@ -76,6 +76,11 @@ pub(super) enum Dialog {
         busy: bool,
         issue: Option<String>,
     },
+    /// Quit with sessions still open (#81, `quitConfirmation.ts`): stopping the runtime stops them.
+    Quit {
+        busy: bool,
+        issue: Option<String>,
+    },
     Discover {
         project_id: String,
         path: String,
@@ -628,6 +633,7 @@ impl Shell {
                             | Dialog::CatalogueVisibility { busy: true, .. }
                             | Dialog::AddProject { busy: true, .. }
                             | Dialog::Repair { busy: true, .. }
+                            | Dialog::Quit { busy: true, .. }
                     )
                 );
                 if !busy {
@@ -742,7 +748,8 @@ impl Shell {
             }
             Dialog::Delete { busy, .. }
             | Dialog::CatalogueVisibility { busy, .. }
-            | Dialog::Repair { busy, .. } => {
+            | Dialog::Repair { busy, .. }
+            | Dialog::Quit { busy, .. } => {
                 controls.push(self.dialog_cancel_focus.clone());
                 if !busy { controls.push(self.dialog_primary_focus.clone()); }
             }
@@ -1206,6 +1213,80 @@ impl Shell {
             busy: false,
             issue: None,
         });
+        cx.notify();
+    }
+
+    /// Quit from the tray (#81), as the desktop app's `requestQuit`: the window comes forward; with sessions still open
+    /// (starting, running, idle or waiting) the user confirms that they stop; then the runtime stops with the app.
+    pub(super) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.dialog, Some(Dialog::Quit { .. })) {
+            return;
+        }
+        let store = self.store.read(cx);
+        let active = store.sessions.iter()
+            .any(|session| matches!(session.status.as_str(), "starting" | "running" | "idle" | "waiting"));
+        if active && store.client().is_some() {
+            self.dialog = Some(Dialog::Quit { busy: false, issue: None });
+            self.dialog_cancel_focus.focus(window, cx);
+            cx.notify();
+        } else {
+            self.stop_runtime_and_quit(cx);
+        }
+    }
+
+    /// `runtime.shutdown`, then quit once the runtime has closed the connection (at most 12 s, as the desktop waits
+    /// for its pipe). Meanwhile the store neither reconnects nor starts the runtime again. Without a runtime the app
+    /// just quits.
+    pub(super) fn stop_runtime_and_quit(&mut self, cx: &mut Context<Self>) {
+        if let Some(Dialog::Quit { busy: true, .. }) = self.dialog {
+            return;
+        }
+        if let Some(Dialog::Quit { busy, issue }) = self.dialog.as_mut() {
+            *busy = true;
+            *issue = None;
+        }
+        let store = self.store.clone();
+        let request = store.update(cx, |store, _| {
+            store.client().is_some().then(|| {
+                store.quitting = true;
+                store.request("runtime.shutdown", json!({"operationId": operation_id()}))
+            })
+        });
+        let Some(request) = request else {
+            cx.quit();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let outcome = request.await;
+            let mut closed = store.read_with(cx, |store, _| store.client().is_none());
+            if outcome.is_ok() {
+                for _ in 0..120 {
+                    if closed {
+                        break;
+                    }
+                    cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                    closed = store.read_with(cx, |store, _| store.client().is_none());
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                if closed {
+                    cx.quit();
+                    return;
+                }
+                // The runtime refused or kept running: say so and stay connected as before.
+                let zh = this.zh;
+                this.store.update(cx, |store, _| store.quitting = false);
+                let message: String = if zh { "后台运行时没有退出，请稍后重试。" } else { "The background runtime did not exit. Try again." }.into();
+                if let Some(Dialog::Quit { busy, issue }) = this.dialog.as_mut() {
+                    *busy = false;
+                    *issue = Some(message);
+                } else {
+                    this.dialog = Some(Dialog::Quit { busy: false, issue: Some(message) });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -2005,7 +2086,8 @@ impl Shell {
                 (_, Dialog::Rename { busy, .. }
                     | Dialog::Delete { busy, .. }
                     | Dialog::CatalogueVisibility { busy, .. }
-                    | Dialog::Repair { busy, .. }) if id != "dialog-cancel" => !busy,
+                    | Dialog::Repair { busy, .. }
+                    | Dialog::Quit { busy, .. }) if id != "dialog-cancel" => !busy,
                 _ => true,
             };
             mac::button(
@@ -2171,6 +2253,36 @@ impl Shell {
                     .child(button("dialog-repair", if *busy { t("Repairing…", "正在修复…") } else { t("Repair", "修复") }, true, false).when(*busy, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| this.confirm_repair(cx))))
                     .into_any_element(),
             ),
+            Dialog::Quit { busy, issue } => (
+                t("Exit ThreadTerm?", "退出 ThreadTerm？"),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .text_size(px(12.5))
+                    .text_color(p.text)
+                    .child(t("Exiting will stop running sessions.", "退出会停止正在运行的会话。"))
+                    .child(div().text_color(p.muted).child(t(
+                        "Keep running to leave background work active.",
+                        "继续运行可保留后台任务。",
+                    )))
+                    .when_some(issue.clone(), |this, issue| this.child(div().text_size(px(12.)).text_color(p.danger).child(SharedString::from(issue))))
+                    .into_any_element(),
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(button("dialog-cancel", t("Keep running", "继续运行"), false, false).on_click(cx.listener(|this, _, window, cx| {
+                        this.dialog = None;
+                        this.restore_focus(window, cx);
+                        cx.notify();
+                    })))
+                    .child(
+                        button("dialog-quit", if *busy { t("Exiting…", "正在退出…") } else { t("Exit application", "退出应用") }, false, true)
+                            .when(*busy, |this| this.opacity(0.5))
+                            .on_click(cx.listener(|this, _, _, cx| this.stop_runtime_and_quit(cx))),
+                    )
+                    .into_any_element(),
+            ),
             Dialog::Handoff(view) => (
                 t("Open on another device", "在其他设备打开"),
                 view.clone().into_any_element(),
@@ -2230,6 +2342,7 @@ impl Shell {
                                     | Dialog::CatalogueVisibility { busy: true, .. }
                                     | Dialog::AddProject { busy: true, .. }
                                     | Dialog::Repair { busy: true, .. }
+                                    | Dialog::Quit { busy: true, .. }
                             )
                         );
                         if !busy {
