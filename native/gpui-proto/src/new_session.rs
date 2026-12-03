@@ -159,6 +159,8 @@ pub struct NewSession {
     option_generation: u64,
     group: Option<group::GroupDraft>,
     group_source: Option<Session>,
+    /// The agent chosen before switching to a group chat; 单聊 returns to it.
+    solo_provider: Option<String>,
 }
 
 /// A retry may use a new operation identity only when the runtime explicitly
@@ -226,6 +228,7 @@ impl NewSession {
             option_generation: 0,
             group: None,
             group_source: None,
+            solo_provider: None,
         }
     }
 

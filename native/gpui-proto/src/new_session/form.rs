@@ -36,7 +36,7 @@ pub(super) struct FormState {
     menu_triggers: HashMap<Menu, mac::MenuTrigger>,
     menu_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
-    seeded: Option<String>,
+    pub(super) seeded: Option<String>,
     pub(super) model_menu: model_menu::State,
     model_open: bool,
     compact_model: bool,
@@ -790,6 +790,31 @@ impl Render for NewSession {
         let embedded = self.form.embedded;
         let title = if group { self.t("新群聊", "New group chat") } else { self.t("新会话", "New session") };
         let group_members = group.then(|| self.render_group_members(window, cx));
+        // 单聊 | 群聊 beside the title: a group chat starts here without opening the agent menu. A draft converting an
+        // existing session (group_source) stays a group.
+        let mode_switch = self.group_source.is_none().then(|| {
+            let editable = !self.busy && self.pending_created.is_none();
+            let tokens: mac::Tokens = p.into();
+            let segment = |id: &'static str, label: &'static str, selected: bool| {
+                mac::segment(id, label, tokens, selected)
+                    .accessibility_id(id)
+                    .disabled(!editable)
+                    .tab_stop(editable)
+                    .px(px(10.))
+            };
+            mac::segment_track(tokens)
+                .flex_none()
+                .child(segment("draft-mode-solo", self.t("单聊", "Single"), !group).when(group && editable, |b| {
+                    b.on_click(cx.listener(|s, _, _, cx| s.leave_group(cx)))
+                }))
+                .child(segment("draft-mode-group", self.t("群聊", "Group"), group).when(!group && editable, |b| {
+                    b.on_click(cx.listener(|s, _, w, cx| {
+                        s.form.seeded = Some("group".into());
+                        s.enter_group(w, cx);
+                        cx.notify();
+                    }))
+                }))
+        });
         let card = if embedded {
             div().id("new-session-form")
         } else {
@@ -823,6 +848,7 @@ impl Render for NewSession {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
+                    .when_some(mode_switch, |bar, switch| bar.child(switch))
                     .when(!embedded, |bar| {
                         bar.child(
                             mac::icon_button(

@@ -127,7 +127,26 @@ impl NewSession {
         self.preferred_provider.as_deref() == Some("group")
     }
 
+    /// 单聊 in the draft's mode switch: back to the agent chosen before the group, else the first ready chat agent.
+    pub(super) fn leave_group(&mut self, cx: &mut Context<Self>) {
+        let zh = self.zh;
+        let provider = self.solo_provider.clone().or_else(|| {
+            let store = self.store.read(cx);
+            let chat = || store.providers.iter().filter(|cap| cap.chat);
+            chat()
+                .find(|cap| availability(cap, zh).1 == "ready")
+                .or_else(|| chat().next())
+                .map(|cap| cap.id.clone())
+        });
+        let provider = provider.unwrap_or_else(|| "shell".into());
+        self.form.seeded = Some(provider.clone());
+        self.select_provider(provider, cx);
+    }
+
     pub(super) fn enter_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(solo) = self.preferred_provider.clone().filter(|p| p != "group") {
+            self.solo_provider = Some(solo);
+        }
         self.preferred_provider = Some("group".into());
         self.option_generation = self.option_generation.wrapping_add(1);
         if self.group.is_some() {

@@ -152,6 +152,13 @@ impl Shell {
             )
             .child(div().w(px(4.)))
             .child(
+                sidebar_icon_button("new-group", if zh { "新建群聊" } else { "New group chat" }, "users", p)
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        let project = shell.active_draft_scope(cx).project_id;
+                        shell.start_group(project, None, window, cx);
+                    })),
+            )
+            .child(
                 sidebar_icon_button("new-chat", if zh { "新建会话" } else { "New session" }, "square-pen", p)
                     .on_click(cx.listener(|shell, _, window, cx| {
                         let scope = shell.active_draft_scope(cx);
