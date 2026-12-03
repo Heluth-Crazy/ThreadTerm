@@ -190,14 +190,23 @@ impl ChatView {
                     this.attachments.push((url, image));
                     Ok(())
                 });
-                this.notice = Some(match outcome {
-                    Ok(()) => if zh { "已添加截图".to_owned() } else { "Screenshot added".to_owned() },
-                    Err(reason) => if zh { format!("未添加截图（{reason}）") } else { format!("Screenshot not added ({reason})") },
-                });
+                match outcome {
+                    Ok(()) => this.show_added(if zh { "已添加截图".to_owned() } else { "Screenshot added".to_owned() }),
+                    Err(reason) => {
+                        this.notice = Some(if zh { format!("未添加截图（{reason}）") } else { format!("Screenshot not added ({reason})") })
+                    }
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// "Added …" is news, not a problem: the muted status line (gone at the next edit), not the red notice, which
+    /// would also outrank it, so a stale notice goes too.
+    fn show_added(&mut self, message: String) {
+        self.notice = None;
+        self.status_message = Some(message);
     }
 
     pub(super) fn attach(&mut self, cx: &mut Context<Self>) {
@@ -257,10 +266,12 @@ impl ChatView {
                 if !added.is_empty() {
                     lines.push(format!("{} {}", if zh { "已添加" } else { "Added" }, added.join(", ")));
                 }
-                if !skipped.is_empty() {
+                if skipped.is_empty() {
+                    this.show_added(lines.join(" · "));
+                } else {
                     lines.push(format!("{} {}", if zh { "未添加" } else { "Skipped" }, skipped.join(", ")));
+                    this.notice = Some(lines.join(" · "));
                 }
-                this.notice = Some(lines.join(" · "));
                 cx.notify();
             });
         })
