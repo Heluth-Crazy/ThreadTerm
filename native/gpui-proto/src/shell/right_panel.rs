@@ -21,6 +21,9 @@ const TOOLS: [(&str, &str, &str, &str); 5] = [
     ("s", "search", "搜索", "Search"),
 ];
 
+/// Width of the tool menu's key column: the widest key (M-sized) at 12 px, centred.
+const SHORTCUT_COLUMN: f32 = 14.;
+
 pub(super) fn sheet_width(viewport: f32) -> f32 {
     if viewport < 760. {
         (viewport * 0.88).min(384.)
@@ -294,7 +297,9 @@ impl Shell {
                     .accessibility_id(format!("choose-tool-{key}"))
                     .aria_description(reason.unwrap_or(description)).aria_keyshortcuts(key.to_uppercase())
                     .focusable(false)
-                    .when(selected, |row| row.bg(tokens.selected).text_color(tokens.text).font_weight(FontWeight::SEMIBOLD))
+                    // One neutral fill for the keyboard's row, as for the pointer's (menu standard): no bold, so the
+                    // label and its key keep their place when the selection moves.
+                    .when(selected, |row| row.bg(tokens.selected).text_color(tokens.text))
                     .hover(move |row| row.bg(if selected { tokens.selected } else { tokens.hover }).text_color(tokens.text))
                     .active(move |row| row.bg(tokens.selected).text_color(tokens.text))
                     .when(!popup, |row| row.h(px(threadterm_mac::BUTTON_HEIGHT)))
@@ -308,8 +313,16 @@ impl Shell {
                         }),
                     )
                     .child(div().flex_1().text_size(px(13.)).child(label))
+                    // Single keys of different widths (B, T, F, D, S) share one centred column.
                     .child(
-                        div().ml_auto().text_size(px(12.)).text_color(tokens.muted).child(key.to_uppercase()),
+                        div()
+                            .flex_none()
+                            .w(px(SHORTCUT_COLUMN))
+                            .text_center()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(tokens.muted)
+                            .child(key.to_uppercase()),
                     ),
             );
         }
