@@ -149,7 +149,8 @@ pub struct Fold {
     pub failed: usize,
     pub thinking: usize,
     pub commentary: usize,
-    pub running: bool,
+    /// The newest activity is the agent's thinking, so a live turn says 思考中 rather than 正在处理.
+    pub thinking_last: bool,
 }
 
 impl Fold {
@@ -200,8 +201,11 @@ pub struct Turn {
     pub errors: Vec<String>,
     pub elapsed_ms: Option<f64>,
     pub model: Option<String>,
-    /// `inProgress` while the agent works on it.
+    /// How the turn ended (`completed`, `failed`, `interrupted`, `unknown`); the runtime stamps it only at the end.
+    /// Imported history may carry `inProgress`.
     pub status: Option<String>,
+    /// Every agent record of the turn is imported history, which is never live.
+    pub history: bool,
     /// `turnFooter.ts`: `111k 输入 · 335 输出 · 15 tok/s · 110.5k 缓存`.
     pub usage: Vec<String>,
     /// The provider's turn id (what `chat.cancel` stops).
@@ -499,8 +503,19 @@ fn usage_segments(items: &[ChatItem], zh: bool) -> Vec<String> {
 }
 
 impl Turn {
-    pub fn live(&self) -> bool {
-        self.status.as_deref() == Some("inProgress") || self.fold.as_ref().is_some_and(|fold| fold.running)
+    /// `chatPresentation.ts::turnFactsSettled`: a completed, failed or interrupted status ends a turn, and a turn
+    /// without a status has ended once it carries its elapsed time.
+    pub fn settled(&self) -> bool {
+        match self.status.as_deref() {
+            Some(status) => matches!(status, "completed" | "failed" | "interrupted"),
+            None => self.elapsed_ms.is_some(),
+        }
+    }
+
+    /// The agent may still be working on this turn. Whether it is comes from the session's running or waiting
+    /// state (`ChatView::live_index`): the runtime stamps no status while a turn runs.
+    pub fn open(&self) -> bool {
+        self.turn_id.is_some() && !self.history && !self.settled()
     }
 }
 
@@ -610,6 +625,7 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
                 "tool" => {
                     process = true;
                     last_process = Some(index);
+                    fold.thinking_last = false;
                     if let Some((_, latest)) = tool_indices.next_if(|(row, _)| *row == part_index) {
                         let updated = &item.parts[latest];
                         count_tool(updated, &mut fold, &mut read, &mut edited);
@@ -619,6 +635,7 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
                 "thinking" => {
                     process = true;
                     fold.thinking += 1;
+                    fold.thinking_last = true;
                     last_process = Some(index);
                     if let Some(text) = part.text.as_deref().filter(|t| !t.trim().is_empty()) {
                         steps.push(Step { kind: "thinking", title: if zh { "思考".into() } else { "Thinking".into() }, detail: Some(text.trim().to_owned()), status: None, tool_name: None, tool_source: None });
@@ -627,6 +644,7 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
                 "approval" => {
                     process = true;
                     last_process = Some(index);
+                    fold.thinking_last = false;
                     if let Some(request) = approval(item, part, zh) {
                         approvals.retain(|old| old.approval_id != request.approval_id);
                         approvals.push(request);
@@ -680,7 +698,6 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
         .and_then(|part| part.data.clone());
     let settled = body.iter().rev().find(|item| item.turn_status.is_some());
     let status = settled.and_then(|item| item.turn_status.clone());
-    fold.running = status.as_deref() == Some("inProgress");
     steps.extend(commentary_of(&answer_parts));
     fold.steps = steps;
     Turn {
@@ -716,6 +733,7 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
         elapsed_ms: body.iter().rev().find_map(|item| item.elapsed_ms),
         model: body.iter().find_map(|item| item.turn_model.clone()),
         status,
+        history: !body.is_empty() && body.iter().all(|item| item.turn_origin.as_deref() == Some("history")),
         usage: usage_segments(body, zh),
         turn_id: body.iter().rev().find_map(|item| item.turn_id.clone()),
         review: body.iter().rev().find_map(|item| item.turn_review.clone()),
@@ -726,9 +744,6 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
 fn count_tool(part: &ChatPart, fold: &mut Fold, read: &mut HashSet<String>, edited: &mut HashSet<String>) {
     if matches!(part.status.as_deref(), Some("failed" | "error")) {
         fold.failed += 1;
-    }
-    if matches!(part.status.as_deref(), Some("running" | "inProgress" | "pending" | "started")) {
-        fold.running = true;
     }
     if tool_details::is_redacted(part) {
         fold.other += 1;
@@ -844,7 +859,7 @@ mod tests {
         let fold = turn.fold.as_ref().unwrap();
         assert_eq!((fold.ran, fold.edited, fold.commentary), (1, 2, 1));
         assert_eq!(fold.label(true), "运行 1 条命令 · 修改 2 个文件");
-        assert!(!turn.live());
+        assert!(turn.settled() && !turn.open());
     }
 
     #[test]
@@ -856,7 +871,58 @@ mod tests {
         let turn = &segment(&items, true)[0];
         assert_eq!(turn.answer, "Answer.");
         assert_eq!(turn.fold.as_ref().unwrap().explored, 1);
-        assert!(turn.live());
+        assert!(!turn.settled());
+    }
+
+    /// Issue #78: the runtime stamps a turn's status only when it ends, so a running Codex turn carries none.
+    #[test]
+    fn a_turn_without_an_end_stays_open_until_it_ends() {
+        let mut items = vec![
+            item(json!({"id":"u","role":"user","parts":[{"type":"text","text":"go"}]})),
+            item(json!({"id":"start","role":"assistant","turnId":"t","parts":[]})),
+            item(json!({"id":"c1","role":"assistant","turnId":"t","parts":[{"type":"tool","toolName":"commandExecution","status":"completed"}]})),
+            item(json!({"id":"c2","role":"assistant","turnId":"t","parts":[{"type":"tool","toolName":"commandExecution","status":"inProgress"}]})),
+        ];
+        let turn = &segment(&items, true)[0];
+        assert!(turn.open() && !turn.settled());
+        // Between tools nothing runs, and the turn is still open.
+        items[3] = item(json!({"id":"c2","role":"assistant","turnId":"t","parts":[{"type":"tool","toolName":"commandExecution","status":"completed"}]}));
+        assert!(segment(&items, true)[0].open());
+        for end in ["completed", "failed", "interrupted"] {
+            let mut ended = items.clone();
+            ended.push(item(json!({"id":"a","role":"assistant","turnId":"t","turnStatus":end,"parts":[{"type":"text","text":"done"}]})));
+            let turn = &segment(&ended, true)[0];
+            assert!(turn.settled() && !turn.open(), "{end}");
+        }
+        // A provider that reports no status ends its turn with the elapsed time.
+        items.push(item(json!({"id":"a","role":"assistant","turnId":"t","elapsedMs":4000.0,"parts":[{"type":"text","text":"done"}]})));
+        assert!(!segment(&items, true)[0].open());
+    }
+
+    #[test]
+    fn imported_history_and_turns_without_an_id_are_never_open() {
+        let history = vec![
+            item(json!({"id":"u","role":"user","parts":[{"type":"text","text":"old"}]})),
+            item(json!({"id":"a","role":"assistant","turnId":"h","turnOrigin":"history","parts":[{"type":"text","text":"old answer"}]})),
+        ];
+        let turn = &segment(&history, true)[0];
+        assert!(turn.history && !turn.open());
+        let unnamed = vec![item(json!({"id":"a","role":"assistant","parts":[{"type":"text","text":"hello"}]}))];
+        assert!(!segment(&unnamed, true)[0].open());
+    }
+
+    #[test]
+    fn the_newest_activity_decides_thinking() {
+        let thinking_then_tool = vec![
+            item(json!({"id":"r","role":"assistant","turnId":"t","parts":[{"type":"thinking","text":"plan"}]})),
+            item(json!({"id":"c","role":"assistant","turnId":"t","parts":[{"type":"tool","toolName":"commandExecution","status":"inProgress"}]})),
+        ];
+        assert!(!segment(&thinking_then_tool, true)[0].fold.as_ref().unwrap().thinking_last);
+        let tool_then_thinking = vec![
+            item(json!({"id":"c","role":"assistant","turnId":"t","parts":[{"type":"tool","toolName":"commandExecution","status":"completed"}]})),
+            item(json!({"id":"r","role":"assistant","turnId":"t","parts":[{"type":"thinking","text":"next","status":"streaming"}]})),
+        ];
+        assert!(segment(&tool_then_thinking, true)[0].fold.as_ref().unwrap().thinking_last);
     }
 
     #[test]

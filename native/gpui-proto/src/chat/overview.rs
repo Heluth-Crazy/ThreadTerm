@@ -487,7 +487,7 @@ impl ChatView {
         let delegates = self.delegates(cx);
         let groups = groups(&delegates);
         let plan = self.current_plan();
-        let live_turn = self.live_turn().and_then(|turn| turn.turn_id.clone());
+        let live_turn = self.active_turn(cx).and_then(|turn| turn.turn_id.clone());
         let turn = self
             .store
             .read(cx)

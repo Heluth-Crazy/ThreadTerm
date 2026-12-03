@@ -1017,7 +1017,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Option<TurnChangesState> {
         let range = turn.review.as_ref()?.clone();
-        if range.file_count == 0 || turn.live() {
+        if range.file_count == 0 || self.turn_live(turn, cx) {
             return None;
         }
         if let Some(entry) = self.turn_changes.get(&turn.key)
@@ -1389,17 +1389,25 @@ impl ChatView {
         self.live && self.epoch(cx).is_some() && !self.ended(cx)
     }
 
-    /// The turn the agent is working on, if any.
-    fn live_turn(&self) -> Option<&Turn> {
-        self.turns.iter().rev().find(|turn| turn.live())
-    }
-
-    fn active_turn(&self, cx: &App) -> Option<&Turn> {
+    /// The turn the agent is working on: the newest turn of this session's own records while the runtime says the
+    /// session is running or waiting, until that turn ends (`chatPresentation.ts::activeTurnIdFromIndex`). Parts that
+    /// still read running after a reload cannot make a turn live; only the session's state can.
+    fn live_index(&self, cx: &App) -> Option<usize> {
         let session = self.store.read(cx).session(&self.session_id)?;
         if !matches!(session.status.as_str(), "running" | "waiting") {
             return None;
         }
-        self.turns.iter().rev().find(|turn| turn.turn_id.is_some()).filter(|turn| turn.live())
+        let index = self.turns.iter().rposition(|turn| turn.turn_id.is_some() && !turn.history)?;
+        self.turns[index].open().then_some(index)
+    }
+
+    fn active_turn(&self, cx: &App) -> Option<&Turn> {
+        self.live_index(cx).map(|index| &self.turns[index])
+    }
+
+    /// Whether `turn` is the one the agent is working on.
+    fn turn_live(&self, turn: &Turn, cx: &App) -> bool {
+        self.active_turn(cx).is_some_and(|live| live.key == turn.key)
     }
 
     fn should_queue(&self, cx: &App) -> bool {
@@ -2340,8 +2348,11 @@ impl ChatView {
         let Some(turn) = self.turns.get(index).cloned() else {
             return div().into_any_element();
         };
+        let turn_live = self.turn_live(&turn, cx);
         // A record with nothing to show (a usage-only or empty completion record of its own turn) takes no space.
-        if turn.user.is_none()
+        // The live turn always shows that the agent is working.
+        if !turn_live
+            && turn.user.is_none()
             && turn.fold.is_none()
             && turn.answer.is_empty()
             && turn.status_card.is_none()
@@ -2373,7 +2384,7 @@ impl ChatView {
                 .iter()
                 .filter(|step| !matches!(step.kind, "thinking" | "commentary"))
                 .count();
-            let live = turn.live() && (!steps.is_empty() || !has_resolved);
+            let live = turn_live && (!steps.is_empty() || !has_resolved);
             let counts = if !live && tool_count > 0 {
                 if zh {
                     format!("使用 {tool_count} 项工具")
@@ -2416,15 +2427,19 @@ impl ChatView {
             };
             // The footer already owns completed-turn duration. The collapsed
             // activity summary keeps its useful count without repeating it.
-            let lead = live.then(|| {
-                if zh {
-                    "正在处理".to_owned()
-                } else {
-                    "Working".to_owned()
-                }
-            });
+            let thinking = turn.fold.as_ref().is_some_and(|fold| fold.thinking_last);
+            let lead = live.then(|| working_word(thinking, zh).to_owned());
+            // "思考中 · 思考" would say one thing twice.
+            let only_thought = steps.iter().all(|step| matches!(step.kind, "thinking" | "commentary"));
+            let counts = if live && thinking && only_thought { String::new() } else { counts };
             (lead, counts)
         });
+        // A live turn with no activity yet (or only its reply) still says that the agent is at work, where the
+        // activity fold will be. A pending question speaks for itself.
+        let working_row = (turn_live
+            && fold_label.is_none()
+            && !turn.approvals.iter().any(|request| request.status == "pending"))
+        .then(|| working_word(turn.answer.is_empty(), zh));
         let footer = self.turn_footer(&turn, index, cx);
         let turn_changes_card = self.turn_changes_card(&turn, index, cx);
         let key = turn.key.clone();
@@ -2546,6 +2561,27 @@ impl ChatView {
                                 .child(icon("image", 18., p.faint))
                                 .into_any_element(),
                         })))
+                    })
+                    .when_some(working_row, |this, word| {
+                        // Sits where the activity fold's header will, so nothing moves when it arrives.
+                        this.child(
+                            div()
+                                .id(SharedString::from(format!("working-{key}")))
+                                .accessibility_id(format!("working-{key}"))
+                                .role(Role::Status)
+                                .aria_label(word)
+                                .mt(px(18.))
+                                .h(px(28.))
+                                .pr(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(9.))
+                                .text_size(px(12.5))
+                                .line_height(px(18.))
+                                .text_color(p.muted)
+                                .child(icon("loader", 14., p.primary))
+                                .child(div().min_w_0().truncate().child(word)),
+                        )
                     })
                     .when_some(fold_label, |this, (lead, counts)| {
                         let has_lead = lead.is_some();
@@ -3029,6 +3065,16 @@ fn escape_html(text: &str) -> String {
 fn group_delivery_parts(text: &str) -> Option<(&str, &str)> {
     let (details, body) = text.split_once("\n\n")?;
     (details.starts_with("[Group chat]\nYou are @") && details.contains("Shared folder:")).then_some((details, body))
+}
+
+/// What a live turn says it is doing: thinking, or working (running tools, replying).
+fn working_word(thinking: bool, zh: bool) -> &'static str {
+    match (thinking, zh) {
+        (true, true) => "思考中",
+        (true, false) => "Thinking",
+        (false, true) => "正在处理",
+        (false, false) => "Working",
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -58,7 +58,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let range = turn.review.as_ref()?.clone();
-        if range.file_count == 0 || turn.live() {
+        if range.file_count == 0 || self.turn_live(turn, cx) {
             return None;
         }
         let p = self.p;
@@ -351,7 +351,7 @@ impl ChatView {
             .cloned()
             .collect::<Vec<_>>()
             .join(" · ");
-        if turn.live()
+        if self.turn_live(turn, cx)
             || (turn.elapsed_ms.is_none() && turn.answer.is_empty() && details.is_empty())
         {
             return None;
