@@ -1,6 +1,6 @@
 use super::*;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) fn join_drafts(first: &str, next: &str) -> String {
     match (first.is_empty(), next.is_empty()) {
@@ -113,6 +113,62 @@ fn clipboard_dib() -> Option<Vec<u8>> {
     }
 }
 
+/// A copied file that is a picture by its name: it attaches (the unsupported kinds say so) rather than pasting its path.
+fn picture_file(path: &Path) -> bool {
+    path.extension().and_then(|s| s.to_str()).is_some_and(|extension| {
+        matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif" | "ico"
+        )
+    })
+}
+
+/// What Ctrl+V does with the clipboard (#88, #93).
+#[derive(Debug, PartialEq)]
+enum Paste {
+    /// Copied picture files (Explorer, and chat apps that copy a picture as its file): attached like picked files.
+    Files(Vec<PathBuf>),
+    Text(String),
+    /// A copied picture with no file: a screenshot, or one copied from a page.
+    Picture,
+    Nothing,
+}
+
+/// Picture files first: whoever copies them means the pictures, even when the clipboard also carries text. Then text,
+/// so Excel and Word copies keep their text over the bitmap they also carry. Then a bitmap. Other copied files paste
+/// their paths, one per line.
+fn paste_of(entries: &[ClipboardEntry], has_picture: bool) -> Paste {
+    let files: Vec<PathBuf> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ClipboardEntry::ExternalPaths(paths) => Some(paths.paths().iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let (pictures, others): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|path| picture_file(path));
+    if !pictures.is_empty() {
+        return Paste::Files(pictures);
+    }
+    let text: String = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ClipboardEntry::String(string) => Some(string.text().to_string()),
+            _ => None,
+        })
+        .collect();
+    if !text.is_empty() {
+        return Paste::Text(text);
+    }
+    if has_picture {
+        return Paste::Picture;
+    }
+    if !others.is_empty() {
+        return Paste::Text(others.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n"));
+    }
+    Paste::Nothing
+}
+
 fn data_url_of(path: &Path, used: usize, zh: bool) -> Result<(String, Arc<Image>), String> {
     let (mime, format) = match path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
         "png" => ("image/png", ImageFormat::Png),
@@ -138,28 +194,44 @@ fn data_url_of(path: &Path, used: usize, zh: bool) -> Result<(String, Arc<Image>
 }
 
 impl ChatView {
-    /// Ctrl+V in the composer (#88). Text pastes as text, replacing the selection, as the input itself would (copied
-    /// files still paste their paths; Excel and Word copies keep their text over the bitmap they also carry). A
-    /// clipboard with a picture and no text (a screenshot) attaches the picture like a picked file.
+    /// Ctrl+V in the composer (#88, #93), as `paste_of` orders it. Text replaces the selection, as the input itself
+    /// would; pictures, copied ones and copied picture files, attach like picked files.
     pub(super) fn paste_into_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.composer.read(cx).is_editable() {
             return;
         }
         let item = cx.read_from_clipboard();
-        if let Some(text) = item.as_ref().and_then(|item| item.text()).filter(|text| !text.is_empty()) {
-            self.composer.update(cx, |input, cx| input.replace(text, window, cx));
-            return;
-        }
-        let image = item.as_ref().and_then(|item| {
-            item.entries().iter().find_map(|entry| match entry {
-                ClipboardEntry::Image(image) => Some(Picture::Image(image.clone())),
-                _ => None,
-            })
+        let entries = item.as_ref().map_or(&[][..], |item| item.entries());
+        let image = entries.iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(Picture::Image(image.clone())),
+            _ => None,
         });
+        // A plain bitmap (PrintScreen) is not among GPUI's entries; ask Windows for it only when it matters.
         #[cfg(windows)]
-        let image = image.or_else(|| clipboard_dib().map(Picture::Dib));
-        if let Some(picture) = image {
-            self.attach_clipboard_image(picture, cx);
+        let image = image.or_else(|| {
+            entries
+                .iter()
+                .all(|entry| matches!(entry, ClipboardEntry::ExternalPaths(_)))
+                .then(clipboard_dib)
+                .flatten()
+                .map(Picture::Dib)
+        });
+        match paste_of(entries, image.is_some()) {
+            Paste::Files(paths) => {
+                if self.writable(cx) {
+                    self.attach_paths(paths, cx);
+                } else {
+                    self.notice = Some(if self.zh { "现在无法添加图片。" } else { "Images cannot be added now." }.into());
+                    cx.notify();
+                }
+            }
+            Paste::Text(text) => self.composer.update(cx, |input, cx| input.replace(text, window, cx)),
+            Paste::Picture => {
+                if let Some(picture) = image {
+                    self.attach_clipboard_image(picture, cx);
+                }
+            }
+            Paste::Nothing => {}
         }
     }
 
@@ -221,6 +293,16 @@ impl ChatView {
             let Ok(Ok(Some(paths))) = picked.await else {
                 return;
             };
+            let _ = this.update(cx, |this, cx| this.attach_paths(paths, cx));
+        })
+        .detach();
+    }
+
+    /// Picture files, picked with + or pasted (#93), become attachments one by one; the status line names them and
+    /// the notice says which were skipped and why.
+    fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let zh = self.zh;
+        cx.spawn(async move |this, cx| {
             let mut added = Vec::new();
             let mut skipped = Vec::new();
             for path in paths {
@@ -281,7 +363,7 @@ impl ChatView {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_IMAGE_BYTES, Picture, clipboard_image_url, join_drafts, remaining_file_bytes};
+    use super::{MAX_IMAGE_BYTES, Paste, Picture, clipboard_image_url, join_drafts, paste_of, remaining_file_bytes};
     use gpui_kit::{Image, ImageFormat};
 
     /// #88: Windows screenshot tools put a DIB on the clipboard, which GPUI reads as BMP: it becomes a PNG attachment.
@@ -305,6 +387,30 @@ mod tests {
         assert!(url.starts_with("data:image/png;base64,"));
         assert!(clipboard_image_url(&Picture::Image(Image::from_bytes(ImageFormat::Bmp, vec![1, 2, 3])), 0, true).is_err());
         assert!(clipboard_image_url(&Picture::Dib(vec![1, 2, 3]), 0, true).is_err());
+    }
+
+    #[test]
+    fn copied_picture_files_attach_instead_of_pasting_their_paths() {
+        use gpui_kit::{ClipboardEntry, ClipboardString, ExternalPaths};
+        use std::path::PathBuf;
+        let files = |names: &[&str]| ClipboardEntry::ExternalPaths(ExternalPaths(names.iter().map(PathBuf::from).collect()));
+        let text = |value: &str| ClipboardEntry::String(ClipboardString::new(value.to_owned()));
+        // An Explorer copy of pictures: no text, the files.
+        assert_eq!(
+            paste_of(&[files(&[r"D:\shots\a.PNG", r"D:\shots\b.jpg"])], false),
+            Paste::Files(vec![PathBuf::from(r"D:\shots\a.PNG"), PathBuf::from(r"D:\shots\b.jpg")])
+        );
+        // A chat app copies a picture as its file and a bitmap: the file.
+        assert_eq!(paste_of(&[files(&[r"C:\tmp\x.webp"])], true), Paste::Files(vec![PathBuf::from(r"C:\tmp\x.webp")]));
+        // Mixed: the pictures attach; other files are not pasted with them.
+        assert_eq!(paste_of(&[files(&["a.txt", "b.gif"])], false), Paste::Files(vec![PathBuf::from("b.gif")]));
+        // Other files paste their paths, one per line.
+        assert_eq!(paste_of(&[files(&["a.txt", "b.rs"])], false), Paste::Text("a.txt\nb.rs".into()));
+        // Text wins over a bitmap (Excel, Word); a bitmap wins over non-picture paths.
+        assert_eq!(paste_of(&[text("cell"), ClipboardEntry::Image(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, vec![1]))], true), Paste::Text("cell".into()));
+        assert_eq!(paste_of(&[files(&["a.txt"])], true), Paste::Picture);
+        assert_eq!(paste_of(&[], true), Paste::Picture);
+        assert_eq!(paste_of(&[], false), Paste::Nothing);
     }
 
     #[test]
