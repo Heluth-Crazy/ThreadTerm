@@ -280,12 +280,37 @@ struct PendingSend {
     error: String,
 }
 
-/// The turn a sent message asked for, until it starts or the session settles without it.
+/// The turn a sent message asked for, until it starts or ends without showing.
 struct AwaitingTurn {
-    /// From the `chat.send` receipt.
+    /// The send's operation id: the runtime records the message under it and marks the session's activity running.
+    operation_id: String,
+    /// From the `chat.send` receipt; a provider may name the turn its own way.
     turn_id: Option<String>,
-    /// The session's `updatedAt` at the receipt: a later change to a settled status ends the wait.
+    /// The session's `updatedAt` at the receipt, for a failure before the activity names this send, and for a runtime
+    /// that reports no activity.
     updated_at: String,
+}
+
+/// Whether the wait for a sent message's turn is over without the turn showing (#85). The runtime marks the session's
+/// activity running, under this send's id, when it records the message, and settles it when the turn completes, fails
+/// or stops. A reconnect first (a released chat: `starting`, then `idle`) or a renamed session bumps `updatedAt` with
+/// the session not running; that is not the end of the wait.
+fn awaiting_settled(awaiting: &AwaitingTurn, session: Option<&threadterm_client::protocol::Session>) -> bool {
+    let Some(session) = session else { return true };
+    let changed = session.updated_at != awaiting.updated_at;
+    match session.activity.as_ref() {
+        Some(activity)
+            if activity.turn_id.as_deref().is_some_and(|id| {
+                id == awaiting.operation_id || awaiting.turn_id.as_deref() == Some(id)
+            }) =>
+        {
+            !matches!(activity.state.as_str(), "running" | "awaiting_approval" | "awaiting_parent")
+        }
+        // The activity has not reached this send yet: only a failure after the receipt ends the wait.
+        Some(_) => changed && matches!(session.status.as_str(), "error" | "interrupted"),
+        // A runtime without activity: the session settled after the receipt (`ChatView.tsx`).
+        None => changed && matches!(session.status.as_str(), "idle" | "error" | "exited" | "interrupted"),
+    }
 }
 
 #[derive(Clone)]
@@ -1435,17 +1460,14 @@ impl ChatView {
         self.live_index(cx).map(|index| &self.turns[index])
     }
 
-    /// Ends the wait for a sent message's turn once the turn shows (the live turn speaks for itself from then on),
-    /// or once the session settles after the receipt without it (a refused or empty turn).
+    /// Ends the wait for a sent message's turn once the turn is live (it speaks for itself from then on), or once
+    /// the turn ended without showing (`awaiting_settled`: a refused, failed or empty turn).
     fn settle_awaiting_turn(&mut self, cx: &App) {
         let Some(awaiting) = self.awaiting_turn.as_ref() else { return };
-        let session = self.store.read(cx).session(&self.session_id);
-        let started = self.live_index(cx).is_some()
-            || awaiting.turn_id.as_ref().is_some_and(|id| self.turns.iter().any(|turn| turn.turn_id.as_ref() == Some(id)));
-        let settled = session.is_none_or(|session| {
-            session.updated_at != awaiting.updated_at && !matches!(session.status.as_str(), "running" | "waiting")
-        });
-        if started || settled || self.ended(cx) {
+        if self.live_index(cx).is_some()
+            || awaiting_settled(awaiting, self.store.read(cx).session(&self.session_id))
+            || self.ended(cx)
+        {
             self.awaiting_turn = None;
         }
     }
@@ -1756,6 +1778,7 @@ impl ChatView {
                 self.save_draft(cx);
                 if !pending.queued {
                     self.awaiting_turn = Some(AwaitingTurn {
+                        operation_id: pending.operation_id.clone(),
                         turn_id: receipt.get("turnId").and_then(Value::as_str).map(str::to_owned),
                         updated_at: self.store.read(cx).session(&self.session_id).map(|s| s.updated_at.clone()).unwrap_or_default(),
                     });
@@ -3140,6 +3163,45 @@ impl ChatView {
                     s
                 }
             })
+    }
+}
+
+#[cfg(test)]
+mod awaiting_turn_tests {
+    use super::{AwaitingTurn, awaiting_settled};
+    use serde_json::json;
+    use threadterm_client::protocol::Session;
+
+    fn session(status: &str, updated_at: &str, activity: Option<(&str, &str)>) -> Session {
+        let activity = activity.map(|(state, turn)| json!({"state": state, "revision": 3, "turnId": turn}));
+        serde_json::from_value(json!({
+            "id": "s", "title": "t", "provider": "codex", "mode": "chat", "status": status, "updatedAt": updated_at,
+            "activity": activity
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_wait_for_a_sent_turn_ends_with_its_activity_not_with_a_reconnect() {
+        let awaiting = AwaitingTurn { operation_id: "op".into(), turn_id: Some("op".into()), updated_at: "1".into() };
+        // #85: a released chat reconnects first (starting, then idle) and the turn starts seconds later.
+        assert!(!awaiting_settled(&awaiting, Some(&session("starting", "2", Some(("awaiting_input", "old"))))));
+        assert!(!awaiting_settled(&awaiting, Some(&session("idle", "3", Some(("awaiting_input", "old"))))));
+        assert!(!awaiting_settled(&awaiting, Some(&session("idle", "3", Some(("running", "op"))))));
+        // The turn ended without showing: completed, failed or stopped.
+        assert!(awaiting_settled(&awaiting, Some(&session("idle", "4", Some(("awaiting_input", "op"))))));
+        assert!(awaiting_settled(&awaiting, Some(&session("error", "4", Some(("idle", "op"))))));
+        // A provider that names the turn itself: the receipt's id.
+        let named = AwaitingTurn { operation_id: "op".into(), turn_id: Some("native-7".into()), updated_at: "1".into() };
+        assert!(!awaiting_settled(&named, Some(&session("running", "2", Some(("running", "native-7"))))));
+        assert!(awaiting_settled(&named, Some(&session("idle", "3", Some(("awaiting_input", "native-7"))))));
+        // A failure before the activity names this send; the stale state at the receipt does not count.
+        assert!(!awaiting_settled(&awaiting, Some(&session("error", "1", Some(("idle", "old"))))));
+        assert!(awaiting_settled(&awaiting, Some(&session("error", "2", Some(("idle", "old"))))));
+        // A runtime without activity keeps the old rule; a removed session ends the wait.
+        assert!(!awaiting_settled(&awaiting, Some(&session("idle", "1", None))));
+        assert!(awaiting_settled(&awaiting, Some(&session("idle", "2", None))));
+        assert!(awaiting_settled(&awaiting, None));
     }
 }
 
