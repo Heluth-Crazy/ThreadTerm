@@ -85,6 +85,26 @@ fn link_target(href: &str) -> Option<LinkTarget> {
     })
 }
 
+/// Why a file link did not open, from the runtime's error code.
+fn file_issue(code: Option<&str>, zh: bool) -> String {
+    let (cn, en) = match code.unwrap_or_default() {
+        "file_reference_not_found" | "external_file_not_found" => ("文件不存在或已移动。", "The file is missing or has moved."),
+        "file_reference_not_file" | "external_file_not_file" => ("这是文件夹，不是可打开的文件。", "This is a folder, not a file."),
+        "file_reference_relative_requires_absolute" => (
+            "终端的当前目录可能已改变，请使用完整路径。",
+            "The terminal's folder may have changed. Use the full path.",
+        ),
+        "file_too_large" => ("文件太大，暂时无法在应用内打开。", "The file is too large to open here."),
+        "image_too_large" => ("图片太大，暂时无法预览。", "The image is too large to preview."),
+        "unsupported_image" => ("这种图片格式还不能预览。", "This image format cannot be previewed yet."),
+        "invalid_path" | "file_reference_invalid_path" | "file_reference_uri" => {
+            ("这个链接不是有效的文件路径。", "This link is not a valid file path.")
+        }
+        _ => ("无法打开这个文件。", "Could not open this file."),
+    };
+    if zh { cn } else { en }.to_owned()
+}
+
 pub(crate) fn is_chat_link(href: &str) -> bool {
     link_target(href).is_some()
 }
@@ -179,15 +199,54 @@ impl Shell {
                             );
                         }
                     }
-                    Err(_) => s.show_issue(
-                        if s.zh {
-                            "无法在此会话的位置打开文件。"
+                    // Outside the session's folder (#92): open it read-only, as 打开工作区外的文件 does.
+                    Err(error) if error.code.as_deref() == Some("file_reference_outside_scope") => {
+                        s.open_outside_file(&origin, reference, w, cx)
+                    }
+                    Err(error) => s.show_issue(file_issue(error.code.as_deref(), s.zh), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The runtime registers the file as an outside file the user opened (source `link`) and the panel shows it
+    /// read-only; a path that turns out to be inside the folder opens as a folder file.
+    fn open_outside_file(
+        &mut self,
+        session: &str,
+        reference: FileReference,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = session.to_owned();
+        let request = self.store.read(cx).request(
+            "filesystem.external.open",
+            serde_json::json!({"path": reference.path, "source": "link", "sessionId": origin}),
+        );
+        cx.spawn_in(w, async move |shell, cx| {
+            let result = request.await;
+            let _ = shell.update_in(cx, |s, w, cx| {
+                if s.page != Page::Session
+                    || s.active.as_deref() != Some(&origin)
+                    || s.catalogue_scope.is_some()
+                {
+                    return;
+                }
+                let text = |opened: &serde_json::Value, pointer: &str| {
+                    opened.pointer(pointer).and_then(serde_json::Value::as_str).map(str::to_owned)
+                };
+                match result {
+                    Ok(opened) => {
+                        if let Some(path) = text(&opened, "/inWorkspace/path") {
+                            s.open_surface(Surface::File { path, line: reference.line }, w, cx);
+                        } else if let (Some(id), Some(path)) = (text(&opened, "/file/id"), text(&opened, "/file/path")) {
+                            s.open_external_document(path, id, w, cx);
                         } else {
-                            "Could not open this file in the session folder."
+                            s.show_issue(file_issue(None, s.zh), cx);
                         }
-                        .into(),
-                        cx,
-                    ),
+                    }
+                    Err(error) => s.show_issue(file_issue(error.code.as_deref(), s.zh), cx),
                 }
             });
         })
