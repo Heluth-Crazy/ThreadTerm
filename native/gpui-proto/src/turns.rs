@@ -6,6 +6,7 @@
 //! phases, the text after the last process part is the answer; when all prose precedes the tools (one growing item,
 //! as Claude, pi and Grok record it), the last assistant text item is the answer and is shown after the fold.
 
+pub(crate) mod directives;
 pub(crate) mod questions;
 pub(crate) mod tool_details;
 
@@ -693,7 +694,7 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
         prose
             .iter()
             .filter(|(_, text, _)| !answer.contains(text))
-            .map(|(_, text, _)| Step { kind: "commentary", title: if zh { "说明".into() } else { "Note".into() }, detail: Some(text.trim().to_owned()), status: None, tool_name: None, tool_source: None })
+            .map(|(_, text, _)| Step { kind: "commentary", title: if zh { "说明".into() } else { "Note".into() }, detail: Some(directives::render(text.trim()).into_owned()), status: None, tool_name: None, tool_source: None })
             .collect()
     };
     let answer_parts: Vec<&str> = if phased {
@@ -742,7 +743,8 @@ pub fn build_turn(items: &[ChatItem], zh: bool) -> Turn {
                 && item.parts.iter().any(|p| p.kind == "text" && p.phase.as_deref() != Some("commentary")
                     && p.text.as_deref().is_some_and(|text| answer_parts.contains(&text)))
         }).map(|item| item.id.clone()),
-        answer: answer_parts.join("\n\n"),
+        // Codex's file citations and follow-ups (#91) read as links and labels, in the view and in a copy.
+        answer: directives::render(&answer_parts.join("\n\n")).into_owned(),
         answer_references: persisted_file_references(
             body.iter()
                 .filter(|item| item.role == "assistant")

@@ -671,7 +671,7 @@ impl Room {
             let state = match self.markdown.get(&m.id) {
                 Some((body, state)) if *body == m.body => state.clone(),
                 _ => {
-                    let state = markdown_state(&m.body, markdown::Surface::Group, cx);
+                    let state = markdown_state(&crate::turns::directives::render(&m.body), markdown::Surface::Group, cx);
                     self.markdown.insert(m.id.clone(), (m.body.clone(), state.clone()));
                     state
                 }
