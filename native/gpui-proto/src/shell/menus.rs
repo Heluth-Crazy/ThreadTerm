@@ -1223,8 +1223,7 @@ impl Shell {
             return;
         }
         let store = self.store.read(cx);
-        let active = store.sessions.iter()
-            .any(|session| matches!(session.status.as_str(), "starting" | "running" | "idle" | "waiting"));
+        let active = !quit_sessions(&store.sessions).is_empty();
         if active && store.client().is_some() {
             self.dialog = Some(Dialog::Quit { busy: false, issue: None });
             self.dialog_cancel_focus.focus(window, cx);
@@ -2106,6 +2105,7 @@ impl Shell {
             .aria_label(text)
             .when(enabled, |button| button.focusable(true).track_focus(&focus).tab_stop(true))
         };
+        let quit = matches!(dialog, Dialog::Quit { .. });
         let (title, body, footer): (&str, AnyElement, AnyElement) = match dialog {
             Dialog::AddProject { path, input, busy, issue, .. } => (
                 t("Add project", "添加项目"),
@@ -2253,36 +2253,142 @@ impl Shell {
                     .child(button("dialog-repair", if *busy { t("Repairing…", "正在修复…") } else { t("Repair", "修复") }, true, false).when(*busy, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| this.confirm_repair(cx))))
                     .into_any_element(),
             ),
-            Dialog::Quit { busy, issue } => (
-                t("Exit ThreadTerm?", "退出 ThreadTerm？"),
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .text_size(px(12.5))
-                    .text_color(p.text)
-                    .child(t("Exiting will stop running sessions.", "退出会停止正在运行的会话。"))
-                    .child(div().text_color(p.muted).child(t(
-                        "Keep running to leave background work active.",
-                        "继续运行可保留后台任务。",
-                    )))
-                    .when_some(issue.clone(), |this, issue| this.child(div().text_size(px(12.)).text_color(p.danger).child(SharedString::from(issue))))
-                    .into_any_element(),
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(button("dialog-cancel", t("Keep running", "继续运行"), false, false).on_click(cx.listener(|this, _, window, cx| {
-                        this.dialog = None;
-                        this.restore_focus(window, cx);
-                        cx.notify();
-                    })))
-                    .child(
-                        button("dialog-quit", if *busy { t("Exiting…", "正在退出…") } else { t("Exit application", "退出应用") }, false, true)
-                            .when(*busy, |this| this.opacity(0.5))
-                            .on_click(cx.listener(|this, _, _, cx| this.stop_runtime_and_quit(cx))),
-                    )
-                    .into_any_element(),
-            ),
+            // #94: one line on what stops, the sessions themselves (at most three), then what each button does.
+            Dialog::Quit { busy, issue } => {
+                const SHOWN: usize = 3;
+                let store = self.store.read(cx);
+                let open = quit_sessions(&store.sessions);
+                let count = open.len();
+                let rows: Vec<(String, String, &str)> = open
+                    .iter()
+                    .take(SHOWN)
+                    .map(|session| {
+                        let state = match session.status.as_str() {
+                            "running" => t("Running", "运行中"),
+                            "waiting" => t("Waiting for you", "等你处理"),
+                            "starting" => t("Starting", "启动中"),
+                            _ => t("Idle", "空闲"),
+                        };
+                        let name = if session.title.trim().is_empty() { session.provider.clone() } else { session.title.clone() };
+                        (session.provider.clone(), name, state)
+                    })
+                    .collect();
+                let lead = match (count, zh) {
+                    (1, true) => "有 1 个会话还在运行，退出会结束它。".to_owned(),
+                    (n, true) => format!("有 {n} 个会话还在运行，退出会全部结束。"),
+                    (1, false) => "1 session is still running. Exiting ends it.".to_owned(),
+                    (n, false) => format!("{n} sessions are still running. Exiting ends them all."),
+                };
+                let label_width = px(if zh { 60. } else { 104. });
+                // Each sentence on its own line, so a line breaks between sentences rather than inside a word.
+                let choice = |label: &'static str, lines: [&'static str; 2], tint: Hsla| {
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(div().flex_none().w(label_width).font_weight(FontWeight::SEMIBOLD).text_color(tint).child(label))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .text_color(p.muted)
+                                .children(lines.into_iter().filter(|line| !line.is_empty()).map(|line| div().child(line))),
+                        )
+                };
+                (
+                    t("Exit ThreadTerm?", "退出 ThreadTerm？"),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .text_size(px(13.))
+                        .line_height(px(19.))
+                        .text_color(p.text)
+                        .child(div().id("quit-summary").accessibility_id("quit-summary").role(Role::Label).aria_label(lead.clone()).child(lead))
+                        .when(count > 0, |body| {
+                            body.child(
+                                mac::group(tokens)
+                                    .id("quit-sessions")
+                                    .accessibility_id("quit-sessions")
+                                    .role(Role::List)
+                                    .aria_label(t("Sessions that will end", "将结束的会话"))
+                                    .py(px(4.))
+                                    .children(rows.into_iter().enumerate().map(|(i, (provider, name, state))| {
+                                        div()
+                                            .id(("quit-session", i))
+                                            .accessibility_id(format!("quit-session-{i}"))
+                                            .role(Role::ListItem)
+                                            .aria_label(format!("{name} · {state}"))
+                                            .h(px(30.))
+                                            .px(px(12.))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .text_size(px(12.5))
+                                            .child(crate::tiles::tile(&provider, 16., &p))
+                                            .child(div().flex_1().min_w_0().truncate().child(name))
+                                            .child(div().flex_none().text_size(px(12.)).text_color(p.muted).child(state))
+                                    }))
+                                    .when(count > SHOWN, |list| {
+                                        list.child(
+                                            div()
+                                                .h(px(26.))
+                                                .px(px(12.))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(12.))
+                                                .text_color(p.muted)
+                                                .child(if zh {
+                                                    format!("还有 {} 个", count - SHOWN)
+                                                } else {
+                                                    format!("{} more", count - SHOWN)
+                                                }),
+                                        )
+                                    }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .text_size(px(12.5))
+                                .line_height(px(18.))
+                                .child(choice(
+                                    t("Keep running", "继续运行"),
+                                    [t("Stay open. Sessions and background work go on.", "不退出，会话和后台任务照常进行。"), ""],
+                                    p.text,
+                                ))
+                                .child(choice(
+                                    t("Exit application", "退出应用"),
+                                    [
+                                        t("End these sessions and the background runtime, then close ThreadTerm.", "结束这些会话和后台运行时，再关闭 ThreadTerm。"),
+                                        t("Chats are kept; you can continue them later.", "对话记录会保留，之后可以继续。"),
+                                    ],
+                                    p.danger,
+                                )),
+                        )
+                        .when_some(issue.clone(), |this, issue| this.child(div().text_size(px(12.)).text_color(p.danger).child(SharedString::from(issue))))
+                        .into_any_element(),
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(button("dialog-cancel", t("Keep running", "继续运行"), false, false).min_w(px(96.)).on_click(cx.listener(|this, _, window, cx| {
+                            this.dialog = None;
+                            this.restore_focus(window, cx);
+                            cx.notify();
+                        })))
+                        .child(
+                            button("dialog-quit", if *busy { t("Exiting…", "正在退出…") } else { t("Exit application", "退出应用") }, false, true)
+                                .min_w(px(96.))
+                                .when(*busy, |this| this.opacity(0.5))
+                                .on_click(cx.listener(|this, _, _, cx| this.stop_runtime_and_quit(cx))),
+                        )
+                        .into_any_element(),
+                )
+            }
             Dialog::Handoff(view) => (
                 t("Open on another device", "在其他设备打开"),
                 view.clone().into_any_element(),
@@ -2357,7 +2463,7 @@ impl Shell {
                     mac::dialog("dialog", title, tokens)
                         // Keep keyboard traversal inside the active sheet.
                         .tab_group()
-                        .w(px(560.))
+                        .w(px(if quit { 440. } else { 560. }))
                         .max_w((viewport.width - px(24.)).max(px(0.)))
                         .max_h((viewport.height - inset - px(12.)).max(px(0.)))
                         .overflow_y_scroll()
@@ -2367,10 +2473,17 @@ impl Shell {
                             mac::dialog_header()
                                 .child(
                                     div()
-                                        .text_size(px(15.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text)
-                                        .child(title),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .when(quit, |row| row.child(mac::alert_icon(p.warning, icon("power", 16., p.warning))))
+                                        .child(
+                                            div()
+                                                .text_size(px(15.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.text)
+                                                .child(title),
+                                        ),
                                 )
                                 .when(matches!(dialog, Dialog::Handoff(_)), |el| {
                                     el.child(
@@ -2432,10 +2545,28 @@ impl Shell {
     }
 }
 
+/// The sessions Exit ends (#81, #94): open ones (starting, running, idle or waiting), busiest first. A read-only session
+/// has no process to stop (the runtime marks it idle when it starts).
+fn quit_sessions(sessions: &[Session]) -> Vec<&Session> {
+    let rank = |status: &str| match status {
+        "running" | "waiting" => 0,
+        "starting" => 1,
+        _ => 2,
+    };
+    let mut open: Vec<&Session> = sessions
+        .iter()
+        .filter(|session| {
+            !session.read_only && matches!(session.status.as_str(), "starting" | "running" | "idle" | "waiting")
+        })
+        .collect();
+    open.sort_by_key(|session| rank(&session.status));
+    open
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        chat_markdown, close_other_tabs_enabled, display_path, idle_menu_label, markdown_title,
+        chat_markdown, close_other_tabs_enabled, display_path, idle_menu_label, markdown_title, quit_sessions,
         release_blocked,
     };
     use threadterm_client::protocol::{ChatItem, Session};
@@ -2446,6 +2577,21 @@ mod tests {
             .unwrap()
             .extend(value.as_object().unwrap().clone());
         serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn quit_lists_open_sessions_busiest_first_and_skips_read_only_ones() {
+        let sessions = [
+            session(serde_json::json!({"id": "idle"})),
+            session(serde_json::json!({"id": "archived", "readOnly": true})),
+            session(serde_json::json!({"id": "ended", "status": "exited"})),
+            session(serde_json::json!({"id": "starting", "status": "starting"})),
+            session(serde_json::json!({"id": "running", "status": "running"})),
+            session(serde_json::json!({"id": "waiting", "status": "waiting"})),
+        ];
+        let ids: Vec<&str> = quit_sessions(&sessions).iter().map(|session| session.id.as_str()).collect();
+        assert_eq!(ids, ["running", "waiting", "starting", "idle"]);
+        assert!(quit_sessions(&sessions[1..3]).is_empty());
     }
 
     #[test]
