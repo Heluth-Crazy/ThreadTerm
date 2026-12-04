@@ -644,17 +644,12 @@ impl ProviderAdapter for CodexAdapter {
 
     fn capability(&self) -> ProviderCapability {
         let (installed, version, probe_error) = version_probe("codex");
-        let auth = if installed {
-            CommandSpec::provider("codex", &["login", "status"])
-                .and_then(|spec| {
-                    super::common::command_output(&spec, std::time::Duration::from_secs(5))
-                })
-                .map(|_| "authenticated")
-                .unwrap_or("unauthenticated")
-                .to_owned()
-        } else {
-            "unknown".to_owned()
-        };
+        let probe = installed.then(|| {
+            codex_auth_probe(CommandSpec::provider("codex", &["login", "status"]).and_then(|spec| {
+                super::common::command_output(&spec, std::time::Duration::from_secs(5))
+            }))
+        });
+        let auth = probe.as_ref().map_or("unknown", CodexAuthProbe::auth).to_owned();
         ProviderCapability {
             source: "builtin",
             plugin_id: None,
@@ -667,11 +662,12 @@ impl ProviderAdapter for CodexAdapter {
             installed,
             version,
             terminal: installed,
-            chat: installed && auth == "authenticated",
+            // As for Claude and OpenCode: only a known sign-out blocks Chat; Codex reports any other problem itself.
+            chat: installed && auth != "unauthenticated",
             history: installed,
             resume: installed,
             terminal_resume_capture: self.terminal_capture().as_str(),
-            reason: codex_capability_reason(installed, &auth, probe_error)
+            reason: codex_capability_reason(installed, probe.as_ref(), probe_error, &codex_home_display())
                 .or_else(|| self.api_notice_message()),
             auth,
             setup: super::install::builtin_setup("codex", installed),
@@ -1006,17 +1002,74 @@ impl CodexAdapter {
     }
 }
 
+/// What `codex login status` answered (#95). It exits 0 when signed in and prints "Not logged in" (exit 1) when not.
+/// Anything else, a check that ran out of time or failed (a config Codex cannot read, a credential store it cannot
+/// open), says nothing about the sign-in.
+#[derive(Debug, PartialEq)]
+enum CodexAuthProbe {
+    SignedIn,
+    SignedOut,
+    TimedOut,
+    Failed(String),
+}
+
+impl CodexAuthProbe {
+    fn auth(&self) -> &'static str {
+        match self {
+            Self::SignedIn => "authenticated",
+            Self::SignedOut => "unauthenticated",
+            Self::TimedOut | Self::Failed(_) => "unknown",
+        }
+    }
+}
+
+fn codex_auth_probe(result: Result<String, ProviderError>) -> CodexAuthProbe {
+    match result {
+        Ok(_) => CodexAuthProbe::SignedIn,
+        Err(error) if error.message.to_ascii_lowercase().contains("not logged in") => CodexAuthProbe::SignedOut,
+        Err(error) if error.code == "provider_timeout" => CodexAuthProbe::TimedOut,
+        Err(error) => CodexAuthProbe::Failed(
+            error.message.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or(&error.code).chars().take(240).collect(),
+        ),
+    }
+}
+
+/// The Codex home the sign-in check reads: CODEX_HOME in the environment Codex starts with, else `.codex` in the
+/// user's profile, as Codex itself resolves it.
+fn codex_home_display() -> String {
+    let environment = crate::environment::provider_environment();
+    let text = |name: &str| {
+        crate::environment::value(&environment.vars, name)
+            .map(|value| value.to_string_lossy().into_owned())
+            .filter(|value| !value.is_empty())
+    };
+    text("CODEX_HOME")
+        .or_else(|| text("USERPROFILE").map(|profile| format!("{}\\.codex", profile.trim_end_matches(['\\', '/']))))
+        .unwrap_or_else(|| "%USERPROFILE%\\.codex".to_owned())
+}
+
+/// The note beside Codex in the agent list: why it is not installed, or what the sign-in check found and where it
+/// looked, so a terminal that says otherwise can be told apart (#95).
 fn codex_capability_reason(
     installed: bool,
-    auth: &str,
+    probe: Option<&CodexAuthProbe>,
     probe_error: Option<String>,
+    codex_home: &str,
 ) -> Option<String> {
     if !installed {
-        Some(probe_error.unwrap_or_else(|| "Codex CLI is not installed".to_owned()))
-    } else if auth != "authenticated" {
-        Some("Codex CLI is not authenticated".to_owned())
-    } else {
-        probe_error
+        return Some(probe_error.unwrap_or_else(|| "Codex CLI is not installed".to_owned()));
+    }
+    match probe {
+        Some(CodexAuthProbe::SignedOut) => Some(format!(
+            "\"codex login status\" says Codex is not signed in (config directory {codex_home}). If Codex is signed in in your terminal, the terminal uses another Codex or CODEX_HOME. / 「codex login status」显示 Codex 未登录（配置目录 {codex_home}）。如果终端里的 Codex 已登录，说明终端用的是另一个 Codex 或 CODEX_HOME。"
+        )),
+        Some(CodexAuthProbe::TimedOut) => Some(format!(
+            "\"codex login status\" did not answer within 5 seconds, so the sign-in is unknown (config directory {codex_home}). Check again when the PC is less busy. / 「codex login status」5 秒内没有回应，登录状态未知（配置目录 {codex_home}）。可稍后重新检测。"
+        )),
+        Some(CodexAuthProbe::Failed(detail)) => Some(format!(
+            "\"codex login status\" failed, so the sign-in is unknown: {detail} (config directory {codex_home}). / 「codex login status」运行失败，登录状态未知：{detail}（配置目录 {codex_home}）。"
+        )),
+        Some(CodexAuthProbe::SignedIn) | None => probe_error,
     }
 }
 
@@ -6891,13 +6944,37 @@ createInterface({{ input: process.stdin, crlfDelay: Infinity }}).on('line', line
     #[test]
     fn failed_version_probe_keeps_its_specific_error() {
         assert_eq!(
-            codex_capability_reason(false, "unknown", Some("version probe timed out".into())),
+            codex_capability_reason(false, None, Some("version probe timed out".into()), "C:\\h\\.codex"),
             Some("version probe timed out".into())
         );
         assert_eq!(
-            codex_capability_reason(false, "unknown", None),
+            codex_capability_reason(false, None, None, "C:\\h\\.codex"),
             Some("Codex CLI is not installed".into())
         );
+    }
+
+    #[test]
+    fn only_codex_saying_not_logged_in_is_signed_out() {
+        // #95: `codex login status` prints its answer on stderr; exit 1 with "Not logged in" is the only sign-out.
+        let failed = |code: &str, message: &str| Err(ProviderError::new(code, message));
+        assert_eq!(codex_auth_probe(Ok("Logged in using ChatGPT".into())), CodexAuthProbe::SignedIn);
+        assert_eq!(codex_auth_probe(failed("provider_probe_failed", "Not logged in")), CodexAuthProbe::SignedOut);
+        assert_eq!(
+            codex_auth_probe(failed("provider_timeout", "codex login status did not finish within 5 seconds")),
+            CodexAuthProbe::TimedOut
+        );
+        let config = failed("provider_probe_failed", "\nError loading configuration: unknown field `x`\nmore");
+        assert_eq!(codex_auth_probe(config), CodexAuthProbe::Failed("Error loading configuration: unknown field `x`".into()));
+        assert_eq!(CodexAuthProbe::SignedOut.auth(), "unauthenticated");
+        assert_eq!(CodexAuthProbe::TimedOut.auth(), "unknown");
+        assert_eq!(CodexAuthProbe::Failed("x".into()).auth(), "unknown");
+        // The note names the check and the directory it read.
+        let home = "C:\\Users\\u\\.codex";
+        let out = codex_capability_reason(true, Some(&CodexAuthProbe::SignedOut), None, home).unwrap();
+        assert!(out.contains("not signed in") && out.contains(home) && out.contains(" / "));
+        let failed = codex_capability_reason(true, Some(&CodexAuthProbe::Failed("boom".into())), None, home).unwrap();
+        assert!(failed.contains("boom") && failed.contains("unknown"));
+        assert_eq!(codex_capability_reason(true, Some(&CodexAuthProbe::SignedIn), None, home), None);
     }
 
     #[test]

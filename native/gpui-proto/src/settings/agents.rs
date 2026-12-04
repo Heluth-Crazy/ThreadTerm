@@ -866,6 +866,25 @@ impl Dialog {
                 ).with_priority(2));
             }
             rows = rows.child(line.child(menu));
+            // #95: when Codex is not signed in, or its sign-in check could not tell, the row says what the check found
+            // and which config directory it read (the runtime's note, in the app's language); 检查 above runs it again.
+            if id == "codex" && installed && !running && matches!(agent["auth"].as_str(), Some("unauthenticated" | "unknown")) {
+                let note = string(agent, "reason");
+                let note = note.split_once(" / ").map_or(note, |(en, cn)| if zh { cn } else { en }).trim().to_owned();
+                if !note.is_empty() {
+                    rows = rows.child(
+                        div()
+                            .id("agent-note-codex")
+                            .accessibility_id("agent-note-codex")
+                            .role(Role::Status)
+                            .aria_label(note.clone())
+                            // Under the name, past the agent's tile.
+                            .pl(px(32.))
+                            .pb(px(8.))
+                            .child(hint(note, p).text_size(px(12.)).line_height(px(17.))),
+                    );
+                }
+            }
             if id == "gemini" && agent["source"] == "plugin" && self.store.read(cx).is_peer() {
                 rows = rows.child(hint(tr(zh, "Google 登录无法在 ThreadTerm 浏览器中完成。请使用 API 密钥，或在那台电脑上登录。", "Google sign-in can’t run in ThreadTerm’s browser. Use an API key, or sign in on that computer."), p));
             }
