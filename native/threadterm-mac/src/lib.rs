@@ -310,9 +310,9 @@ pub fn inline_control<E: Styled>(element: E) -> E {
     element.h(px(FIELD_HEIGHT))
 }
 
-/// The browser address field follows the 32 px pill used in browser-chrome.css.
+/// The browser address field: a pill as tall as the 28 px buttons beside it (standard §1).
 pub fn omnibox(t: Tokens) -> Div {
-    field(t).h(px(32.)).rounded_full()
+    field(t).h(px(FIELD_HEIGHT)).rounded_full()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -460,6 +460,28 @@ pub fn check(checked: bool) -> Div {
         .w(px(14.))
         .text_center()
         .when(checked, |d| d.child("✓"))
+}
+/// A 14 px check box for list rows: a hairline square when clear, the accent with a white tick when set. The caller
+/// owns the hit target, role and toggled state (Git's selection boxes draw the same square).
+pub fn check_box(t: Tokens, checked: bool) -> Div {
+    use gpui_kit::{
+        assets::IconName,
+        component::{Icon, Sizable as _},
+    };
+    div()
+        .size(px(14.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(if checked { t.accent } else { t.faint })
+        .rounded(px(3.))
+        .when(checked, |b| {
+            b.bg(t.accent)
+                .text_color(white())
+                .child(Icon::new(IconName::Check).with_size(px(12.)))
+        })
 }
 pub fn popover(t: Tokens) -> Div {
     elevated(div(), Elevation::Popover, t)

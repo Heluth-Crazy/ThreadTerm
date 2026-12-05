@@ -1131,12 +1131,10 @@ impl Render for InboxPage {
             self.prepare_row_navigation(&activity_order, cx);
             if history.is_empty() {
                 content = content.child(
-                    div()
+                    mac::group(p.into())
+                        .flex_row()
                         .min_h(px(74.))
                         .px(px(16.))
-                        .rounded(px(10.))
-                        .bg(p.control)
-                        .flex()
                         .items_center()
                         .text_color(p.muted)
                         .child(if zh {
@@ -1206,12 +1204,10 @@ impl Render for InboxPage {
                 })
                 .count();
             content = content.child(
-                div()
+                mac::group(p.into())
+                    .flex_row()
                     .min_h(px(74.))
                     .px(px(16.))
-                    .rounded(px(10.))
-                    .bg(p.control)
-                    .flex()
                     .items_center()
                     .gap(px(12.))
                     .child(
@@ -1730,7 +1726,7 @@ impl InboxPage {
                     .role(Role::TabList)
                     .child(tab(
                         "inbox-tab-pending",
-                        if zh { "待处理" } else { "Pending" },
+                        if zh { "待办" } else { "Pending" },
                         pending_tab,
                         InboxTab::Pending,
                     ))
@@ -2566,16 +2562,14 @@ impl InboxPage {
                     }
                 } else {
                     let mut choices = div().flex().flex_wrap().gap(px(6.));
-                    for choice in approval.choices.clone() {
+                    // As in the chat card: the choice's own words, one primary (the first allow).
+                    let first_allow = approval.choices.iter().position(|choice| choice.kind == "allow");
+                    for (index, choice) in approval.choices.clone().into_iter().enumerate() {
                         let row_item = item.clone();
                         let row_approval = approval.clone();
                         let choice_id = choice.id.clone();
-                        let choice_label = match (choice.kind.as_str(), zh) {
-                            ("allow", true) => "仅允许这次".into(),
-                            ("deny", true) => "拒绝".into(),
-                            _ => choice.label.clone(),
-                        };
-                        let allow = choice.kind == "allow";
+                        let choice_label = choice.display_label(zh);
+                        let allow = Some(index) == first_allow;
                         let choice_selector = format!("decision-{}-choice-{choice_id}", item.id);
                         choices = choices.child(
                             div()
@@ -3380,10 +3374,12 @@ pub(crate) fn inbox_label(kind: &str, zh: bool) -> (&'static str, Hsla) {
     let orange = rgb(0xff9f0a).into();
     let red = rgb(0xff453a).into();
     let gray = rgb(0x8e8e93).into();
+    // Approvals and questions both wait for the user: 待回答 in its blue, like the sidebar pill (standard §5).
+    let answer = StatusWord::Answer.hue_color().unwrap_or(orange);
     match kind {
-        "approval" => (if zh { "待确认" } else { "Approval" }, orange),
-        "waiting" | "attention" | "question" => (if zh { "待输入" } else { "Input" }, orange),
-        "error" | "failed" => (if zh { "失败" } else { "Failed" }, red),
+        "approval" => (if zh { "待回答" } else { "Approval" }, answer),
+        "waiting" | "attention" | "question" => (if zh { "待回答" } else { "Input" }, answer),
+        "error" | "failed" => (if zh { "出错" } else { "Failed" }, red),
         "completed" | "reply" => (if zh { "待复核" } else { "Review" }, gray),
         "quiet" => (if zh { "无活动" } else { "No activity" }, orange),
         "autowake_exhausted" => (
@@ -3488,9 +3484,9 @@ fn is_inbox_error(item: &InboxItem) -> bool {
 
 fn inbox_count_summary(pending: usize, errors: usize, zh: bool) -> String {
     let summary = match (zh, pending) {
-        (true, 0) => "无待处理".into(),
+        (true, 0) => "没有待办".into(),
         (false, 0) => "Nothing pending".into(),
-        (true, count) => format!("{count} 项待处理"),
+        (true, count) => format!("{count} 项待办"),
         (false, count) => format!("{count} pending"),
     };
     match (zh, errors) {
@@ -4403,9 +4399,9 @@ pub(super) mod receipt_tests {
 
     #[test]
     fn header_reports_errors_when_no_decisions_are_pending() {
-        assert_eq!(super::inbox_count_summary(0, 2, true), "无待处理 · 2 个出错");
+        assert_eq!(super::inbox_count_summary(0, 2, true), "没有待办 · 2 个出错");
         assert_eq!(super::inbox_count_summary(2, 1, false), "2 pending · 1 error");
-        assert_eq!(super::inbox_count_summary(0, 0, true), "无待处理");
+        assert_eq!(super::inbox_count_summary(0, 0, true), "没有待办");
     }
 
     use super::{

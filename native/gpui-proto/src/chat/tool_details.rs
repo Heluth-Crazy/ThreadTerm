@@ -233,7 +233,12 @@ impl ChatView {
                     .tooltip(move |_, cx| mac::tip(path_label.clone(), tokens, cx)),
             )
             .when_some(file.additions, |row, count| {
-                row.child(div().flex_none().child(format!("+{count}")))
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_color(mac::ring_ink(self.p.dark, self.p.running))
+                        .child(format!("+{count}")),
+                )
             })
             .when_some(file.deletions, |row, count| {
                 row.child(
@@ -335,7 +340,7 @@ impl ChatView {
             let receipt = match details.output.as_deref() {
                 Some("completed" | "allowed") => tr(zh, "已完成", "Completed"),
                 Some("running" | "inProgress") => tr(zh, "正在处理", "In progress"),
-                Some("failed") => tr(zh, "失败", "Failed"),
+                Some("failed") => tr(zh, "出错", "Failed"),
                 Some("cancelled") => tr(zh, "已取消", "Cancelled"),
                 Some("outcome_unknown") => tr(zh, "结果未知", "Outcome unknown"),
                 _ => tr(zh, "不可用", "Unavailable"),
@@ -357,7 +362,7 @@ impl ChatView {
                 }
                 if let Some(code) = details.exit_code.filter(|code| *code != 0) {
                     let failure = if zh {
-                        format!("失败（退出码 {code}）")
+                        format!("出错（退出码 {code}）")
                     } else {
                         format!("Failed (exit code {code})")
                     };

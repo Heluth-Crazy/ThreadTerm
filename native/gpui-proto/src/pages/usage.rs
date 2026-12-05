@@ -1984,7 +1984,7 @@ impl UsagePage {
                             .child(month),
                     )
             });
-            grid.gap(week_gap).child(weekdays).child(
+            grid.min_w(chart_minimum - label_width - week_gap).child(
                 div()
                     .relative()
                     .flex()
@@ -1994,6 +1994,26 @@ impl UsagePage {
                     .children(columns)
                     .children(months),
             )
+        };
+        let scroller = div()
+            .id("usage-heatmap")
+            .w_full()
+            .min_w_0()
+            .overflow_x_scroll()
+            .child(grid);
+        // The weekday labels sit outside the scroller, so reading the latest weeks keeps 周一…周日 in view.
+        let heat = if self.heatmap.is_null() {
+            scroller.into_any_element()
+        } else {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_stretch()
+                .gap(week_gap)
+                .child(weekdays)
+                .child(scroller.flex_1())
+                .into_any_element()
         };
         mac::group(p.into())
             .flex_none()
@@ -2017,14 +2037,7 @@ impl UsagePage {
                     )
                     .child(controls),
             )
-            .child(
-                div()
-                    .id("usage-heatmap")
-                    .w_full()
-                    .min_w_0()
-                    .overflow_x_scroll()
-                    .child(grid),
-            )
+            .child(heat)
             .child(
                 div()
                     .flex()

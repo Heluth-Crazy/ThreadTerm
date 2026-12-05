@@ -1022,18 +1022,9 @@ impl Dialog {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(name.clone()),
                                 )
-                                .child(
-                                    hint(
-                                        if version.is_empty() {
-                                            "—".into()
-                                        } else {
-                                            version.to_owned()
-                                        },
-                                        p,
-                                    )
-                                    .min_w_0()
-                                    .truncate(),
-                                ),
+                                .when(!version.is_empty(), |line| {
+                                    line.child(hint(version.to_owned(), p).min_w_0().truncate())
+                                }),
                         )
                         .child(hint(state, p)),
                 )

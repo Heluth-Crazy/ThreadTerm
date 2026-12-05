@@ -10,6 +10,7 @@ pub struct Assets;
 const TILES: &[(&str, &[u8])] = &[
     ("settings/appearance.svg", include_bytes!("../assets/settings/appearance.svg")),
     ("settings/controls.svg", include_bytes!("../assets/settings/controls.svg")),
+    ("settings/bell.svg", include_bytes!("../assets/settings/bell.svg")),
     ("settings/terminal.svg", include_bytes!("../assets/settings/terminal.svg")),
     ("settings/browser.svg", include_bytes!("../assets/settings/browser.svg")),
     ("settings/agents.svg", include_bytes!("../assets/settings/agents.svg")),

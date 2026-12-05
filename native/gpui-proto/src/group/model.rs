@@ -13,10 +13,11 @@ pub fn state_label(state: &str, zh: bool) -> &str {
         "idle" => tr(zh, "Idle", "空闲"),
         "queued" => tr(zh, "Queued", "已排队"),
         "working" => tr(zh, "Working", "进行中"),
-        "needs_user" => tr(zh, "Needs you", "需要你处理"),
-        "failed" => tr(zh, "Failed", "失败"),
+        "needs_user" => tr(zh, "Needs you", "待回答"),
+        "failed" => tr(zh, "Failed", "出错"),
         "replied" => tr(zh, "Replied", "已回复"),
-        "stopped" => tr(zh, "Stopped", "已停止"),
+        // The runtime records a stopped turn as interrupted; the member can be asked again.
+        "stopped" => tr(zh, "Stopped", "已中断"),
         state => state,
     }
 }

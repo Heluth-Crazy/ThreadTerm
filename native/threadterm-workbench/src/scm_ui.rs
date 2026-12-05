@@ -425,11 +425,11 @@ impl Workbench {
                     .gap(px(1.))
                     .bg(self.theme.hover)
                     .rounded(px(7.))
-                    .h(px(24.))
+                    .h(px(mac::FIELD_HEIGHT))
                     .flex_none()
                     .child(
                         self.text_button("scope-changes", self.t("Changes", "更改"))
-                            .h(px(20.))
+                            .h(px(24.))
                             .selected(!self.scm.branch_mode)
                             .when(!self.scm.branch_mode, |b| b.bg(self.theme.background))
                             .flex_1()
@@ -437,7 +437,7 @@ impl Workbench {
                     )
                     .child(
                         self.text_button("scope-branch", self.t("Branch", "分支"))
-                            .h(px(20.))
+                            .h(px(24.))
                             .selected(self.scm.branch_mode)
                             .when(self.scm.branch_mode, |b| b.bg(self.theme.background))
                             .flex_1()
@@ -451,7 +451,7 @@ impl Workbench {
                     .px(px(10.))
                     .pt(px(8.))
                     .pb(px(4.))
-                    .h(px(36.))
+                    .h(px(40.))
                     .flex_none()
                     .gap(px(1.))
                     .w_full()
@@ -464,10 +464,11 @@ impl Workbench {
                         .h(px(mac::BUTTON_HEIGHT))
                         .bg(self.theme.hover)
                         .aria_expanded(self.scm.branch_menu_open)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.scm.branch_menu_open = !this.scm.branch_menu_open;
                             if this.scm.branch_menu_open {
                                 this.load_branches(cx);
+                                this.branch_menu_focus.focus(window, cx);
                             }
                             cx.notify()
                         })),
@@ -475,8 +476,8 @@ impl Workbench {
                     .child(div().flex_1())
                     .child(
                         self.icon("fetch", Glyph::CloudDownload, self.t("Fetch", "获取"))
-                            .w(px(20.))
-                            .h(px(20.))
+                            .w(px(mac::BUTTON_HEIGHT))
+                            .h(px(mac::BUTTON_HEIGHT))
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.mutation("git.fetch", json!({}), cx)
@@ -486,8 +487,8 @@ impl Workbench {
                         self.icon("pull", Glyph::ArrowDown, self.t("Pull", "拉取"))
                             .when(status.behind > 0, |b| b.label(status.behind.to_string()))
                             .w_auto()
-                            .min_w(px(26.))
-                            .h(px(20.))
+                            .min_w(px(mac::BUTTON_HEIGHT))
+                            .h(px(mac::BUTTON_HEIGHT))
                             .disabled(self.busy || status.upstream.is_none())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.mutation("git.pull", json!({}), cx)
@@ -505,8 +506,8 @@ impl Workbench {
                         )
                         .when(status.ahead > 0, |b| b.label(status.ahead.to_string()))
                         .w_auto()
-                        .min_w(px(26.))
-                        .h(px(20.))
+                        .min_w(px(mac::BUTTON_HEIGHT))
+                        .h(px(mac::BUTTON_HEIGHT))
                         .disabled(self.busy || status.branch.is_none())
                         .on_click(cx.listener(|this, _, _, cx| this.prepare_push(cx))),
                     ),
@@ -549,7 +550,15 @@ impl Workbench {
             let tokens = (&self.theme).into();
             let mut list = threadterm_mac::menu(tokens)
                 .id("scm-branch-menu").accessibility_id("scm-branch-menu")
-                .role(Role::Menu).aria_label(self.t("Switch branch", "切换分支"));
+                .role(Role::Menu).aria_label(self.t("Switch branch", "切换分支"))
+                .track_focus(&self.branch_menu_focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.scm.branch_menu_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }));
             for branch in &branches.branches {
                 let name = branch.name.clone();
                 let disabled = self.busy || branch.current || branch.worktree_path.is_some();
@@ -557,9 +566,9 @@ impl Workbench {
                     SharedString::from(format!("branch/{name}")), name.clone(), tokens, false, disabled)
                     .role(Role::RadioButton)
                     .aria_toggled(if branch.current { Toggled::True } else { Toggled::False })
+                    .child(threadterm_mac::check(branch.current))
                     .child(glyph(if branch.remote { Glyph::Globe } else { Glyph::GitBranch }))
                     .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                    .child(threadterm_mac::check(branch.current))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.mutation("git.checkout", json!({"branch": name}), cx)
                     }));
@@ -803,7 +812,7 @@ impl Workbench {
         let owner = cx.weak_entity();
         self.text_button(id, selected)
             .w_full()
-            .h(px(24.))
+            .h(px(mac::FIELD_HEIGHT))
             .justify_between()
             .border_1()
             .border_color(self.theme.border)

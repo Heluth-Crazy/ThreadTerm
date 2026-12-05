@@ -2169,7 +2169,7 @@ impl ChatView {
         }
 
         let detail = step.detail.as_deref().filter(|detail| !detail.is_empty());
-        let step_title = if self.zh && step.kind == "command" && step.title == "Execute" { "执行" } else { &step.title };
+        let step_title = if self.zh && step.title == "Execute" { "执行" } else { &step.title };
         let title = if let Some(detail) = detail {
             format!("{step_title} {detail}")
         } else {
@@ -2281,7 +2281,7 @@ impl ChatView {
                 }
                 "failed" => {
                     if zh {
-                        "失败"
+                        "出错"
                     } else {
                         "Failed"
                     }
@@ -2414,14 +2414,16 @@ impl ChatView {
                 }))
             })
             .when(pending && !request.unsupported && request.interaction != "question" && request.interaction != "plan" && !request.choices.is_empty(), |this| {
-                this.child(div().flex().flex_wrap().justify_end().gap(px(8.)).children(request.choices.iter().map(|choice| {
-                    let allow = choice.kind == "allow";
+                // One primary per row (standard §2): the first allow choice; the wider allows are secondary.
+                let first_allow = request.choices.iter().position(|choice| choice.kind == "allow");
+                this.child(div().flex().flex_wrap().justify_end().gap(px(8.)).children(request.choices.iter().enumerate().map(|(index, choice)| {
                     let enabled = writable && self.busy.is_none();
                     let (turn, approval, id) = (request.turn_id.clone(), request.approval_id.clone(), choice.id.clone());
-                    let kind = if allow { mac::ButtonKind::Primary } else { mac::ButtonKind::Default };
-                    let label = if busy { "…" } else { choice.label.as_str() };
+                    let kind = if Some(index) == first_allow { mac::ButtonKind::Primary } else { mac::ButtonKind::Default };
+                    let text = choice.display_label(zh);
+                    let label = if busy { "…" } else { text.as_str() };
                     self.question_action(format!("choice-{}-{}", request.approval_id, choice.id), label, kind, enabled, cx)
-                        .accessibility_label(choice.label.clone())
+                        .accessibility_label(text.clone())
                         .on_click(cx.listener(move |this, _, _, cx| this.approve(turn.clone(), approval.clone(), id.clone(), cx)))
                 })))
             });

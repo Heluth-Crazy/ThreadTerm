@@ -1775,7 +1775,7 @@ impl Render for Dialog {
                                     } else {
                                         svg()
                                         .path(match t.id {
-                                            "background" => "settings/controls.svg".into(),
+                                            "background" => "settings/bell.svg".into(),
                                             "devices" => "settings/computers.svg".into(),
                                             _ => format!("settings/{}.svg", t.id),
                                         })

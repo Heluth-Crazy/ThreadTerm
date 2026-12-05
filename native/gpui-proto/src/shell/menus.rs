@@ -2264,8 +2264,8 @@ impl Shell {
                     .take(SHOWN)
                     .map(|session| {
                         let state = match session.status.as_str() {
-                            "running" => t("Running", "运行中"),
-                            "waiting" => t("Waiting for you", "等你处理"),
+                            "running" => t("Running", "进行中"),
+                            "waiting" => t("Waiting for you", "待回答"),
                             "starting" => t("Starting", "启动中"),
                             _ => t("Idle", "空闲"),
                         };

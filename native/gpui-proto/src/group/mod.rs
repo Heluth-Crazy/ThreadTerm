@@ -90,6 +90,8 @@ pub struct Room {
     member_handle_events: Option<Subscription>,
     add_member_anchor: mac::MenuTrigger,
     add_member_focus: FocusHandle,
+    /// The header's member chips scroll sideways when the room is narrow; the edges fade while more lie beyond.
+    member_strip_scroll: ScrollHandle,
     add_menu_focus: FocusHandle,
     name: Entity<InputState>,
     renaming: bool,
@@ -221,6 +223,7 @@ impl Room {
             member_handle_events: None,
             add_member_anchor: mac::MenuTrigger::default(),
             add_member_focus: cx.focus_handle().tab_stop(true),
+            member_strip_scroll: ScrollHandle::new(),
             add_menu_focus: cx.focus_handle(),
             name,
             renaming: false,
@@ -783,7 +786,36 @@ impl Room {
                     })),
             );
         }
-        let chips = self.member_chips(g, cx);
+        let scroll = self.member_strip_scroll.clone();
+        let fade = p.bg;
+        let chips = div()
+            .relative()
+            .min_w_0()
+            .flex()
+            .child(self.member_chips(g, cx).track_scroll(&self.member_strip_scroll))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let offset = scroll.offset().x;
+                        let width = px(24.).min(bounds.size.width * 0.5);
+                        let mask = |left: Pixels, angle: f32| {
+                            fill(
+                                Bounds::new(point(left, bounds.top()), size(width, bounds.size.height)),
+                                linear_gradient(angle, linear_color_stop(fade, 0.), linear_color_stop(fade.alpha(0.), 1.)),
+                            )
+                        };
+                        if offset < -px(0.5) {
+                            window.paint_quad(mask(bounds.left(), 90.));
+                        }
+                        if offset > -scroll.max_offset().x + px(0.5) {
+                            window.paint_quad(mask(bounds.right() - width, 270.));
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
         let bar = bar.when(!self.renaming, |b| b.child(chips))
             .when(archived, |b| b.child(tr(zh, "Archived", "已归档")))
             .child(self.add_member_anchor.track(mac::menu_trigger(

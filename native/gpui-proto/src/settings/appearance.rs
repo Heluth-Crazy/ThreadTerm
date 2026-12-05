@@ -73,6 +73,45 @@ pub(super) fn appearance_choice(
     .when(selected, |button| button.bg(p.fill_selected))
 }
 
+/// 自动: the light sample with its right half in the dark theme.
+fn auto_sample(height: f32) -> Div {
+    let night = Palette::dark();
+    theme_sample(Palette::light(), height).relative().child(
+        mac::edge_fill(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(relative(0.5))
+                .py(px(4.))
+                .pr(px(4.))
+                .bg(night.tabbar),
+            mac::radius::FIELD - 1.,
+            0.,
+            mac::Edge::Right,
+        )
+        .child(
+            div()
+                .size_full()
+                .bg(night.bg)
+                .p(px(5.))
+                .flex()
+                .flex_col()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(div().w(px(12.)).h(px(3.)).rounded_full().bg(night.text))
+                        .child(div().w(px(8.)).h(px(3.)).rounded_full().bg(night.muted)),
+                )
+                .child(div().self_end().size(px(8.)).rounded_full().bg(night.primary)),
+        ),
+    )
+}
+
 fn theme_sample(p: Palette, height: f32) -> Div {
     mac::edge_fill(
         div()
@@ -312,12 +351,6 @@ impl Dialog {
         ] {
             let label = tr(zh, cn, en);
             let target = selection_for_mode(&active.family, mode);
-            let sample = match mode {
-                "light" => Palette::light(),
-                "dark" => Palette::dark(),
-                _ if dark => Palette::dark(),
-                _ => Palette::light(),
-            };
             modes = modes.child(
                 appearance_choice(format!("theme-{mode}"), label.into(), mode_now == mode, p)
                     // 4 + 44 sample + 2 + 20 label line + 4: the label never touches the edge.
@@ -327,7 +360,11 @@ impl Dialog {
                     .gap(px(2.))
                     .flex_col()
                     .justify_start()
-                    .child(theme_sample(sample, 44.))
+                    .child(match mode {
+                        "light" => theme_sample(Palette::light(), 44.),
+                        "dark" => theme_sample(Palette::dark(), 44.),
+                        _ => auto_sample(44.),
+                    })
                     .child(label)
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if mode_now != mode {

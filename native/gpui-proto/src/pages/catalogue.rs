@@ -3430,7 +3430,7 @@ fn group_status_indicator(
             .items_center()
             .justify_center()
             .tooltip(move |window, cx| {
-                crate::tooltip(if zh { "运行中" } else { "Running" }, window, cx)
+                crate::tooltip(StatusWord::Working.label(zh), window, cx)
             })
             .child(running_spinner(&group_preview_key(&group.id), p))
             .into_any_element();
@@ -3511,58 +3511,19 @@ fn catalog_state(session: &Session) -> &'static str {
     }
 }
 fn catalog_status(session: &Session, zh: bool) -> String {
-    if session.released {
-        return if zh {
-            "已停止".into()
-        } else {
-            "Stopped".into()
-        };
-    }
-    if session.read_only {
-        return if zh {
-            "只读".into()
-        } else {
-            "Read-only".into()
-        };
-    }
-    match catalog_state(session) {
-        "needs" => {
-            if zh {
-                "需要你"
-            } else {
-                "Needs you"
-            }
+    // The six words of standard §5. A released terminal keeps its scrollback and wakes on input: 空闲.
+    let word = if session.released {
+        StatusWord::Idle
+    } else {
+        match catalog_state(session) {
+            "needs" => StatusWord::Answer,
+            "failed" => StatusWord::Error,
+            "ended" => StatusWord::Ended,
+            "stalled" => StatusWord::Interrupted,
+            _ => StatusWord::Working,
         }
-        "failed" => {
-            if zh {
-                "失败"
-            } else {
-                "Failed"
-            }
-        }
-        "ended" => {
-            if zh {
-                "已结束"
-            } else {
-                "Ended"
-            }
-        }
-        "stalled" => {
-            if zh {
-                "停滞"
-            } else {
-                "Stalled"
-            }
-        }
-        _ => {
-            if zh {
-                "运行中"
-            } else {
-                "Running"
-            }
-        }
-    }
-    .into()
+    };
+    word.label(zh).into()
 }
 fn catalog_open_label(session: &Session, zh: bool) -> &'static str {
     if session.read_only {

@@ -503,7 +503,7 @@ impl NewSession {
             issues.push(tr(self.zh, "Use unique handles of 1–24 lowercase letters, digits or hyphens. All is reserved.",
                 "请输入唯一昵称：1–24 个小写字母、数字或连字符。all 为保留名称。").to_owned());
         }
-        (!issues.is_empty()).then(|| issues.join(" · "))
+        (!issues.is_empty()).then(|| issues.join(if self.zh { "" } else { " " }))
     }
 
     pub(super) fn submit_group(&mut self, send: bool, cx: &mut Context<Self>) {
@@ -613,7 +613,7 @@ impl NewSession {
             });
             let key = crate::group::tab_key(&group.summary.id);
             let _ = shell.update(cx, |s, cx| {
-                s.created_group_if_draft(form, visit, key, (!notices.is_empty()).then(|| notices.join(" · ")), cx);
+                s.created_group_if_draft(form, visit, key, (!notices.is_empty()).then(|| notices.join(if zh { "" } else { " " })), cx);
             });
         }).detach();
         cx.notify();

@@ -1018,18 +1018,9 @@ impl Shell {
             .filter(|item| !item.read)
             .map(|item| item.id.clone())
             .collect();
+        // The inbox's own words, so the bell and the inbox never disagree.
         let kind = |kind: &str| -> String {
-            match (kind, zh) {
-                ("approval", true) => "需要批准".into(),
-                ("approval", false) => "Approval".into(),
-                ("error", true) => "错误".into(),
-                ("error", false) => "Error".into(),
-                ("waiting", true) => "等待".into(),
-                ("waiting", false) => "Waiting".into(),
-                ("reply", true) => "回复".into(),
-                ("reply", false) => "Reply".into(),
-                (other, _) => crate::pages::inbox_label(other, zh).0.to_owned(),
-            }
+            crate::pages::inbox_label(kind, zh).0.to_owned()
         };
         let local_time = |value: &str| {
             chrono::DateTime::parse_from_rfc3339(value)
@@ -1275,7 +1266,7 @@ impl Shell {
                                     foot(
                                         "notifications-inbox",
                                         if zh {
-                                            "查看全部待处理"
+                                            "查看全部待办"
                                         } else {
                                             "Open inbox"
                                         },

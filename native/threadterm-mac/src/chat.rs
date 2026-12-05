@@ -49,7 +49,7 @@ fn composer_frame(
 pub fn alert(t: Tokens) -> Div {
     div()
         .rounded(px(super::radius::SHEET))
-        .bg(t.control.alpha(1.))
+        .bg(t.group_fill())
         .border_1()
         .border_color(t.hairline())
         .shadow(vec![shadow(6., 18., -6., black().opacity(0.14))])
@@ -173,7 +173,6 @@ pub fn markdown_fold(
         .justify_start()
         .max_w_full()
         .aria_expanded(expanded)
-        .child(if expanded { "▾" } else { "▸" })
         .child(div().min_w_0().text_ellipsis().child(label.clone()))
         .tooltip(move |_, cx| super::tip(label.clone(), t, cx))
 }

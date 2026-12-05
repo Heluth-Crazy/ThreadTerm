@@ -230,6 +230,8 @@ pub struct Workbench {
     strip: bool,
     sidebar_list: bool, // ux-w1
     sidebar_focus: FocusHandle,
+    /// The Git panel's branch list takes focus while open, so Esc closes it.
+    branch_menu_focus: FocusHandle,
     navigation_host: bool, // ux-w2 · tree and search live outside the content pane
     /// The right-panel host owns its tab strip. Files retain the local editor
     /// state and report preview intent to that strip.
@@ -363,6 +365,7 @@ impl Workbench {
             strip: true,
             sidebar_list: false, // ux-w1
             sidebar_focus: cx.focus_handle(),
+            branch_menu_focus: cx.focus_handle(),
             navigation_host: false, // ux-w2
             panel_host: false,
             panel_document_projection: false,

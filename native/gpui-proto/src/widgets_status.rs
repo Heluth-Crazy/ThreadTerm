@@ -117,18 +117,15 @@ impl StatusWord {
 
     pub fn label(self, zh: bool) -> &'static str {
         match (self, zh) {
-            (Self::Approve, true) => "待批准",
-            (Self::Answer, true) => "待回答",
+            // 待批准 and 待验收 are 待回答 to the reader (standard §5); the kinds still rank and route.
+            (Self::Approve | Self::Answer | Self::Accept, true) => "待回答",
             (Self::Error, true) => "出错",
-            (Self::Accept, true) => "待验收",
             (Self::Working, true) => "进行中",
             (Self::Interrupted, true) => "已中断",
             (Self::Idle, true) => "空闲",
             (Self::Ended, true) => "已结束",
-            (Self::Approve, false) => "Approval",
-            (Self::Answer, false) => "Reply",
+            (Self::Approve | Self::Answer | Self::Accept, false) => "Reply",
             (Self::Error, false) => "Error",
-            (Self::Accept, false) => "Accept",
             (Self::Working, false) => "Working",
             (Self::Interrupted, false) => "Interrupted",
             (Self::Idle, false) => "Idle",
@@ -140,19 +137,30 @@ impl StatusWord {
         self.colors(palette).1
     }
 
-    fn colors(self, palette: Palette) -> (Hsla, Hsla) {
-        let dark = palette.dark;
-        let (background, alpha, foreground) = match self {
-            Self::Approve | Self::Interrupted => (0xff9f0a, 0.16, if dark { 0xffd59a } else { 0x8a5300 }),
-            Self::Answer => (0x007aff, 0.12, if dark { 0x82bcff } else { 0x0b5cc7 }),
+    /// Pill tint, its strength and the ink, as `label` reads them; the grey words have none.
+    fn hue(self, dark: bool) -> Option<(u32, f32, u32)> {
+        Some(match self {
+            Self::Interrupted => (0xff9f0a, 0.16, if dark { 0xffd59a } else { 0x8a5300 }),
+            Self::Approve | Self::Answer | Self::Accept => (0x007aff, 0.12, if dark { 0x82bcff } else { 0x0b5cc7 }),
             Self::Error => (0xff3b30, 0.12, if dark { 0xffaaa5 } else { 0xb3261e }),
-            Self::Accept | Self::Working => (0x34c759, 0.15, if dark { 0x94e8aa } else { 0x1f7a3a }),
-            Self::Idle | Self::Ended => return (palette.muted.opacity(0.12), palette.muted),
-        };
-        (
-            Hsla::from(rgb(background)).opacity(alpha),
-            rgb(foreground).into(),
-        )
+            Self::Working => (0x34c759, 0.15, if dark { 0x94e8aa } else { 0x1f7a3a }),
+            Self::Idle | Self::Ended => return None,
+        })
+    }
+
+    /// The word's tint at full strength (inbox kinds use it); None for 空闲 and 已结束.
+    pub(crate) fn hue_color(self) -> Option<Hsla> {
+        self.hue(false).map(|(tint, ..)| rgb(tint).into())
+    }
+
+    fn colors(self, palette: Palette) -> (Hsla, Hsla) {
+        match self.hue(palette.dark) {
+            Some((background, alpha, foreground)) => (
+                Hsla::from(rgb(background)).opacity(alpha),
+                rgb(foreground).into(),
+            ),
+            None => (palette.muted.opacity(0.12), palette.muted),
+        }
     }
 }
 

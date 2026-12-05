@@ -495,11 +495,14 @@ impl ChatView {
                         }))
                     })
                     .when(!picker.loading && (picker.providers.is_empty() || picker.scopes.is_empty()), |this| {
-                        this.child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
-                            "没有可用的代码审查提供商或范围。"
-                        } else {
-                            "No code-review provider or scope is available."
-                        }))
+                        this.child(div().text_size(px(12.)).text_color(p.muted).child(
+                            match (picker.providers.is_empty(), zh) {
+                                (true, true) => "没有可用的代码审查提供商。",
+                                (true, false) => "No code-review provider is available.",
+                                (false, true) => "没有可审查的范围。",
+                                (false, false) => "No scope is available to review.",
+                            },
+                        ))
                     })
                     .when_some(picker.issue.clone(), |this, issue| {
                         this.child(div().text_size(px(12.)).text_color(p.danger).child(SharedString::from(issue)))
@@ -530,11 +533,13 @@ impl ChatView {
                                 .child(mac::check(selected))
                                 .child(SharedString::from(name.clone()))
                         }))
-                        .child(div().text_size(px(11.5)).text_color(p.muted).child(if zh {
-                            "范围"
-                        } else {
-                            "Scope"
-                        }))
+                        .when(!picker.scopes.is_empty(), |this| {
+                            this.child(div().text_size(px(11.5)).text_color(p.muted).child(if zh {
+                                "范围"
+                            } else {
+                                "Scope"
+                            }))
+                        })
                         .children(picker.scopes.iter().map(|item| {
                             let item = item.clone();
                             let caption = match (item.as_str(), zh) {
@@ -689,8 +694,11 @@ impl ChatView {
                     )
                     .child(
                         action_row("code-review", if zh { "代码审查" } else { "Code review" })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_code_review_picker(cx);
+                                // The menu row goes away with the menu; keep focus in the composer so Esc reaches
+                                // menu_key and closes the sheet (standard §6), as it does after /code-review.
+                                this.composer.update(cx, |composer, cx| composer.focus(window, cx));
                             }))
                             .child(mac::menu_ink(icon("clipboard-check", 14., p.muted), p.muted, false))
                             .child(if zh { "代码审查…" } else { "Code review…" }),

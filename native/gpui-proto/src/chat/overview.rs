@@ -197,7 +197,7 @@ pub fn state_text(delegate: &Session, zh: bool, now: SystemTime) -> (String, Ton
         "cancelling" => (copy("Stopping", "停止中"), Tone::Run),
         "awaiting_parent" => (copy("Waiting for parent agent", "等待委派方"), Tone::Run),
         "starting" => (copy("Starting", "启动中"), Tone::Run),
-        "failed" => (copy("Failed", "失败"), Tone::Fail),
+        "failed" => (copy("Failed", "出错"), Tone::Fail),
         "completed" => (copy("Delivered result", "交付结果"), Tone::Done),
         "cancelled" => (copy("Cancelled", "已取消"), Tone::Done),
         "interrupted" => (copy("Interrupted", "已中断"), Tone::Done),

@@ -1230,12 +1230,8 @@ impl ReviewView {
     ) -> gpui_kit::base::Button {
         let id = SharedString::from(format!("review-select/{path}"));
         let label = format!("{} {path}", self.t("Select for commit", "选择用于提交"));
-        mac::button(
-            id.clone(),
-            if selected { "☑" } else { "☐" },
-            (&self.theme).into(),
-            mac::ButtonKind::Ghost,
-        )
+        mac::button(id.clone(), "", (&self.theme).into(), mac::ButtonKind::Ghost)
+        .child(mac::check_box((&self.theme).into(), selected))
         .accessibility_id(id)
         .accessibility_label(label)
         .role(Role::CheckBox)

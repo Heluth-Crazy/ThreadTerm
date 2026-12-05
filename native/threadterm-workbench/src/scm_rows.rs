@@ -218,7 +218,7 @@ impl Workbench {
                 self.text_button("review-changes", self.t("Review", "评审"))
                     .w(px(53.))
                     .icon(glyph(Glyph::FileDiff))
-                    .h(px(20.))
+                    .h(px(22.))
                     .on_click(
                         cx.listener(|this, _, _, cx| this.select_view(View::AgentChanges, cx)),
                     ),
@@ -236,6 +236,8 @@ impl Workbench {
                         self.t("Stage selected", "暂存所选文件")
                     },
                 )
+                .w(px(22.))
+                .h(px(22.))
                 .disabled(self.busy)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.mutation(
@@ -347,8 +349,8 @@ impl Workbench {
                         self.t("Stage", "暂存")
                     },
                 )
-                .w(px(20.))
-                .h(px(20.))
+                .w(px(22.))
+                .h(px(22.))
                 .disabled(self.busy)
                 .on_click(cx.listener(move |this, _, _, cx| this.stage(stage.clone(), group, cx))),
             )
@@ -359,8 +361,8 @@ impl Workbench {
                         Glyph::Undo2,
                         self.t("Discard changes", "丢弃更改"),
                     )
-                    .w(px(20.))
-                    .h(px(20.))
+                    .w(px(22.))
+                    .h(px(22.))
                     .disabled(self.busy)
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.begin_discard(discard.clone(), cx)),

@@ -829,8 +829,7 @@ impl Island {
                     .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(hsla(0., 0., 1., 0.95)).child(title))
                     .child(div().px(px(7.)).rounded_full().bg(tint.opacity(0.18)).text_size(px(11.)).text_color(tint).child(SharedString::from(count.to_string())))
                     .child(div().flex_1())
-                    .child(div().text_size(px(12.)).text_color(hsla(0., 0., 1., 0.55)).child(if zh { "点一项查看" } else { "Click to open" }))
-                    .child(crate::icon("chevron-up", 14., hsla(0., 0., 1., 0.55))),
+                    .child(div().text_size(px(12.)).text_color(hsla(0., 0., 1., 0.55)).child(if zh { "点一项查看" } else { "Click to open" })),
             )
             .children(self.items.iter().take(5).map(|item| {
                 let id = item.session_id.clone();

@@ -136,6 +136,31 @@ pub struct Choice {
     pub kind: String,
 }
 
+impl Choice {
+    /// The runtime names its own choices in English (Allow once, Allow for this session, Deny…); say them in
+    /// Chinese. A name an agent chose itself passes through unless it is one of the common English ones.
+    pub fn display_label(&self, zh: bool) -> String {
+        if !zh {
+            return self.label.clone();
+        }
+        let known = match self.label.trim().to_ascii_lowercase().as_str() {
+            "allow" => "允许",
+            "allow once" => "允许一次",
+            "allow for this session" | "allow this session" => "本会话内允许",
+            "allow this turn" => "本轮内允许",
+            "allow all edits this session" => "本会话内允许所有编辑",
+            "always allow" | "allow always" => "总是允许",
+            "always allow everywhere" => "在所有项目中总是允许",
+            "always allow in this project" => "在此项目中总是允许",
+            "deny" | "reject" | "reject once" => "拒绝",
+            "always reject" | "reject always" => "总是拒绝",
+            "cancel" => "取消",
+            _ => return self.label.clone(),
+        };
+        known.to_owned()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fold {
     pub steps: Vec<Step>,
@@ -864,6 +889,17 @@ fn count_tool(part: &ChatPart, fold: &mut Fold, read: &mut HashSet<String>, edit
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn approval_choices_read_chinese_and_keep_agent_names() {
+        let choice = |label: &str| Choice { id: "x".into(), label: label.into(), kind: "allow".into() };
+        assert_eq!(choice("Allow once").display_label(true), "允许一次");
+        assert_eq!(choice("Allow for this session").display_label(true), "本会话内允许");
+        assert_eq!(choice("Deny").display_label(true), "拒绝");
+        assert_eq!(choice("Always Allow").display_label(true), "总是允许");
+        assert_eq!(choice("Run with sandbox").display_label(true), "Run with sandbox");
+        assert_eq!(choice("Allow once").display_label(false), "Allow once");
+    }
 
     fn item(value: serde_json::Value) -> ChatItem {
         serde_json::from_value(value).unwrap()

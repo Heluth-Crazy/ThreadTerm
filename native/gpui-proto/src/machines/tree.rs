@@ -139,10 +139,11 @@ impl RemoteRows<'_> {
     fn fold(&self, kind: Fold, key: String, name: String, glyph: &str) -> Stateful<Div> {
         let hub = self.hub.clone();
         let id = self.id.to_owned();
-        tap(format!("{id}-{glyph}-{key}"), self.p)
+        let tag = if glyph.is_empty() { "more" } else { glyph };
+        tap(format!("{id}-{tag}-{key}"), self.p)
             .flex_1()
             .min_w_0()
-            .child(icon(glyph, 14., self.p.muted))
+            .when(!glyph.is_empty(), |row| row.child(icon(glyph, 14., self.p.muted)))
             .child(div().truncate().child(name))
             .on_click(move |_, _, cx| {
                 hub.update(cx, |s, cx| {
@@ -253,7 +254,7 @@ impl RemoteRows<'_> {
                             } else {
                                 format!("{ended} finished")
                             },
-                            "chevron-down",
+                            "",
                         ))
                         .into_any_element(),
                 );
@@ -275,7 +276,7 @@ impl RemoteRows<'_> {
             self.out.push(
                 div()
                     .pl(px(36.))
-                    .child(self.fold(Fold::More, scope, name, "chevron-down"))
+                    .child(self.fold(Fold::More, scope, name, ""))
                     .into_any_element(),
             );
         }
