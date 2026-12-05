@@ -290,7 +290,7 @@ impl Shell {
         };
         let button = |id: &'static str, glyph: &'static str, label: &'static str, on: bool| {
             mac::style_button(gpui_kit::base::Button::new(id).accessibility_id(id).accessibility_label(label),
-                tokens, if on { mac::ButtonKind::Primary } else { mac::ButtonKind::Ghost })
+                tokens, if on { mac::ButtonKind::Primary } else { mac::ButtonKind::Default })
                 .self_start()
                 .when(!glyph.is_empty(), |b| b.child(icon(glyph, 13., if on { p.on_accent } else { p.text })))
                 .child(label)
@@ -552,7 +552,7 @@ impl Shell {
             // an editable tag alongside the other organization controls.
             .child(div().relative().mt(px(10.)).flex().self_start().items_center().child(
                 self.detail_state.intent_trigger.track(mac::style_button(
-                    div().id("details-intent").relative(), tokens, mac::ButtonKind::Ghost,
+                    div().id("details-intent").relative(), tokens, mac::ButtonKind::Row,
                 )
                     .accessibility_id("details-intent")
                     .role(Role::ComboBox)

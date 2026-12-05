@@ -212,9 +212,8 @@ impl Shell {
                 footer.child(div().w_full().flex().items_center().gap(px(5.)).text_color(p.muted)
                     .child(crate::icon("circle-alert", 13., p.danger))
                     .child(if zh { "运行时已断开" } else { "Runtime disconnected" }))
-                    .child(mac::button("machine-switcher", reconnect, p.into(), mac::ButtonKind::Ghost)
+                    .child(mac::button("machine-switcher", reconnect, p.into(), mac::ButtonKind::Default)
                         .track_focus(&self.machine_switcher_focus.clone().tab_stop(true))
-                        .bg(p.fill_hover)
                         .on_click(cx.listener(|shell, _, _, cx| {
                             shell.store.update(cx, |store, cx| store.retry_connection(cx));
                         })))

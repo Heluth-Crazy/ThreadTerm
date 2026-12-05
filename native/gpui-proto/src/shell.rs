@@ -1865,8 +1865,8 @@ impl Render for Shell {
         else if !self.fullscreen && self.active.as_deref().is_some_and(|id| self.terminal_hosted_in_tool(id)) && terminal.is_some() {
             let title=if self.zh {"在会话中显示终端"}else{"Show terminal in session"};
             div().size_full().flex().items_center().justify_center()
-                .child(gpui_kit::base::Button::new("return-terminal").accessibility_label(title)
-                    .px(px(12.)).h(px(30.)).rounded(px(6.)).bg(p.control).flex().items_center().child(title)
+                .child(mac::style_button(gpui_kit::base::Button::new("return-terminal").accessibility_label(title),
+                    p.into(), mac::ButtonKind::Default).child(title)
                     .on_click(cx.listener(|s,_,w,cx|{
                         if s.panel_open() && matches!(s.selected_content(),Some(Content::Terminal{session_id}) if session_id==&s.active) {s.toggle_right_panel(w,cx);}
                         if s.drawer_visible(){s.toggle_terminal_drawer(w,cx);}
@@ -1899,7 +1899,8 @@ impl Render for Shell {
                                     .id("take-over")
                                     .px(px(8.))
                                     .rounded(px(6.))
-                                    .bg(p.control)
+                                    .bg(p.fill_hover)
+                                    .hover(move |s| s.bg(p.fill_selected))
                                     .text_color(p.text)
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {

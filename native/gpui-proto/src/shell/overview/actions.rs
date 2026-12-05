@@ -481,7 +481,7 @@ impl Shell {
                                         .accessibility_label(label)
                                         .role(Role::MenuItem),
                                     t,
-                                    mac::ButtonKind::Ghost,
+                                    mac::ButtonKind::Row,
                                 )
                                 .track_focus(focus)
                                 .h(px(28.))

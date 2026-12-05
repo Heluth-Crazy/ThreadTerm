@@ -188,7 +188,7 @@ impl CatalogueList {
                     .accessibility_id(id.clone())
                     .accessibility_label(label.clone()),
                 t,
-                mac::ButtonKind::Ghost,
+                mac::ButtonKind::Row,
             )
             .track_focus(&focus)
             .relative()
@@ -1201,10 +1201,8 @@ fn catalogue_button(id: &'static str, label: &'static str, t: mac::Tokens) -> Bu
             .accessibility_id(id)
             .accessibility_label(label),
         t,
-        mac::ButtonKind::Ghost,
+        mac::ButtonKind::Default,
     )
-    .bg(t.hover)
-    .hover(move |style| style.bg(t.selected))
 }
 
 fn folder_name(path: &str) -> &str {

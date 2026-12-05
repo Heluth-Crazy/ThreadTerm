@@ -771,7 +771,7 @@ impl Room {
                 );
         } else {
             bar = bar.child(
-                mac::button("group-name", g.summary.title.clone(), t, mac::ButtonKind::Ghost)
+                mac::button("group-name", g.summary.title.clone(), t, mac::ButtonKind::Row)
                     .h(px(mac::FIELD_HEIGHT)).min_w_0().max_w(px(176.)).justify_start()
                     .text_size(px(12.))
                     .accessibility_id("group-name")

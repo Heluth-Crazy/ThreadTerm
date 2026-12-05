@@ -333,7 +333,7 @@ impl Browser {
                         if session.selected.as_ref() == Some(&name) {
                             mac::ButtonKind::Default
                         } else {
-                            mac::ButtonKind::Ghost
+                            mac::ButtonKind::Row
                         },
                     )
                     .accessibility_id(SharedString::from(format!("css-property-{name}")))

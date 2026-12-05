@@ -89,6 +89,8 @@ pub enum ButtonKind {
     Primary,
     Destructive,
     Ghost,
+    /// Not a push button: a clickable row, title or option that reads as content (text colour, hover fill).
+    Row,
 }
 
 pub fn style_button<E: IntoElement + StatefulInteractiveElement + Styled>(
@@ -111,66 +113,32 @@ pub fn style_button<E: IntoElement + StatefulInteractiveElement + Styled>(
         .line_height(px(17.))
         .text_color(t.text)
         .focus_visible(move |s| focus_ring(s, t));
-    if kind == ButtonKind::Ghost {
-        return base
+    // Standard §2: flat fills, no edge, no shadow. Ghost: no fill at rest, muted text.
+    match kind {
+        ButtonKind::Ghost | ButtonKind::Row => base
+            .when(kind == ButtonKind::Ghost, |e| e.text_color(t.muted))
             .hover(move |s| s.bg(t.hover))
-            .active(move |s| s.bg(t.selected));
+            .active(move |s| s.bg(t.selected)),
+        // Secondary: the soft fill, text colour.
+        ButtonKind::Default => base
+            .bg(t.hover)
+            .hover(move |s| s.bg(t.selected))
+            .active(move |s| s.bg(t.text.opacity(if t.dark { 0.16 } else { 0.13 }))),
+        ButtonKind::Primary | ButtonKind::Destructive => {
+            let fill = if kind == ButtonKind::Primary { t.accent_fill() } else { t.danger_fill() };
+            let ink = if kind == ButtonKind::Primary { t.on_accent } else { white() };
+            // Darker on hover and press; for the accent, the contrast pass keeps the label at 4.5:1.
+            let shade = |amount: f32| {
+                let shaded = fill.blend(black().opacity(amount));
+                if kind == ButtonKind::Primary { Tokens { accent: shaded, ..t }.accent_fill() } else { shaded }
+            };
+            let (hover, active) = (shade(0.08), shade(0.16));
+            base.bg(fill)
+                .text_color(ink)
+                .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(active))
+        }
     }
-    let fill = match kind {
-        ButtonKind::Primary => t.accent_fill(),
-        ButtonKind::Destructive => t.danger_fill(),
-        _ => t.control.alpha(1.),
-    };
-    let neutral = kind == ButtonKind::Default;
-    let edge = if neutral && t.dark {
-        white().opacity(0.035)
-    } else if neutral {
-        black().opacity(0.075)
-    } else {
-        fill.blend(black().opacity(0.3)).opacity(0.5)
-    };
-    let mut shadows = vec![tokens::shadow(
-        0.5,
-        1.5,
-        0.,
-        black().opacity(if t.dark { 0.35 } else { 0.1 }),
-    )];
-    if t.dark && neutral {
-        shadows.push(BoxShadow {
-            inset: true,
-            ..tokens::shadow(0.5, 0., 0., white().opacity(0.1))
-        });
-    }
-    let contrast_fill = |accent| Tokens { accent, ..t }.accent_fill();
-    let hover = if neutral && t.dark {
-        fill.blend(white().opacity(0.08))
-    } else {
-        fill.blend(black().opacity(0.055))
-    };
-    let active = fill.blend(black().opacity(0.12));
-    let (hover, active) = if kind == ButtonKind::Primary {
-        (contrast_fill(hover), contrast_fill(active))
-    } else {
-        (hover, active)
-    };
-    base.bg(fill)
-        .border_1()
-        .border_color(edge)
-        .shadow(shadows)
-        .when(kind == ButtonKind::Primary, |e| {
-            e.bg(linear_gradient(
-                180.,
-                linear_color_stop(contrast_fill(fill.blend(white().opacity(0.18))), 0.),
-                linear_color_stop(fill, 1.),
-            ))
-        })
-        .text_color(match kind {
-            ButtonKind::Destructive => white(),
-            ButtonKind::Primary => t.on_accent,
-            _ => t.text,
-        })
-        .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(active))
 }
 
 // GPUI's layout ID and its accessibility author ID are independent. Publish a
@@ -282,7 +250,7 @@ pub fn segment(
         .h(px(24.))
         .rounded(px(radius::SEGMENT))
         .when(selected, |e| {
-            e.bg(t.control.alpha(1.)).shadow(vec![tokens::shadow(
+            e.text_color(t.text).bg(t.control.alpha(1.)).shadow(vec![tokens::shadow(
                 1.,
                 2.,
                 0.,

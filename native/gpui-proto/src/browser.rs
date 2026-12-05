@@ -1388,7 +1388,7 @@ impl Render for Browser {
                     PageError::Navigation(reason) => reason.summary(zh),
                     PageError::Engine(_) => NavigationFailure::Other.summary(zh),
                 })
-                .child(mac::button("browser-retry", if zh { "重试" } else { "Retry" }, tokens, mac::ButtonKind::Ghost).bg(tokens.hover)
+                .child(mac::button("browser-retry", if zh { "重试" } else { "Retry" }, tokens, mac::ButtonKind::Default)
                     .accessibility_id("browser-retry")
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(url) = this.url.clone() {
@@ -1400,7 +1400,7 @@ impl Render for Browser {
                         .aria_expanded(self.error_details)
                         .on_click(cx.listener(|this, _, _, cx| { this.error_details = !this.error_details; cx.notify(); })))
                     .when(self.error_details, |el| el.child(div().text_color(p.muted).child(detail.clone()))
-                        .child(mac::button("browser-error-copy", if zh { "复制" } else { "Copy" }, tokens, mac::ButtonKind::Ghost).bg(tokens.hover)
+                        .child(mac::button("browser-error-copy", if zh { "复制" } else { "Copy" }, tokens, mac::ButtonKind::Default)
                             .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(detail.clone())))))
                 })
                 .into_any_element()

@@ -254,13 +254,13 @@ impl Render for CatalogHistory {
                             .tab_stop(true)
                             .px(px(9.))
                             .rounded(px(6.))
-                            .bg(p.control)
+                            .bg(p.fill_hover)
                             .text_size(px(11.5))
                             .text_color(p.text)
                             .flex()
                             .items_center()
                             .cursor_pointer()
-                            .hover(move |this| this.bg(p.fill_hover))
+                            .hover(move |this| this.bg(p.fill_selected))
                             .focus_visible(move |button| mac::focus_ring(button, p.into()))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.reload_focus.focus(window, cx);

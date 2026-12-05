@@ -62,7 +62,7 @@ pub(super) fn appearance_choice(
             .aria_label(label)
             .aria_selected(selected),
         tokens,
-        mac::ButtonKind::Ghost,
+        mac::ButtonKind::Row,
     )
     .border_1()
     .border_color(if selected {

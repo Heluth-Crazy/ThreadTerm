@@ -195,17 +195,11 @@ fn detail_action(
     p: Palette,
 ) -> gpui_kit::base::Button {
     let id = id.into();
-    gpui_kit::base::Button::new(id.clone())
-        .accessibility_id(id)
-        .aria_label(label)
-        .cursor_pointer()
-        .min_h(px(26.))
-        .rounded(px(6.))
-        .bg(p.control)
-        .border_1()
-        .border_color(p.border)
-        .focus_visible(move |b| b.border_color(p.primary))
-        .hover(move |b| b.bg(p.fill_hover))
+    threadterm_mac::style_button(
+        gpui_kit::base::Button::new(id.clone()).accessibility_id(id).aria_label(label),
+        p.into(),
+        threadterm_mac::ButtonKind::Default,
+    )
 }
 fn display_arguments(agent: &Value) -> String {
     for key in ["arguments", "args"] {
@@ -992,9 +986,12 @@ impl Dialog {
             );
         }
         status_actions = status_actions.child(
-            detail_action(detail_menu.clone(), tr(zh, "更多操作", "More actions"), p)
-                .size(px(28.))
-                .child("⋯")
+            threadterm_mac::icon_button(
+                detail_menu.clone(),
+                tr(zh, "更多操作", "More actions"),
+                p.into(),
+                crate::icon("ellipsis", 16., p.muted),
+            )
                 .on_click(cx.listener(move |s, _, _, cx| {
                     s.popup = Some(detail_menu_action.clone());
                     cx.notify()

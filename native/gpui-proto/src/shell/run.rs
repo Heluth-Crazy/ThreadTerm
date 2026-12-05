@@ -473,9 +473,9 @@ impl Shell {
                         gpui_kit::base::Button::new("overview-run-main")
                             .accessibility_id("overview-run-main")
                             .accessibility_label(label.clone()),
-                        t, threadterm_mac::ButtonKind::Ghost,
+                        t, threadterm_mac::ButtonKind::Default,
                     )
-                    .relative().flex_1().min_w_0().justify_start().gap(px(9.)).bg(t.hover)
+                    .relative().flex_1().min_w_0().justify_start().gap(px(9.))
                     .tooltip(move |window, cx| crate::tooltip(action_tip.clone(), window, cx))
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         if RunScope::current(shell) == Some(expected_scope.clone()) {

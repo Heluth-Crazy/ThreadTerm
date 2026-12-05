@@ -292,7 +292,7 @@ impl Shell {
                         .accessibility_id("overview-editor-primary")
                         .accessibility_label(label.clone()),
                     p.into(),
-                    threadterm_mac::ButtonKind::Ghost,
+                    threadterm_mac::ButtonKind::Row,
                 )
                     .disabled(unavailable.is_some())
                     .flex_1()

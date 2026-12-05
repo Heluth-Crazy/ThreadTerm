@@ -390,7 +390,7 @@ impl ChatView {
                 })
                 .aria_label(label.to_owned()),
             tokens,
-            mac::ButtonKind::Ghost,
+            mac::ButtonKind::Row,
         )
         .w_full()
         .min_w_0()

@@ -3001,7 +3001,6 @@ impl Render for UsagePage {
                     let opened = self.picker == Some(picker);
                     trigger.track(mac::menu_trigger(
                         mac::button(id, label, p.into(), mac::ButtonKind::Default)
-                            .bg(p.fill_hover)
                             .track_focus(&focus)
                             .aria_expanded(opened),
                         opened,
@@ -3026,7 +3025,7 @@ impl Render for UsagePage {
                     range_label(self.range, zh),
                     p.into(),
                     mac::ButtonKind::Default,
-                ).bg(p.fill_hover).track_focus(&focus).aria_expanded(self.range_open), self.range_open))
+                ).track_focus(&focus).aria_expanded(self.range_open), self.range_open))
                 .on_click(cx.listener(move |page, _, window, cx| {
                     if page.range_open {
                         page.close_filter_menu(window, cx);

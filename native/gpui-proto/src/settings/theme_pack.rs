@@ -989,7 +989,7 @@ impl Dialog {
                     .px(px(16.))
                     .pb(px(12.))
                     .child(
-                        mac::button("theme-pack-export-cancel", tr(zh, "取消", "Cancel"), t, mac::ButtonKind::Ghost)
+                        mac::button("theme-pack-export-cancel", tr(zh, "取消", "Cancel"), t, mac::ButtonKind::Default)
                             .on_click(cx.listener(|s, _, w, cx| {
                                 s.close_theme_pack_export(w, cx);
                             })),
@@ -1143,7 +1143,7 @@ impl Dialog {
                                 "theme-pack-cancel",
                                 tr(zh, "取消", "Cancel"),
                                 t,
-                                mac::ButtonKind::Ghost,
+                                mac::ButtonKind::Default,
                             )
                             .on_click(cx.listener(|s, _, w, cx| {
                                 s.close_theme_pack(w, cx);

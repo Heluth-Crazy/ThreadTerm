@@ -112,6 +112,7 @@ pub fn locator(id: &'static str, label: &'static str, t: Tokens) -> gpui_kit::ba
     )
     .h(px(24.))
     .rounded_full()
+    .text_color(t.text)
     .bg(t.menu_fill())
     .occlude()
     .hover(move |s| s.bg(t.menu_fill().blend(t.hover)))

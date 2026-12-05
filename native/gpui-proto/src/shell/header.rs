@@ -201,7 +201,7 @@ impl Shell {
         let crumb_button = |id: &'static str, name: String| {
             let weak = shell.clone();
             let tip = SharedString::from(name.clone());
-            mac::style_button(Button::new(id).accessibility_id(id).accessibility_label(name), t, mac::ButtonKind::Ghost)
+            mac::style_button(Button::new(id).accessibility_id(id).accessibility_label(name), t, mac::ButtonKind::Row)
                 .h(px(mac::FIELD_HEIGHT))
                 .flex_shrink(1.)
                 .min_w_0()

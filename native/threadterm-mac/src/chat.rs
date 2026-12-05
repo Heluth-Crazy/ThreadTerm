@@ -199,7 +199,7 @@ pub fn markdown_inline_code() -> StyleRefinement {
 }
 
 pub fn file_reference_button(id: impl Into<ElementId>, label: SharedString, t: Tokens) -> Button {
-    style_button(named_button(id, label.clone()), t, ButtonKind::Ghost)
+    style_button(named_button(id, label.clone()), t, ButtonKind::Row)
         .max_w_full()
         .child(div().min_w_0().text_ellipsis().child(label))
 }

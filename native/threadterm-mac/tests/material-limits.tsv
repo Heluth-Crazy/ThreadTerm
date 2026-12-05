@@ -19,14 +19,14 @@ gpui-proto/src/pages/catalogue.rs	11	0	0
 gpui-proto/src/pages/history.rs	5	0	3
 gpui-proto/src/pages/inbox.rs	33	0	3
 gpui-proto/src/palette.rs	0	0	60
-gpui-proto/src/settings/agents.rs	3	0	1
+gpui-proto/src/settings/agents.rs	2	0	1
 gpui-proto/src/settings/appearance.rs	3	0	0
 gpui-proto/src/settings/colors.rs	0	0	17
 gpui-proto/src/settings/mod.rs	6	0	10
 gpui-proto/src/settings/provider.rs	5	0	0
 gpui-proto/src/settings/theme.rs	0	0	80
 gpui-proto/src/settings/widgets.rs	2	0	0
-gpui-proto/src/shell.rs	2	0	0
+gpui-proto/src/shell.rs	1	0	0
 gpui-proto/src/shell/catalogue.rs	7	0	0
 gpui-proto/src/shell/catalogue_cards.rs	7	0	12
 gpui-proto/src/shell/command.rs	4	0	3

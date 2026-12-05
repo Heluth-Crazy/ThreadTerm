@@ -1179,7 +1179,7 @@ impl Browser {
                         mac::style_button(
                             Button::new(SharedString::from(id.clone())),
                             tokens,
-                            mac::ButtonKind::Ghost,
+                            mac::ButtonKind::Row,
                         )
                         .accessibility_id(SharedString::from(id))
                         .accessibility_label(name.clone())

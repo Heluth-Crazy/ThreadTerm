@@ -16,7 +16,6 @@ pub(super) fn button(
         .accessibility_id(id.to_string()).role(Role::Button)
         .flex_none()
         .rounded(px(6.))
-        .bg(p.control)
         .px(px(10.))
         .py(px(4.))
         .text_size(px(12.))

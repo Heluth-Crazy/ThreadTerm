@@ -579,7 +579,7 @@ impl Dialog {
                             "color-cancel",
                             tr(zh, "取消", "Cancel"),
                             t,
-                            mac::ButtonKind::Ghost,
+                            mac::ButtonKind::Default,
                         )
                         .on_click(cx.listener(|s, _, w, cx| {
                             s.close_colors(w, cx);

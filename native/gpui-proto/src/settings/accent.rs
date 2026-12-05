@@ -236,7 +236,7 @@ impl Dialog {
                                     "accent-cancel",
                                     tr(zh, "取消", "Cancel"),
                                     t,
-                                    mac::ButtonKind::Ghost,
+                                    mac::ButtonKind::Default,
                                 )
                                 .on_click(cx.listener(
                                     |s, _, w, cx| {
