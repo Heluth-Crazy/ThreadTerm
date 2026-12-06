@@ -119,6 +119,12 @@ temp/
 # Vite
 .vite/
 
+# Expo and native mobile builds
+.expo/
+mobile/app/ios/
+mobile/app/android/
+mobile/app/dist/
+
 # Local Netlify folder
 .netlify
 

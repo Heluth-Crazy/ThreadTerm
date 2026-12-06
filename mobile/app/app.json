@@ -1,0 +1,31 @@
+{
+  "expo": {
+    "name": "ThreadTerm Mobile",
+    "slug": "threadterm-mobile",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "scheme": "threadterm",
+    "userInterfaceStyle": "automatic",
+    "backgroundColor": "#f5f4ef",
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.threadterm.mobile",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Scan the one-time pairing QR code shown by ThreadTerm on your computer."
+      }
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow ThreadTerm to scan the pairing QR code shown on your computer."
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}
