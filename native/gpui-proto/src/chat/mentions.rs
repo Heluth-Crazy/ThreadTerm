@@ -462,7 +462,7 @@ impl ChatView {
                                     s.commit_mention(pick, at, cursor, w, cx);
                                 }
                             }
-                            Err(error) => s.notice = Some(error.message),
+                            Err(error) => s.notice = Some(super::raw_notice(error.message)),
                         }
                     }
                     cx.notify();

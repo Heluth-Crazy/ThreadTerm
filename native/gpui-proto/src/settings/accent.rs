@@ -159,7 +159,15 @@ impl Dialog {
             .px(px(6.))
             .track_focus(&focus)
             .aria_expanded(custom_open)
-            .on_click(cx.listener(|s, _, w, cx| s.open_custom_accent(w, cx))),
+            // A second click folds the custom row away again.
+            .on_click(cx.listener(move |s, _, w, cx| {
+                if custom_open {
+                    s.draft["accentCustom"] = Value::Null;
+                    cx.notify();
+                } else {
+                    s.open_custom_accent(w, cx);
+                }
+            })),
         );
         let mut body = div()
             .id("settings-anchor-accent")

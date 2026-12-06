@@ -892,8 +892,12 @@ impl Render for NewSession {
             })
             .when(!group, |card| card.child(
                 div().flex().child(
+                    // A link (standard §3): muted, text colour and underline under the pointer.
                     button("draft-open-existing", existing, p, true)
-                        .text_color(p.primary)
+                        .role(Role::Link)
+                        .bg(gpui_kit::transparent_black())
+                        .text_color(p.muted)
+                        .hover(move |link| link.bg(gpui_kit::transparent_black()).text_color(p.text).underline())
                         .child(existing)
                         .on_click(move |_, w, cx| {
                             let _ = shell.update(cx, |s, cx| s.pick_session(w, cx));

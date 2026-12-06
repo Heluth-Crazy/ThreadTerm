@@ -1318,6 +1318,7 @@ impl ReviewView {
                             ))
                             .ghost()
                             .small()
+                            .h(px(28.))
                             .label(self.t("Stage in working tree", "在工作区中暂存"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -1689,6 +1690,7 @@ impl Render for ReviewView {
                         .accessibility_id("review-rerun")
                         .ghost()
                         .small()
+                        .h(px(28.))
                         .label(label)
                         .disabled(entry_id.is_none())
                         .on_click(cx.listener(move |_, _, _, cx| {
@@ -1727,36 +1729,20 @@ impl Render for ReviewView {
                     )
                     .child(error.summary.clone())
                     .when(!detail.is_empty(), |banner| {
-                        banner.child(
-                            Button::new("review-checkpoint-error-details")
-                                .accessibility_id("review-checkpoint-error-details")
-                                .ghost()
-                                .small()
-                                .label(self.t("Details", "详情"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_checkpoint_details = !this.show_checkpoint_details;
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(
-                        self.show_checkpoint_details && !detail.is_empty(),
-                        |banner| {
-                            banner.child(
-                                div()
-                                    .id("review-checkpoint-error-detail")
-                                    .accessibility_id("review-checkpoint-error-detail")
-                                    .role(Role::Group)
-                                    .aria_label(detail.clone())
-                                    .font_family(self.theme.mono_font.clone())
-                                    .text_size(px(11.))
-                                    .text_color(self.theme.muted)
-                                    .max_h(px(160.))
-                                    .overflow_y_scroll()
-                                    .child(detail),
-                            )
-                        },
-                    ),
+                        banner.child(mac::technical_details(
+                            "review-checkpoint-error",
+                            detail.clone(),
+                            self.show_checkpoint_details,
+                            self.lang == Language::Chinese,
+                            (&self.theme).into(),
+                            None,
+                            cx,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_checkpoint_details = !this.show_checkpoint_details;
+                                cx.notify();
+                            }),
+                        ))
+                    }),
             );
         }
 
@@ -1785,6 +1771,7 @@ impl Render for ReviewView {
                         .accessibility_id("review-status-retry")
                         .ghost()
                         .small()
+                        .h(px(28.))
                         .label(self.t(
                             "The staged list could not be refreshed · Retry",
                             "暂存清单未能刷新 · 重试",
@@ -1938,35 +1925,20 @@ impl Render for ReviewView {
             );
             if !error.detail.is_empty() {
                 let detail = error.detail.clone();
-                body = body.child(
-                    Button::new("review-error-details")
-                        .accessibility_id("review-error-details")
-                        .ghost()
-                        .small()
-                        .label(self.t("Details", "详情"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_details = !this.show_details;
-                            cx.notify();
-                        })),
-                );
-                if self.show_details {
-                    body = body.child(
-                        div()
-                            .id("review-error-detail")
-                            .accessibility_id("review-error-detail")
-                            .role(Role::Group)
-                            .aria_label(detail.clone())
-                            .p(px(8.))
-                            .rounded(px(6.))
-                            .bg(self.theme.background)
-                            .font_family(self.theme.mono_font.clone())
-                            .text_size(px(11.))
-                            .text_color(self.theme.muted)
-                            .max_h(px(160.))
-                            .overflow_y_scroll()
-                            .child(detail),
-                    );
-                }
+                let tokens: mac::Tokens = (&self.theme).into();
+                body = body.child(mac::technical_details(
+                    "review-error",
+                    detail.clone(),
+                    self.show_details,
+                    self.lang == Language::Chinese,
+                    tokens,
+                    None,
+                    cx,
+                    cx.listener(|this, _, _, cx| {
+                        this.show_details = !this.show_details;
+                        cx.notify();
+                    }),
+                ));
             }
         }
         let menu = self.review_menu(cx);

@@ -19,7 +19,7 @@ fn footer_button(id: String, label: &str, p: Palette, focus: FocusHandle, link: 
             if link { style.text_color(p.text).underline() } else { style.bg(p.fill_hover) }
         })
         .active(move |s| s.bg(p.fill_selected))
-        .focus_visible(move |s| s.border_2().border_color(p.primary))
+        .focus_visible(move |s| threadterm_mac::focus_ring(s, p.into()))
 }
 
 /// The checkpoint may know one metric without the other.
@@ -386,7 +386,11 @@ impl ChatView {
                 "Fork from here"
             };
             row = row.child(
+                // An icon-only control: square, glyph centred (standard §1).
                 control(format!("fork-{}", turn.key), label)
+                    .w(px(mac::BUTTON_HEIGHT))
+                    .px_0()
+                    .justify_center()
                     .child(icon("git-branch", 13., p.muted))
                     .tooltip(move |w, cx| crate::tooltip(label, w, cx))
                     .on_click(cx.listener(move |s, _, w, cx| s.fork(Some(item.clone()), w, cx))),

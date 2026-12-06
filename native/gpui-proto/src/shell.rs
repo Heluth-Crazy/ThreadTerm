@@ -1895,19 +1895,12 @@ impl Render for Shell {
                             .text_color(p.muted)
                             .child(if zh { "另一个窗口正在控制这个终端，这里只能看" } else { "Another window controls this terminal; this view is read-only" })
                             .child(
-                                div()
-                                    .id("take-over")
-                                    .px(px(8.))
-                                    .rounded(px(6.))
-                                    .bg(p.fill_hover)
-                                    .hover(move |s| s.bg(p.fill_selected))
-                                    .text_color(p.text)
-                                    .cursor_pointer()
+                                // A standard, focusable 28 px secondary button (standard §1/§2).
+                                threadterm_mac::button("take-over", if zh { "接管" } else { "Take over" }, p.into(), threadterm_mac::ButtonKind::Default)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let id = id.clone();
                                         this.store.update(cx, |store, cx| store.take_over(&id, cx));
-                                    }))
-                                    .child(if zh { "接管" } else { "Take over" }),
+                                    })),
                             ),
                     )
                 })
@@ -1955,7 +1948,7 @@ impl Render for Shell {
             None
         };
         let popover = if !inline_overview { card.take() } else { None };
-        let tab_row = !self.fullscreen && on_session && !modal_panel;
+        let tab_row = !self.fullscreen && on_session;
         let chat_column = div()
             .relative()
             .flex_1()
@@ -1964,13 +1957,14 @@ impl Render for Shell {
             .flex()
             .flex_col()
             // Over a window picture the chat page and its active tab are one translucent sheet, painted under them.
-            .when(picture.is_some() && on_session && !modal_panel, |column| {
+            .when(picture.is_some() && on_session, |column| {
                 column.child(self.picture_sheet(tab_room, tab_row))
             })
             .when(tab_row, |column| {
                 column.child(self.tab_bar(tab_room, picture.is_some(), cx))
             })
-            .when(!modal_panel, |column| column.child(
+            // Under a panel sheet the page stays in view, dimmed by the sheet's scrim (it was blank).
+            .child(
                 div()
                     .id("workspace-chat-area")
                     .track_focus(&self.chat_area)
@@ -1988,7 +1982,7 @@ impl Render for Shell {
                             .child(primary),
                     )
                     .when_some(card, |body, card| body.child(card)),
-            ))
+            )
             .when_some(
                 if on_session && !self.fullscreen && !modal_panel {
                     self.render_terminal_drawer(body_height, cx)
@@ -2041,6 +2035,13 @@ impl Render for Shell {
                 if !this.covered() && this.browser_escape_shortcut(event, window, cx) { return; }
                 if this.panel_layout_shortcut(event,window,cx) {return;}
                 if this.catalogue_menu_key(event, window, cx) { return; } // ux-w1
+                // The open-in-editor menu closes by Esc, as by its button and an outside click (standard §6).
+                if event.keystroke.key == "escape" && this.editor_launcher.menu_open {
+                    this.editor_launcher.menu_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if !this.covered() && event.keystroke.key == "left"
                     && event.keystroke.modifiers == Modifiers::alt()
                     && !this.shortcut_belongs_to_control(window, cx)
@@ -2147,20 +2148,7 @@ impl Render for Shell {
                     .bg(p.bg)
                     .when_some(picture.as_ref(), |root, picture| root.child(picture.window()))
                     .when(!self.fullscreen, |root| {
-                        let sidebar = if modal_panel {
-                            // The placeholder beside a panel sheet keeps the frame's frost over a picture.
-                            div()
-                                .w(px(self.catalog_sidebar_width()))
-                                .h_full()
-                                .relative()
-                                .when(picture.is_none(), |column| column.bg(p.sidebar))
-                                .when_some(picture.as_ref(), |column, picture| {
-                                    column.child(picture.frost(Pixels::ZERO))
-                                })
-                                .when(!self.sidebar_is_rail(), |column| {
-                                    column.child(self.render_sidebar_top(cx))
-                                }).into_any_element()
-                        } else if self.sidebar_is_rail() {
+                        let sidebar = if self.sidebar_is_rail() {
                             self.render_sidebar_rail(cx, picture.as_ref()).into_any_element()
                         } else {
                             self.sidebar(window, cx, picture.as_ref())
@@ -2205,7 +2193,7 @@ impl Render for Shell {
                         let title = if self.zh { "右侧面板" } else { "Workspace panel" };
                         root.child(
                             div().absolute().top(px(SESSION_HEADER_HEIGHT)).right_0().left_0().bottom_0()
-                                .child(mac::scrim().id("panel-backdrop").bg(p.bg.blend(black().opacity(0.12))).on_mouse_down(
+                                .child(mac::scrim().id("panel-backdrop").on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|s, _, w, cx| {
                                         s.toggle_right_panel(w, cx);

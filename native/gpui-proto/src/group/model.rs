@@ -248,7 +248,8 @@ pub fn prerequisite_text(check: &ProviderCheck, zh: bool) -> String {
         if !zh {
             return fix.text.clone();
         }
-        let name = &check.provider;
+        // A display name, never the CLI id (standard §5).
+        let name = crate::tiles::usage_provider_name(&check.provider);
         return match fix.kind.as_str() {
             "install" => format!("安装 {name} 命令行工具，确认它在 PATH 中，然后刷新检测。"),
             "sign_in" => format!("在“设置 → 提供者”中登录 {name}，然后刷新检测。"),
@@ -344,7 +345,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prerequisite_text(&p, false), "Sign in to Codex.");
-        assert!(prerequisite_text(&p, true).contains("登录 codex"));
+        assert!(prerequisite_text(&p, true).contains("登录 Codex"));
         assert!(!valid_handles(&["a".into(), "a".into()]));
         assert!(!valid_handles(&["all".into()]));
     }

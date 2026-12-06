@@ -164,7 +164,7 @@ fn landing_link(id: &'static str, p: Palette) -> gpui_kit::base::Button {
         .cursor_pointer()
         .hover(move |s| s.bg(p.fill_hover))
         .active(move |s| s.bg(p.fill_selected))
-        .focus_visible(move |s| s.border_2().border_color(p.primary))
+        .focus_visible(move |s| threadterm_mac::focus_ring(s, p.into()))
 }
 
 fn recent_row(

@@ -592,6 +592,8 @@ impl Dialog {
                     .aria_expanded(opened)
                     .w(px(200.))
                     .max_w_full()
+                    .min_w_0()
+                    .truncate()
                     .justify_between()
                     .track_focus(&trigger_focus)
                     .child(icon("chevrons-up-down", 12., p.muted))
@@ -1014,7 +1016,7 @@ impl Dialog {
                             .child("Il1 O0")
                             .child(StyledText::new("    // 中文注释"))
                             .child(div().text_color(t.danger).child("-   old_value"))
-                            .child(div().text_color(p.running).child("+   new_value")),
+                            .child(div().text_color(mac::label_ink(p.running, p.bg)).child("+   new_value")),
                     ),
                 );
             } else {

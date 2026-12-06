@@ -145,7 +145,7 @@ impl Dialog {
             .child(row().child(tr(zh,"工作目录","Working directory")).child(div().flex_1().min_w_0().child(threadterm_mac::inline_control(Input::new(&field)).accessibility_id("tool-cwd"))).child(button("tool-folder",tr(zh,"选择目录","Choose folder"),p).on_click(cx.listener(move|_,_,_,cx|{
                 let path=cx.prompt_for_paths(PathPromptOptions{files:false,directories:true,multiple:false,prompt:None});
                 cx.spawn(async move|this,cx|{if let Ok(Ok(Some(paths)))=path.await && let Some(path)=paths.first(){
-                    let _=window.update(cx,|_,w,cx|{let _=this.update(cx,|s,cx|s.fields["tool-cwd"].update(cx,|v,cx|v.set_value(path.display().to_string(),w,cx)));});
+                    let _=window.update(cx,|_,w,cx|{let _=this.update(cx,|s,cx|s.fields["tool-cwd"].update(cx,|v,cx|v.set_value(crate::shell::menus::display_path(&path.display().to_string()),w,cx)));});
                 }}).detach()
             }))))
             .child(row().child(tr(zh,"启动方式","Launch mode")).child(self.select("tool-mode",vec![("background".into(),tr(zh,"后台","Background").into()),("focused".into(),tr(zh,"前台并聚焦","Focused").into())],&mode,|s,v,_,_|s.draft["presentation"]=json!(v),cx)))
@@ -160,7 +160,7 @@ impl Dialog {
                 s.run("session.create",params,"tool-create",move|s,v,cx|{
                     let id=string(&v,"id").to_owned();
                     let path=v["worktreePath"].as_str().unwrap_or(&cwd).to_owned();
-                    match remember_run(&id,&cwd,&mode){Ok(runs)=>s.draft["toolRuns"]=runs,Err(e)=>{s.draft["toolRuns"][&id]=json!({"cwd":cwd,"presentation":mode});s.issue=Some(e.to_string())}}
+                    match remember_run(&id,&cwd,&mode){Ok(runs)=>s.draft["toolRuns"]=runs,Err(e)=>{s.draft["toolRuns"][&id]=json!({"cwd":cwd,"presentation":mode});s.issue=Some(raw_issue(e))}}
                     s.store.update(cx,|st,cx|st.reload(false,cx)); s.show_tool(id,path,mode,cx)
                 },cx)
             })));
@@ -221,8 +221,8 @@ impl Dialog {
             if self.draft["forceTool"] == id.as_str() {
                 let id = id.clone();
                 c=c.child(labels(tr(zh,"强制停止终端？","Force stop terminal?"),tr(zh,"这会立即停止该终端，未保存的命令行工作可能丢失。","This immediately stops this terminal. Unsaved command-line work may be lost."),p))
-                 .child(row().child(button("tool-force-cancel",tr(zh,"取消","Cancel"),p).on_click(cx.listener(|s,_,_,cx|{s.draft["forceTool"]=Value::Null;cx.notify()})))
-                 .child(button("tool-force-confirm",tr(zh,"强制","Force"),p).on_click(cx.listener(move|s,_,_,cx|s.stop_tool(id.clone(),true,cx)))));
+                 .child(confirm_row().child(button("tool-force-cancel",tr(zh,"取消","Cancel"),p).on_click(cx.listener(|s,_,_,cx|{s.draft["forceTool"]=Value::Null;cx.notify()})))
+                 .child(button_as("tool-force-confirm",tr(zh,"强制","Force"),p,mac::ButtonKind::Destructive).on_click(cx.listener(move|s,_,_,cx|s.stop_tool(id.clone(),true,cx)))));
             }
         }
         c

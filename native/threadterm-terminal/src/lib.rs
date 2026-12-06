@@ -879,9 +879,13 @@ impl Render for TerminalView {
                         .min_h(px(36.))
                         .pl(px(12.))
                         .pr(px(4.))
+                        .py(px(4.))
                         .flex()
+                        // Narrow (a split, the drawer beside its list): the action wraps under the words (standard §7).
+                        .flex_wrap()
                         .items_center()
-                        .gap(px(12.))
+                        .gap_x(px(12.))
+                        .gap_y(px(4.))
                         .when(show_status, |this| {
                             this.child(
                                 div()

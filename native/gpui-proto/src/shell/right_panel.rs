@@ -328,22 +328,14 @@ impl Shell {
         }
         if self.panel_scope(cx).is_none() {
             rows = rows.child(
-                gpui_kit::base::Button::new("chooser-assign-folder")
-                    .h(px(28.))
-                    .px(px(10.))
-                    .accessibility_label(if zh {
-                        "选择文件夹"
-                    } else {
-                        "Choose folder"
-                    })
-                    .text_size(px(12.))
-                    .text_color(p.primary)
-                    .cursor_pointer()
-                    .child(if zh {
-                        "选择文件夹…"
-                    } else {
-                        "Choose folder…"
-                    })
+                // A standard secondary button, not blue bare text (standard §2).
+                threadterm_mac::button(
+                    "chooser-assign-folder",
+                    if zh { "选择文件夹…" } else { "Choose folder…" },
+                    p.into(),
+                    threadterm_mac::ButtonKind::Default,
+                )
+                    .self_start()
                     .on_click(cx.listener(|s, _, w, cx| s.choose_panel_folder(w, cx))),
             );
         }

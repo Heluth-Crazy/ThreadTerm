@@ -4,7 +4,7 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::{ButtonKind, Tokens, Typography, author_id, focus_ring, named_button, radius, style_button};
+use crate::{BUTTON_HEIGHT, ButtonKind, Tokens, Typography, author_id, focus_ring, named_button, radius, style_button};
 
 /// The fold row's words: it says what a click does, so no chevron is needed (standard §3).
 pub fn technical_details_label(open: bool, zh: bool) -> &'static str {
@@ -42,7 +42,7 @@ pub fn technical_details(
         .flex_none()
         .flex()
         .items_center()
-        .h(px(24.))
+        .h(px(BUTTON_HEIGHT))
         .px(px(6.))
         .ml(px(-6.))
         .rounded(px(radius::ROW))
@@ -66,6 +66,30 @@ pub fn technical_details(
         .when(open, |fold| fold.child(well(id, text, zh, t, cx)))
 }
 
+/// [technical_details] that keeps its own open state, keyed by `id` in the rendering view: for a raw error
+/// beside a one-line summary where the caller has no state of its own to spare (standard §5).
+pub fn technical_details_keyed(
+    id: &str,
+    text: impl Into<SharedString>,
+    zh: bool,
+    t: Tokens,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let state = window.use_keyed_state(
+        ElementId::Name(format!("{id}-open").into()),
+        cx,
+        |_, _| false,
+    );
+    let open = *state.read(cx);
+    technical_details(id, text, open, zh, t, None, cx, move |_, _, cx| {
+        state.update(cx, |open, cx| {
+            *open = !*open;
+            cx.notify();
+        });
+    })
+}
+
 fn well(id: &str, text: SharedString, zh: bool, t: Tokens, cx: &App) -> Div {
     let typography = Typography::current(cx);
     let text_id = ElementId::Name(format!("{id}-text").into());
@@ -80,7 +104,7 @@ fn well(id: &str, text: SharedString, zh: bool, t: Tokens, cx: &App) -> Div {
         t,
         ButtonKind::Ghost,
     )
-    .h(px(22.))
+    .h(px(BUTTON_HEIGHT))
     .px(px(8.))
     .text_size(px(12.))
     .text_color(t.muted)

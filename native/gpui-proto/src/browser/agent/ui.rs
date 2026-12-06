@@ -50,7 +50,7 @@ impl Browser {
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .child(crate::icon(icon, 15., self.p.text))
+                .child(crate::icon(icon, 15., if access.is_some() { self.p.text } else { self.p.muted }))
                 .children(text),
         )
         .child(super::super::track_pointer_bounds(self.agent.anchor_bounds.clone()))

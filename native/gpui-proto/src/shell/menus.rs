@@ -2269,7 +2269,7 @@ impl Shell {
                             "starting" => t("Starting", "启动中"),
                             _ => t("Idle", "空闲"),
                         };
-                        let name = if session.title.trim().is_empty() { session.provider.clone() } else { session.title.clone() };
+                        let name = if session.title.trim().is_empty() { crate::tiles::usage_provider_name(&session.provider).to_owned() } else { session.title.clone() };
                         (session.provider.clone(), name, state)
                     })
                     .collect();
@@ -2466,7 +2466,6 @@ impl Shell {
                         .w(px(if quit { 440. } else { 560. }))
                         .max_w((viewport.width - px(24.)).max(px(0.)))
                         .max_h((viewport.height - inset - px(12.)).max(px(0.)))
-                        .overflow_y_scroll()
                         .gap(px(14.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
@@ -2487,26 +2486,23 @@ impl Shell {
                                 )
                                 .when(matches!(dialog, Dialog::Handoff(_)), |el| {
                                     el.child(
-                                        div()
-                                            .id("handoff-close")
+                                        mac::icon_button("handoff-close", t("Close", "关闭"), tokens, icon("x", 14., p.muted))
                                             .accessibility_id("handoff-close")
-                                            .role(Role::Button)
-                                            .aria_label(t("Close", "关闭"))
-                                            .size(px(24.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(5.))
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(p.fill_hover))
-                                            .child(icon("x", 14., p.muted))
                                             .on_click(cx.listener(|shell, _, w, cx| {
                                                 shell.close_handoff(w, cx)
                                             })),
                                     )
                                 }),
                         )
-                        .child(mac::dialog_body().child(body))
+                        // Standard §7: the body scrolls, the header and the buttons stay in view.
+                        .child(
+                            div()
+                                .id("dialog-body-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(mac::dialog_body().child(body)),
+                        )
                         .when(!matches!(dialog, Dialog::Handoff(_)), |el| {
                             el.child(mac::dialog_footer().child(footer))
                         }),

@@ -63,7 +63,7 @@ impl Dialog {
                             if prefs.unload_after_minutes != v {
                                 prefs.unload_after_minutes = v;
                                 if let Err(e) = prefs.save(root.as_deref()) {
-                                    s.issue = Some(e.to_string());
+                                    s.issue = Some(raw_issue(e));
                                 } else {
                                     s.browser_prefs = Some(prefs);
                                     let _ =
@@ -100,7 +100,7 @@ impl Dialog {
                         .gap(px(6.))
                         .child(
                             div().w(px(64.)).child(
-                                Input::new(&self.fields["unload-minutes"])
+                                mac::inline_control(Input::new(&self.fields["unload-minutes"]))
                                     .accessibility_id("unload-minutes")
                                     .aria_label(tr(zh, "闲置页面卸载分钟数", "Inactive page unload minutes")),
                             ),
@@ -142,7 +142,7 @@ impl Dialog {
                             let mut prefs = Preferences::load(root.as_deref());
                             prefs.link_target = v.into();
                             match prefs.save(root.as_deref()) {
-                                Err(e) => s.issue = Some(e.to_string()),
+                                Err(e) => s.issue = Some(raw_issue(e)),
                                 Ok(()) => s.browser_prefs = Some(prefs),
                             }
                             cx.notify()
@@ -159,7 +159,7 @@ impl Dialog {
                     .focus_visible(move |toggle| mac::focus_ring(toggle, p.into())).on_click(cx.listener(move|s,_,_,cx|{
                     let root=s.store.read(cx).browser_profile_root();
                     let mut prefs=Preferences::load(root.as_deref());prefs.dev_server_offers=!enabled;
-                    match prefs.save(root.as_deref()) {Ok(())=>{s.browser_prefs=Some(prefs);let _=s.shell.update(cx,|sh,cx|sh.set_terminal_offers(!enabled,cx));},Err(e)=>s.issue=Some(e.to_string())}
+                    match prefs.save(root.as_deref()) {Ok(())=>{s.browser_prefs=Some(prefs);let _=s.shell.update(cx,|sh,cx|sh.set_terminal_offers(!enabled,cx));},Err(e)=>s.issue=Some(raw_issue(e))}
                     cx.notify()
                 })));
             behavior = behavior.child(mac::inset_separator(p.into())).child(self.indexed_card("dev-server-offers", offers));
@@ -196,7 +196,7 @@ impl Dialog {
                     let _ = this.update(cx, |s, cx| {
                         s.busy.remove("clear-browser");
                         s.draft["confirmClearBrowser"] = json!(false);
-                        s.issue = result.err();
+                        s.issue = result.err().map(raw_issue);
                         cx.notify();
                     });
                 })
@@ -240,7 +240,7 @@ impl Dialog {
                             .on_click(cx.listener(|s, _, w, cx| {
                                 s.cancel_browser_clear(w, cx);
                             })))
-                        .child(button("confirm-clear-browser-data", tr(zh, "确认清除", "Clear now"), p)
+                        .child(button_as("confirm-clear-browser-data", tr(zh, "确认清除", "Clear now"), p, mac::ButtonKind::Destructive)
                             .on_click(cx.listener(move |s, _, w, cx| clear_profile(s, w, cx)))),
                 )));
             view = view.child(self.indexed_card("clear-browser-data", clear));

@@ -425,6 +425,8 @@ impl SheetPreview {
                                     .px(px(6.))
                                     .flex()
                                     .items_center()
+                                    // Column letters centred over their cells, as in a spreadsheet.
+                                    .justify_center()
                                     .text_size(px(11.))
                                     .text_color(theme.muted)
                                     .border_r_1()

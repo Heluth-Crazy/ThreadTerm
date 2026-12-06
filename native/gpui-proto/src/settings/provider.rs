@@ -59,6 +59,10 @@ impl Dialog {
                     .id(format!("proxy-{value}"))
                     .accessibility_id(format!("proxy-{value}"))
                     .role(Role::RadioButton)
+                    .aria_selected(value == mode)
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |d| mac::focus_ring(d, p.into()))
                     .cursor_pointer()
                     .p(px(10.))
                     .rounded(px(6.))
@@ -102,16 +106,16 @@ impl Dialog {
                                     .border_color(p.primary)
                             })
                             .child(t(key))
-                            .child(Input::new(&input).accessibility_id(field))
+                            .child(mac::inline_control(Input::new(&input)).accessibility_id(field))
                             .child(hint(t(h), p)),
                     ),
                 );
             }
         }
         let draft_mode = mode.to_owned();
-        let c = c.child(hint(t("applyNote"),p)).child(row().child(button("proxy-discard",t("discard"),p).on_click(cx.listener(|s,_,_,cx|{
+        let c = c.child(hint(t("applyNote"),p)).child(confirm_row().child(button("proxy-discard",t("discard"),p).on_click(cx.listener(|s,_,_,cx|{
             s.draft["proxyMode"]=Value::Null;s.fields.remove("grok-proxy-url");s.fields.remove("grok-no-proxy");s.issue=None;cx.notify()
-        }))).child(button("proxy-save",t("save"),p).on_click(cx.listener(move|s,_,_,cx|{
+        }))).child(button_as("proxy-save",t("save"),p,mac::ButtonKind::Primary).on_click(cx.listener(move|s,_,_,cx|{
             let field=|id:&str,key:&str|if s.fields.contains_key(id){s.value(id,cx)}else{string(&stored,key).into()};
             let addr=field("grok-proxy-url","proxyUrl");let bypass=field("grok-no-proxy","noProxy");
             if custom && (!valid_proxy(addr.trim()) || bypass.chars().any(char::is_control) || bypass.len()>4096){s.issue=Some(t("saveFailed").into());cx.notify();return}
@@ -219,7 +223,7 @@ impl Dialog {
                                     .border_color(p.primary)
                             })
                             .child(t(k))
-                            .child(Input::new(&input).accessibility_id(id)),
+                            .child(mac::inline_control(Input::new(&input)).accessibility_id(id)),
                     ),
                 )
             }
@@ -257,7 +261,7 @@ impl Dialog {
                                 }),
                                 p,
                             ))
-                            .child(Input::new(&secret).accessibility_id("auth-secret")),
+                            .child(mac::inline_control(Input::new(&secret)).accessibility_id("auth-secret")),
                     ),
                 )
                 .child(
@@ -287,8 +291,8 @@ impl Dialog {
                 )
             }
         }
-        let c = c.child(hint(t("applyNote"),p)).child(row().child(button("auth-discard",t("discard"),p).on_click(cx.listener(|s,_,_,cx|{s.draft["authMethod"]=Value::Null;for k in ["auth-project","auth-location","auth-secret"]{s.fields.remove(k);}cx.notify()})))
-            .child(button("auth-save",t("save"),p).when(!method.is_empty(),|d|d.on_click(cx.listener(move|s,_,_,cx|{
+        let c = c.child(hint(t("applyNote"),p)).child(confirm_row().child(button("auth-discard",t("discard"),p).on_click(cx.listener(|s,_,_,cx|{s.draft["authMethod"]=Value::Null;for k in ["auth-project","auth-location","auth-secret"]{s.fields.remove(k);}cx.notify()})))
+            .child(button_as("auth-save",t("save"),p,mac::ButtonKind::Primary).when(!method.is_empty(),|d|d.on_click(cx.listener(move|s,_,_,cx|{
                 let get=|k:&str|if s.fields.contains_key(&format!("auth-{k}")){s.value(&format!("auth-{k}"),cx).trim().to_owned()}else{string(&stored,k).into()};
                 let (project,location)=(get("project"),get("location"));
                 if method=="agent-platform" && (!regex::Regex::new("^[a-z0-9.:-]{1,100}$").unwrap().is_match(&project)||!regex::Regex::new("^[a-z0-9-]{0,40}$").unwrap().is_match(&location)){s.issue=Some(t("saveFailed").into());cx.notify();return}

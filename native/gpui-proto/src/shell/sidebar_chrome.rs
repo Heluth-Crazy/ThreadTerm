@@ -111,17 +111,18 @@ impl Shell {
                     .accessibility_id("brand-home")
                     .role(Role::Button)
                     .aria_label("ThreadTerm")
-                    .w(px(28.))
-                    .h(px(18.))
+                    // A toolbar icon button: 28 px square, mark centred (standard §1).
+                    .size(px(28.))
                     .flex()
                     .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .focusable()
                     .tab_stop(true)
                     .rounded(px(5.))
                     .hover(move |b| b.bg(p.fill_hover))
                     .active(move |b| b.bg(p.fill_selected))
-                    .focus_visible(move |b| b.border_2().border_color(p.primary))
+                    .focus_visible(move |b| threadterm_mac::focus_ring(b, p.into()))
                     .tooltip(move |window, cx| crate::tooltip("ThreadTerm", window, cx))
                     .on_click(cx.listener(|shell, _, window, cx| shell.go_home(window, cx)))
                     .child({
@@ -238,7 +239,7 @@ impl Shell {
                     .cursor_pointer()
                     .hover(move |row| row.bg(p.fill_hover))
                     .active(move |row| row.bg(p.fill_selected))
-                    .focus_visible(move |row| row.border_2().border_color(p.primary))
+                    .focus_visible(move |row| threadterm_mac::focus_ring(row, p.into()))
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         shell.machine_switcher_open = !shell.machine_switcher_open;
                         shell.machine_switcher_selection = 0;
@@ -281,14 +282,15 @@ impl Shell {
                             let target = hub.clone();
                             let selected = machine.id == active_machine_id;
                             let keyboard_active = index == self.machine_switcher_selection;
-                            threadterm_mac::menu_choice(
+                            // The check column, then the dot and name: no empty label in between.
+                            threadterm_mac::menu_choice_row(
                                 SharedString::from(format!("machine-choice-{id}")),
-                                "",
+                                name.clone(),
                                 p.into(),
                                 selected,
                                 keyboard_active,
+                                false,
                             )
-                                .aria_label(name.clone())
                                 .on_click(cx.listener(move |shell, _, _, cx| {
                                     shell.machine_switcher_open = false;
                                     if let Some(hub) = target.as_ref() {

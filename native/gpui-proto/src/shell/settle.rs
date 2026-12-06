@@ -477,7 +477,7 @@ impl Shell {
             .hover(move |s| s.bg(p.fill_hover))
             .focusable()
             .tab_stop(true)
-            .focus_visible(move |s| s.border_2().border_color(p.primary))
+            .focus_visible(move |s| threadterm_mac::focus_ring(s, p.into()))
             .on_click(
                 cx.listener(move |this, _, window, cx| {
                     this.open_session(target.clone(), window, cx)
@@ -988,7 +988,7 @@ impl Shell {
                         .active(move |s| s.bg(p.fill_selected))
                         .focusable()
                         .tab_stop(true)
-                        .focus_visible(move |s| s.border_2().border_color(p.primary))
+                        .focus_visible(move |s| threadterm_mac::focus_ring(s, p.into()))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_settled(cx)))
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                             if activation_key(event) {

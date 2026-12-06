@@ -2090,7 +2090,7 @@ impl TerminalsPage {
                 .bg(if inspected || keyboard_active {
                     p.fill_selected
                 } else {
-                    p.control
+                    mac::Tokens::from(p).group_fill()
                 })
                 .border_1()
                 .border_color(if inspected || keyboard_active {
@@ -2101,7 +2101,7 @@ impl TerminalsPage {
                 .cursor_pointer()
                 .hover(move |style| style.bg(p.fill_hover))
                 .active(move |style| style.bg(p.fill_selected))
-                .focus_visible(move |style| style.border_2().border_color(p.primary))
+                .focus_visible(move |style| threadterm_mac::focus_ring(style, p.into()))
                 .on_click(move |_, window, cx| {
                     let _ = click_page.update(cx, |page, cx| {
                         page.keyboard_row = Some(click_id.clone());
@@ -2355,7 +2355,7 @@ impl TerminalsPage {
                     .bg(if keyboard_active {
                         p.fill_selected
                     } else {
-                        p.control
+                        mac::Tokens::from(p).group_fill()
                     })
                     .border_1()
                     .border_color(if keyboard_active { p.primary } else { p.border })
@@ -2364,7 +2364,7 @@ impl TerminalsPage {
                     .gap(px(10.))
                     .hover(move |row| row.bg(p.fill_hover))
                     .active(move |row| row.bg(p.fill_selected))
-                    .focus_visible(move |row| row.border_2().border_color(p.primary))
+                    .focus_visible(move |row| threadterm_mac::focus_ring(row, p.into()))
                     .on_click(move |_, window, cx| {
                         let _ = click_page.update(cx, |page, cx| {
                             page.keyboard_row = Some(click_key.clone());
@@ -2706,7 +2706,7 @@ impl Render for TerminalsPage {
                             .bg(if selected {
                                 p.primary.opacity(0.12)
                             } else {
-                                p.control
+                                p.soft
                             })
                             .text_size(px(12.))
                             .font_weight(if selected {
@@ -2720,7 +2720,7 @@ impl Render for TerminalsPage {
                             .cursor_pointer()
                             .hover(move |chip| chip.bg(p.fill_hover).text_color(p.text))
                             .active(move |chip| chip.bg(p.fill_selected))
-                            .focus_visible(move |chip| chip.border_2().border_color(p.primary))
+                            .focus_visible(move |chip| threadterm_mac::focus_ring(chip, p.into()))
                             .on_click(move |_, _, cx| {
                                 let _ = page.update(cx, |page, cx| page.set_scope(scope, cx));
                             })
@@ -3242,9 +3242,9 @@ impl Render for TerminalsPage {
 
 fn menu_row(id: SharedString, label: &str, selected: bool, p: Palette) -> gpui_kit::base::Button {
     let accessibility_id = id.clone();
-    mac::menu_item(id, label, p.into(), selected, false)
+    // The current value is the left check only, never a fill (standard §4).
+    mac::menu_choice_row(id, label, p.into(), selected, false, false)
         .accessibility_id(accessibility_id)
-        .child(mac::check(selected))
         .child(label.to_owned())
 }
 fn action_button(
@@ -3254,32 +3254,12 @@ fn action_button(
     p: Palette,
 ) -> Stateful<Div> {
     let id = id.into();
-    div()
-        .id(id.clone())
-        .accessibility_id(id)
-        .role(Role::Button)
-        .tab_stop(true)
-        .h(px(28.))
-        .px(px(9.))
-        .rounded(px(7.))
-        .bg(if primary { p.primary } else { p.control })
-        .border_1()
-        .border_color(if primary { p.primary } else { p.border })
-        .text_color(if primary { p.on_accent } else { p.text })
-        .text_size(px(11.5))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(move |style| {
-            style.bg(if primary {
-                p.primary.opacity(0.85)
-            } else {
-                p.fill_hover
-            })
-        })
-        .active(move |style| style.bg(p.fill_selected))
-        .focus_visible(move |style| style.border_2().border_color(p.primary))
+    // Standard §2 roles: the accent fill for the one primary, the soft fill otherwise.
+    mac::style_button(
+        div().id(id.clone()).accessibility_id(id).role(Role::Button).tab_stop(true),
+        p.into(),
+        if primary { mac::ButtonKind::Primary } else { mac::ButtonKind::Default },
+    )
         .child(label.to_owned())
 }
 fn icon_action(
@@ -3305,7 +3285,7 @@ fn icon_action(
             button
                 .hover(move |style| style.bg(p.fill_hover))
                 .active(move |style| style.bg(p.fill_selected))
-                .focus_visible(move |style| style.border_2().border_color(p.primary))
+                .focus_visible(move |style| threadterm_mac::focus_ring(style, p.into()))
         })
         .child(icon(glyph, 12., p.muted))
 }
@@ -3339,7 +3319,7 @@ fn layout_button(
         })
         .when(!selected, |button| button.text_color(p.muted))
         .active(move |style| style.bg(p.fill_selected))
-        .focus_visible(move |style| style.border_2().border_color(p.primary))
+        .focus_visible(move |style| threadterm_mac::focus_ring(style, p.into()))
         .on_click(move |_, _, cx| on_pick(cx))
         .child(label)
 }
@@ -3506,6 +3486,7 @@ fn catalog_state(session: &Session) -> &'static str {
             "error" => "failed",
             "interrupted" => "stalled",
             "exited" => "ended",
+            "idle" => "idle",
             _ => "running",
         }
     }
@@ -3520,6 +3501,8 @@ fn catalog_status(session: &Session, zh: bool) -> String {
             "failed" => StatusWord::Error,
             "ended" => StatusWord::Ended,
             "stalled" => StatusWord::Interrupted,
+            // An idle terminal reads 空闲 here as in the sidebar, not 进行中.
+            "idle" => StatusWord::Idle,
             _ => StatusWord::Working,
         }
     };

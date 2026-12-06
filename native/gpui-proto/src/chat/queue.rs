@@ -123,7 +123,7 @@ impl ChatView {
                 match result {
                     Ok(state) => this.apply_queue(state, cx),
                     Err(e) => {
-                        this.notice = Some(e.message);
+                        this.notice = Some(super::raw_notice(e.message));
                         cx.notify();
                     }
                 }
@@ -201,7 +201,7 @@ impl ChatView {
                         RemoveFailure::Retry => self.queue_controls.remove_error = Some((id, e.message)),
                     }
                 } else {
-                    self.notice = Some(e.message);
+                    self.notice = Some(super::raw_notice(e.message));
                 }
             }
         }
@@ -216,7 +216,11 @@ impl ChatView {
         cx: &mut Context<Self>,
         click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
-        mac::button(SharedString::from(id.clone()), label.to_owned(), self.p.into(), mac::ButtonKind::Default)
+        // Standard §2: a row's one way forward (send now, save) is the soft secondary; edit, withdraw and the moves
+        // beside it are ghost, so five equal fills no longer line up in one row.
+        let lead = ["dispatch-", "send-now-", "save-"].iter().any(|prefix| id.starts_with(prefix));
+        let kind = if lead { mac::ButtonKind::Default } else { mac::ButtonKind::Ghost };
+        mac::button(SharedString::from(id.clone()), label.to_owned(), self.p.into(), kind)
             .track_focus(&self.control_focus(&id, cx))
             .accessibility_id(id)
             .disabled(!enabled)

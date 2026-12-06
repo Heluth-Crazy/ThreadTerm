@@ -30,6 +30,11 @@ fn backup_preferences(root: &Path, target: &Path) -> anyhow::Result<tempfile::Te
     Ok(staged)
 }
 
+/// A count from data.status; while it loads (or when the runtime leaves it out) a dash, never "null".
+fn count_text(value: &Value) -> String {
+    value.as_u64().map_or_else(|| "—".to_owned(), |count| count.to_string())
+}
+
 impl Dialog {
     fn export_settings(&mut self, cx: &mut Context<Self>) {
         let path =
@@ -41,7 +46,7 @@ impl Dialog {
                         "settings.export",
                         json!({}),
                         "export",
-                        move |s, v, _| {
+                        move |s, v, cx| {
                             let result = (|| -> anyhow::Result<()> {
                                 use std::io::Write;
                                 let mut file = tempfile::NamedTempFile::new_in(
@@ -51,10 +56,10 @@ impl Dialog {
                                 file.persist(&path)?;
                                 Ok(())
                             })();
-                            s.issue = Some(match result {
-                                Ok(()) => path.display().to_string(),
-                                Err(e) => e.to_string(),
-                            })
+                            match result {
+                                Ok(()) => s.saved_to(&path, cx),
+                                Err(e) => s.issue = Some(raw_issue(e)),
+                            }
                         },
                         cx,
                     )
@@ -132,7 +137,9 @@ impl Dialog {
                             }),
                         ))
                         .child(
-                            button(format!("release-{id}"), tr(zh, "停止", "Stop"), p).when(
+                            button(format!("release-{id}"), tr(zh, "停止", "Stop"), p)
+                                .when(!v["blocked"].is_null(), |d| d.opacity(0.45).cursor_default().tab_stop(false))
+                                .when(
                                 v["blocked"].is_null(),
                                 |d| {
                                     d.on_click(cx.listener(move |s, _, _, cx| {
@@ -151,7 +158,7 @@ impl Dialog {
         }
         let mut inventory = card(p).child(labels(
             tr(zh, "存储", "Storage"),
-            string(&status, "root").to_owned(),
+            crate::shell::menus::display_path(string(&status, "root")),
             p,
         ));
         let table_row = |name: String, size: String, count: String| {
@@ -179,13 +186,13 @@ impl Dialog {
                     "{:.1} MB",
                     status["database"]["sizeBytes"].as_f64().unwrap_or(0.) / 1048576.
                 ),
-                status["counts"]["sessions"].to_string(),
+                count_text(&status["counts"]["sessions"]),
             ),
             (
                 "已保存的草稿",
                 "Saved drafts",
                 tr(zh, "包含在数据库中", "Included in database").into(),
-                status["counts"]["drafts"].to_string(),
+                count_text(&status["counts"]["drafts"]),
             ),
             (
                 "主题和偏好",
@@ -317,7 +324,7 @@ impl Dialog {
                                 let staged = match backup_preferences(&root, &path) {
                                     Ok(staged) => staged,
                                     Err(error) => {
-                                        s.issue = Some(error.to_string());
+                                        s.issue = Some(raw_issue(error));
                                         cx.notify();
                                         return;
                                     }
@@ -326,7 +333,7 @@ impl Dialog {
                                     "data.backup",
                                     json!({"targetPath":path,"desktopDataRoot":staged.path(),"operationId":operation_id()}),
                                     "backup",
-                                    move |s, v, cx| { drop(staged); s.draft["newBackup"] = v["path"].clone(); s.issue = Some(string(&v, "path").to_owned()); s.load("data.status",cx); },
+                                    move |s, v, cx| { drop(staged); s.draft["newBackup"] = v["path"].clone(); s.saved_to(std::path::Path::new(string(&v, "path")), cx); s.load("data.status",cx); },
                                     cx,
                                 )
                             });
@@ -345,7 +352,7 @@ impl Dialog {
                 },cx)
             })))
             .child(tr(zh, "待校验的备份文件", "Backup file to verify"))
-            .child(Input::new(&backup).accessibility_id("backup-path"))
+            .child(mac::inline_control(Input::new(&backup)).accessibility_id("backup-path"))
             .child(
                 button("backup-verify", tr(zh, "校验备份", "Verify backup"), p).on_click(
                     cx.listener(|s, _, _, cx| {
@@ -353,7 +360,11 @@ impl Dialog {
                             "data.backup.verify",
                             json!({"path":s.value("backup-path",cx)}),
                             "verify",
-                            |s, v, _| s.issue = Some(format!("✓ {} bytes", v["sizeBytes"])),
+                            |s, v, cx| {
+                                let zh = s.store.read(cx).zh();
+                                let bytes = v["sizeBytes"].as_u64().unwrap_or_default();
+                                s.status = Some(if zh { format!("备份完整，共 {bytes} 字节。") } else { format!("The backup is complete: {bytes} bytes.") });
+                            },
                             cx,
                         )
                     }),

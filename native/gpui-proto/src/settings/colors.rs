@@ -510,7 +510,7 @@ impl Dialog {
                             .max_w_full()
                             .when(narrow, |input| input.w_full())
                             .child(
-                                Input::new(&name)
+                                mac::inline_control(Input::new(&name))
                                     .accessibility_id("color-name")
                                     .aria_label(tr(zh, "主题名称", "Theme name")),
                             ),
@@ -623,8 +623,11 @@ impl Dialog {
                     Ok(())
                 })();
                 let _ = this.update(cx, |s, cx| {
-                    s.issue =
-                        Some(result.map_or_else(|e| e.to_string(), |_| path.display().to_string()));
+                    // A saved file is good news: the muted status line, not the red issue (standard §5).
+                    match result {
+                        Ok(()) => s.saved_to(&path, cx),
+                        Err(e) => s.issue = Some(raw_issue(e)),
+                    }
                     cx.notify()
                 });
             }

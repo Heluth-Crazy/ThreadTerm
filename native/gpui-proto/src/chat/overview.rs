@@ -165,7 +165,7 @@ pub fn state_text(delegate: &Session, zh: bool, now: SystemTime) -> (String, Ton
     let since = |at: SystemTime| now.duration_since(at).unwrap_or_default().as_secs();
     let state = state(delegate);
     if state == "awaiting_user" {
-        return (copy("Needs a decision", "待你决定"), Tone::Need);
+        return (copy("Needs a decision", "待回答"), Tone::Need);
     }
     if let Some(quiet) = quiet_since(delegate) {
         let m = minutes(since(quiet), zh);
@@ -184,14 +184,14 @@ pub fn state_text(delegate: &Session, zh: bool, now: SystemTime) -> (String, Ton
                 let m = minutes(since(started), zh);
                 (
                     if zh {
-                        format!("执行中 · {m}")
+                        format!("进行中 · {m}")
                     } else {
                         format!("Running · {m}")
                     },
                     Tone::Run,
                 )
             }
-            None => (copy("Running", "执行中"), Tone::Run),
+            None => (copy("Running", "进行中"), Tone::Run),
         },
         "cancel_failed" => (copy("Stop failed", "停止失败"), Tone::Fail),
         "cancelling" => (copy("Stopping", "停止中"), Tone::Run),
@@ -587,9 +587,9 @@ impl ChatView {
             let counts = progress_counts(&groups);
             let count = if zh {
                 [
-                    (counts.decisions > 0).then(|| format!("{} 待你决定", counts.decisions)),
+                    (counts.decisions > 0).then(|| format!("{} 待回答", counts.decisions)),
                     (counts.delivered > 0).then(|| format!("{} 交付结果", counts.delivered)),
-                    (counts.failed > 0).then(|| format!("{} 失败", counts.failed)),
+                    (counts.failed > 0).then(|| format!("{} 出错", counts.failed)),
                     (counts.running > 0).then(|| format!("{} 进行中", counts.running)),
                 ]
                 .into_iter()
@@ -678,7 +678,7 @@ impl ChatView {
                         .cursor_pointer()
                         .hover(move |s| s.bg(p.fill_hover))
                         .active(move |s| s.bg(p.fill_selected))
-                        .focus_visible(move |s| s.border_2().border_color(p.primary))
+                        .focus_visible(move |s| threadterm_mac::focus_ring(s, p.into()))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.overview.finished_open = !this.overview.finished_open;
                             cx.notify();
@@ -962,7 +962,7 @@ impl ChatView {
                 let running = counts.running;
                 if counts.failed > 0 {
                     if zh {
-                        format!("任务进展 · {} 失败", counts.failed)
+                        format!("任务进展 · {} 出错", counts.failed)
                     } else {
                         format!("Task progress · {} failed", counts.failed)
                     }
@@ -1003,7 +1003,7 @@ impl ChatView {
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.fill_hover))
                 .active(move |s| s.bg(p.fill_selected))
-                .focus_visible(move |s| s.border_2().border_color(p.primary))
+                .focus_visible(move |s| threadterm_mac::focus_ring(s, p.into()))
                 .track_focus(&overview_trigger_focus)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1054,7 +1054,7 @@ impl ChatView {
                             .h(px(16.))
                             .px(px(4.))
                             .rounded(px(8.))
-                            .bg(rgb(0xf5a524))
+                            .bg(p.warning)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1418,7 +1418,7 @@ impl ChatView {
             .cursor_pointer()
             .hover(move |s| s.bg(p.fill_hover))
             .active(move |s| s.bg(p.fill_selected))
-            .focus_visible(move |s| s.border_2().border_color(p.primary))
+            .focus_visible(move |s| threadterm_mac::focus_ring(s, p.into()))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if matches!(event.keystroke.key.as_str(), "space" | "enter") {
                     if let Some(on_open) = this.on_open.clone() {
@@ -1448,7 +1448,7 @@ impl ChatView {
                     .flex_none()
                     .text_size(px(11.5))
                     .text_color(if failed.is_some() {
-                        rgb(0xff6961).into()
+                        p.danger
                     } else {
                         color
                     })
@@ -1463,7 +1463,12 @@ impl ChatView {
                 this.child(
                     div()
                         .id(SharedString::from(format!("delegate-stop-{id}")))
+                        .role(Role::Button)
                         .flex_none()
+                        // A compact control in a dense row: 22 px, label centred (standard §1).
+                        .h(px(22.))
+                        .flex()
+                        .items_center()
                         .px(px(6.))
                         .rounded(px(5.))
                         .track_focus(&stop_focus)
@@ -1475,7 +1480,7 @@ impl ChatView {
                         .text_color(p.text)
                         .when(!stopping, |this| this.cursor_pointer())
                         .active(move |s| s.bg(p.fill_selected))
-                        .focus_visible(move |s| s.border_2().border_color(p.primary))
+                        .focus_visible(move |s| threadterm_mac::focus_ring(s, p.into()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             if !this.overview.stopping.contains(&stop) {
@@ -1509,8 +1514,10 @@ fn message_time(created_at: &str) -> String {
 
 fn tone_color(tone: Tone, p: &Palette) -> Hsla {
     match tone {
-        Tone::Need | Tone::Quiet => rgb(0xf5a524).into(),
-        Tone::Fail => rgb(0xff6961).into(),
+        // The palette's own inks, so light themes keep their contrast; 待回答 is blue as everywhere (standard §5).
+        Tone::Need => crate::widgets_status::StatusWord::Answer.ink(*p),
+        Tone::Quiet => p.warning,
+        Tone::Fail => p.danger,
         Tone::Run => p.running,
         Tone::Done => p.muted,
     }
@@ -1619,7 +1626,7 @@ fn change_row(
                 div()
                     .text_size(px(11.5))
                     .text_color(if stat.removed > 0 {
-                        rgb(0xff6961).into()
+                        p.danger
                     } else {
                         p.faint
                     })
@@ -1692,7 +1699,7 @@ mod tests {
         assert!(text.starts_with("Running · "), "{text}");
         assert_eq!(
             state_text(&delegate("n", "awaiting_user", started, None), true, now),
-            ("待你决定".to_owned(), Tone::Need)
+            ("待回答".to_owned(), Tone::Need)
         );
     }
 

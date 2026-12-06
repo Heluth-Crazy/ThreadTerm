@@ -51,7 +51,9 @@ fn recovery_kind(connection: &str, error: &Value, stopped: bool) -> RecoveryKind
 impl ChatView {
     pub(super) fn apply_connection(&mut self, state: Value) {
         self.connection = state["phase"].as_str().unwrap_or_default().to_owned();
-        if state["error"]["message"].as_str().is_some_and(|m| self.notice.as_deref() == Some(m)) {
+        if state["error"]["message"].as_str().is_some_and(|m| {
+            self.notice.as_deref().map(|notice| notice.strip_prefix(super::RAW_NOTICE).unwrap_or(notice)) == Some(m)
+        }) {
             self.notice = None;
         }
         // A successful sign-in/reconnect clears the old auth diagnosis while
@@ -126,7 +128,7 @@ impl ChatView {
                 if zh { format!("登录 {provider}") } else { format!("Sign in to {provider}") },
             ),
             RecoveryKind::Continue => (
-                if zh { "会话已停止，可以继续".into() } else { "The session is stopped and can continue".into() },
+                if zh { "会话已中断，可以继续".into() } else { "The session is stopped and can continue".into() },
                 if zh { "继续".into() } else { "Continue".into() },
             ),
             RecoveryKind::Reconnect => (

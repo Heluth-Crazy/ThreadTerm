@@ -643,7 +643,7 @@ impl Shell {
                     let failure_ink = mac::label_ink(p.danger, t.group_fill());
                     let failure_count = match (failures, zh) {
                         (0, _) => None,
-                        (count, true) => Some(format!("{count} 个失败")),
+                        (count, true) => Some(format!("{count} 个出错")),
                         (count, false) => Some(format!("{count} failed")),
                     };
                     let mut tasks = div()

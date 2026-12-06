@@ -245,7 +245,7 @@ impl Dialog {
                     }
                     Err(error) => {
                         s.agent_check = None;
-                        s.issue = Some(error.to_string());
+                        s.issue = Some(raw_issue(error));
                         cx.notify();
                     }
                 }
@@ -368,7 +368,7 @@ impl Dialog {
                 self.draft["agentDefaults"] = defaults;
                 self.issue = None;
             }
-            Err(error) => self.issue = Some(error.to_string()),
+            Err(error) => self.issue = Some(raw_issue(error)),
         }
     }
     pub(super) fn load_install_runs(&mut self, cx: &App) {
@@ -396,7 +396,7 @@ impl Dialog {
             Ok(())
         })();
         if let Err(e) = result {
-            self.issue = Some(e.to_string());
+            self.issue = Some(raw_issue(e));
         }
     }
     pub(super) fn check_installs(&mut self, cx: &mut Context<Self>) {
@@ -768,6 +768,7 @@ impl Dialog {
             let opened = self.popup.as_ref() == Some(&menu_id);
             let menu_key = menu_id.clone();
             let bounds = threadterm_mac::MenuTrigger::default();
+            let trigger_focus = self.popup_trigger_focus(&menu_id, cx);
             let trigger = bounds.track(threadterm_mac::menu_trigger(
                 threadterm_mac::icon_button(
                     menu_id.clone(),
@@ -775,6 +776,7 @@ impl Dialog {
                     p.into(),
                     icon("ellipsis", 14., p.muted),
                 )
+                    .track_focus(&trigger_focus)
                     .accessibility_id(menu_id.clone())
                     .size(px(28.)),
                 opened,
@@ -785,11 +787,21 @@ impl Dialog {
                 cx.notify()
             })));
             if let Some(position) = self.popup_position.filter(|_| opened) {
+                let outside_id = menu_id.clone();
                 let mut actions = threadterm_mac::menu(p.into())
                     .id(format!("agent-{id}-actions-menu"))
                     .w(px(176.))
                     .role(Role::Menu)
-                    .aria_label(format!("{name} {}", tr(zh, "的更多操作", "actions")));
+                    .aria_label(format!("{name} {}", tr(zh, "的更多操作", "actions")))
+                    // Standard §6: an outside click closes it; a click on its own trigger is the trigger's toggle.
+                    .on_mouse_down_out(cx.listener(move |s, event: &MouseDownEvent, w, cx| {
+                        if s.popup.as_ref() == Some(&outside_id) && !position.contains(&event.position) {
+                            s.popup = None;
+                            s.popup_position = None;
+                            s.popup_trigger_focus(&outside_id, cx).focus(w, cx);
+                            cx.notify();
+                        }
+                    }));
                 for (kind, cn, en) in [
                     (
                         "signIn",
@@ -945,8 +957,8 @@ impl Dialog {
                 rows=rows.child(card(p).child(labels(title,string(&a[&kind],"display").to_owned(),p))
                     .when(warn, |c| c.child(hint(if zh { format!("{active_sessions} 个 {name} 会话正在运行，Windows 可能无法替换正在使用的文件。") } else { format!("{active_sessions} {name} session(s) are running; Windows may not be able to replace files in use.") },p)))
                     .child(hint(tr(zh,"会在后台终端里运行，随时可以查看输出。","Runs in a background terminal. You can open its output at any time."),p))
-                    .child(row().child(button("agent-confirm-cancel",tr(zh,"取消","Cancel"),p).on_click(cx.listener(|s,_,_,cx|{s.confirmation=None;cx.notify()})))
-                        .child(button("agent-confirm-run",tr(zh,"运行","Run"),p).on_click(cx.listener(move|s,_,_,cx|s.agent_command(a.clone(),&kind,cx))))));
+                    .child(confirm_row().child(button("agent-confirm-cancel",tr(zh,"取消","Cancel"),p).on_click(cx.listener(|s,_,_,cx|{s.confirmation=None;cx.notify()})))
+                        .child(button_as("agent-confirm-run",tr(zh,"运行","Run"),p,mac::ButtonKind::Primary).on_click(cx.listener(move|s,_,_,cx|s.agent_command(a.clone(),&kind,cx))))));
             }
         }
         column().child(self.indexed_card("agents-check", rows))
@@ -992,8 +1004,13 @@ impl Dialog {
                 p.into(),
                 crate::icon("ellipsis", 16., p.muted),
             )
+                // The ⋯ shows the action row below and hides it again (Esc also hides it).
                 .on_click(cx.listener(move |s, _, _, cx| {
-                    s.popup = Some(detail_menu_action.clone());
+                    s.popup = if s.popup.as_deref() == Some(detail_menu_action.as_str()) {
+                        None
+                    } else {
+                        Some(detail_menu_action.clone())
+                    };
                     cx.notify()
                 })),
         );

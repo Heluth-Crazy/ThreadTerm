@@ -139,8 +139,9 @@ impl Workbench {
             self.t("Commit actions", "提交操作"),
         )
         .primary()
+        // The split button's menu half: 22 px wide, as tall as 提交 beside it (standard §1/§3).
         .w(px(22.))
-        .h(px(22.))
+        .h(px(28.))
         .bg(self.theme.accent)
         .text_color(rgb(0xffffff))
         .disabled(self.busy)
@@ -243,7 +244,7 @@ impl Workbench {
                     )))
                     .child(
                         Input::new(message)
-                            .small()
+                            .h(px(28.))
                             .aria_label(self.t("Stash message", "暂存说明")),
                     )
                     .child(

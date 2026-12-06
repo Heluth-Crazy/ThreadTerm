@@ -154,7 +154,7 @@ fn source_state(source: &Value, zh: bool) -> &'static str {
         Some("partial") => localized(zh, "部分记录未读取", "Some records could not be read"),
         Some("not_installed") => localized(zh, "未找到", "Not found"),
         Some("cancelled") => localized(zh, "同步已取消", "Sync cancelled"),
-        Some("failed") => localized(zh, "读取失败", "Read failed"),
+        Some("failed") => localized(zh, "读取出错", "Read failed"),
         _ => localized(zh, "尚未同步", "Awaiting sync"),
     }
 }
@@ -497,6 +497,8 @@ pub struct UsagePage {
     scan_notice: Option<Value>,
     source_buttons: [FocusHandle; 2],
     source_opener: Option<FocusHandle>,
+    /// The row that opened the request detail: focus returns to it when the sheet closes (standard §6).
+    request_opener: Option<FocusHandle>,
     selected_source: Option<String>,
     generation: u64,
     custom_error: Option<String>,
@@ -630,6 +632,7 @@ impl UsagePage {
             scan_notice: None,
             source_buttons: std::array::from_fn(|_| cx.focus_handle()),
             source_opener: None,
+            request_opener: None,
             selected_source: None,
             generation: 0,
             custom_error: None,
@@ -1274,7 +1277,8 @@ impl UsagePage {
                         .child(number_cell(Self::fmt(value["cacheRead"].as_i64()), 84.))
                         .child(number_cell(request_money(value["costUsd"].as_f64()), 86.))
                         .child(number_cell(speed(&value["speed"]), 100.));
-                    Self::activate_row(row, cx, move |page, _, cx| {
+                    Self::activate_row(row, cx, move |page, window, cx| {
+                        page.request_opener = window.focused(cx);
                         page.request_detail = Some(detail.clone());
                         cx.notify()
                     })
@@ -2073,13 +2077,14 @@ impl UsagePage {
             .role(Role::Group)
             .aria_label(localized(zh, "用量工具", "Usage tools"))
             .flex_wrap()
+            .gap(px(2.))
             .child(
-                mac::inline_control(mac::segment(
+                mac::segment(
                     "usage-tool-all",
                     localized(zh, "全部", "All"),
                     p.into(),
                     self.provider.is_none(),
-                ))
+                )
                 .on_click(cx.listener(|page, _, _, cx| page.apply_picker(Picker::Agent, None, cx))),
             )
             .children(used.map(|provider| {
@@ -2089,8 +2094,10 @@ impl UsagePage {
                     format!("usage-tool-{provider}"),
                     name,
                     p.into(),
-                    tile(provider, 20., &p),
+                    tile(provider, 18., &p),
                 )
+                // Segment height inside the track, so the row stays 28 px.
+                .size(px(24.))
                 .when(self.provider.as_deref() == Some(provider), |button| {
                     button.bg(p.fill_selected)
                 })
@@ -2318,7 +2325,7 @@ impl UsagePage {
                         div()
                             .flex()
                             .gap(px(5.))
-                            .child(kind.replace('_', " "))
+                            .child(problem_label(kind, zh))
                             .child(Self::fmt(count.as_i64()))
                     })),
             )
@@ -2360,7 +2367,9 @@ impl UsagePage {
                 .role(Role::Link)
                 .max_w_full()
                 .px(px(4.))
-                .text_color(p.primary)
+                // A link (standard §3): muted, text colour and underline under the pointer.
+                .text_color(p.muted)
+                .hover(move |s| s.text_color(p.text).underline())
                 .child(div().min_w_0().truncate().child(title.clone()))
                 .tooltip(move |_, cx| mac::tip(title.clone(), p.into(), cx))
                 .on_click(cx.listener(move |page, _, window, cx| {
@@ -2415,6 +2424,7 @@ impl UsagePage {
         mac::dialog("usage-request-detail", label, p.into())
             .w(px(430.))
             .max_w_full()
+            .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 mac::dialog_header().child(label).child(
                     mac::icon_button(
@@ -2423,10 +2433,7 @@ impl UsagePage {
                         p.into(),
                         icon("x", 15., p.text),
                     )
-                    .on_click(cx.listener(|page, _, _, cx| {
-                        page.request_detail = None;
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|page, _, window, cx| page.close_request_detail(window, cx))),
                 ),
             )
             .child(
@@ -2500,15 +2507,8 @@ impl UsagePage {
         mac::button(id, label, p.into(), kind)
             .flex_row_reverse()
             .when(self.refreshing, |button| {
-                button.child(icon("loader-circle", 12., p.muted).with_animation(
-                    "usage-sync-spinner",
-                    Animation::new(std::time::Duration::from_millis(800)).repeat(),
-                    |icon, progress| {
-                        icon.with_transformation(Transformation::rotate(radians(
-                            std::f32::consts::TAU * progress,
-                        )))
-                    },
-                ))
+                // The shared spinner holds still under reduced motion.
+                button.child(crate::spinner("usage-sync-spinner", icon("loader-circle", 12., p.muted)))
             })
             .when(!self.refreshing, |button| {
                 let ink = if kind == mac::ButtonKind::Primary {
@@ -2549,6 +2549,12 @@ impl UsagePage {
             page.source_opener = Some(focus.clone());
             cx.notify();
         }))
+    }
+
+    fn close_request_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_detail = None;
+        self.request_opener.take().unwrap_or_else(|| self.focus.clone()).focus(window, cx);
+        cx.notify();
     }
 
     fn close_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2845,21 +2851,19 @@ impl UsagePage {
                             "无法读取用量，请重试同步。",
                             "Usage could not be loaded. Try syncing again.",
                         )))
-                        .child(
-                            mac::button(
-                                "usage-error-details",
-                                localized(zh, "详情", "Details"),
-                                p.into(),
-                                mac::ButtonKind::Ghost,
-                            )
-                            .on_click(cx.listener(|page, _, _, cx| {
+                        .child(mac::technical_details(
+                            "usage-error",
+                            self.issue.clone().unwrap_or_default(),
+                            self.show_issue,
+                            zh,
+                            p.into(),
+                            None,
+                            cx,
+                            cx.listener(|page, _, _, cx| {
                                 page.show_issue = !page.show_issue;
                                 cx.notify();
-                            })),
-                        )
-                        .when(self.show_issue, |card| {
-                            card.child(self.issue.clone().unwrap_or_default())
-                        }),
+                            }),
+                        )),
                 )
             })
     }
@@ -2955,13 +2959,14 @@ impl Render for UsagePage {
                             )
                         })
                     })
+                    // A 24 px segment in the 2 px track: 28 px, the height of the buttons beside it (standard §1).
                     .child(
-                        mac::inline_control(mac::segment(
+                        mac::segment(
                             format!("usage-scope-{id}"),
                             scope_label(scope),
                             p.into(),
                             active_scope == scope,
-                        ))
+                        )
                         .disabled(disabled)
                         .on_click(cx.listener(move |page, _, _, cx| {
                             page.scope = scope;
@@ -3079,6 +3084,8 @@ impl Render for UsagePage {
                 .px(px(24.))
                 .pb(px(12.))
                 .flex()
+                // Wraps at 1000 px or 150 % so the error stays in view (standard §7).
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.))
                 .child(
@@ -3198,7 +3205,7 @@ impl Render for UsagePage {
                     } else if page.source_opener.is_some() {
                         page.close_sources(window, cx);
                     } else {
-                        page.request_detail = None;
+                        page.close_request_detail(window, cx);
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -3242,11 +3249,14 @@ impl Render for UsagePage {
                 page.child(
                     mac::scrim()
                         .id("usage-scrim")
-                        .when(sources_open, |scrim| {
-                            scrim.on_click(cx.listener(|page, _, window, cx| {
+                        // An outside click closes either sheet (standard §6).
+                        .on_click(cx.listener(move |page, _, window, cx| {
+                            if sources_open {
                                 page.close_sources(window, cx)
-                            }))
-                        })
+                            } else {
+                                page.close_request_detail(window, cx)
+                            }
+                        }))
                         .flex()
                         .justify_center()
                         .items_start()
@@ -3350,5 +3360,31 @@ mod tests {
             Some((day, day.succ_opt().unwrap()))
         );
         assert_eq!(inclusive_days(day.succ_opt().unwrap(), day), None);
+    }
+}
+
+/// A scanner problem key in words (standard §5: no raw keys in the zh UI).
+fn problem_label(kind: &str, zh: bool) -> String {
+    let (cn, en) = match kind {
+        "depth_limit" => ("目录层级过深，已跳过", "Folder too deep, skipped"),
+        "invalid_json" => ("记录无法解析", "Record could not be parsed"),
+        "invalid_zstd" | "truncated_zstd_frame" | "unsupported_zstd_window" => ("压缩文件无法解压", "Compressed file could not be read"),
+        "reader_panicked" | "scanner_error" => ("读取程序出错", "The reader failed"),
+        "record_too_large" => ("记录过大，已跳过", "Record too large, skipped"),
+        "symlink_skipped" => ("已跳过链接文件", "Symbolic link skipped"),
+        "truncated_last_line" => ("最后一行未写完", "Last line incomplete"),
+        "unreadable" => ("文件无法读取", "File could not be read"),
+        "unreadable_or_unsupported_database" => ("数据库无法读取", "Database could not be read"),
+        other if other.starts_with("database_error_") => ("数据库读取出错", "Database read error"),
+        other if other.starts_with("io_error_") => ("文件读取出错", "File read error"),
+        other if other.starts_with("unsupported_") => ("版本不受支持", "Unsupported version"),
+        _ => ("其他问题", ""),
+    };
+    if zh {
+        cn.to_owned()
+    } else if en.is_empty() {
+        kind.replace('_', " ")
+    } else {
+        en.to_owned()
     }
 }

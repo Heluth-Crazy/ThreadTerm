@@ -114,6 +114,8 @@ impl SheetPreview {
                                 .small()
                                 .appearance(false)
                                 .bordered(false)
+                                .focus_bordered(false)
+                                .px_0()
                                 .accessibility_id("sheet-goto")
                                 .aria_label(tr(self.lang, "Go to cell", "转到单元格")),
                         ),
@@ -246,7 +248,7 @@ impl SheetPreview {
                 if self.lang == Language::Chinese {
                     "请输入有效单元格，例如 A1。"
                 } else {
-                    "Enter a cell such as A1。"
+                    "Enter a cell such as A1."
                 },
                 cx,
             );

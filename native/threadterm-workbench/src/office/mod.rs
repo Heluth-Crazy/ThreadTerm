@@ -172,7 +172,7 @@ fn failure_panel<T: 'static>(
     reload: fn(&mut T, &mut Context<T>),
     toggle_details: fn(&mut T, &mut Context<T>),
 ) -> AnyElement {
-    let tokens = theme.into();
+    let tokens: mac::Tokens = theme.into();
     div()
         .id("office-error")
         .size_full()
@@ -208,25 +208,22 @@ fn failure_panel<T: 'static>(
                                     cx.notify();
                                 },
                             )),
-                        )
-                        .child(
-                            mac::button(
-                                "office-error-details",
-                                tr(lang, "Details", "详情"),
-                                tokens,
-                                mac::ButtonKind::Ghost,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    toggle_details(this, cx);
-                                    cx.notify();
-                                },
-                            )),
                         ),
                 )
-                .when(details, |stack| {
-                    stack.child(div().text_color(theme.muted).child(error.to_owned()))
-                }),
+                // The raw reader error under 技术细节 + 复制 (standard §5).
+                .child(mac::technical_details(
+                    "office-error",
+                    error.to_owned(),
+                    details,
+                    lang == Language::Chinese,
+                    tokens,
+                    None,
+                    cx,
+                    cx.listener(move |this, _, _, cx| {
+                        toggle_details(this, cx);
+                        cx.notify();
+                    }),
+                )),
         )
         .into_any_element()
 }

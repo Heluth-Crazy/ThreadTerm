@@ -784,17 +784,12 @@ impl Browser {
     pub(super) fn annotation_button(&self, cx: &mut Context<Self>) -> Button {
         let label = tr(self.zh, "标注", "Annotate");
         let reason = self.design_disabled_reason();
-        mac::button(
-            "browser-annotate",
-            label,
-            self.p.into(),
-            if self.design.open {
-                mac::ButtonKind::Primary
-            } else {
-                mac::ButtonKind::Default
-            },
-        )
-        .when(!self.design.open, |button| button.bg(self.p.fill_hover))
+        let annotate_tokens: mac::Tokens = self.p.into();
+        // A chosen mode or tool: the neutral selected fill, one accent per row at most (standard §2/§4).
+        mac::button("browser-annotate", label, annotate_tokens, mac::ButtonKind::Default)
+        .when(self.design.open, |button| {
+            button.bg(annotate_tokens.selected).hover(move |s| s.bg(annotate_tokens.selected))
+        })
         .track_focus(&self.design.annotate)
         .flex_none()
         .relative()
@@ -848,16 +843,9 @@ impl Browser {
         let pick_enabled = self.feedback_enabled && self.page_fence.ready_key().is_some();
         let mode_button = |id, text, mode, cx: &mut Context<Self>| {
             let selected = self.design.want_pick && self.design.mode == mode;
-            mac::button(
-                id,
-                text,
-                tokens,
-                if selected {
-                    mac::ButtonKind::Primary
-                } else {
-                    mac::ButtonKind::Ghost
-                },
-            )
+            // A chosen mode or tool: the neutral selected fill, one accent per row at most (standard §2/§4).
+            mac::button(id, text, tokens, mac::ButtonKind::Ghost)
+            .when(selected, |b| b.bg(tokens.selected).text_color(tokens.text).hover(move |s| s.bg(tokens.selected)))
             .flex_none()
             .disabled(!pick_enabled)
             .aria_selected(selected)
@@ -1270,16 +1258,8 @@ impl Browser {
                     format!("Annotation #{} screenshot", note.number)
                 };
                 Some(
-                    mac::button(
-                        format!("design-choice-{}", note.number),
-                        label,
-                        tokens,
-                        if checked {
-                            mac::ButtonKind::Primary
-                        } else {
-                            mac::ButtonKind::Default
-                        },
-                    )
+                    mac::button(format!("design-choice-{}", note.number), label, tokens, mac::ButtonKind::Default)
+                    .when(checked, |b| b.bg(tokens.selected).hover(move |s| s.bg(tokens.selected)))
                     .aria_selected(checked)
                     .on_click(cx.listener(move |browser, _, _, cx| {
                         if let Some(Surface::Choose { selected, .. }) = &mut browser.design.surface

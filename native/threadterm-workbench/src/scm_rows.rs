@@ -216,9 +216,8 @@ impl Workbench {
         if group == Group::Changes {
             head = head.child(
                 self.text_button("review-changes", self.t("Review", "评审"))
-                    .w(px(53.))
                     .icon(glyph(Glyph::FileDiff))
-                    .h(px(22.))
+                    .h(px(28.))
                     .on_click(
                         cx.listener(|this, _, _, cx| this.select_view(View::AgentChanges, cx)),
                     ),
@@ -334,7 +333,8 @@ impl Workbench {
         let actions = line()
             .absolute()
             .right(px(17.))
-            .bg(self.theme.hover)
+            // Opaque, the row's hover colour over its panel, so a long file name never shows through the actions.
+            .bg(self.theme.panel.alpha(1.).blend(self.theme.hover))
             .gap(px(1.))
             .flex_none()
             .invisible()

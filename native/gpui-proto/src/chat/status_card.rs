@@ -21,6 +21,10 @@ fn rate_heading(rate: &Value, zh: bool) -> (String, Option<String>) {
     (text(name, if zh { "限制" } else { "Limit" }), None)
 }
 
+fn words(value: String, zh: bool) -> String {
+    super::options::value_label(&value, zh).map_or(value, str::to_owned)
+}
+
 fn pretty(value: Option<&Value>, fallback: &str) -> String {
     match value {
         Some(Value::String(value)) if !value.trim().is_empty() => value.clone(),
@@ -123,7 +127,7 @@ fn status_title(data: &Value, zh: bool) -> String {
         })
         .filter(|provider| !provider.trim().is_empty());
     match provider {
-        Some(provider) => format!("{provider} {}", if zh { "会话状态" } else { "session status" }),
+        Some(provider) => format!("{} {}", crate::tiles::usage_provider_name(provider), if zh { "会话状态" } else { "session status" }),
         None => if zh { "会话状态" } else { "Session status" }.to_owned(),
     }
 }
@@ -292,13 +296,14 @@ impl ChatView {
                 .collect::<Vec<_>>()
                 .join(" · ")
         } else if account.get("type").and_then(Value::as_str) == Some("apiKey") {
-            "API key".into()
+            if self.zh { "API 密钥".into() } else { "API key".into() }
         } else {
             pretty(account.get("type"), unavailable)
         };
         let permission = [
-            pretty(data.get("approvalPolicy"), unavailable),
-            pretty(data.get("sandbox"), unavailable),
+            // Known values in words (standard §5); an unknown one stays as the provider wrote it.
+            words(pretty(data.get("approvalPolicy"), unavailable), self.zh),
+            words(pretty(data.get("sandbox"), unavailable), self.zh),
             data.get("approvalsReviewer")
                 .map(|value| format!("{}: {}", if self.zh { "审核者" } else { "reviewer" }, pretty(Some(value), unavailable)))
                 .unwrap_or_default(),
@@ -348,17 +353,23 @@ impl ChatView {
                             .id("usage-limits-link")
                             .role(Role::Link)
                             .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
                             .text_size(px(11.))
-                            .text_color(p.primary)
+                            // A link that leaves the app (standard §3): muted, underline on hover, 12 px external-link.
+                            .text_color(p.muted)
+                            .hover(move |link| link.text_color(p.text).underline())
                             .on_click(move |_, _, cx| cx.open_url(&url))
-                            .child(if self.zh { "查看用量限制" } else { "View usage limits" }),
+                            .child(if self.zh { "查看用量限制" } else { "View usage limits" })
+                            .child(crate::icon("external-link", 12., p.muted)),
                     )
                 },
             )
             .child(
                 div().flex().flex_wrap().justify_between().gap(px(10.)).children(vec![
                     field(if self.zh { "模型" } else { "Model" }, text(data.get("model"), unavailable), false),
-                    field(if self.zh { "推理程度" } else { "Reasoning" }, text(data.get("reasoningEffort"), unavailable), false),
+                    field(if self.zh { "推理程度" } else { "Reasoning" }, words(text(data.get("reasoningEffort"), unavailable), self.zh), false),
                     field(if self.zh { "摘要" } else { "Summaries" }, text(data.get("summary"), unavailable), false),
                     field(
                         if self.zh { "账户" } else { "Account" },
@@ -562,7 +573,8 @@ mod tests {
     #[test]
     fn status_heading_uses_the_provider_when_the_payload_identifies_one() {
         assert_eq!(status_title(&json!({"provider":"Grok"}), false), "Grok session status");
-        assert_eq!(status_title(&json!({"model":"claude-sonnet"}), true), "claude 会话状态");
+        // Standard §5: the display name, never the CLI id.
+        assert_eq!(status_title(&json!({"model":"claude-sonnet"}), true), "Claude 会话状态");
         assert_eq!(status_title(&json!({}), false), "Session status");
     }
 

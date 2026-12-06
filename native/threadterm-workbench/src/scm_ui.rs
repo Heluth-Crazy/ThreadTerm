@@ -819,7 +819,7 @@ impl Workbench {
             .rounded(px(6.))
             .accessibility_label(label)
             .bg(self.theme.background)
-            .dropdown_caret(true)
+            // A picker outside Settings carries no chevron (standard §3).
             .dropdown_menu(move |mut menu, _, _| {
                 for (id, label) in &options {
                     let value = id.clone();
@@ -1020,9 +1020,9 @@ impl Workbench {
                 checkpoint.status == "ready"
                     && crate::review::checkpoint_end(review, &checkpoint.id).is_some()
             });
-            body = body.child(line().mt(px(6.)).ml(px(4.)).mr(px(-2.)).flex_none().h(px(22.)).child(div().flex_1().text_size(px(11.)).text_color(self.theme.muted)
+            body = body.child(line().mt(px(6.)).ml(px(4.)).mr(px(-2.)).flex_none().min_h(px(28.)).child(div().flex_1().text_size(px(11.)).text_color(self.theme.muted)
                 .child(if ready {self.t("Since latest checkpoint", "最新检查点以来")} else {self.t("No checkpoint yet", "暂无检查点")}))
-                .child(self.text_button("checkpoint", self.t("Checkpoint", "检查点")).w(px(74.)).h(px(22.)).small().bg(self.theme.background).rounded(px(5.)).border_1().border_color(self.theme.border)
+                .child(self.text_button("checkpoint", self.t("Checkpoint", "检查点")).h(px(28.)).bg(self.theme.background).rounded(px(5.)).border_1().border_color(self.theme.border)
                     .icon(glyph(Glyph::GitCommitHorizontal)).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.create_review_checkpoint(cx)))))
                 .child(div().mx(px(4.)).mt(px(-2.)).text_size(px(12.)).line_height(px(17.25)).text_color(self.theme.muted).child(self.t(
                     "Any edit in this worktree since then counts, whether from this agent, another session or you.",

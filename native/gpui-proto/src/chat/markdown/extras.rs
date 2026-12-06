@@ -508,22 +508,9 @@ fn error_source(
         .gap(px(4.))
         .min_w_0()
         .child(secondary_text(div().min_w_0(), &typography).text_color(p.danger).child(error))
+        // The parser's own message under 技术细节 with 复制 (standard §5).
         .when_some(detail, |el, detail| {
-            let tokens = p.into();
-            let label = if zh { "技术细节" } else { "Technical details" };
-            let state = window.use_keyed_state("extra-error-detail", cx, |_, _| false);
-            let open = *state.read(cx);
-            el.child(
-                super::summary_fold("render-error-detail".into(), label.into(), open, tokens, &typography).on_click(
-                    move |_, _, cx| {
-                        state.update(cx, |open, cx| {
-                            *open = !*open;
-                            cx.notify();
-                        })
-                    },
-                ),
-            )
-            .when(open, |el| el.child(source(&detail, p, None, false, &typography)))
+            el.child(mac::technical_details_keyed("render-error-detail", detail.to_string(), zh, p.into(), window, cx))
         })
         .when_some(key.filter(|_| failure.is_fatal()), |el, key| {
             el.child(

@@ -525,7 +525,7 @@ impl Dialog {
                         settings.preview_theme_pack(cx);
                     }
                     Err(error) => {
-                        settings.issue = Some(error.to_string());
+                        settings.issue = Some(raw_issue(error));
                         cx.notify();
                     }
                 });
@@ -736,7 +736,10 @@ impl Dialog {
                                             value["revision"].as_i64().unwrap_or(s.revision);
                                         s.notes.remove("theme-pack-json");
                                         s.draft["themePackPreview"] = Value::Null;
-                                        s.issue = Some(format!("{}", plan.final_names.join(", ")));
+                                        let zh = s.store.read(cx).zh();
+                                        let names = plan.final_names.join(", ");
+                                        s.issue = None;
+                                        s.status = Some(if zh { format!("已导入：{names}") } else { format!("Imported: {names}") });
                                     }
                                     Err(error) => {
                                         if let Some(fresh) = &fresh {
@@ -752,7 +755,7 @@ impl Dialog {
                                                 &referenced_by_settings(current),
                                             );
                                         }
-                                        s.issue = Some(error.to_string());
+                                        s.issue = Some(raw_issue(error));
                                         if let Some(settings) = fresh {
                                             let _ = s.store.update(cx, |store, cx| {
                                                 if settings.revision >= store.settings.revision {
@@ -836,13 +839,19 @@ impl Dialog {
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                s.issue = Some(match result {
-                    Ok((path, missing)) if missing.is_empty() => path.display().to_string(),
+                let zh = s.store.read(cx).zh();
+                match result {
+                    Ok((path, missing)) if missing.is_empty() => s.saved_to(&path, cx),
                     Ok((path, missing)) => {
-                        format!("{} · {} missing picture(s)", path.display(), missing.len())
+                        let path = crate::shell::menus::display_path(&path.display().to_string());
+                        s.status = Some(if zh {
+                            format!("已保存到 {path}，{} 张图片缺失，未包含在内。", missing.len())
+                        } else {
+                            format!("Saved to {path}; {} missing picture(s) left out.", missing.len())
+                        });
                     }
-                    Err(error) => pack_error_message(s.store.read(cx).zh(), error),
-                });
+                    Err(error) => s.issue = Some(pack_error_message(zh, error)),
+                }
                 cx.notify();
             });
         })
@@ -1038,7 +1047,7 @@ impl Dialog {
                                             });
                                         }
                                         Err(error) => {
-                                            settings.issue = Some(error.to_string());
+                                            settings.issue = Some(raw_issue(error));
                                             cx.notify();
                                         }
                                     });

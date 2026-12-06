@@ -1322,15 +1322,22 @@ impl Shell {
                     .accessibility_id(format!("secondary-pane-{id}"))
                     .role(Role::Button)
                     .aria_label(label.clone())
+                    .tab_stop(true)
+                    .flex_none()
                     .h(px(threadterm_mac::BUTTON_HEIGHT))
                     .px(px(8.))
                     .rounded(px(6.))
+                    // Text centred in its row, cut with an ellipsis (it was top-aligned and overflowed).
+                    .flex()
+                    .items_center()
+                    .min_w_0()
                     .cursor_pointer()
                     .hover(move |row| row.bg(p.fill_hover))
+                    .focus_visible(move |row| threadterm_mac::focus_ring(row, p.into()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_secondary(id.clone(), window, cx);
                     }))
-                    .child(label)
+                    .child(div().min_w_0().truncate().child(label))
                     .into_any_element()
             })
             .collect();
@@ -1415,8 +1422,11 @@ impl Shell {
             .when(self.panes.secondary.is_none(), |panel| {
                 panel.child(
                     div()
+                        .id("secondary-pane-picker")
                         .flex_1()
                         .min_h_0()
+                        // A long list scrolls inside the pane (standard §7).
+                        .overflow_y_scroll()
                         .p(px(12.))
                         .flex()
                         .flex_col()

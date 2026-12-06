@@ -385,8 +385,13 @@ impl Browser {
                     .child(label),
             )
             .child(
+                // Inside a field the input draws no frame of its own (one border, not two).
                 mac::field(tokens).child(
                     Input::new(&self.design.styles.filter)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .px_0()
                         .accessibility_id("design-css-filter")
                         .aria_label(tr(zh, "筛选 CSS 属性", "Filter CSS properties")),
                 ),
@@ -460,11 +465,12 @@ impl Browser {
                 .accessibility_id("css-value-choices")
                 .role(Role::Group)
                 .aria_label(property.to_owned())
+                // A segment track: 24 px choices inside 2 px padding make the 28 px row, nothing clipped (§1).
                 .h(px(mac::BUTTON_HEIGHT))
                 .flex_row()
                 .items_center()
-                .px(px(1.))
-                .gap(px(4.))
+                .px(px(2.))
+                .gap(px(2.))
                 .overflow_x_scroll()
                 .children(
                     choices
@@ -472,16 +478,9 @@ impl Browser {
                         .map(|choice| {
                             let choice = *choice;
                             let active = selected == Some(choice);
-                            mac::button(
-                                format!("css-value-{choice}"),
-                                choice,
-                                tokens,
-                                if active {
-                                    mac::ButtonKind::Primary
-                                } else {
-                                    mac::ButtonKind::Ghost
-                                },
-                            )
+                            mac::button(format!("css-value-{choice}"), choice, tokens, mac::ButtonKind::Ghost)
+                            .h(px(24.))
+                            .when(active, |b| b.bg(tokens.selected).text_color(tokens.text).hover(move |s| s.bg(tokens.selected)))
                             .role(Role::RadioButton)
                             .aria_toggled(if active {
                                 Toggled::True
@@ -505,6 +504,10 @@ impl Browser {
             .child(
                 mac::field(tokens).flex_1().min_w_0().child(
                     Input::new(&self.design.styles.value)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .px_0()
                         .accessibility_id("design-css-value")
                         .aria_label(property.to_owned()),
                 ),

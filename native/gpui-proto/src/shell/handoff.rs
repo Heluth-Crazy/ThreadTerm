@@ -484,7 +484,6 @@ impl HandoffDialog {
             .then(|| self.handles.get(&action))
             .flatten()
             .cloned();
-        let small = matches!(action, Control::Send(_) | Control::Retry);
         mac::button(
             SharedString::from(id.clone()),
             label,
@@ -500,8 +499,9 @@ impl HandoffDialog {
         .focusable(handle.is_some())
         .accessibility_id(SharedString::from(id))
         .aria_label(label.to_string())
-        .h(px(if small { 24. } else { mac::BUTTON_HEIGHT }))
-        .px(px(if small { 8. } else { 10. }))
+        // Every labelled button in the sheet is 28 px (standard §1), 发送 and 重试 included.
+        .h(px(mac::BUTTON_HEIGHT))
+        .px(px(10.))
         .text_size(px(12.))
         .when_some(handle.clone(), |el, h| el.track_focus(&h).tab_stop(true))
         .on_click(cx.listener(move |v, _, w, cx| {

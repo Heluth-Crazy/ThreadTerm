@@ -180,6 +180,18 @@ struct HistoryList {
     items: Vec<CatalogHistoryItem>,
 }
 
+/// A transcript speaker in words (standard §5): the native reader reports `user` / `assistant`.
+fn history_role(role: &str, zh: bool) -> String {
+    match (role, zh) {
+        ("user", true) => "你".into(),
+        ("assistant", true) => "智能体".into(),
+        ("system", true) => "系统".into(),
+        ("tool", true) => "工具".into(),
+        ("user", false) => "You".into(),
+        ("assistant", false) => "Agent".into(),
+        (other, _) => other.to_owned(),
+    }
+}
 fn history_stamp(updated_at: &str) -> String {
     updated_at
         .chars()
@@ -198,7 +210,7 @@ fn history_preview(item: &ChatItem) -> String {
 }
 
 impl Render for CatalogHistory {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let zh = self.store.read(cx).zh();
         let selected = self.selected.clone();
@@ -276,7 +288,7 @@ impl Render for CatalogHistory {
                         .rounded(px(10.))
                         .border_1()
                         .border_color(p.border)
-                        .bg(p.control)
+                        .bg(threadterm_mac::Tokens::from(p).group_fill())
                         .p(px(12.))
                         .flex()
                         .flex_col()
@@ -291,14 +303,18 @@ impl Render for CatalogHistory {
                                 } else {
                                     "Back to history list"
                                 })
+                                .tab_stop(true)
                                 .text_size(px(11.5))
-                                .text_color(p.primary)
+                                // A link (standard §3): muted, text colour and underline under the pointer, no arrow.
+                                .text_color(p.muted)
+                                .hover(move |link| link.text_color(p.text).underline())
+                                .focus_visible(move |link| threadterm_mac::focus_ring(link, p.into()))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| this.back_to_list(cx)))
                                 .child(if zh {
-                                    "← 全部记录"
+                                    "返回全部记录"
                                 } else {
-                                    "← All records"
+                                    "Back to all records"
                                 }),
                         )
                         .child(
@@ -310,7 +326,7 @@ impl Render for CatalogHistory {
                         )
                         .child(div().text_size(px(11.5)).text_color(p.muted).child(format!(
                             "{} · {}",
-                            selected.provider,
+                            crate::tiles::usage_provider_name(&selected.provider),
                             history_stamp(&selected.updated_at)
                         )))
                         .child(
@@ -318,7 +334,7 @@ impl Render for CatalogHistory {
                                 .text_size(px(11.))
                                 .text_color(p.muted)
                                 .truncate()
-                                .child(selected.cwd.clone().unwrap_or_else(|| {
+                                .child(selected.cwd.as_deref().map(crate::shell::menus::display_path).unwrap_or_else(|| {
                                     if zh {
                                         "未记录工作目录".into()
                                     } else {
@@ -348,13 +364,22 @@ impl Render for CatalogHistory {
                                 },
                             ))
                         })
+                        // A one-line summary; the reader's own error under 技术细节 + 复制 (standard §5).
                         .when_some(error.clone(), |this, error| {
                             this.child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(rgb(0xff453a))
-                                    .child(error),
+                                    .text_color(p.danger)
+                                    .child(if zh { "无法读取这条记录。" } else { "This record could not be read." }),
                             )
+                            .child(threadterm_mac::technical_details_keyed(
+                                "catalog-history-read-technical",
+                                error,
+                                zh,
+                                p.into(),
+                                window,
+                                cx,
+                            ))
                         })
                         .when_some(transcript, |this, transcript| {
                             this.children(transcript.into_iter().map(|message| {
@@ -371,7 +396,7 @@ impl Render for CatalogHistory {
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.muted)
-                                            .child(message.role.clone()),
+                                            .child(history_role(&message.role, zh)),
                                     )
                                     .child(
                                         div()
@@ -452,7 +477,7 @@ impl Render for CatalogHistory {
             .when(selected.is_none() && !items.is_empty(), |this| {
                 this.children(items.into_iter().map(|item| {
                     let key = format!("catalog-history-{}-{}", item.provider, item.native_id);
-                    let aria = format!("{} · {}", item.title, item.provider);
+                    let aria = format!("{} · {}", item.title, crate::tiles::usage_provider_name(&item.provider));
                     let read = item.clone();
                     div()
                         .id(SharedString::from(key.clone()))
@@ -462,7 +487,7 @@ impl Render for CatalogHistory {
                         .rounded(px(8.))
                         .border_1()
                         .border_color(p.border)
-                        .bg(p.control)
+                        .bg(threadterm_mac::Tokens::from(p).group_fill())
                         .p(px(10.))
                         .flex()
                         .items_center()
@@ -491,7 +516,7 @@ impl Render for CatalogHistory {
                                 .child(div().text_size(px(11.)).text_color(p.muted).child(
                                     format!(
                                         "{} · {}",
-                                        item.provider,
+                                        crate::tiles::usage_provider_name(&item.provider),
                                         history_stamp(&item.updated_at)
                                     ),
                                 ))
@@ -500,7 +525,7 @@ impl Render for CatalogHistory {
                                         .truncate()
                                         .text_size(px(10.5))
                                         .text_color(p.faint)
-                                        .child(item.cwd.unwrap_or_else(|| {
+                                        .child(item.cwd.as_deref().map(crate::shell::menus::display_path).unwrap_or_else(|| {
                                             if zh {
                                                 "未记录工作目录".into()
                                             } else {

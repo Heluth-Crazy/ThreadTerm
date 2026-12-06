@@ -339,7 +339,7 @@ impl ChatView {
         if details.redacted {
             let receipt = match details.output.as_deref() {
                 Some("completed" | "allowed") => tr(zh, "已完成", "Completed"),
-                Some("running" | "inProgress") => tr(zh, "正在处理", "In progress"),
+                Some("running" | "inProgress") => tr(zh, "进行中", "In progress"),
                 Some("failed") => tr(zh, "出错", "Failed"),
                 Some("cancelled") => tr(zh, "已取消", "Cancelled"),
                 Some("outcome_unknown") => tr(zh, "结果未知", "Outcome unknown"),

@@ -31,7 +31,7 @@ impl Dialog {
                     },
                 )),
             );
-        let header = card(p).child(row().child(labels(tr(zh,"插件","Plugins"),tr(zh,"从此目录安装用户插件。启用插件前会显示它可能运行的命令。","Install user plugins in this directory. ThreadTerm shows commands a plugin may run before you enable it."),p)).child(actions)).child(hint(string(&data,"directory").to_owned(),p));
+        let header = card(p).child(row().child(labels(tr(zh,"插件","Plugins"),tr(zh,"从此目录安装用户插件。启用插件前会显示它可能运行的命令。","Install user plugins in this directory. ThreadTerm shows commands a plugin may run before you enable it."),p)).child(actions)).child(hint(crate::shell::menus::display_path(string(&data,"directory")),p));
         let mut body = column().child(self.indexed_card("plugin-list", header));
         for plugin in items(&data["plugins"]) {
             let id = string(plugin, "id").to_owned();
@@ -79,9 +79,9 @@ impl Dialog {
                 .as_ref()
                 .is_some_and(|(k, a)| k == "plugin" && a["id"] == id.as_str())
             {
-                c=c.child(labels(tr(zh,"启用用户插件？","Enable user plugin?"),tr(zh,"只启用你信任的插件。该插件可能运行以上命令。","Only enable plugins you trust. This plugin may run the commands above."),p)).child(row()
+                c=c.child(labels(tr(zh,"启用用户插件？","Enable user plugin?"),tr(zh,"只启用你信任的插件。该插件可能运行以上命令。","Only enable plugins you trust. This plugin may run the commands above."),p)).child(confirm_row()
                     .child(button("plugin-cancel",tr(zh,"取消","Cancel"),p).on_click(cx.listener(|s,_,_,cx|{s.confirmation=None;cx.notify()})))
-                    .child(button("plugin-confirm",tr(zh,"启用","Enable"),p).on_click(cx.listener(move|s,_,_,cx|{s.confirmation=None;s.call("plugin.setEnabled",json!({"pluginId":id,"enabled":true,"operationId":operation_id()}),"plugin.list",cx)}))));
+                    .child(button_as("plugin-confirm",tr(zh,"启用","Enable"),p,mac::ButtonKind::Primary).on_click(cx.listener(move|s,_,_,cx|{s.confirmation=None;s.call("plugin.setEnabled",json!({"pluginId":id,"enabled":true,"operationId":operation_id()}),"plugin.list",cx)}))));
             }
             body = body.child(c)
         }

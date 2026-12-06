@@ -289,10 +289,12 @@ impl Shell {
                 .flex_col()
         };
         let button = |id: &'static str, glyph: &'static str, label: &'static str, on: bool| {
+            // An active toggle keeps the soft button with the neutral selected fill: no row of accent buttons (§2).
             mac::style_button(gpui_kit::base::Button::new(id).accessibility_id(id).accessibility_label(label),
-                tokens, if on { mac::ButtonKind::Primary } else { mac::ButtonKind::Default })
+                tokens, mac::ButtonKind::Default)
+                .when(on, |b| b.bg(tokens.selected))
                 .self_start()
-                .when(!glyph.is_empty(), |b| b.child(icon(glyph, 13., if on { p.on_accent } else { p.text })))
+                .when(!glyph.is_empty(), |b| b.child(icon(glyph, 13., p.text)))
                 .child(label)
         };
         let status = StatusWord::display_for_session(&session, self.store.read(cx));
@@ -342,7 +344,7 @@ impl Shell {
         let plans = block()
             .child(
                 div()
-                    .h(px(22.))
+                    .min_h(px(28.))
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -361,7 +363,6 @@ impl Shell {
                             t("Add file…", "添加文件…"),
                             false,
                         )
-                        .h(px(22.))
                         .text_size(px(11.5))
                         .on_click({
                             let id = session.id.clone();
@@ -402,7 +403,7 @@ impl Shell {
                         row.role(Role::Button).focusable().tab_stop(true).cursor_pointer()
                             .hover(move |r| r.bg(p.fill_hover))
                             .active(move |r| r.bg(p.fill_selected))
-                            .focus_visible(move |r| r.border_2().border_color(p.primary))
+                            .focus_visible(move |r| threadterm_mac::focus_ring(r, p.into()))
                             .on_click({
                                 let open = doc.path.clone();
                                 cx.listener(move |s, _, w, cx| {
@@ -1005,13 +1006,13 @@ impl Shell {
                 .child(field(t("Working directory", "工作目录")))
                 .child(Input::new(&form.cwd))
                 .child(field(t("Executable", "可执行文件")))
-                .child(Input::new(&form.executable))
+                .child(threadterm_mac::inline_control(Input::new(&form.executable)))
                 .child(field(t("Arguments", "参数")))
                 .child(Textarea::new(&form.args))
                 .child(field(t("Title", "标题")))
-                .child(Input::new(&form.title))
+                .child(threadterm_mac::inline_control(Input::new(&form.title)))
                 .when(form.confirm_stop, |this| {
-                    this.child(div().text_size(px(12.)).text_color(rgb(0xff9f0a)).child(t(
+                    this.child(div().text_size(px(12.)).text_color(p.warning).child(t(
                         "End this active session and create a new session from its saved configuration? Press again to confirm.",
                         "结束此活动会话，并按其已保存的启动参数创建新会话？再按一次确认。",
                     )))
@@ -1035,7 +1036,7 @@ impl Shell {
                         threadterm_mac::dialog("config", t("Launch parameters", "启动参数"), p.into())
                         .w(px(520.)).max_w_full()
                         .max_h((window.viewport_size().height - px(threadterm_mac::SHEET_TOP + 12.)).max(px(1.)))
-                        .overflow_y_scroll().p(px(18.)).gap(px(12.))
+                        .p(px(18.)).gap(px(12.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
@@ -1061,12 +1062,13 @@ impl Shell {
                                     },
                                 ),
                         )
-                        .child(body)
+                        // Standard §7: the body scrolls, the title and the buttons stay in view.
+                        .child(div().id("config-body-scroll").flex_1().min_h_0().overflow_y_scroll().child(body))
                         .when_some(form.issue.clone(), |this, issue| {
                             this.child(
                                 div()
                                     .text_size(px(12.))
-                                    .text_color(rgb(0xff453a))
+                                    .text_color(p.danger)
                                     .child(SharedString::from(issue)),
                             )
                         })

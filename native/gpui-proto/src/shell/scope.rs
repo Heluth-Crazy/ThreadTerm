@@ -454,7 +454,7 @@ impl Shell {
                 .accessibility_id(id)
                 .role(Role::Button)
                 .focusable().tab_stop(true) // ux-w1
-                .active(move |b| b.bg(p.fill_selected)).focus_visible(move |b| b.border_2().border_color(p.primary))
+                .active(move |b| b.bg(p.fill_selected)).focus_visible(move |b| threadterm_mac::focus_ring(b, p.into()))
                 .flex()
                 .items_center()
                 .min_h(px(28.))

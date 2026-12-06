@@ -296,8 +296,8 @@ impl Dialog {
             let confirm = self.draft["confirmIdentityReset"] == true;
             if confirm {
                 c = c.child(hint(tr(zh,"将生成新的证书和密钥。所有已配对设备会立即失效，需要重新配对。","A new certificate and key will be generated. Every paired device is revoked and must pair again."),p))
-                    .child(row().child(button("cancel-phone-reset",tr(zh,"取消","Cancel"),p).on_click(cx.listener(|s,_,_,cx| {s.draft["confirmIdentityReset"] = json!(false);cx.notify()})))
-                    .child(button("confirm-phone-reset",tr(zh,"重置","Reset"),p).on_click(cx.listener(|s,_,_,cx| {
+                    .child(confirm_row().child(button("cancel-phone-reset",tr(zh,"取消","Cancel"),p).on_click(cx.listener(|s,_,_,cx| {s.draft["confirmIdentityReset"] = json!(false);cx.notify()})))
+                    .child(button_as("confirm-phone-reset",tr(zh,"重置","Reset"),p,mac::ButtonKind::Destructive).on_click(cx.listener(|s,_,_,cx| {
                         s.run("device.identity.reset",json!({"operationId":operation_id()}),"reset-identity",|s,v,cx|{
                             s.resources.insert("device.status",v); s.resources.remove("phone-offer"); s.draft["confirmIdentityReset"]=json!(false); s.load("device.list",cx);
                         },cx)
@@ -359,8 +359,11 @@ impl Dialog {
                 ("device.revoke", "撤销", "Revoke"),
             ] {
                 let dev = id.to_owned();
-                r = r.child(button(format!("{method}-{dev}"), tr(zh, cn, en), p).when(
-                    method == "device.rename" || device["revokedAt"].is_null(),
+                let enabled = method == "device.rename" || device["revokedAt"].is_null();
+                r = r.child(button(format!("{method}-{dev}"), tr(zh, cn, en), p)
+                    .when(!enabled, |v| v.opacity(0.45).cursor_default().tab_stop(false))
+                    .when(
+                    enabled,
                     |v| {
                         v.on_click(cx.listener(move |s, _, _, cx| {
                             if method == "device.rename" {
@@ -387,7 +390,7 @@ impl Dialog {
                 let cancel = key.clone();
                 c=c.child(hint(tr(zh, "设备名称", "Device name"), p)).child(row().child(threadterm_mac::inline_control(Input::new(&input)).accessibility_id("phone-rename-value"))
                 .child(button("phone-rename-cancel",tr(zh,"取消","Cancel"),p).on_click(cx.listener(move|s,_,_,cx|{s.fields.remove(&cancel);s.draft["renamePhone"]=Value::Null;cx.notify()})))
-                .child(button("phone-rename-save",tr(zh,"保存","Save"),p).on_click(cx.listener(move|s,_,_,cx|{
+                .child(button_as("phone-rename-save",tr(zh,"保存","Save"),p,mac::ButtonKind::Primary).on_click(cx.listener(move|s,_,_,cx|{
                     let name=s.value(&key,cx);if !name.trim().is_empty() && name.trim().encode_utf16().count()<=80{s.run("device.rename",json!({"deviceId":id,"name":name.trim(),"operationId":operation_id()}),"phone-device",|s,_,cx|{s.fields.retain(|k,_|!k.starts_with("phone-name-"));s.draft["renamePhone"]=Value::Null;s.load("device.list",cx)},cx)}
                 }))));
             }

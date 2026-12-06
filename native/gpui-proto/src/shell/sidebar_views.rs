@@ -226,7 +226,7 @@ impl Shell {
                         })
                         .hover(move |s| s.bg(p.fill_hover))
                         .active(move |s| s.bg(p.fill_selected))
-                        .focus_visible(move |s| s.border_2().border_color(p.primary))
+                        .focus_visible(move |s| threadterm_mac::focus_ring(s, p.into()))
                         .on_key_down(cx.listener(move |shell, event: &KeyDownEvent, window, cx| {
                             let key = event.keystroke.key.to_ascii_lowercase();
                             match key.as_str() {

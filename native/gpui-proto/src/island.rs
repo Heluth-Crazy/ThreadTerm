@@ -791,9 +791,12 @@ impl Island {
         let zh = self.zh;
         let running = self.items.iter().filter(|item| item.state == Live::Running).count();
         let finished = self.items.iter().filter(|item| matches!(item.state, Live::Done | Live::Failed)).count();
-        // #83: with only finished results the header names them rather than "进行中 0".
+        let waiting = self.items.iter().filter(|item| item.state == Live::Approval).count();
+        // #83: the header counts what the list holds, never "进行中 0": what needs you first, then the work.
         let running_ink: Hsla = rgb(0x30d158).into();
-        let (title, count, tint) = if running == 0 && finished > 0 {
+        let (title, count, tint) = if waiting > 0 {
+            (StatusWord::Answer.label(zh), waiting, StatusWord::Answer.ink(Palette::dark()))
+        } else if running == 0 && finished > 0 {
             (StatusWord::Ended.label(zh), finished, hsla(0., 0., 1., 0.55))
         } else {
             (StatusWord::Working.label(zh), running, running_ink)
@@ -822,14 +825,18 @@ impl Island {
                         this.away_since = None;
                         this.place(window, cx);
                     }))
-                    .h(px(30.))
+                    .h(px(28.))
+                    .mx(px(-8.))
+                    .px(px(8.))
+                    .rounded(px(10.))
+                    .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(hsla(0., 0., 1., 0.95)).child(title))
                     .child(div().px(px(7.)).rounded_full().bg(tint.opacity(0.18)).text_size(px(11.)).text_color(tint).child(SharedString::from(count.to_string())))
                     .child(div().flex_1())
-                    .child(div().text_size(px(12.)).text_color(hsla(0., 0., 1., 0.55)).child(if zh { "点一项查看" } else { "Click to open" })),
+                    .child(div().text_size(px(12.)).text_color(hsla(0., 0., 1., 0.55)).child(if zh { "收起" } else { "Collapse" })),
             )
             .children(self.items.iter().take(5).map(|item| {
                 let id = item.session_id.clone();
@@ -865,6 +872,8 @@ impl Island {
                     )
                     .child(
                         div()
+                            .flex_none()
+                            .whitespace_nowrap()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(status.ink(Palette::dark()))

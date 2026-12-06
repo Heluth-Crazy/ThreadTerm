@@ -47,7 +47,7 @@ struct EditorPreferences {
 pub(super) struct EditorLauncher {
     preferred: Option<EditorId>,
     installed: Vec<InstalledEditor>,
-    menu_open: bool,
+    pub(super) menu_open: bool,
 }
 
 impl EditorLauncher {
@@ -269,6 +269,7 @@ impl Shell {
         );
         let primary_editor = selected.clone();
         let primary_path = path.clone();
+        let editor_menu_trigger = threadterm_mac::MenuTrigger::default();
         let mut row = div()
             .id("overview-editor")
             .relative()
@@ -310,7 +311,7 @@ impl Shell {
         if let Some(reason) = unavailable {
             row = row.tooltip(move |window, cx| crate::tooltip(reason, window, cx));
         } else if selected.is_some() {
-            row = row.child(
+            row = row.child(editor_menu_trigger.track(
                 div()
                     .id("overview-editor-menu")
                     .role(Role::Button)
@@ -334,11 +335,21 @@ impl Shell {
                         cx.notify();
                     }))
                     .child(crate::icon("ellipsis", 14., p.muted)),
-            );
+            ));
         }
         if self.editor_launcher.menu_open && unavailable.is_none() {
+            let outside_trigger = editor_menu_trigger.clone();
             let mut menu = threadterm_mac::menu(p.into())
                 .id("overview-editor-menu-popup").role(Role::Menu)
+                // Standard §6: an outside click closes it; a click on ⋯ is the trigger's own toggle.
+                .on_mouse_down_out(cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
+                    if shell.editor_launcher.menu_open
+                        && !outside_trigger.bounds().is_some_and(|bounds| bounds.contains(&event.position))
+                    {
+                        shell.editor_launcher.menu_open = false;
+                        cx.notify();
+                    }
+                }))
                 .absolute()
                 .right(px(0.))
                 .top(px(34.))

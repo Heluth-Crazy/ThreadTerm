@@ -463,7 +463,6 @@ pub(crate) fn trigger<H: Host>(
         .role(Role::Button)
         .accessibility_label(description)
         .aria_expanded(open)
-        .bg(p.fill_hover)
         .flex()
         .items_center()
         .min_w_0()
@@ -477,10 +476,9 @@ pub(crate) fn trigger<H: Host>(
         .when(!open, |s| {
             s.tooltip(move |w, cx| crate::tooltip(tooltip.clone(), w, cx))
         })
+        // The Default button's own soft fill, hover and press (standard §2): no override that hides the hover.
         .when(enabled, |s| {
             s.cursor_pointer()
-                .hover(move |s| s.bg(p.fill_hover))
-                .active(move |s| s.bg(p.fill_selected))
                 .on_click(cx.listener(|this, _, w, cx| toggle(this, w, cx)))
         })
         .when(!compact && !provider.is_empty(), |s| {
@@ -866,6 +864,7 @@ fn render_options<H: Host>(
                 ),
         );
     }
+    let mut list_has_rows = false;
     let mut list = div()
         .id("model-menu-list")
         .accessibility_id("model-menu-list")
@@ -915,14 +914,16 @@ fn render_options<H: Host>(
         if embedded {
             menu = menu.children(children);
         } else if scrolls {
+            list_has_rows = true;
             list = list.children(children);
         } else {
+            // The hairline separates this section from a list above it; with no list (a shell) there is nothing to
+            // separate, so no orphan line at the top.
             bottom = bottom.child(
                 div()
-                    .border_t_1()
-                    .border_color(p.border)
-                    .mt(px(2.))
-                    .pt(px(2.))
+                    .when(list_has_rows, |section| {
+                        section.border_t_1().border_color(p.border).mt(px(2.)).pt(px(2.))
+                    })
                     .children(children),
             );
         }
@@ -944,22 +945,27 @@ fn render_options<H: Host>(
                 .child(status),
         );
     } else if let Some(error) = &host.menu().failure {
-        let message = format!(
-            "{}{}",
-            tr(zh, "未能应用更改：", "Could not apply change: "),
-            error
-        );
+        // A one-line summary; the runtime's words under 技术细节 + 复制 (standard §5).
+        let message = tr(zh, "未能应用更改。", "Could not apply the change.");
         menu = menu.child(
             div()
                 .id("model-menu-error")
                 .accessibility_id("model-menu-error")
                 .role(Role::Alert)
-                .aria_label(message.clone())
+                .aria_label(message)
                 .px(px(8.))
                 .text_size(px(12.))
                 .text_color(p.danger)
                 .child(message),
-        );
+        )
+        .child(div().px(px(8.)).child(threadterm_mac::technical_details_keyed(
+            "model-menu-error-technical",
+            error.to_string(),
+            zh,
+            p.into(),
+            window,
+            cx,
+        )));
     }
     menu.into_any_element()
 }

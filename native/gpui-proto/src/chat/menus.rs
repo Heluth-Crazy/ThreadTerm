@@ -350,7 +350,7 @@ impl ChatView {
                         }
                         this.notice = Some(if this.zh { "反馈已发送。" } else { "Feedback sent." }.into())
                     }
-                    Err(error) => this.notice = Some(error.message),
+                    Err(error) => this.notice = Some(super::raw_notice(error.message)),
                 }
                 cx.notify();
             });
@@ -463,13 +463,20 @@ impl ChatView {
                     .role(Role::Dialog)
                     .occlude()
                     .max_h(px(500.).min((window.viewport_size().height - px(mac::SHEET_TOP + 12.)).max(px(1.))))
-                    .overflow_y_scroll()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.choosing = None;
                         cx.notify();
                     }))
                     .w(px(360.).min((window.viewport_size().width - px(24.)).max(px(1.))))
+                    .flex()
+                    .flex_col()
+                    .child(div()
+                    .id("code-review-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .p(px(12.))
+                    .pb(px(4.))
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -504,8 +511,14 @@ impl ChatView {
                             },
                         ))
                     })
+                    // One line in words; the runtime's message under 技术细节 + 复制 (standard §5).
                     .when_some(picker.issue.clone(), |this, issue| {
-                        this.child(div().text_size(px(12.)).text_color(p.danger).child(SharedString::from(issue)))
+                        this.child(div().text_size(px(12.)).text_color(p.danger).child(if zh {
+                            "无法准备代码审查。"
+                        } else {
+                            "Code review could not be prepared."
+                        }))
+                        .child(mac::technical_details_keyed("code-review-issue-technical", issue, zh, p.into(), window, cx))
                     })
                     .when(!picker.loading && !picker.providers.is_empty(), |this| {
                         this.child(div().text_size(px(11.5)).text_color(p.muted).child(if zh {
@@ -516,11 +529,12 @@ impl ChatView {
                         .children(picker.providers.iter().map(|(id, name)| {
                             let id = id.clone();
                             let selected = provider.as_deref() == Some(id.as_str());
-                            mac::menu_item(
+                            mac::menu_choice_row(
                                 SharedString::from(format!("review-provider-{id}")),
                                 name.clone(),
                                 p.into(),
                                 selected,
+                                false,
                                 false,
                             )
                                 .accessibility_id(SharedString::from(format!("review-provider-{id}")))
@@ -530,7 +544,6 @@ impl ChatView {
                                     this.review_picker.provider = Some(id.clone());
                                     cx.notify();
                                 }))
-                                .child(mac::check(selected))
                                 .child(SharedString::from(name.clone()))
                         }))
                         .when(!picker.scopes.is_empty(), |this| {
@@ -551,11 +564,12 @@ impl ChatView {
                                 _ => "Branch vs base",
                             };
                             let selected = scope.as_deref() == Some(item.as_str());
-                            mac::menu_item(
+                            mac::menu_choice_row(
                                 SharedString::from(format!("review-scope-{item}")),
                                 caption,
                                 p.into(),
                                 selected,
+                                false,
                                 false,
                             )
                                 .accessibility_id(SharedString::from(format!("review-scope-{item}")))
@@ -565,7 +579,6 @@ impl ChatView {
                                     this.review_picker.scope = Some(item.clone());
                                     cx.notify();
                                 }))
-                                .child(mac::check(selected))
                                 .child(SharedString::from(caption))
                         }))
                         .child(div().text_size(px(11.5)).text_color(p.muted).child(if zh {
@@ -573,7 +586,7 @@ impl ChatView {
                         } else {
                             "Depth"
                         }))
-                        .child(mac::segment_track(p.into()).children(["quick", "standard", "thorough"].into_iter().map(|item| {
+                        .child(mac::segment_track(p.into()).w_full().children(["quick", "standard", "thorough"].into_iter().map(|item| {
                             let selected = depth == item;
                             mac::segment(
                                 SharedString::from(format!("review-depth-{item}")),
@@ -581,11 +594,14 @@ impl ChatView {
                                     ("quick", true) => "快速",
                                     ("standard", true) => "标准",
                                     ("thorough", true) => "深入",
-                                    _ => item,
+                                    ("quick", false) => "Quick",
+                                    ("standard", false) => "Standard",
+                                    _ => "Thorough",
                                 },
                                 p.into(),
                                 selected,
                             )
+                                .flex_1()
                                 .accessibility_id(SharedString::from(format!("review-depth-{item}")))
                                 .role(Role::RadioButton)
                                 .aria_toggled(if selected { Toggled::True } else { Toggled::False })
@@ -594,48 +610,53 @@ impl ChatView {
                                     cx.notify();
                                 }))
                         })))
-                        .child(
-                            div()
-                                .mt(px(4.))
-                                .flex()
-                                .justify_end()
-                                .gap(px(8.))
-                                .child(
-                                    mac::button(
-                                        "review-cancel",
-                                        if zh { "取消" } else { "Cancel" },
-                                        p.into(),
-                                        mac::ButtonKind::Default,
-                                    )
-                                        .accessibility_id("review-cancel")
-                                        .accessibility_label(if zh { "取消代码审查" } else { "Cancel code review" })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.choosing = None;
-                                            this.review_picker = ReviewPicker::default();
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    mac::button(
-                                        "review-start",
-                                        if zh { "开始审查" } else { "Start review" },
-                                        p.into(),
-                                        mac::ButtonKind::Primary,
-                                    )
-                                        .accessibility_id("review-start")
-                                        .accessibility_label(if zh { "开始代码审查" } else { "Start code review" })
-                                        .disabled(!start_enabled)
-                                        .when(!start_enabled, |button| {
-                                            button.tooltip(move |window, cx| {
-                                                crate::tooltip(start_reason, window, cx)
-                                            })
-                                        })
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.confirm_code_review(window, cx)
-                                        })),
-                                ),
-                        )
                     })
+                    )
+                    // Standard §7: the body scrolls, the buttons stay in view.
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(12.))
+                            .pt(px(8.))
+                            .pb(px(12.))
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                mac::button(
+                                    "review-cancel",
+                                    if zh { "取消" } else { "Cancel" },
+                                    p.into(),
+                                    mac::ButtonKind::Default,
+                                )
+                                    .accessibility_id("review-cancel")
+                                    .accessibility_label(if zh { "取消代码审查" } else { "Cancel code review" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.choosing = None;
+                                        this.review_picker = ReviewPicker::default();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                mac::button(
+                                    "review-start",
+                                    if zh { "开始审查" } else { "Start review" },
+                                    p.into(),
+                                    mac::ButtonKind::Primary,
+                                )
+                                    .accessibility_id("review-start")
+                                    .accessibility_label(if zh { "开始代码审查" } else { "Start code review" })
+                                    .disabled(!start_enabled)
+                                    .when(!start_enabled, |button| {
+                                        button.tooltip(move |window, cx| {
+                                            crate::tooltip(start_reason, window, cx)
+                                        })
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_code_review(window, cx)
+                                    })),
+                            ),
+                    )
                     .into_any_element(),
             );
         }
@@ -1027,7 +1048,8 @@ impl ChatView {
                     let selected = *value == current;
                     let id = format!("choice-{}-{value}", option.id);
                     let label = SharedString::from(super::options::choice_text(option, value, name, zh));
-                    mac::menu_item(SharedString::from(id.clone()), label.clone(), p.into(), false, false)
+                    // The check column on the left, as every menu (standard §4).
+                    mac::menu_choice_row(SharedString::from(id.clone()), label.clone(), p.into(), selected, false, false)
                         .role(Role::RadioButton).aria_toggled(if selected { Toggled::True } else { Toggled::False })
                         .accessibility_id(id.clone()).track_focus(&self.control_focus(&id, cx))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1039,7 +1061,6 @@ impl ChatView {
                                 .text_size(px(12.5))
                                 .child(label),
                         )
-                        .child(mac::check(selected))
                 }));
             }
             menu.into_any_element()

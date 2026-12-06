@@ -492,7 +492,7 @@ impl Shell {
             .focusable()
             .tab_stop(true)
             .active(move |s| s.bg(p.fill_selected))
-            .focus_visible(move |s| s.border_2().border_color(p.primary))
+            .focus_visible(move |s| threadterm_mac::focus_ring(s, p.into()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |shell, _, window, cx| {
                 cx.stop_propagation();
@@ -550,7 +550,7 @@ impl Shell {
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.raised))
                 .active(move |b| b.bg(p.fill_selected))
-                .focus_visible(move |b| b.border_2().border_color(p.primary))
+                .focus_visible(move |b| threadterm_mac::focus_ring(b, p.into()))
         };
         div()
             .absolute()
@@ -1073,7 +1073,7 @@ impl Shell {
                 .when(current == page, |b| b.bg(p.fill_selected))
                 .hover(move |s| s.bg(p.fill_hover))
                 .active(move |s| s.bg(p.fill_selected))
-                .focus_visible(move |s| s.border_2().border_color(p.primary))
+                .focus_visible(move |s| threadterm_mac::focus_ring(s, p.into()))
                 .on_click(
                     cx.listener(move |shell, _, window, cx| shell.show_page(page, window, cx)),
                 )
@@ -1214,7 +1214,8 @@ impl Shell {
                     .track_scroll(&self.catalogue_state.tree_scroll)
                     .flex()
                     .flex_col()
-                    .pb(px(23.))
+                    // Room under the last row for the 当前会话 pill (24 px + 4 px inset) and a gap, so it never sits on a row.
+                    .pb(px(36.))
                     .children(elements))
                     .child(measure_locator)
                     .children(locator_button),

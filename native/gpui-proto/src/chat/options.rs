@@ -26,14 +26,22 @@ const VALUE_LABELS: &[(&str, &str, &str)] = &[
     ("medium", "Medium", "中"),
     ("high", "High", "高"),
     ("xhigh", "Extra high", "超高"),
-    ("max", "Max", "Max"),
-    ("ultra", "Ultra", "Ultra"),
+    ("max", "Max", "最高"),
+    ("ultra", "Ultra", "极高"),
+    ("detailed", "Detailed", "详细"),
+    ("concise", "Concise", "简洁"),
     ("user", "User", "用户"),
     ("autoreview", "Auto review", "自动审查"),
     ("guardiansubagent", "Guardian subagent", "守护子代理"),
     ("all", "All", "全部"),
     ("oneatatime", "One at a time", "逐个处理"),
 ];
+
+/// A known provider value in words (`approvalPolicy`, `sandbox`, effort …), for read-only surfaces such as /status.
+pub(crate) fn value_label(value: &str, zh: bool) -> Option<&'static str> {
+    let key = normalize(value);
+    VALUE_LABELS.iter().find(|(known, _, _)| *known == key).map(|(_, en, cn)| if zh { *cn } else { *en })
+}
 
 fn normalize(value: &str) -> String {
     value.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()

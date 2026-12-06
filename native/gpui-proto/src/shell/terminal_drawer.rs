@@ -940,13 +940,8 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .child(
-                    gpui_kit::base::Button::new("move-terminal-to-drawer")
-                        .accessibility_label(label)
-                        .h(px(28.))
-                        .px(px(8.))
-                        .rounded(px(6.))
-                        .bg(p.soft)
-                        .child(label)
+                    // Standard push buttons: focusable, 28 px, the soft fill (§1/§2).
+                    mac::button("move-terminal-to-drawer", label, t, mac::ButtonKind::Default)
                         .on_click(cx.listener(|s, _, w, cx| s.toggle_right_panel(w, cx))),
                 )
                 .into_any_element()
@@ -984,48 +979,24 @@ impl Shell {
                 .child(label.to_owned())
                 .when(failed, |column| {
                     column.child(
-                        div()
-                            .id("retry-drawer-terminal")
-                            .accessibility_id("retry-drawer-terminal")
-                            .role(Role::Button)
-                            .h(px(28.))
-                            .px(px(10.))
-                            .rounded(px(7.))
-                            .border_1()
-                            .border_color(p.border)
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .text_color(p.text)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(move |row| row.bg(p.fill_hover))
+                        mac::button("retry-drawer-terminal", if zh { "重试" } else { "Retry" }, t, mac::ButtonKind::Default)
                             .on_click(cx.listener(|shell, _, window, cx| {
                                 shell.retry_drawer_terminal(window, cx)
-                            }))
-                            .child(if zh { "重试" } else { "Retry" }),
+                            })),
                     )
                 })
                 .when(show_new, |column| {
                     column.child(
-                        div()
-                            .id("create-drawer-terminal")
-                            .accessibility_id("create-drawer-terminal")
-                            .role(Role::Button)
-                            .aria_label(if zh { "新建终端" } else { "New terminal" })
-                            .h(px(28.))
-                            .px(px(10.))
-                            .rounded(px(7.))
-                            .border_1()
-                            .border_color(p.border)
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .text_color(p.text)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(6.))
-                            .hover(move |row| row.bg(p.fill_hover))
+                        mac::style_button(
+                            div()
+                                .id("create-drawer-terminal")
+                                .accessibility_id("create-drawer-terminal")
+                                .role(Role::Button)
+                                .aria_label(if zh { "新建终端" } else { "New terminal" })
+                                .tab_stop(true),
+                            t,
+                            mac::ButtonKind::Default,
+                        )
                             .on_click(cx.listener(|shell, _, window, cx| {
                                 shell.create_drawer_terminal(window, cx)
                             }))

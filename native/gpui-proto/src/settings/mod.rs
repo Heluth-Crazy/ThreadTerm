@@ -287,9 +287,9 @@ const FIELDS: &[SettingFieldDef] = &[
         tab: "background",
         target: "attention",
         agent: None,
-        cn: "需要处理的通知",
+        cn: "待回答和出错的通知",
         en: "Needs-attention notifications",
-        description_cn: "批准、等待或失败时通知",
+        description_cn: "待回答或出错时通知",
         description_en: "Notify for approvals, waiting or failures",
         aliases: "待处理 批准 approval waiting failure attention",
     },
@@ -379,7 +379,7 @@ const FIELDS: &[SettingFieldDef] = &[
         agent: None,
         cn: "任务栏状态",
         en: "Taskbar status",
-        description_cn: "在任务栏图标显示运行和待处理状态",
+        description_cn: "在任务栏图标显示进行中和待回答状态",
         description_en: "Show running and needs-attention state on the taskbar icon",
         aliases: "任务栏 taskbar badge",
     },
@@ -899,6 +899,11 @@ const TABS: [Tab; 10] = [
         aliases: "数据 data 用量 usage 导入 export 隐私",
     },
 ];
+/// Marks an issue whose text is a raw error (RPC, file system); the feedback line folds it into 技术细节.
+const RAW_ISSUE: &str = "\u{1}";
+fn raw_issue(error: impl std::fmt::Display) -> String {
+    format!("{RAW_ISSUE}{error}")
+}
 fn tr<'a>(zh: bool, cn: &'a str, en: &'a str) -> &'a str {
     if zh { cn } else { en }
 }
@@ -1289,6 +1294,13 @@ impl Dialog {
         })
         .detach();
     }
+    /// A file written for the user: the muted status line, the path as they would type it (standard §5).
+    fn saved_to(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let zh = self.store.read(cx).zh();
+        let path = crate::shell::menus::display_path(&path.display().to_string());
+        self.issue = None;
+        self.status = Some(if zh { format!("已保存到 {path}") } else { format!("Saved to {path}") });
+    }
     fn target_is(&self, id: &str) -> bool {
         self.search_target.as_deref() == Some(id)
             && self
@@ -1299,7 +1311,7 @@ impl Dialog {
         self.open_field(
             SettingField {
                 tab: "appearance",
-                target: "terminal-font".into(),
+                target: "typography-terminal-font".into(),
                 agent: None,
                 cn: String::new(),
                 en: String::new(),
@@ -1381,7 +1393,7 @@ impl Dialog {
                 s.busy.remove(key);
                 match result {
                     Ok(v) => done(s, v, cx),
-                    Err(e) => s.issue = Some(e.to_string()),
+                    Err(e) => s.issue = Some(raw_issue(e)),
                 }
                 cx.notify();
             });
@@ -1401,7 +1413,7 @@ impl Dialog {
         self.patch_then_or(
             patch,
             done,
-            |s, error| s.issue = Some(error.to_string()),
+            |s, error| s.issue = Some(raw_issue(error)),
             cx,
         );
     }
@@ -1521,7 +1533,7 @@ impl Render for Dialog {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(black().opacity(0.05))
+                    .bg(black().opacity(mac::SCRIM_OPACITY))
                     .child(
                         div()
                             .w(px((f32::from(viewport.width) * 0.9).min(880.)))
@@ -1831,6 +1843,10 @@ impl Render for Dialog {
                                     mac_tokens,
                                     icon("x", 12., p.muted),
                                 )
+                                // Inside a 28 px field (26 px within its hairline): the dense-row 22 px size (standard §1).
+                                .w(px(22.))
+                                .h(px(22.))
+                                .mr(px(-4.))
                                 .on_click(cx.listener(
                                     |s, _, w, cx| {
                                         s.search
@@ -1953,6 +1969,32 @@ impl Render for Dialog {
             0.
         };
         let dialog_height = preferred_height.min((viewport_height * 0.95 - caption_inset).max(0.));
+        // A raw error keeps a one-line summary in view and its text under 技术细节 + 复制 (standard §5).
+        let feedback = self.issue.clone().or_else(|| self.status.clone()).map(|message| {
+            let failed = self.issue.is_some();
+            let raw = self.issue.as_deref().and_then(|issue| issue.strip_prefix(RAW_ISSUE)).map(str::to_owned);
+            let summary: SharedString = if raw.is_some() {
+                tr(zh, "没有完成。原因见技术细节。", "That did not finish. See the technical details.").into()
+            } else {
+                message.into()
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .id("settings-feedback")
+                        .accessibility_id("settings-feedback")
+                        .role(if failed { Role::Alert } else { Role::Status })
+                        .text_color(if failed { p.danger } else { p.muted })
+                        .aria_label(summary.clone())
+                        .child(summary),
+                )
+                .when_some(raw, |d, raw| {
+                    d.child(mac::technical_details_keyed("settings-feedback-technical", raw, zh, mac_tokens, w, cx))
+                })
+        });
         crate::fade_overlay_with_duration(
             "settings-open",
             div()
@@ -1964,7 +2006,7 @@ impl Render for Dialog {
                 .items_center()
                 .justify_center()
                 .pt(px(caption_inset))
-                .bg(black().opacity(0.05))
+                .bg(black().opacity(mac::SCRIM_OPACITY))
                 .on_click(cx.listener(|s, _, w, cx| s.close(w, cx)))
                 .child(
                     mac::window(mac_tokens)
@@ -1989,6 +2031,11 @@ impl Render for Dialog {
                                 } else if s.tool_git.take().is_some()
                                     || s.confirmation.take().is_some()
                                 {
+                                    cx.notify()
+                                } else if s.draft["confirmIdentityReset"] == true || !s.draft["forceTool"].is_null() {
+                                    // A destructive confirmation closes by Esc without acting (standard §6), not the window.
+                                    s.draft["confirmIdentityReset"] = json!(false);
+                                    s.draft["forceTool"] = Value::Null;
                                     cx.notify()
                                 } else if s.tab == "appearance"
                                     && s.dismiss_appearance_editor(w, cx)
@@ -2128,17 +2175,7 @@ impl Render for Dialog {
                                                 .pr(px(39.))
                                                 .pt(px(4.))
                                                 .pb(px(28.))
-                                                .when_some(self.issue.clone().or_else(|| self.status.clone()), |d, message| {
-                                                    d.child(
-                                                        div()
-                                                            .id("settings-feedback")
-                                                            .accessibility_id("settings-feedback")
-                                                            .role(if self.issue.is_some() { Role::Alert } else { Role::Status })
-                                                            .text_color(if self.issue.is_some() { p.danger } else { p.muted })
-                                                            .aria_label(message.clone())
-                                                            .child(message),
-                                                    )
-                                                })
+                                                .children(feedback)
                                                 .child(body),
                                         )
                                         .child(

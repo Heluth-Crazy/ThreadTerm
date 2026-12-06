@@ -86,7 +86,7 @@ impl Dialog {
                             );
                         }
                     }
-                    (Err(e), None) => s.issue = Some(e.to_string()),
+                    (Err(e), None) => s.issue = Some(raw_issue(e)),
                 }
                 cx.notify()
             });
@@ -231,8 +231,12 @@ impl Dialog {
         for (model, rates) in &models {
             prices = prices.child(
                 row().child(model.clone()).child(
-                    button(format!("price-remove-{model}"), "×", p)
-                        .aria_label(tr(zh, "删除", "Remove"))
+                    mac::icon_button(
+                        SharedString::from(format!("price-remove-{model}")),
+                        tr(zh, "删除", "Remove"),
+                        p.into(),
+                        crate::icon("x", 12., p.muted),
+                    )
                         .on_click(cx.listener({
                             let model = model.clone();
                             move |s, _, _, cx| {

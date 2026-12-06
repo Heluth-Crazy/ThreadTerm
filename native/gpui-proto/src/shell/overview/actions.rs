@@ -446,7 +446,7 @@ impl Shell {
 
     pub(in crate::shell) fn render_catalogue_page_overlay(
         &self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let t: mac::Tokens = self.p.into();
@@ -475,20 +475,11 @@ impl Shell {
                                 let label = action.label(&menu.target, zh);
                                 let action = *action;
                                 let glyph = action.glyph();
-                                mac::style_button(
-                                    Button::new(action.id())
-                                        .accessibility_id(action.id())
-                                        .accessibility_label(label)
-                                        .role(Role::MenuItem),
-                                    t,
-                                    mac::ButtonKind::Row,
-                                )
+                                // The one menu system (standard §4): 24 px rows, neutral highlight.
+                                mac::menu_item(action.id(), label, t, false, false)
+                                .accessibility_id(action.id())
                                 .track_focus(focus)
-                                .h(px(28.))
-                                .px(px(8.))
-                                .gap(px(8.))
-                                .justify_start()
-                                .child(tool_icon(glyph, 16., self.p, t.menu_fill()))
+                                .child(tool_icon(glyph, 14., self.p, t.menu_fill()))
                                 .child(label)
                                 .on_click(cx.listener(
                                     move |shell, _, window, cx| {
@@ -503,18 +494,24 @@ impl Shell {
                 let label = tr(zh, "Locate folder", "重新定位目录");
                 let busy = self.catalogue_pages.relocating.is_some();
                 mac::scrim().id("overview-relocate-scrim").items_center().justify_center().flex()
+                    // An outside click closes it, as the button and Esc do (standard §6).
+                    .on_click(cx.listener(|shell, _, window, cx| shell.close_catalogue_overlay(window, cx)))
                     .child(mac::dialog("overview-relocate-sheet", label, t).w(px(440.)).max_w(viewport.width - px(24.))
+                        .on_click(|_, _, cx| cx.stop_propagation())
                         .child(mac::dialog_header().child(label))
                         .child(mac::dialog_body()
                             .child(tr(zh, "Enter the folder’s current location. Files stay where they are.", "请输入目录当前所在的路径。文件将留在原处。"))
                             .child(div().flex().items_center().gap(px(8.))
-                                .child(div().flex_1().min_w_0().child(Input::new(&sheet.input).accessibility_id("overview-relocate-path")
+                                .child(mac::field(t).flex_1().min_w_0().child(Input::new(&sheet.input).appearance(false).bordered(false)
+                                    .focus_bordered(false).px_0().accessibility_id("overview-relocate-path")
                                     .aria_label(tr(zh, "Existing absolute path", "现有绝对路径"))))
                                 .when(sheet.target.local, |row| row.child(
                                     mac::button("overview-relocate-browse", tr(zh, "Browse…", "浏览…"), t, mac::ButtonKind::Default)
                                         .disabled(busy).on_click(cx.listener(|shell, _, window, cx| shell.choose_catalogue_relocation(window, cx))),
                                 )))
-                            .when_some(sheet.error.clone(), |body, error| body.child(div().text_color(t.danger).child(error))))
+                            .when_some(sheet.error.clone(), |body, error| body
+                                .child(div().text_color(t.danger).child(tr(zh, "This folder could not be located.", "无法定位到这个目录。")))
+                                .child(mac::technical_details_keyed("overview-relocate-technical", error, zh, t, window, cx))))
                         .child(mac::dialog_footer()
                             .child(mac::button("overview-relocate-cancel", tr(zh, "Cancel", "取消"), t, mac::ButtonKind::Default)
                                 .on_click(cx.listener(|shell, _, window, cx| shell.close_catalogue_overlay(window, cx))))
@@ -534,8 +531,10 @@ impl Shell {
                     .items_center()
                     .justify_center()
                     .flex()
+                    .on_click(cx.listener(|shell, _, window, cx| shell.close_catalogue_overlay(window, cx)))
                     .child(
                         mac::dialog("overview-files", label, t)
+                            .on_click(|_, _, cx| cx.stop_propagation())
                             .w(px(900.))
                             .h(px(680.))
                             .max_w(viewport.width - px(24.))

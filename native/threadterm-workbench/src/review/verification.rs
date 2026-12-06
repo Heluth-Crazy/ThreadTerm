@@ -108,13 +108,13 @@ async fn older_run(
 fn result_label(run: &Run, zh: bool) -> String {
     let (cn, en) = match run.state.as_str() {
         "starting" => ("启动中", "Starting"),
-        "running" => ("运行中", "Running"),
+        "running" => ("进行中", "Running"),
         "ready" => ("已就绪", "Ready"),
         "completed" => ("通过", "Passed"),
-        "failed" => ("失败", "Failed"),
-        "stopped" => ("已停止", "Stopped"),
+        "failed" => ("出错", "Failed"),
+        "stopped" => ("已结束", "Stopped"),
         "interrupted" => ("已中断", "Interrupted"),
-        "exited" => ("已退出", "Exited"),
+        "exited" => ("已结束", "Exited"),
         _ => return run.state.clone(),
     };
     let text = if zh { cn } else { en };
@@ -340,7 +340,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"command":"npm test", "entryId":"c",
             "state":"failed", "startedAt":"2026-11-28T10:00:00Z", "exitCode":2}))
             .unwrap();
-        assert_eq!(result_label(&run, true), "失败 (2)");
+        assert_eq!(result_label(&run, true), "出错 (2)");
     }
 
     #[test]

@@ -109,7 +109,7 @@ impl Dialog {
                         }),
                 )
         };
-        let notifications=card(p).child(labels(tr(zh,"通知","Notifications"),tr(zh,"ThreadTerm 在后台时显示；点击通知会打开对应会话。你在 ThreadTerm 里时，由待处理和应用内提醒告诉你。","Shown while ThreadTerm is in the background; click one to open its session. While you are in ThreadTerm, the inbox and in-app banners tell you instead."),p))
+        let notifications=card(p).child(labels(tr(zh,"通知","Notifications"),tr(zh,"ThreadTerm 在后台时显示；点击通知会打开对应会话。你在 ThreadTerm 里时，由待办和应用内提醒告诉你。","Shown while ThreadTerm is in the background; click one to open its session. While you are in ThreadTerm, the inbox and in-app banners tell you instead."),p))
             .child(switch("native","允许系统通知","Allow system notifications",false,true,cx))
             .child(divider(p))
             .when(!native, |card| card.child(hint(notifications_required, p)
@@ -117,7 +117,7 @@ impl Dialog {
                 .accessibility_id("notification-prerequisite")
                 .role(Role::Label)
                 .aria_label(notifications_required)))
-            .child(switch("attention","需要你处理（批准、等待、失败）","Needs your attention (approvals, waiting, failures)",true,native,cx))
+            .child(switch("attention","待回答和出错（批准、提问、出错）","Needs your attention (approvals, waiting, failures)",true,native,cx))
             .child(divider(p))
             .child(switch("completed","完成（回复、终端结束）","Finished (replies, ended terminals)",true,native,cx))
             .child(divider(p))
@@ -145,8 +145,8 @@ impl Dialog {
                         }),
                 ),
             );
-        let island=card(p).child(labels(tr(zh,"任务岛","Task island"),tr(zh,"ThreadTerm 在后台时，在屏幕顶部显示运行中和需要你处理的任务。","While ThreadTerm is in the background, the top of the screen shows what is running and what needs you."),p))
-            .child(switch("island","任务岛","Task island",true,true,cx)).child(divider(p)).child(switch("islandAlert","需要你处理时展开提醒","Expand when something needs you",true,true,cx))
+        let island=card(p).child(labels(tr(zh,"任务岛","Task island"),tr(zh,"ThreadTerm 在后台时，在屏幕顶部显示进行中和待回答的任务。","While ThreadTerm is in the background, the top of the screen shows what is running and what needs you."),p))
+            .child(switch("island","任务岛","Task island",true,true,cx)).child(divider(p)).child(switch("islandAlert","有待回答时展开提醒","Expand when something needs you",true,true,cx))
             .child(divider(p))
             .when(!native, |card| card.child(hint(island_notifications_required, p)
                 .id("island-notification-prerequisite")
@@ -155,7 +155,7 @@ impl Dialog {
                 .aria_label(island_notifications_required)))
             .child(switch("islandToasts","任务岛显示时也弹出系统通知","Also show system notifications while the island is on",false,native,cx))
             .child(divider(p))
-            .child(switch("taskbarBadge","任务栏图标显示运行和待处理状态","Show running and needs-you on the taskbar icon",true,true,cx));
+            .child(switch("taskbarBadge","任务栏图标显示进行中和待回答状态","Show running and needs-you on the taskbar icon",true,true,cx));
         let supervision_value = settings
             .extra
             .get("supervision")
@@ -171,7 +171,7 @@ impl Dialog {
             .filter(|value| (1..=8).contains(value))
             .unwrap_or(3);
         let (supervision_checks, supervision_alerts) = self.store.read(cx).supervision.summary();
-        let supervision_label = tr(zh, "监督运行中的会话", "Supervise running sessions");
+        let supervision_label = tr(zh, "监督进行中的会话", "Supervise running sessions");
         let supervision_status = if supervision_enabled {
             tr(zh, "正在检查", "Checking")
         } else {
@@ -228,6 +228,7 @@ impl Dialog {
         let login_start = crate::desktop_preferences::login_start_enabled().unwrap_or(false);
         let login_anchor = self.scroll_anchor("login-start");
         let login_highlighted = self.target_is("login-start");
+        let ring: mac::Tokens = p.into();
         let login_toggle = toggle(
             "login-start",
             tr(zh, "登录时启动", "Start at sign-in"),
@@ -235,6 +236,8 @@ impl Dialog {
             p,
         )
         .anchor_scroll(Some(login_anchor))
+        .focusable()
+        .focus_visible(move |d| mac::focus_ring(d, ring))
         .when(login_highlighted, |d| {
             d.bg(p.primary.opacity(0.28))
                 .border_2()
@@ -243,7 +246,7 @@ impl Dialog {
         .on_click(cx.listener(move |s, _, _, cx| {
             match crate::desktop_preferences::set_login_start(!login_start) {
                 Ok(()) => s.issue = None,
-                Err(error) => s.issue = Some(error.to_string()),
+                Err(error) => s.issue = Some(raw_issue(error)),
             }
             cx.notify();
         }));
@@ -257,6 +260,8 @@ impl Dialog {
             p,
         )
         .anchor_scroll(Some(start_anchor))
+        .focusable()
+        .focus_visible(move |d| mac::focus_ring(d, ring))
         .when(start_highlighted, |d| {
             d.bg(p.primary.opacity(0.28))
                 .border_2()
@@ -270,7 +275,7 @@ impl Dialog {
                     !desktop.start_in_tray,
                 ) {
                     Ok(_) => s.issue = None,
-                    Err(error) => s.issue = Some(error.to_string()),
+                    Err(error) => s.issue = Some(raw_issue(error)),
                 }
                 cx.notify();
             }))
@@ -284,6 +289,8 @@ impl Dialog {
             p,
         )
         .anchor_scroll(Some(close_anchor))
+        .focusable()
+        .focus_visible(move |d| mac::focus_ring(d, ring))
         .when(close_highlighted, |d| {
             d.bg(p.primary.opacity(0.28))
                 .border_2()
@@ -297,7 +304,7 @@ impl Dialog {
                     !desktop.close_to_tray,
                 ) {
                     Ok(_) => s.issue = None,
-                    Err(error) => s.issue = Some(error.to_string()),
+                    Err(error) => s.issue = Some(raw_issue(error)),
                 }
                 cx.notify();
             }))

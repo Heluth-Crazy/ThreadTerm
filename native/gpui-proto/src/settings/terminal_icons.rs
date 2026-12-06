@@ -123,7 +123,7 @@ impl Dialog {
                         if id.is_empty(){s.draft["pendingIcon"]=image;s.draft["iconChoice"]=json!("pending");cx.notify();return}
                         let key=unique(string(&image,"name"),&v["images"]);image["id"]=json!(key);v["images"].as_array_mut().unwrap().push(image);
                         if let Some(rule)=v["rules"].as_array_mut().unwrap().iter_mut().find(|r|r["id"]==id.as_str()){rule["icon"]=json!(format!("image:{key}"));s.save_icons(v,cx)}
-                    },Err(e)=>{s.issue=Some(e.to_string());cx.notify()}});
+                    },Err(e)=>{s.issue=Some(raw_issue(e));cx.notify()}});
                 }
             }).detach();
         } else if id.is_empty() {

@@ -412,7 +412,7 @@ impl InboxPage {
             )
             .child(
                 rows.rounded(px(12.))
-                    .bg(if p.dark { p.raised } else { p.control })
+                    .bg(mac::Tokens::from(p).group_fill())
                     .border_1()
                     .border_color(p.border)
                     .overflow_hidden(),
@@ -1146,7 +1146,7 @@ impl Render for InboxPage {
             } else {
                 let mut rows = div()
                     .rounded(px(12.))
-                    .bg(if p.dark { p.raised } else { p.control })
+                    .bg(mac::Tokens::from(p).group_fill())
                     .border_1()
                     .border_color(p.border)
                     .overflow_hidden()
@@ -1414,7 +1414,7 @@ impl InboxPage {
             .cursor_pointer()
             .hover(move |row| row.bg(p.fill_hover))
             .active(move |row| row.bg(p.fill_selected))
-            .focus_visible(move |row| row.border_2().border_color(p.primary))
+            .focus_visible(move |row| threadterm_mac::focus_ring(row, p.into()))
             .on_click(cx.listener({
                 let shell = self.shell.clone();
                 move |page, _, window, cx| {
@@ -1578,42 +1578,15 @@ impl InboxPage {
     fn header(&self, pending: usize, errors: usize, new_count: usize, zh: bool, cx: &mut Context<Self>) -> Div {
         let p = self.p;
         let pending_tab = self.tab == InboxTab::Pending;
+        // Standard segments in the track: the selected one is the neutral raised segment (standard §1/§4).
         let tab = |id: &'static str, label: &'static str, active: bool, target: InboxTab| {
-            div()
-                .id(id)
-                .accessibility_id(id)
+            mac::segment(id, label, p.into(), active)
                 .role(Role::Tab)
-                .aria_selected(active)
-                .tab_stop(true)
-                .h(px(24.))
                 .w(px(76.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .text_size(px(12.5))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(if active {
-                    if p.dark { p.fill_selected } else { p.control }
-                } else {
-                    p.soft
-                })
-                .text_color(if active { p.text } else { p.muted })
-                .when(active, |button| button.border_1().border_color(p.border))
-                .hover(move |button| {
-                    button.bg(if active {
-                        p.fill_selected
-                    } else {
-                        p.fill_hover
-                    })
-                })
-                .active(move |button| button.bg(p.fill_selected))
-                .focus_visible(move |button| button.border_2().border_color(p.primary))
                 .on_click(cx.listener(move |page, _, _, cx| {
                     page.tab = target;
                     cx.notify();
                 }))
-                .child(label)
         };
         div()
             .h(px(46.))
@@ -1663,22 +1636,17 @@ impl InboxPage {
             )
             .when(new_count > 0 && pending_tab, |row| {
                 row.child(
-                    div()
-                        .id("inbox-new-items")
-                        .accessibility_id("inbox-new-items")
-                        .role(Role::Button)
-                        .tab_stop(true)
-                        .h(px(mac::BUTTON_HEIGHT))
-                        .px(px(9.))
-                        .rounded(px(6.))
-                        .bg(p.soft)
-                        .text_color(p.primary)
+                    mac::style_button(
+                        div()
+                            .id("inbox-new-items")
+                            .accessibility_id("inbox-new-items")
+                            .role(Role::Button)
+                            .tab_stop(true),
+                        p.into(),
+                        mac::ButtonKind::Default,
+                    )
                         .flex()
                         .items_center()
-                        .cursor_pointer()
-                        .hover(move |button| button.bg(p.fill_hover))
-                        .active(move |button| button.bg(p.fill_selected))
-                        .focus_visible(move |button| button.border_2().border_color(p.primary))
                         .on_click(cx.listener(|page, _, _, cx| {
                             let new = std::mem::take(&mut page.pending_ids);
                             page.ordered_ids.retain(|id| !new.contains(id));
@@ -1693,22 +1661,22 @@ impl InboxPage {
                 )
             })
             .child(
-                mac::menu_trigger(div()
-                    .id("inbox-rules")
-                    .accessibility_id("inbox-rules")
-                    .role(Role::Button)
-                    .aria_label(if zh { "规则" } else { "Rules" })
-                    .tab_stop(true)
+                mac::menu_trigger(mac::style_button(
+                    div()
+                        .id("inbox-rules")
+                        .accessibility_id("inbox-rules")
+                        .role(Role::Button)
+                        .aria_label(if zh { "规则" } else { "Rules" })
+                        .tab_stop(true),
+                    p.into(),
+                    mac::ButtonKind::Ghost,
+                )
                     .size(px(mac::BUTTON_HEIGHT))
+                    .px_0()
                     .ml(px(8.))
-                    .rounded(px(6.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.fill_hover))
-                    .active(move |s| s.bg(p.fill_selected))
-                    .focus_visible(move |s| s.border_2().border_color(p.primary))
                     .tooltip(move |window, cx| {
                         crate::tooltip(if zh { "规则" } else { "Rules" }, window, cx)
                     })
@@ -1719,9 +1687,6 @@ impl InboxPage {
                 mac::segment_track(p.into())
                     .id("inbox-tabs")
                     .ml(px(8.))
-                    .border_1()
-                    .border_color(p.border)
-                    .flex()
                     .gap(px(2.))
                     .role(Role::TabList)
                     .child(tab(
@@ -1889,22 +1854,15 @@ impl InboxPage {
                                     format!("Sign in {}", provider.name)
                                 };
                                 actions.child(
-                                    div()
-                                        .id(SharedString::from(format!("inbox-login-{}", item.id)))
-                                        .accessibility_id(format!("inbox-login-{}", item.id))
-                                        .role(Role::Button)
-                                        .tab_stop(true)
-                                        .h(px(26.))
-                                        .px(px(9.))
-                                        .rounded(px(6.))
-                                        .bg(p.primary)
-                                        .text_color(p.on_accent)
-                                        .cursor_pointer()
-                                        .hover(move |button| button.bg(p.primary.opacity(0.86)))
-                                        .active(move |button| button.bg(p.primary.opacity(0.72)))
-                                        .focus_visible(move |button| {
-                                            button.border_2().border_color(p.primary)
-                                        })
+                                    mac::style_button(
+                                        div()
+                                            .id(SharedString::from(format!("inbox-login-{}", item.id)))
+                                            .accessibility_id(format!("inbox-login-{}", item.id))
+                                            .role(Role::Button)
+                                            .tab_stop(true),
+                                        p.into(),
+                                        mac::ButtonKind::Primary,
+                                    )
                                         .flex()
                                         .items_center()
                                         .text_size(px(12.))
@@ -1926,21 +1884,15 @@ impl InboxPage {
                                 )
                             })
                             .child(
-                                div()
-                                    .id(open_selector.clone())
-                                    .accessibility_id(open_selector.to_string())
-                                    .role(Role::Button)
-                                    .tab_stop(true)
-                                    .h(px(mac::BUTTON_HEIGHT))
-                                    .px(px(9.))
-                                    .rounded(px(6.))
-                                    .bg(p.soft)
-                                    .cursor_pointer()
-                                    .hover(move |button| button.bg(p.fill_hover))
-                                    .active(move |button| button.bg(p.fill_selected))
-                                    .focus_visible(move |button| {
-                                        button.border_2().border_color(p.primary)
-                                    })
+                                mac::style_button(
+                                    div()
+                                        .id(open_selector.clone())
+                                        .accessibility_id(open_selector.to_string())
+                                        .role(Role::Button)
+                                        .tab_stop(true),
+                                    p.into(),
+                                    mac::ButtonKind::Default,
+                                )
                                     .on_click({
                                         let shell = self.shell.clone();
                                         let page = cx.weak_entity();
@@ -1971,20 +1923,15 @@ impl InboxPage {
                                     }),
                             )
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("dismiss-inbox-{item_id}")))
-                                    .accessibility_id(format!("dismiss-inbox-{item_id}"))
-                                    .role(Role::Button)
-                                    .tab_stop(true)
-                                    .h(px(26.))
-                                    .px(px(9.))
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(move |button| button.bg(p.fill_hover))
-                                    .active(move |button| button.bg(p.fill_selected))
-                                    .focus_visible(move |button| {
-                                        button.border_2().border_color(p.primary)
-                                    })
+                                mac::style_button(
+                                    div()
+                                        .id(SharedString::from(format!("dismiss-inbox-{item_id}")))
+                                        .accessibility_id(format!("dismiss-inbox-{item_id}"))
+                                        .role(Role::Button)
+                                        .tab_stop(true),
+                                    p.into(),
+                                    mac::ButtonKind::Ghost,
+                                )
                                     .on_click(cx.listener(move |page, _, _, cx| {
                                         page.store.update(cx, |store, cx| {
                                             store.dismiss_inbox_error(&dismiss_id);
@@ -2021,7 +1968,7 @@ impl InboxPage {
             if zh { "更多操作" } else { "More actions" },
             p.into(),
             icon("ellipsis", 14., p.muted),
-        ).accessibility_id(format!("notice-menu-{read}")).size(px(24.)), open))
+        ).accessibility_id(format!("notice-menu-{read}")), open))
             .on_click(cx.listener(move |page, _, window, cx| {
                 let opening = page.notice_menu.as_deref() != Some(key.as_str());
                 if opening {
@@ -2135,7 +2082,6 @@ impl InboxPage {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .bg(p.control)
             .child(
                 div()
                     .flex()
@@ -2283,22 +2229,17 @@ impl InboxPage {
                         let row_approval = approval.clone();
                         let action_selector = format!("decision-{}-plan-{action}", item.id);
                         actions = actions.child(
-                            div()
-                                .id(SharedString::from(action_selector.clone()))
-                                .accessibility_id(action_selector)
-                                .role(Role::Button)
-                                .tab_stop(true)
-                                .h(px(28.))
-                                .px(px(10.))
-                                .rounded(px(6.))
-                                .bg(if primary { p.primary } else { p.soft })
-                                .text_color(if primary { p.on_accent } else { p.text })
-                                .hover(move |button| button.bg(p.fill_hover))
-                                .active(move |button| button.bg(p.fill_selected))
-                                .focus_visible(move |button| {
-                                    button.border_2().border_color(p.primary)
-                                })
+                            mac::style_button(
+                                div()
+                                    .id(SharedString::from(action_selector.clone()))
+                                    .accessibility_id(action_selector)
+                                    .role(Role::Button)
+                                    .tab_stop(true),
+                                p.into(),
+                                if primary { mac::ButtonKind::Primary } else { mac::ButtonKind::Default },
+                            )
                                 .opacity(if busy { 0.45 } else { 1. })
+                                .when(busy, |b| b.cursor_default())
                                 .when(!busy, |button| {
                                     button.cursor_pointer().on_click(cx.listener(
                                         move |page, _, _, cx| {
@@ -2339,25 +2280,19 @@ impl InboxPage {
                                 item.id, q.id
                             );
                             options = options.child(
-                                div()
-                                    .id(SharedString::from(option_selector.clone()))
-                                    .accessibility_id(option_selector)
-                                    .role(Role::Button)
-                                    .aria_label(option.clone())
-                                    .tab_stop(true)
-                                    .h(px(26.))
-                                    .px(px(8.))
-                                    .rounded(px(6.))
-                                    .bg(if chosen {
-                                        p.primary.opacity(0.15)
-                                    } else {
-                                        p.soft
-                                    })
-                                    .hover(move |button| button.bg(p.fill_hover))
-                                    .active(move |button| button.bg(p.fill_selected))
-                                    .focus_visible(move |button| {
-                                        button.border_2().border_color(p.primary)
-                                    })
+                                mac::style_button(
+                                    div()
+                                        .id(SharedString::from(option_selector.clone()))
+                                        .accessibility_id(option_selector)
+                                        .role(Role::Button)
+                                        .aria_label(option.clone())
+                                        .aria_selected(chosen)
+                                        .tab_stop(true),
+                                    p.into(),
+                                    mac::ButtonKind::Default,
+                                )
+                                    // A picked option keeps the neutral selected fill (standard §4: no accent fill).
+                                    .when(chosen, |b| b.bg(p.fill_selected))
                                     .when(!busy, |b| {
                                         b.cursor_pointer().on_click(cx.listener(
                                             move |page, _, _, cx| {
@@ -2406,20 +2341,15 @@ impl InboxPage {
                             let answer_id = item.id.clone();
                             let answer_selector = format!("decision-{}-write-answer", item.id);
                             options = options.child(
-                                div()
-                                    .id(SharedString::from(answer_selector.clone()))
-                                    .accessibility_id(answer_selector)
-                                    .role(Role::Button)
-                                    .tab_stop(true)
-                                    .h(px(26.))
-                                    .px(px(8.))
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(move |button| button.bg(p.fill_hover))
-                                    .active(move |button| button.bg(p.fill_selected))
-                                    .focus_visible(move |button| {
-                                        button.border_2().border_color(p.primary)
-                                    })
+                                mac::style_button(
+                                    div()
+                                        .id(SharedString::from(answer_selector.clone()))
+                                        .accessibility_id(answer_selector)
+                                        .role(Role::Button)
+                                        .tab_stop(true),
+                                    p.into(),
+                                    mac::ButtonKind::Ghost,
+                                )
                                     .on_click(cx.listener(move |page, _, window, cx| {
                                         page.remember_layer_focus(window, cx);
                                         page.answer_item = Some(answer_id.clone());
@@ -2469,22 +2399,17 @@ impl InboxPage {
                     if !simple_question {
                         card = card.child(
                             div().ml(px(28.)).flex().gap(px(6.)).child(
-                                div()
-                                    .id(SharedString::from(format!("decision-{}-submit", item.id)))
-                                    .accessibility_id(format!("decision-{}-submit", item.id))
-                                    .role(Role::Button)
-                                    .tab_stop(true)
-                                    .h(px(28.))
-                                    .px(px(10.))
-                                    .rounded(px(6.))
-                                    .bg(p.primary)
-                                    .text_color(p.on_accent)
-                                    .hover(move |button| button.bg(p.primary.opacity(0.86)))
-                                    .active(move |button| button.bg(p.primary.opacity(0.72)))
-                                    .focus_visible(move |button| {
-                                        button.border_2().border_color(p.primary)
-                                    })
+                                mac::style_button(
+                                    div()
+                                        .id(SharedString::from(format!("decision-{}-submit", item.id)))
+                                        .accessibility_id(format!("decision-{}-submit", item.id))
+                                        .role(Role::Button)
+                                        .tab_stop(true),
+                                    p.into(),
+                                    mac::ButtonKind::Primary,
+                                )
                                     .opacity(if ready && !busy { 1. } else { 0.45 })
+                                    .when(!(ready && !busy), |b| b.cursor_default())
                                     .when(ready && !busy, |b| {
                                         b.cursor_pointer().on_click(cx.listener(
                                             move |page, _, _, cx| {
@@ -2510,21 +2435,15 @@ impl InboxPage {
                         let answer_id = item.id.clone();
                         let answer_selector = format!("decision-{}-write-answer", item.id);
                         card = card.child(
-                            div()
-                                .id(SharedString::from(answer_selector.clone()))
-                                .accessibility_id(answer_selector)
-                                .role(Role::Button)
-                                .tab_stop(true)
-                                .h(px(26.))
-                                .px(px(8.))
-                                .rounded(px(6.))
-                                .bg(p.soft)
-                                .cursor_pointer()
-                                .hover(move |button| button.bg(p.fill_hover))
-                                .active(move |button| button.bg(p.fill_selected))
-                                .focus_visible(move |button| {
-                                    button.border_2().border_color(p.primary)
-                                })
+                            mac::style_button(
+                                div()
+                                    .id(SharedString::from(answer_selector.clone()))
+                                    .accessibility_id(answer_selector)
+                                    .role(Role::Button)
+                                    .tab_stop(true),
+                                p.into(),
+                                mac::ButtonKind::Default,
+                            )
                                 .on_click(cx.listener(move |page, _, window, cx| {
                                     page.remember_layer_focus(window, cx);
                                     page.answer_item = Some(answer_id.clone());
@@ -2549,12 +2468,12 @@ impl InboxPage {
                         let submit_approval = approval.clone();
                         card = card.child(
                             div().ml(px(28.)).flex().gap(px(6.)).items_center()
-                                .child(Input::new(&self.send_back_note).appearance(false).flex_1().text_size(px(12.)))
-                                .child(div().id(SharedString::from(format!("decision-{}-answer-submit", item.id)))
+                                .child(mac::field(p.into()).flex_1().child(Input::new(&self.send_back_note).appearance(false).bordered(false).focus_bordered(false).px_0().flex_1().text_size(px(12.))))
+                                .child(mac::style_button(div().id(SharedString::from(format!("decision-{}-answer-submit", item.id)))
                                     .accessibility_id(format!("decision-{}-answer-submit", item.id))
-                                    .role(Role::Button).tab_stop(true).h(px(26.)).px(px(8.)).rounded(px(6.))
-                                    .bg(p.primary).text_color(p.on_accent).opacity(if answer.is_empty() || busy { 0.45 } else { 1. })
-                                    .when(!answer.is_empty() && !busy, |button| button.cursor_pointer().on_click(cx.listener(move |page, _, _, cx| {
+                                    .role(Role::Button).tab_stop(true), p.into(), mac::ButtonKind::Primary).opacity(if answer.is_empty() || busy { 0.45 } else { 1. })
+                                    .when(answer.is_empty() || busy, |button| button.cursor_default())
+                                    .when(!answer.is_empty() && !busy, |button| button.on_click(cx.listener(move |page, _, _, cx| {
                                         page.begin_decision(submit_item.id.clone(), submit_item.session_id.clone(), submit_approval.clone(), DecisionAction::Answer(json!({"action":"submit", "answer": answer})), cx);
                                         page.answer_item = None;
                                     }))).flex().items_center().child(if zh { "回答" } else { "Answer" })),
@@ -2572,22 +2491,17 @@ impl InboxPage {
                         let allow = Some(index) == first_allow;
                         let choice_selector = format!("decision-{}-choice-{choice_id}", item.id);
                         choices = choices.child(
-                            div()
-                                .id(SharedString::from(choice_selector.clone()))
-                                .accessibility_id(choice_selector)
-                                .role(Role::Button)
-                                .tab_stop(true)
-                                .h(px(28.))
-                                .px(px(10.))
-                                .rounded(px(6.))
-                                .bg(if allow { p.primary } else { p.soft })
-                                .text_color(if allow { p.on_accent } else { p.text })
-                                .hover(move |button| button.bg(p.fill_hover))
-                                .active(move |button| button.bg(p.fill_selected))
-                                .focus_visible(move |button| {
-                                    button.border_2().border_color(p.primary)
-                                })
+                            mac::style_button(
+                                div()
+                                    .id(SharedString::from(choice_selector.clone()))
+                                    .accessibility_id(choice_selector)
+                                    .role(Role::Button)
+                                    .tab_stop(true),
+                                p.into(),
+                                if allow { mac::ButtonKind::Primary } else { mac::ButtonKind::Default },
+                            )
                                 .opacity(if busy { 0.45 } else { 1. })
+                                .when(busy, |b| b.cursor_default())
                                 .when(!busy, |b| {
                                     b.cursor_pointer().on_click(cx.listener(
                                         move |page, _, _, cx| {
@@ -2730,19 +2644,17 @@ impl InboxPage {
                     }),
             )
             .child(
-                div()
-                    .id(SharedString::from(format!("accept-{id}-send-back")))
-                    .accessibility_id(format!("accept-{id}-send-back"))
-                    .role(Role::Button)
-                    .tab_stop(true)
-                    .h(px(26.))
-                    .px(px(9.))
-                    .rounded(px(6.))
-                    .bg(p.soft)
-                    .hover(move |button| button.bg(p.fill_hover))
-                    .active(move |button| button.bg(p.fill_selected))
-                    .focus_visible(move |button| button.border_2().border_color(p.primary))
+                mac::style_button(
+                    div()
+                        .id(SharedString::from(format!("accept-{id}-send-back")))
+                        .accessibility_id(format!("accept-{id}-send-back"))
+                        .role(Role::Button)
+                        .tab_stop(true),
+                    p.into(),
+                    mac::ButtonKind::Default,
+                )
                     .opacity(if busy { 0.45 } else { 1. })
+                    .when(busy, |b| b.cursor_default())
                     .when(!busy, |b| {
                         b.cursor_pointer()
                             .on_click(cx.listener(move |page, _, window, cx| {
@@ -2775,20 +2687,17 @@ impl InboxPage {
                     }),
             )
             .child(
-                div()
-                    .id(SharedString::from(format!("accept-{id}-confirm")))
-                    .accessibility_id(format!("accept-{id}-confirm"))
-                    .role(Role::Button)
-                    .tab_stop(true)
-                    .h(px(26.))
-                    .px(px(9.))
-                    .rounded(px(6.))
-                    .bg(p.primary)
-                    .text_color(p.on_accent)
-                    .hover(move |button| button.bg(p.primary.opacity(0.86)))
-                    .active(move |button| button.bg(p.primary.opacity(0.72)))
-                    .focus_visible(move |button| button.border_2().border_color(p.primary))
+                mac::style_button(
+                    div()
+                        .id(SharedString::from(format!("accept-{id}-confirm")))
+                        .accessibility_id(format!("accept-{id}-confirm"))
+                        .role(Role::Button)
+                        .tab_stop(true),
+                    p.into(),
+                    mac::ButtonKind::Primary,
+                )
                     .opacity(if busy { 0.45 } else { 1. })
+                    .when(busy, |b| b.cursor_default())
                     .when(!busy, |b| {
                         b.cursor_pointer()
                             .on_click(cx.listener(move |page, _, _, cx| {
@@ -2830,19 +2739,15 @@ impl InboxPage {
     ) -> impl IntoElement {
         let p = self.p;
         let selector = SharedString::from(format!("open-decision-{item_id}"));
-        div()
-            .id(selector)
-            .accessibility_id(format!("open-decision-{item_id}"))
-            .role(Role::Button)
-            .tab_stop(true)
-            .h(px(28.))
-            .px(px(10.))
-            .rounded(px(6.))
-            .bg(p.soft)
-            .cursor_pointer()
-            .hover(move |button| button.bg(p.fill_hover))
-            .active(move |button| button.bg(p.fill_selected))
-            .focus_visible(move |button| button.border_2().border_color(p.primary))
+        mac::style_button(
+            div()
+                .id(selector)
+                .accessibility_id(format!("open-decision-{item_id}"))
+                .role(Role::Button)
+                .tab_stop(true),
+            p.into(),
+            mac::ButtonKind::Default,
+        )
             .on_click({
                 let shell = self.shell.clone();
                 move |_, w, cx| {
@@ -3010,18 +2915,20 @@ impl InboxPage {
                     }),
             )
             .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "runtime-stall-follow-{}",
-                        item.id
-                    )))
-                    .accessibility_id(format!("runtime-stall-follow-{}", item.id))
-                    .role(Role::Button)
-                    .h(px(24.))
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .bg(p.soft)
+                mac::style_button(
+                    div()
+                        .id(SharedString::from(format!(
+                            "runtime-stall-follow-{}",
+                            item.id
+                        )))
+                        .accessibility_id(format!("runtime-stall-follow-{}", item.id))
+                        .role(Role::Button)
+                        .tab_stop(true),
+                    p.into(),
+                    mac::ButtonKind::Default,
+                )
                     .opacity(if can_follow { 1. } else { 0.45 })
+                    .when(!(can_follow), |b| b.cursor_default())
                     .when(can_follow, |button| {
                         button
                             .cursor_pointer()
@@ -3093,18 +3000,18 @@ impl InboxPage {
                     }),
             )
             .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "local-reminder-view-{}",
-                        session.id
-                    )))
-                    .accessibility_id(format!("local-reminder-view-{}", session.id))
-                    .role(Role::Button)
-                    .h(px(24.))
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .bg(p.soft)
-                    .cursor_pointer()
+                mac::style_button(
+                    div()
+                        .id(SharedString::from(format!(
+                            "local-reminder-view-{}",
+                            session.id
+                        )))
+                        .accessibility_id(format!("local-reminder-view-{}", session.id))
+                        .role(Role::Button)
+                        .tab_stop(true),
+                    p.into(),
+                    mac::ButtonKind::Default,
+                )
                     .on_click({
                         let shell = self.shell.clone();
                         move |_, window, cx| {
@@ -3152,6 +3059,7 @@ impl InboxPage {
                                 .rounded(px(8.))
                                 .bg(p.soft)
                                 .opacity(if saving { 0.55 } else { 1. })
+                                .when(saving, |b| b.cursor_default())
                                 .when(!saving, |row| {
                                     row.cursor_pointer().on_click(cx.listener(
                                         |page, _, _, cx| {
@@ -3164,15 +3072,7 @@ impl InboxPage {
                                 .items_center()
                                 .gap(px(8.))
                                 .child(
-                                    div()
-                                        .size(px(16.))
-                                        .rounded(px(4.))
-                                        .border_1()
-                                        .border_color(if enabled { p.primary } else { p.muted })
-                                        .bg(if enabled { p.primary } else { p.control })
-                                        .when(enabled, |box_| {
-                                            box_.child(icon("check", 12., p.on_accent))
-                                        }),
+                                    mac::check_box(p.into(), enabled),
                                 )
                                 .child(if zh {
                                     "开启停摆监督"
@@ -3234,15 +3134,17 @@ impl InboxPage {
                                 .justify_end()
                                 .gap(px(8.))
                                 .child(
-                                    div()
-                                        .id("inbox-rules-cancel")
-                                        .accessibility_id("inbox-rules-cancel")
-                                        .role(Role::Button)
-                                        .h(px(28.))
-                                        .px(px(10.))
-                                        .rounded(px(6.))
-                                        .bg(p.soft)
+                                    mac::style_button(
+                                        div()
+                                            .id("inbox-rules-cancel")
+                                            .accessibility_id("inbox-rules-cancel")
+                                            .role(Role::Button)
+                                            .tab_stop(true),
+                                        p.into(),
+                                        mac::ButtonKind::Default,
+                                    )
                                         .opacity(if saving { 0.55 } else { 1. })
+                                        .when(saving, |b| b.cursor_default())
                                         .when(!saving, |button| {
                                             button.cursor_pointer().on_click(cx.listener(
                                                 |page, _, _, cx| page.close_rules(cx),
@@ -3253,16 +3155,17 @@ impl InboxPage {
                                         .child(if zh { "取消" } else { "Cancel" }),
                                 )
                                 .child(
-                                    div()
-                                        .id("inbox-rules-save")
-                                        .accessibility_id("inbox-rules-save")
-                                        .role(Role::Button)
-                                        .h(px(28.))
-                                        .px(px(10.))
-                                        .rounded(px(6.))
-                                        .bg(p.primary)
-                                        .text_color(p.on_accent)
+                                    mac::style_button(
+                                        div()
+                                            .id("inbox-rules-save")
+                                            .accessibility_id("inbox-rules-save")
+                                            .role(Role::Button)
+                                            .tab_stop(true),
+                                        p.into(),
+                                        mac::ButtonKind::Primary,
+                                    )
                                         .opacity(if saving { 0.55 } else { 1. })
+                                        .when(saving, |b| b.cursor_default())
                                         .when(!saving, |button| {
                                             button.cursor_pointer().on_click(cx.listener(
                                                 |page, _, _, cx| page.save_rules(cx),
@@ -3392,7 +3295,7 @@ pub(crate) fn inbox_label(kind: &str, zh: bool) -> (&'static str, Hsla) {
         ),
         _ => (
             if zh {
-                "需要处理"
+                "待办"
             } else {
                 "Needs attention"
             },
@@ -3697,20 +3600,20 @@ fn stepper(
         .gap(px(8.))
         .child(div().flex_1().child(label))
         .child(
-            div()
-                .id(SharedString::from(format!("{id}-minus")))
-                .size(px(26.))
-                .rounded(px(6.))
-                .bg(p.soft)
-                .opacity(if value <= min { 0.4 } else { 1. })
-                .when(value > min, |b| {
-                    b.cursor_pointer()
-                        .on_click(move |_, w, cx| minus(&-1, w, cx))
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .child("−"),
+            mac::style_button(
+                div()
+                    .id(SharedString::from(format!("{id}-minus")))
+                    .role(Role::Button)
+                    .aria_label("减少")
+                    .tab_stop(!(value <= min)),
+                p.into(),
+                mac::ButtonKind::Default,
+            )
+            .size(px(mac::BUTTON_HEIGHT))
+            .px_0()
+            .when(value <= min, |b| b.opacity(0.45).cursor_default())
+            .when(!(value <= min), |b| b.on_click(move |_, w, cx| minus(&-1, w, cx)))
+            .child(crate::icon("minus", 14., p.text)),
         )
         .child(
             div()
@@ -3719,20 +3622,20 @@ fn stepper(
                 .child(value.to_string()),
         )
         .child(
-            div()
-                .id(SharedString::from(format!("{id}-plus")))
-                .size(px(26.))
-                .rounded(px(6.))
-                .bg(p.soft)
-                .opacity(if value >= max { 0.4 } else { 1. })
-                .when(value < max, |b| {
-                    b.cursor_pointer()
-                        .on_click(move |_, w, cx| change(&1, w, cx))
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .child("+"),
+            mac::style_button(
+                div()
+                    .id(SharedString::from(format!("{id}-plus")))
+                    .role(Role::Button)
+                    .aria_label("增加")
+                    .tab_stop(!(value >= max)),
+                p.into(),
+                mac::ButtonKind::Default,
+            )
+            .size(px(mac::BUTTON_HEIGHT))
+            .px_0()
+            .when(value >= max, |b| b.opacity(0.45).cursor_default())
+            .when(!(value >= max), |b| b.on_click(move |_, w, cx| change(&1, w, cx)))
+            .child(crate::icon("plus", 14., p.text)),
         )
 }
 

@@ -539,8 +539,10 @@ pub fn scrim() -> Div {
         .absolute()
         .inset_0()
         .occlude()
-        .bg(black().opacity(0.12))
+        .bg(black().opacity(SCRIM_OPACITY))
 }
+/// One dimming for every modal layer (owner 12-06: one value, about 0.2), light and dark alike.
+pub const SCRIM_OPACITY: f32 = 0.2;
 /// Place the sheet in a scrim padded to SHEET_TOP. Animate the sheet itself,
 /// leaving the hit target and the tint of the backdrop stable.
 pub fn sheet_slide<E: IntoElement + Styled + 'static>(

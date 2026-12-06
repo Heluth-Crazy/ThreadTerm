@@ -94,6 +94,13 @@ fn decode_data_url(url: &str) -> Option<Arc<Image>> {
 
 use crate::icon;
 
+/// Marks a notice whose text is a raw runtime error; the notice line folds it into 技术细节 (standard §5).
+pub(crate) const RAW_NOTICE: &str = "\u{1}";
+pub(crate) fn raw_notice(message: impl std::fmt::Display) -> String {
+    format!("{RAW_NOTICE}{message}")
+}
+
+
 const CHAT_COLUMN: f32 = 760.;
 const CHAT_GUTTER: f32 = 12.;
 
@@ -1918,7 +1925,7 @@ impl ChatView {
                         this.notice = None;
                         this.status_message = Some(
                             if this.zh {
-                                "已停止，队列已暂停。"
+                                "已中断，队列已暂停。"
                             } else {
                                 "Stopped. The queue is paused."
                             }
@@ -1926,7 +1933,7 @@ impl ChatView {
                         );
                         this.read_queue(cx);
                     }
-                    Err(error) => this.notice = Some(error.message),
+                    Err(error) => this.notice = Some(raw_notice(error.message)),
                 }
                 cx.notify();
             });
@@ -1948,7 +1955,7 @@ impl ChatView {
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
                 if let Err(error) = outcome {
-                    this.notice = Some(error.message);
+                    this.notice = Some(raw_notice(error.message));
                 }
                 cx.notify();
             });
@@ -1972,7 +1979,7 @@ impl ChatView {
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
                 if let Err(error) = outcome {
-                    this.notice = Some(error.message);
+                    this.notice = Some(raw_notice(error.message));
                 }
                 cx.notify();
             });
@@ -2013,7 +2020,7 @@ impl ChatView {
                             open(id.to_owned(), window, cx);
                         }
                     }
-                    Err(error) => this.notice = Some(error.message),
+                    Err(error) => this.notice = Some(raw_notice(error.message)),
                 }
                 cx.notify();
             });
@@ -2037,7 +2044,7 @@ impl ChatView {
             Some(LeaseState::Lost(_)) => say("Control of this chat was lost", "已失去这个会话的控制"),
             Some(LeaseState::Held(_)) => {
                 if self.stopped(cx) {
-                    say("Stopped — send or Continue to resume", "已停止 — 发送或点继续即可恢复")
+                    say("Stopped — send or Continue to resume", "已中断 — 发送或点继续即可恢复")
                 } else {
                     String::new()
                 }
@@ -2607,7 +2614,7 @@ impl ChatView {
                                 .accessibility_id(disclosure_key.clone()).role(Role::Button).aria_expanded(expanded)
                                 .track_focus(&self.control_focus(&disclosure_key,cx))
                                 .hover(move |s| s.bg(p.fill_hover)).active(move |s| s.bg(p.fill_selected))
-                                .focus_visible(move |s| s.border_2().border_color(p.primary))
+                                .focus_visible(move |s| threadterm_mac::focus_ring(s, p.into()))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !this.open_folds.remove(&toggle_key) {
@@ -2807,7 +2814,8 @@ impl ChatView {
                                 .text_size(px(12.))
                                 .text_color(p.muted)
                                 .on_click(cx.listener(move |this, _, _, cx| this.collapse_fold_from_bottom(&fold_key, index, cx)))
-                                .child(icon("chevron-up", 14., p.muted))
+                                // A folding row says what it does, no glyph (standard §3).
+                                .aria_expanded(true)
                                 .child(label)
                         })
                     })
@@ -2840,23 +2848,26 @@ impl ChatView {
                             .mt(px(12.))
                             .min_w_0()
                             .child(div().min_w_0().text_color(p.danger).child(title))
-                            .child(markdown::summary_fold(
-                                SharedString::from(id.clone()).into(),
-                                if zh { "技术细节" } else { "Technical details" }.into(),
+                            // The raw provider text under 技术细节 with 复制 (standard §5).
+                            .child(mac::technical_details(
+                                &id,
+                                error.clone(),
                                 details,
+                                zh,
                                 p.into(),
-                                &typography,
-                            ).on_click(cx.listener({
-                                let id = id.clone();
-                                move |this, _, _, cx| {
-                                    if !this.open_folds.remove(&id) {
-                                        this.open_folds.insert(id.clone());
+                                None,
+                                cx,
+                                cx.listener({
+                                    let id = id.clone();
+                                    move |this, _, _, cx| {
+                                        if !this.open_folds.remove(&id) {
+                                            this.open_folds.insert(id.clone());
+                                        }
+                                        this.list.remeasure_items(index..index + 1);
+                                        cx.notify();
                                     }
-                                    this.list.remeasure_items(index..index + 1);
-                                    cx.notify();
-                                }
-                            })))
-                            .when(details, |card| card.child(markdown::transient(id, error.clone(), p, zh, self.markdown_navigation(cx), self.markdown_insert(cx))))
+                                }),
+                            ))
                     }))
                     .when_some(footer, |row, footer| row.child(footer)),
             )
@@ -3081,7 +3092,8 @@ impl ChatView {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(1.))
+                    // Controls in the composer's bottom row keep a small gap between their fills.
+                    .gap(px(4.))
                     .child(self.composer_menu_trigger.track(mac::menu_trigger(
                         mac::round_icon_button("attach", if zh { "添加" } else { "Add" }, p.into(),
                             icon("plus", 15., p.muted), mac::RoundButtonKind::Ghost, mac::BUTTON_HEIGHT)
@@ -3458,7 +3470,7 @@ impl Render for ChatView {
                     };
                     let header = div()
                         .id("earlier-page-status")
-                        .h(px(24.))
+                        .h(px(mac::BUTTON_HEIGHT))
                         .flex()
                         .justify_center()
                         .items_center()
@@ -3507,9 +3519,17 @@ impl Render for ChatView {
             .when_some(origin, |this, origin| this.child(origin))
             .child(div().flex_1().min_h_0().child(transcript))
             .when_some(self.notice.as_ref().or(self.status_message.as_ref()).cloned(), |this, notice| {
+                // A raw runtime error keeps a one-line summary; its text sits under 技术细节 + 复制 (standard §5).
+                let raw = notice.strip_prefix(RAW_NOTICE).map(str::to_owned);
+                let zh = self.zh;
+                let notice = if raw.is_some() {
+                    (if zh { "没有完成。原因见技术细节。" } else { "That did not finish. See the technical details." }).to_owned()
+                } else {
+                    notice
+                };
                 let label = div().text_size(px(12.)).line_height(px(18.));
                 this.child(
-                    div().flex().justify_center().px(px(CHAT_GUTTER)).child(
+                    div().flex().flex_col().items_center().px(px(CHAT_GUTTER)).child(
                         label
                             .id("chat-notice")
                             .accessibility_id("chat-notice")
@@ -3521,7 +3541,14 @@ impl Render for ChatView {
                             .py(px(4.))
                             .text_color(if self.notice.is_some() { p.danger } else { p.muted })
                             .child(SharedString::from(notice)),
-                    ),
+                    )
+                    .when_some(raw, |column, raw| {
+                        column.child(
+                            div().w_full().max_w(px(CHAT_COLUMN)).px(px(12.)).child(
+                                mac::technical_details_keyed("chat-notice-technical", raw, zh, p.into(), window, cx),
+                            ),
+                        )
+                    }),
                 )
             })
             .when_some(self.render_command_result(cx), |this, result| {

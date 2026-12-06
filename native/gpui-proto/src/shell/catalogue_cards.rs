@@ -323,7 +323,7 @@ impl Shell {
                     .rounded(px(5.))
                     .text_color(p.primary)
                     .cursor_pointer()
-                    .focus_visible(move |s| s.border_2().border_color(p.primary))
+                    .focus_visible(move |s| threadterm_mac::focus_ring(s, p.into()))
                     .hover(move |s| s.bg(p.fill_hover))
                     .child(label)
             };
@@ -465,7 +465,7 @@ impl Shell {
                     .hover(move |button| button.bg(p.fill_hover))
                     .focusable()
                     .tab_stop(true)
-                    .focus_visible(move |button| button.border_2().border_color(p.primary))
+                    .focus_visible(move |button| threadterm_mac::focus_ring(button, p.into()))
                     .on_click(cx.listener(|shell, _, _, cx| {
                         shell.catalogue_state.scope_open = !shell.catalogue_state.scope_open;
                         cx.notify();
@@ -510,7 +510,7 @@ impl Shell {
                         .cursor_pointer()
                         .focusable()
                         .tab_stop(true)
-                        .focus_visible(move |button| button.border_2().border_color(p.primary))
+                        .focus_visible(move |button| threadterm_mac::focus_ring(button, p.into()))
                         .hover(move |button| button.bg(p.fill_hover))
                         .active(move |button| button.bg(p.fill_selected))
                         .on_click(cx.listener(|shell, _, window, cx| shell.add_project(window, cx)))
@@ -642,7 +642,7 @@ impl Shell {
             .track_focus(&focus)
             .focusable()
             .tab_stop(true)
-            .focus_visible(move |card| card.border_2().border_color(p.primary))
+            .focus_visible(move |card| threadterm_mac::focus_ring(card, p.into()))
             .on_key_down({
                 let details_id = session.id.clone();
                 let row = row_id.clone();
@@ -840,7 +840,7 @@ impl Shell {
             .track_focus(&focus)
             .focusable()
             .tab_stop(true)
-            .focus_visible(move |card| card.border_2().border_color(p.primary))
+            .focus_visible(move |card| threadterm_mac::focus_ring(card, p.into()))
             .mx(px(8.))
             .my(px(CARD_MARGIN_Y))
             .px(px(10.))
@@ -1066,7 +1066,7 @@ impl Shell {
                         status.label(self.zh)
                     )
                 } else if self.zh {
-                    format!("子任务 · {} 待处理", statuses.len())
+                    format!("子任务 · {} 项待办", statuses.len())
                 } else {
                     format!("Subtasks · {} pending", statuses.len())
                 }
@@ -1110,7 +1110,7 @@ impl Shell {
                 .justify_center()
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.raised))
-                .focus_visible(move |s| s.border_2().border_color(p.primary))
+                .focus_visible(move |s| threadterm_mac::focus_ring(s, p.into()))
                 .child(crate::icon(glyph, 14., p.muted))
         };
         let archive = id.to_owned();

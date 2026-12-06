@@ -203,16 +203,16 @@ pub(super) fn run_outcome(session: &Session, zh: bool) -> String {
                 return format!("{} {port}", t("Ready", "就绪"));
             }
             Some("waiting") => t("Starting", "启动中"),
-            _ => t("Running", "运行中"),
+            _ => t("Running", "进行中"),
         }
         .into(),
-        _ if run.is_some_and(|r| r["stopRequested"] == true) => t("Stopped", "已停止").into(),
+        _ if run.is_some_and(|r| r["stopRequested"] == true) => t("Stopped", "已结束").into(),
         "interrupted" => t("Interrupted", "已中断").into(),
         _ if session.status == "error" || session.exit_code.is_some_and(|v| v != 0) => {
             match session.exit_code {
-                Some(code) if zh => format!("失败（退出码 {code}）"),
+                Some(code) if zh => format!("出错（退出码 {code}）"),
                 Some(code) => format!("Failed (exit {code})"),
-                None => t("Failed to start", "启动失败").into(),
+                None => t("Failed to start", "启动出错").into(),
             }
         }
         _ if session.exit_code == Some(0) && run.is_some_and(|r| r["kind"] == "task") => {
@@ -408,7 +408,7 @@ impl Shell {
         } else if let Some((failed, reason)) = &failure {
             (
                 "circle-alert",
-                if zh { format!("{} 失败", failed.name) } else { format!("{} failed", failed.name) },
+                if zh { format!("{} 出错", failed.name) } else { format!("{} failed", failed.name) },
                 if zh {
                     format!("查看失败原因和输出 · {reason}")
                 } else {
@@ -420,8 +420,8 @@ impl Shell {
                 "square-terminal",
                 if zh {
                     ready_port.map_or_else(
-                        || format!("{command} 运行中"),
-                        |port| format!("{command} 运行中 :{port}"),
+                        || format!("{command} 进行中"),
+                        |port| format!("{command} 进行中 :{port}"),
                     )
                 } else {
                     ready_port.map_or_else(
@@ -1415,21 +1415,22 @@ impl Shell {
                                 })
                         })
                         .max_by_key(|s| &s.created_at);
-                    let (mark, color) = match latest {
+                    // Vector marks, never text glyphs (standard §3): a live dot, an error mark, or play in the label's ink.
+                    let mark = match latest {
                         Some(s)
                             if matches!(
                                 s.status.as_str(),
                                 "starting" | "running" | "idle" | "waiting"
                             ) =>
                         {
-                            ("●", p.running)
+                            div().size(px(7.)).rounded_full().bg(p.running).into_any_element()
                         }
                         Some(s)
                             if s.status == "error" || s.exit_code.is_some_and(|code| code != 0) =>
                         {
-                            ("×", p.danger)
+                            crate::icon("circle-x", 12., p.danger).into_any_element()
                         }
-                        _ => ("▶", p.text),
+                        _ => crate::icon("play", 12., p.muted).into_any_element(),
                     };
                     list = list.child(
                         threadterm_mac::menu_item(SharedString::from(format!("run-{i}")), entry.name.clone(), p.into(), active, false)
@@ -1451,8 +1452,9 @@ impl Shell {
                                 div()
                                     .flex_none()
                                     .w(px(14.))
-                                    .text_size(px(12.))
-                                    .text_color(color)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .child(mark),
                             )
                             .child(
@@ -1880,7 +1882,6 @@ impl Shell {
             .max_h(
                 (window.viewport_size().height - px(threadterm_mac::SHEET_TOP + 12.)).max(px(1.)),
             )
-            .overflow_y_scroll()
             .p(px(16.))
             .on_click(|_, _, cx| cx.stop_propagation())
             .flex()
@@ -1891,42 +1892,45 @@ impl Shell {
             } else {
                 "New command"
             }))
-            .child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
-                "名称"
-            } else {
-                "Name"
-            }))
-            .child(Input::new(&editor.name))
-            .child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
-                "命令"
-            } else {
-                "Command"
-            }))
-            .child(Textarea::new(&editor.command))
-            .child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
-                "工作目录"
-            } else {
-                "Working directory"
-            }))
-            .child(Input::new(&editor.cwd))
-            .child(
-                threadterm_mac::segment_track(p.into()).children(kinds.into_iter().map(
-                    |(kind, label)| {
-                        threadterm_mac::segment(
-                            SharedString::from(format!("run-kind-{kind}")),
-                            label,
-                            p.into(),
-                            editor.kind == kind,
-                        )
-                        .disabled(editor.busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(editor) = this.runs.editor.as_mut() {
-                                editor.kind = kind.into();
-                            }
-                            cx.notify();
-                        }))
-                    },
-                )),
+            // Standard §7: the fields scroll, the title and the buttons stay in view.
+            .child(div().id("run-editor-body").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(8.))
+                .child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
+                    "名称"
+                } else {
+                    "Name"
+                }))
+                .child(threadterm_mac::inline_control(Input::new(&editor.name)))
+                .child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
+                    "命令"
+                } else {
+                    "Command"
+                }))
+                .child(Textarea::new(&editor.command))
+                .child(div().text_size(px(12.)).text_color(p.muted).child(if zh {
+                    "工作目录"
+                } else {
+                    "Working directory"
+                }))
+                .child(threadterm_mac::inline_control(Input::new(&editor.cwd)))
+                .child(
+                    threadterm_mac::segment_track(p.into()).children(kinds.into_iter().map(
+                        |(kind, label)| {
+                            threadterm_mac::segment(
+                                SharedString::from(format!("run-kind-{kind}")),
+                                label,
+                                p.into(),
+                                editor.kind == kind,
+                            )
+                            .disabled(editor.busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(editor) = this.runs.editor.as_mut() {
+                                    editor.kind = kind.into();
+                                }
+                                cx.notify();
+                            }))
+                        },
+                    )),
+                )
             )
             .when_some(editor.issue.clone(), |el, issue| {
                 el.child(div().text_size(px(12.)).text_color(p.danger).child(issue))

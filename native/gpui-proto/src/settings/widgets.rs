@@ -95,6 +95,24 @@ pub(super) fn button(
     label: impl Into<SharedString>,
     p: Palette,
 ) -> Stateful<Div> {
+    button_as(id, label, p, mac::ButtonKind::Default)
+}
+/// The buttons of an inline confirmation (standard §2): right-aligned, 取消 secondary, the action filled.
+pub(super) fn confirm_row() -> Div {
+    div()
+        .w_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(8.))
+}
+pub(super) fn button_as(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    p: Palette,
+    kind: mac::ButtonKind,
+) -> Stateful<Div> {
     let (id, label) = (id.into(), label.into());
     // The design system's push button, as the selects beside it: same height, edge, hover, press and focus ring
     // (the hand-made one had a heavier border and no focus ring).
@@ -106,7 +124,7 @@ pub(super) fn button(
             .tab_stop(true)
             .aria_label(label.to_string()),
         p.into(),
-        mac::ButtonKind::Default,
+        kind,
     )
     .child(label)
 }

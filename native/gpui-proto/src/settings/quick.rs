@@ -46,8 +46,8 @@ impl Dialog {
         for (i, m) in list.iter().enumerate() {
             let mut r = row().child(labels(m.title.clone(), m.text.clone(), p));
             for (action, cn, en) in [
-                ("up", "↑", "↑"),
-                ("down", "↓", "↓"),
+                ("up", "上移", "Move up"),
+                ("down", "下移", "Move down"),
                 ("edit", "编辑", "Edit"),
                 ("delete", "删除", "Delete"),
             ] {
@@ -57,36 +57,47 @@ impl Dialog {
                     _ => true,
                 };
                 let entries = list.clone();
-                r = r.child(
-                    button(format!("quick-{}-{action}", m.id), tr(zh, cn, en), p)
-                        .when(!enabled, |v| v.opacity(0.4))
-                        .when(enabled, |v| {
-                            v.on_click(cx.listener(move |s, _, w, cx| {
-                                let mut next = entries.clone();
-                                match action {
-                                    "up" => next.swap(i, i - 1),
-                                    "down" => next.swap(i, i + 1),
-                                    "delete" => {
-                                        next.remove(i);
-                                    }
-                                    _ => {
-                                        s.edit_message(&entries[i], w, cx);
-                                        return;
-                                    }
-                                }
-                                s.patch(json!({"quickMessages":next}), cx)
-                            }))
-                        }),
-                )
+                let click = cx.listener(move |s, _: &ClickEvent, w, cx| {
+                    let mut next = entries.clone();
+                    match action {
+                        "up" => next.swap(i, i - 1),
+                        "down" => next.swap(i, i + 1),
+                        "delete" => {
+                            next.remove(i);
+                        }
+                        _ => {
+                            s.edit_message(&entries[i], w, cx);
+                            return;
+                        }
+                    }
+                    s.patch(json!({"quickMessages":next}), cx)
+                });
+                let id = format!("quick-{}-{action}", m.id);
+                // Moves are icon buttons with a tip, never text arrows (standard §3).
+                r = r.child(if matches!(action, "up" | "down") {
+                    mac::icon_button(
+                        SharedString::from(id),
+                        tr(zh, cn, en),
+                        p.into(),
+                        crate::icon(if action == "up" { "arrow-up" } else { "arrow-down" }, 14., p.muted),
+                    )
+                    .disabled(!enabled)
+                    .when(enabled, |v| v.on_click(click))
+                    .into_any_element()
+                } else {
+                    button(id, tr(zh, cn, en), p)
+                        .when(enabled, |v| v.on_click(click))
+                        .into_any_element()
+                })
             }
             c = c.child(r)
         }
         if let Some(id) = self.draft["message"].as_str().map(str::to_owned) {
             let title = self.field("quick-title", "", w, cx);
             let text = self.notes["quick-text"].clone();
-            c=c.child(tr(zh,"标题","Title")).child(Input::new(&title).accessibility_id("quick-title")).child(tr(zh,"内容","Text")).child(gpui_kit::component::input::Textarea::new(&text).accessibility_id("quick-text"))
-                .child(row().child(button("quick-cancel",tr(zh,"取消","Cancel"),p).on_click(cx.listener(|s,_,_,cx|{s.draft["message"]=Value::Null;cx.notify()})))
-                    .child(button("quick-save",tr(zh,"保存","Save"),p).on_click(cx.listener(move|s,_,_,cx|{
+            c=c.child(tr(zh,"标题","Title")).child(mac::inline_control(Input::new(&title)).accessibility_id("quick-title")).child(tr(zh,"内容","Text")).child(gpui_kit::component::input::Textarea::new(&text).accessibility_id("quick-text"))
+                .child(confirm_row().child(button("quick-cancel",tr(zh,"取消","Cancel"),p).on_click(cx.listener(|s,_,_,cx|{s.draft["message"]=Value::Null;cx.notify()})))
+                    .child(button_as("quick-save",tr(zh,"保存","Save"),p,mac::ButtonKind::Primary).on_click(cx.listener(move|s,_,_,cx|{
                         let title=s.value("quick-title",cx).trim().to_owned();let text=s.notes["quick-text"].read(cx).value().trim().to_owned();
                         if title.is_empty() || title.chars().count()>200 || text.is_empty() ||text.chars().count()>4000{
                             s.issue=Some(tr(zh,"标题为 1–200 个字符，内容为 1–4000 个字符。","Enter a title of 1–200 characters and text of 1–4,000 characters.").into());cx.notify();return

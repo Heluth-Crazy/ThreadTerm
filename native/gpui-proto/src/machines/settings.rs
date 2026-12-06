@@ -63,7 +63,7 @@ pub(super) fn state(link: &Link, zh: bool) -> &'static str {
     }
 }
 impl Render for Computers {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let zh = self.store.read(cx).zh();
         let t = |en, cn| if zh { cn } else { en };
@@ -154,16 +154,26 @@ impl Render for Computers {
                             "Custom relay (empty uses public relays)",
                             "自建中继地址（留空则使用公共中继）",
                         )))
-                        .child(Input::new(&self.relay))
+                        .child(mac::inline_control(Input::new(&self.relay)))
                         .child(save),
                 );
                 if let Some(err) = self.status["irohError"].as_str() {
-                    network = network.child(hint(err));
+                    // A one-line summary; the raw text under 技术细节 + 复制 (standard §5).
+                    network = network
+                        .child(hint(t("Connecting across networks did not start.", "跨网络连接没有启动。")))
+                        .child(mac::technical_details_keyed("machine-iroh-technical", err.to_owned(), zh, p.into(), window, cx));
                 }
             }
             if let Some(error) = self.status["identityError"].as_str() {
                 let reset = if self.confirm_reset {
-                    button("confirm-reset", t("Confirm reset", "确认重置"), p).on_click(
+                    // The destructive step is filled red (standard §2); Esc or 取消 leave it without acting (§6).
+                    mac::style_button(
+                        div().id("confirm-reset").accessibility_id("confirm-reset").role(Role::Button).tab_stop(true),
+                        p.into(),
+                        mac::ButtonKind::Destructive,
+                    )
+                    .child(t("Confirm reset", "确认重置"))
+                    .on_click(
                         cx.listener(|s, _, _, cx| {
                             s.confirm_reset = false;
                             s.command(
@@ -184,13 +194,17 @@ impl Render for Computers {
                         cx.notify();
                     }))
                 };
-                network = network.child(block().child(hint(error))
+                network = network.child(block()
+                    .child(hint(t("The remote identity cannot be used.", "远程身份不可用。")))
+                    .child(mac::technical_details_keyed("machine-identity-technical", error.to_owned(), zh, p.into(), window, cx))
                     .child(hint(t("Resetting creates a new certificate and key. Every paired device must pair again.",
                                   "重置将生成新的证书和密钥。所有已配对设备都需要重新配对。")))
                     .child(reset).when(self.confirm_reset,|r|r.child(button("cancel-reset",t("Cancel","取消"),p)
                         .on_click(cx.listener(|s,_,_,cx|{s.confirm_reset=false;cx.notify();})))));
             } else if let Some(error) = self.status["error"].as_str() {
-                network = network.child(block().child(hint(error)));
+                network = network.child(block()
+                    .child(hint(t("The connection status could not be read.", "无法读取连接状态。")))
+                    .child(mac::technical_details_keyed("machine-status-technical", error.to_owned(), zh, p.into(), window, cx)));
             }
             content = content.child(network).child(section(
                 t("Let another computer connect", "让另一台电脑连接"),
@@ -406,8 +420,16 @@ impl Render for Computers {
         content = content
             .when(self.busy, |v| v.child(hint(t("Working…", "正在处理…"))))
             .when_some(self.issue.clone(), |v, e| {
-                v.child(div().text_color(rgb(0xf06565)).child(e))
+                v.child(div().text_color(p.danger).child(t("That did not finish.", "没有完成。")))
+                    .child(mac::technical_details_keyed("machine-issue-technical", e, zh, p.into(), window, cx))
             })
+            .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && s.confirm_reset {
+                    s.confirm_reset = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .when_some(self.notice.clone(), |v, s| v.child(hint(&s)));
         content
     }

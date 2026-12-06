@@ -255,16 +255,9 @@ impl Browser {
         .left_0()
         .size_full();
         let toolbar_button = |tool, id, text, cx: &mut Context<Self>| {
-            mac::button(
-                id,
-                text,
-                tokens,
-                if editor.tool == tool {
-                    mac::ButtonKind::Primary
-                } else {
-                    mac::ButtonKind::Ghost
-                },
-            )
+            // A chosen mode or tool: the neutral selected fill, one accent per row at most (standard §2/§4).
+            mac::button(id, text, tokens, mac::ButtonKind::Ghost)
+            .when(editor.tool == tool, |b| b.bg(tokens.selected).text_color(tokens.text).hover(move |s| s.bg(tokens.selected)))
             .aria_selected(editor.tool == tool)
             .disabled(editor.saving.is_some())
             .on_click(cx.listener(move |browser, _, _, cx| {

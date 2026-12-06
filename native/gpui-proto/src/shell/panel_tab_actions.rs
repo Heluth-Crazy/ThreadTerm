@@ -262,12 +262,14 @@ impl Shell {
                 })),
             )
             .child(
+                // One filled button per row (standard §2): 保存并关闭 is it; 丢弃 is a secondary in the danger ink.
                 mac::button(
                     "dirty-close-discard",
                     if zh { "丢弃" } else { "Discard" },
                     tokens,
-                    mac::ButtonKind::Destructive,
+                    mac::ButtonKind::Default,
                 )
+                .text_color(tokens.danger)
                 .disabled(saving)
                 .on_click(cx.listener(move |shell, _, w, cx| {
                     shell.discard_dirty_panel_tabs(discard_items.clone(), w, cx)

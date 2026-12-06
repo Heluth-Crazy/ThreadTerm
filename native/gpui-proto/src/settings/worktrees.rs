@@ -166,7 +166,7 @@ impl Dialog {
                     field
                 })
             });
-            let input = Input::new(field).accessibility_id(id).aria_label(label);
+            let input = mac::inline_control(Input::new(field)).accessibility_id(id).aria_label(label);
             group = group.child(mac::inset_separator(p.into())).child(
                 self.indexed_card(
                     id,
@@ -270,7 +270,7 @@ impl Dialog {
                         .into(),
                     );
                 } else {
-                    s.issue = Some(error.to_string());
+                    s.issue = Some(raw_issue(error));
                 }
             },
             cx,
